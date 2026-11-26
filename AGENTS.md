@@ -2,7 +2,7 @@
 project: termag
 status: production
 status_description: 'Multi-user workspace orchestrator. Runs paired tmux sessions per project, web terminals via xterm.js + WebSocket, multi-provider agent choice (Codex, Claude, Mistral/vibe, Devin), Slack + Discord integration, project sharing with collaborators, two-tube thermometer UI tracking agent working time and human activity, pinned/recent-activity-sorted project list, on-demand EC2 box provisioning via the AWS SDK from a Packer-baked AMI ("Add box" button) with projects routed by `Instance`, per-project git-worktree workstreams (every project starts with `main`), and visit/flow-speed telemetry (ProjectVisit + WarpSample) surfaced in the usage overlay.'
-last_updated: 2026-11-15
+last_updated: 2026-11-26
 last_updated_by:
   - agent:claude-opus-4-6
   - agent:claude-opus-4-7
@@ -36,12 +36,17 @@ termag/
 │   ├── src/
 │   │   ├── auth/                   ALLOWED_USERS parser (incl. domain wildcards) + tests
 │   │   ├── routes/                 REST: projects, status, usage, worktime, sharing, auth,
-│   │   │                            instances (box CRUD), workstreams, visits, warp
+│   │   │                            instances (box CRUD), workstreams, visits, warp,
+│   │   │                            userProjects, projectIcons, sessionPins, spaces,
+│   │   │                            spaceStorage, feedback, mcpConnectors, previewLinks
 │   │   ├── providers/registry.ts   Provider registry — adding a provider lives here
 │   │   ├── services/               tmux, tmuxPoller, status, humanActivity, agentRegistry,
 │   │   │                            agentRuntime (session reconstruction on reconnect),
 │   │   │                            boxProvisioner (AWS box provisioning), warpSampler,
-│   │   │                            workstreams (git-worktree management), usage tracking
+│   │   │                            workstreams (git-worktree management), usage tracking,
+│   │   │                            projectFiles, projectIcons, userProjects, feedback,
+│   │   │                            spaces/localSpaceObjects (local-disk space storage),
+│   │   │                            automations/alerts, previewLinkWake, sessionPins
 │   │   └── middleware/auth.ts      Google OAuth gate + email→unixuser mapping + dev-login bypass
 │   └── prisma/                     schema + migrations
 ├── frontend/                       React 18 + Vite, basename /termag
@@ -49,16 +54,30 @@ termag/
 │       ├── components/             Terminal (xterm.js), ProjectControl, UsageMini (two-tube
 │       │                            thermometers + 7d/30d human-activity charts + visits +
 │       │                            flow-speed sections), Hyperspace
+│       ├── chat/                   Redesigned sidebar (sidebarGroups, sidebarRail, sidebarSort),
+│       │                            sessionPins, projectPick, boxPlacement, filesTool,
+│       │                            chatSpaceFiles, sessionCard, cardActions/Swipe
+│       ├── pages/chat/             ChatApp, SidebarRail, ProjectsList, ProjectPicker,
+│       │                            ProjectMenu, ProjectIconPicker, ProjectGlyph,
+│       │                            FilesTool, SessionCard, SpaceSlackDialog, PlacementPicker
 │       ├── providers/registry.ts   Mirror of backend provider registry — must stay in sync
 │       ├── contexts/               AuthContext, ProjectContext
 │       ├── theme/                  schema.ts (mirror of backend/src/theme/schema.ts — must stay
-│       │                            in sync), ThemeProvider (CSS variables on <html>), apply.ts
+│       │                            in sync), ThemeProvider (CSS variables on <html>), apply.ts,
+│       │                            daily/<date>/ (per-day theme packs with sprite + CSS)
 │       └── services/               REST + WebSocket clients
 ├── agent/                          Per-user agent (plain JS, no build step)
 │   ├── agent.js                    main entry — WebSocket to backend, node-pty + tmux attach,
 │   │                                heartbeat-driven dead-connection detection
+│   ├── chat-engines.js             Cursor / Devin / Claude / pi engine dispatch for chat-runner
+│   ├── chat-runner.js              Chat turn runner (Claude, Cursor, Devin, pi back-ends)
+│   ├── cursor-events.js            Cursor stream-event normalization (+ fixtures/cursor/*)
+│   ├── devin-acp.js                Devin ACP driver (+ devin-events.js, fixtures/devin/*)
+│   ├── preview-runs.js             Preview-run orchestration driving the Go preview-launcher
+│   ├── preview-socket.js           Agent-side socket for preview run control
 │   ├── codex-status-bridge.js      Codex app-server status normalization
 │   ├── codex-status-normalizer.js
+│   ├── conversation-move.js        Moves Claude/pi conversation folders when a checkout is renamed
 │   ├── xclip-shim.sh               fake xclip installed at ~/.local/bin/xclip so Claude Code's
 │   │                                Ctrl+V image paste finds the browser's image (+ .test.sh)
 │   ├── read-image.js               `read-image` RPC: an image file on the box as base64 (type by magic
@@ -66,8 +85,12 @@ termag/
 │   │                                paths, served by GET /api/projects/:id/image (routes/sessions.ts)
 │   ├── agent.config.example.json   sample per-user agent config
 │   └── initial-AGENTS.md           template seeded into new projects on creation
+├── cli/                            TypeScript CLI (legacy; still ships `termag` for scripts)
+├── cli-go/                         Go build of the `termag` CLI — connect, forward, ask, space,
+│                                    preview, feedback, bug, automations; parity-tested against cli/
 ├── relay/                          Chrome tab-capture relay (runs on user's laptop)
-├── packer/                         AMI build for box images (Packer config + setup.sh)
+├── packer/                         AMI build for box images (Packer config + setup.sh, Chromium
+│                                    install, kernel-pin + preview-launcher integrity checks)
 ├── preview-launcher/               Go: termag-preview, the Landlock + seccomp launcher behind `termag preview run`
 │                                    (baked into box images; its tests need a box's kernel; see its README)
 ├── terraform/
@@ -80,8 +103,10 @@ termag/
 │   ├── environment.schema.json     JSON Schema of an environment definition (.termag/environment.json)
 │   ├── feedback.md                 `termag feedback` and /termag/admin/feedback: agents log what people say about termag; admins read it
 │   ├── hosted-apps.md              How to host extra apps on ALB suburls via the nginx gateway
+│   ├── spaces-local-storage.md     SPACES_STORAGE=local: disk-backed spaces on the orchestrator
 │   ├── unify-ux/                   Unify UX build specs: nine milestones in five waves, each with its flag, PRs and acceptance checklist
-└── deploy/                         systemd units, Apache snippet, claude-hooks.md, setup walkthrough (Linux + macOS)
+└── deploy/                         systemd units, Apache snippet, claude-hooks.md, setup walkthrough (Linux + macOS),
+                                     termag-preview-launcher-setup, termag-preview-sysctl-setup, skills
 ```
 
 ## Architecture
