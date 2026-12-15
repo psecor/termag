@@ -1,0 +1,12 @@
+{
+  "day": "2026-12-02",
+  "calls": 9,
+  "dupSkipped": 2,
+  "truth": 15.74,
+  "ledger": 9.17,
+  "rateCard": 0.76,
+  "oneHour": 1.8,
+  "subagents": 4,
+  "askClone": 0.95,
+  "turnLedger": 12.5
+}

@@ -1,0 +1,4 @@
+{"type":"session","cwd":"/home/u/termag/projects/p"}
+{"type":"model_change","provider":"termag-fireworks","modelId":"accounts/fireworks/models/kimi-k3"}
+{"id":"pi1","timestamp":"2026-12-02T13:00:00Z","message":{"usage":{"input":0,"output":100000,"reasoning":100000,"cacheRead":0,"cacheWrite":0}}}
+{"id":"pi2","timestamp":"2026-12-02T13:30:00Z","message":{"model":"selfhost-glm","provider":"fireworks","usage":{"input":0,"output":100000,"cacheWrite":50000}}}

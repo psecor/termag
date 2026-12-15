@@ -1,16 +1,19 @@
 # Local end-to-end stack (docs/e2e-stack.md). BOXES=N sets the box count; the
 # opt-in fakes are E2E_* variables, e.g. `make e2e-up E2E_FAKE_AWS=1`.
-.PHONY: e2e-up e2e-down e2e-status e2e-ctl e2e-test e2e-test-warm-pool e2e-test-cli e2e-test-cli-connect e2e-test-cli-doctor e2e-test-spaces e2e-test-genui install-cli install-tui e2e-test-box-teardown e2e-test-overlap e2e-test-ask-overlap e2e-test-ask-box e2e-test-isolation e2e-test-multi-repo e2e-test-multi-repo-rename e2e-test-multi-repo-add e2e-test-multi-repo-prs e2e-test-multi-repo-pr-checkout e2e-test-t3 e2e-test-t3-newbox e2e-test-t3-slow-relay e2e-test-forward
+.PHONY: operaton-up operaton-down e2e-up e2e-down e2e-status e2e-ctl e2e-test e2e-test-warm-pool e2e-test-cli e2e-test-cli-connect e2e-test-cli-doctor e2e-test-spaces e2e-test-decisions e2e-test-genui e2e-test-agent-process-pages install-cli e2e-test-box-teardown e2e-test-overlap e2e-test-ask-overlap e2e-test-ask-box e2e-test-isolation e2e-test-multi-repo e2e-test-multi-repo-rename e2e-test-multi-repo-add e2e-test-multi-repo-prs e2e-test-multi-repo-pr-checkout e2e-test-t3 e2e-test-t3-newbox e2e-test-t3-slow-relay e2e-test-forward
 
 # Build cli/ and put `termag` on PATH (cli/README.md). Re-run after `git pull`
 # to update. BIN_DIR=<dir> overrides where the launcher goes.
 install-cli:
 	@sh cli/install.sh $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)")
 
-# Build tui/ for `termag tui` (Node 22+). Separate from install-cli; re-run after
-# `git pull` to rebuild.
-install-tui:
-	@sh tui/install.sh
+# A local Operaton, the Agent processes engine (operaton/compose.yaml, #2635),
+# on 127.0.0.1:18080; `make e2e-up E2E_OPERATON=1` points the backend at it.
+operaton-up:
+	@bash scripts/operaton/up.sh
+
+operaton-down:
+	@bash scripts/operaton/down.sh
 
 e2e-up:
 	@E2E_BOXES=$(or $(BOXES),$(E2E_BOXES),2) bash scripts/e2e/up.sh
@@ -26,7 +29,7 @@ e2e-ctl:
 	@bash scripts/e2e/ctl.sh $(ARGS)
 
 e2e-test:
-	@sh scripts/e2e/lib.test.sh && bash scripts/e2e/fakes/git-credential-host.test.sh && bash scripts/e2e/e2e.test.sh && bash scripts/e2e/fakes.test.sh && bash scripts/e2e/warm-pool.test.sh && bash scripts/e2e/box-teardown.test.sh && bash scripts/e2e/cli.test.sh && bash scripts/e2e/cli-connect.test.sh && bash scripts/e2e/overlap.test.sh && bash scripts/e2e/ask-overlap.test.sh && bash scripts/e2e/ask-box.test.sh && bash scripts/e2e/isolation.test.sh && bash scripts/e2e/multi-repo.test.sh && bash scripts/e2e/multi-repo-rename.test.sh && bash scripts/e2e/multi-repo-add.test.sh && bash scripts/e2e/multi-repo-prs.test.sh && bash scripts/e2e/multi-repo-pr-checkout.test.sh
+	@sh scripts/e2e/lib.test.sh && bash scripts/e2e/fakes/git-credential-host.test.sh && bash scripts/e2e/fakes/gh.test.sh && bash scripts/e2e/e2e.test.sh && bash scripts/e2e/fakes.test.sh && bash scripts/e2e/warm-pool.test.sh && bash scripts/e2e/box-teardown.test.sh && bash scripts/e2e/cli.test.sh && bash scripts/e2e/cli-connect.test.sh && bash scripts/e2e/overlap.test.sh && bash scripts/e2e/ask-overlap.test.sh && bash scripts/e2e/ask-box.test.sh && bash scripts/e2e/isolation.test.sh && bash scripts/e2e/multi-repo.test.sh && bash scripts/e2e/multi-repo-rename.test.sh && bash scripts/e2e/multi-repo-add.test.sh && bash scripts/e2e/multi-repo-prs.test.sh && bash scripts/e2e/multi-repo-pr-checkout.test.sh
 
 e2e-test-warm-pool:
 	@bash scripts/e2e/warm-pool.test.sh
@@ -99,8 +102,15 @@ e2e-test-cli-connect:
 e2e-test-spaces:
 	@bash scripts/e2e/spaces.test.sh
 
+e2e-test-decisions:
+	@bash scripts/e2e/decisions.test.sh
+
 e2e-test-genui:
 	@bash scripts/e2e/genui.test.sh
+
+# The agent process pages in a browser, on a real Operaton (`make operaton-up` first).
+e2e-test-agent-process-pages:
+	@bash scripts/e2e/agent-process-pages.test.sh
 
 # Persistent staging on this box, mirroring the per-user agent that already
 # runs here (docs/stage.md). `make stage-sync BRANCHES="a b"` resets the

@@ -86,18 +86,38 @@ status_of() { curl -s "$1/api/status/$REHYDRATE_SESSION" | jq -r .status; }
 capture() { # <base>: the sample project's agent pane, through that backend's agent connection
   curl -s -o /dev/null -w '%{http_code}' -b "$JAR" "$1/api/projects/$sample/sessions/agent/capture?lines=5"
 }
-# Close code of an agent WebSocket to <base>, with box-1's token.
+# Close code of an agent WebSocket to <base>, dialled from <from> (default
+# 127.0.0.2, where the box network puts the boxes; 127.0.0.1 is this host, a
+# host-mode agent) with <token> (default box-1's).
 ws_close_code() {
-  local token
-  token=$(jq -r .token "$ROOT/boxes/box-1/home/.termag/agent.config.json")
+  local token=${3:-}
+  [ -n "$token" ] || token=$(jq -r .token "$ROOT/boxes/box-1/home/.termag/agent.config.json")
   # shellcheck disable=SC2016 # JavaScript, not shell
   (cd "$repo/backend" && node -e '
     const WebSocket = require("ws");
-    const ws = new WebSocket(process.argv[1], { headers: { Authorization: `Bearer ${process.argv[2]}` } });
+    const ws = new WebSocket(process.argv[1], { headers: { Authorization: `Bearer ${process.argv[2]}` }, localAddress: process.argv[3] });
     ws.on("close", code => { console.log(code); process.exit(0); });
     ws.on("error", () => {});
     setTimeout(() => { console.log("open"); process.exit(0); }, 3000);
-  ' "${1/http/ws}/ws/agent" "$token")
+  ' "${1/http/ws}/ws/agent" "$token" "${2:-127.0.0.2}")
+}
+
+# Hold an authenticated host agent's socket open to <base> and record how it
+# ends: "open" once the upgrade is up, then its close code. The token is a
+# per-user (instance-less) one, as a host-mode agent carries, dialled from
+# 127.0.0.1: the loopback peer a draining process keeps until shutdown
+# (services/orchestratorDrain.ts drainRefuses/shutdownClose).
+host_agent_watch() { # <base> <token> <outfile>
+  # shellcheck disable=SC2016 # JavaScript, not shell
+  (cd "$repo/backend" && exec node -e '
+    const fs = require("fs");
+    const WebSocket = require("ws");
+    const ws = new WebSocket(process.argv[1], { headers: { Authorization: `Bearer ${process.argv[2]}` }, localAddress: "127.0.0.1" });
+    ws.on("open", () => fs.appendFileSync(process.argv[3], "open\n"));
+    ws.on("close", code => { fs.appendFileSync(process.argv[3], `${code}\n`); process.exit(0); });
+    ws.on("error", () => {});
+    setTimeout(() => { fs.appendFileSync(process.argv[3], "timeout\n"); process.exit(1); }, 180000);
+  ' "${1/http/ws}/ws/agent" "$2" "$3")
 }
 
 check "blue serves" 200 "$(serving "$BLUE")"
@@ -110,6 +130,16 @@ sample=$(curl -s -b "$JAR" "$BLUE/api/projects" | jq -r '.[] | select(.name == "
 check "capture through blue" 200 "$(capture "$BLUE")"
 blue_boxes=$(wait_connected backend 2 20)
 check "both boxes connected to blue" 2 "$blue_boxes"
+
+# An authenticated host agent on blue, held across the whole drain. A per-user
+# (instance-less) token is what a host-mode agent carries; from 127.0.0.1 it is
+# a host agent (auth/peerAddress.ts isLocalPeer), which the drain must keep
+# through both phases and close with 1001 at shutdown.
+HOST_TOKEN=$(curl -s -b "$JAR" -H 'content-type: application/json' \
+  -d '{"name":"e2e-overlap-host"}' "$BLUE/api/agent-tokens" | jq -r .token)
+check "minted a host agent token" yes "$([ -n "$HOST_TOKEN" ] && [ "$HOST_TOKEN" != null ] && echo yes || echo no)"
+host_agent_watch "$BLUE" "$HOST_TOKEN" "$WORK/host-close.txt" >"$WORK/host-agent.log" 2>&1 &
+check "blue registered the authenticated host agent" yes "$([ "$(wait_connected backend 3 15)" -ge 3 ] && echo yes || echo no)"
 
 # A browser's status socket on blue, to see when blue closes it.
 cookie=$(awk -F'\t' 'NF >= 7 { printf "%s%s=%s", sep, $6, $7; sep="; " }' "$JAR")
@@ -141,7 +171,13 @@ check "Slack moved: one socket open" 1 "$(wait_slack .open 1 10)"
 check "Slack moved: blue's closed, green's opened" "2 1" "$(slack_sockets '"\(.opened) \(.closed)"')"
 check "blue's log says it stopped Slack" yes "$(grep -q '\[SLACK\] stopped (not the lease holder)' "$ROOT/logs/backend.log" && echo yes || echo no)"
 check "green's log says Slack is up" yes "$(grep -q '\[SLACK\] Bot running in Socket Mode' "$ROOT/logs/backend-green.log" && echo yes || echo no)"
-check "blue refuses a new agent socket with 4503" 4503 "$(ws_close_code "$BLUE")"
+check "blue refuses a new box agent socket with 4503" 4503 "$(ws_close_code "$BLUE")"
+# A host-mode agent dials this host's loopback, which only blue answers, so a
+# draining blue still takes its new sockets (services/orchestratorDrain.ts
+# drainRefuses): a bad token reaches auth (1008) instead of the drain's 4503.
+# That only proves the dial gets past the drain, though; the token minted above
+# is the one that proves an authenticated host agent is kept.
+check "blue takes a loopback (host) agent's dial to auth while draining" 1008 "$(ws_close_code "$BLUE" 127.0.0.1 tmag_e2e_not_a_token)"
 check "blue still answers HTTP while draining (capture through its agent)" 200 "$(capture "$BLUE")"
 check "the session cookie works on green" e2e@termag.local "$(curl -s -b "$JAR" "$GREEN/auth/me" | jq -r .email)"
 
@@ -158,6 +194,11 @@ for _ in $(seq 1 40); do [ -s "$WORK/status-close.txt" ] && break; sleep 0.25; d
 check "blue then closed the browser's status socket with the drain code" 4503 "$(cut -d' ' -f1 "$WORK/status-close.txt")"
 check "and only after the agents (browser delay)" yes \
   "$([ "$(($(cut -d' ' -f2 "$WORK/status-close.txt") - closed_at))" -ge 1000 ] && echo yes || echo no)"
+# The host agent went through both of those phases untouched: the drain logged
+# it as kept, and its client saw no close.
+check "blue kept the host agent through the agents' close" yes \
+  "$(grep -Eq '\[DRAIN\] closed 2 agent connection\(s\); kept [1-9][0-9]* host agent connection' "$ROOT/logs/backend.log" && echo yes || echo no)"
+check "the host agent is still open after both drain phases" open "$(cat "$WORK/host-close.txt")"
 check "capture through green" 200 "$(capture "$GREEN")"
 check "blue stopped its sweeps" yes "$(grep -q '\[LEASE\] displaced' "$ROOT/logs/backend.log" && echo yes || echo no)"
 
@@ -169,6 +210,8 @@ check "green now has the status blue took in the grace" working "$(status_of "$G
 
 echo "--- blue goes away: nothing on green drops"
 bash "$here/ctl.sh" stop backend >/dev/null
+for _ in $(seq 1 40); do grep -q '^1001$' "$WORK/host-close.txt" 2>/dev/null && break; sleep 0.25; done
+check "the kept host agent got 1001 when blue shut down" 1001 "$(tail -n1 "$WORK/host-close.txt")"
 sleep 3
 check "Slack stays on green" 1 "$(slack_sockets .open)"
 check "green's boxes stay connected" 0 "$(grep -c '\[AGENT\] Disconnected' "$ROOT/logs/backend-green.log" || true)"

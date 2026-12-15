@@ -47,6 +47,8 @@ const base = process.env.E2E_MCP_BASE ?? '/mcp';
 const slowMs = Number(process.env.E2E_MCP_SLOW_MS ?? 1500);
 const cert = process.env.E2E_MCP_CERT;
 const key = process.env.E2E_MCP_KEY;
+// A request's x-api-key is recorded only as whether it equals this, never as the value.
+const expectApiKey = process.env.E2E_MCP_EXPECT_API_KEY;
 let require = parseRequire(process.env.E2E_MCP_REQUIRE ?? '');
 const calls = [];
 const sessions = new Set();
@@ -280,7 +282,7 @@ async function handler(req, res) {
     return;
   }
   const authed = require === null || req.headers[require.name] === require.value || bearerOk(req);
-  const line = { method: req.method, path: url.pathname, query: url.search, authed, boxToken: sawBoxToken(req), host: req.headers.host };
+  const line = { method: req.method, path: url.pathname, query: url.search, authed, boxToken: sawBoxToken(req), apiKeyOk: expectApiKey !== undefined && req.headers['x-api-key'] === expectApiKey, host: req.headers.host };
   if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
     record({ ...line, served: 'prm' });
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({

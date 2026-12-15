@@ -181,7 +181,7 @@ check "and signing in comes back to the link" "$link_path" \
 check "the link's GET is an event" true \
   "$(browser GET /spaces/team/events | jq -r '[.events[] | select(.action == "file.get" and .path == "docs/page.html" and .actorInstanceId == null)] | length > 0')"
 
-echo "--- a box shares what a PR links (docs/spaces.md, \"Sharing a file\")"
+echo "--- a box shares what a PR links (\"Sharing a file\")"
 # A third person, signed in to termag but no member of team: a session row and its signed cookie
 # (docs/e2e-stack.md, "A second user"), and in ALLOWED_USERS, which every shared read re-checks.
 "${PSQL[@]}" -c "INSERT INTO users (id, \"googleId\", \"googleEmail\", \"unixUsername\", \"displayName\", \"onboardedAt\") VALUES ('e2e-riley', 'e2e-riley', 'riley@termag.local', 'riley', 'Riley', now())" >/dev/null

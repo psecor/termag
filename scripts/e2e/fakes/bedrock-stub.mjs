@@ -6,14 +6,24 @@
 // never the signature itself), and writes Bedrock-style invocation log lines
 // (request id, model, token counts) to E2E_BEDROCK_INVOCATION_LOG, as Bedrock's
 // model-invocation logging does. GET /_e2e/calls returns the call log.
+//
+// Auto mode's server-side classifier review: a call whose
+// body carries `safeguards` gets `safeguard_results` back, keyed by the
+// tool-use ids it holds (in the message for invoke, in the final
+// message_delta's delta for a stream), as Bedrock answers it. Each such call,
+// and any carrying `anthropic_beta` or an anthropic-beta header, is kept with
+// its raw body and the sha256 of the bytes sent back; GET /_e2e/safeguards
+// returns them, so a test can check the gateway changed neither direction.
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { crc32 } from 'node:zlib';
 
 const port = Number(process.env.E2E_BEDROCK_PORT);
 const invocationLog = process.env.E2E_BEDROCK_INVOCATION_LOG;
 const calls = [];
+const safeguardCalls = [];
+const sha256 = b => createHash('sha256').update(b).digest('hex');
 const record = (line) => { calls.push(line); console.log(new Date().toISOString(), line); };
 
 function header(name, value) {
@@ -82,13 +92,19 @@ function scriptedTurn(request) {
 }
 
 createServer((req, res) => {
-  let body = '';
-  req.on('data', c => { body += c; });
+  const chunks = [];
+  req.on('data', c => { chunks.push(c); });
   req.on('end', () => {
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString();
     const path = decodeURIComponent(req.url.split('?')[0]);
     if (req.method === 'GET' && path === '/_e2e/calls') {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify(calls));
+    }
+    if (req.method === 'GET' && path === '/_e2e/safeguards') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(safeguardCalls));
     }
     const m = /^\/model\/([^/]+)\/(invoke|invoke-with-response-stream)$/.exec(path);
     const sig = sigv4(req.headers.authorization);
@@ -124,27 +140,43 @@ createServer((req, res) => {
       content: [toolUse ?? { type: 'text', text }], stop_reason: toolUse ? 'tool_use' : 'end_turn',
       usage: { input_tokens: inputTokens, output_tokens: outputTokens },
     };
+    // A verdict for every tool use the request holds, and the one this answer
+    // makes; the results are an open object, so each carries a field no
+    // client knows yet.
+    const results = 'safeguards' in request ? Object.fromEntries(
+      [...(request.messages ?? []).flatMap(x => blocksOf(x.content)), ...(toolUse ? [toolUse] : [])]
+        .filter(b => b.type === 'tool_use').map(b => [b.id, { decision: 'allow', source: 'fake Bedrock', e2e_future_field: { n: 1 } }])) : null;
+    const kept = results || 'anthropic_beta' in request || req.headers['anthropic-beta'] !== undefined
+      ? { op, model, anthropicBetaHeader: req.headers['anthropic-beta'] ?? null, bodySha256: sha256(raw), body, responseSha256: null }
+      : null;
+    if (kept) safeguardCalls.push(kept);
+    const out = [];
+    const send = (b) => { out.push(b); res.write(b); };
+    const done = (b) => { out.push(b); if (kept) kept.responseSha256 = sha256(Buffer.concat(out)); res.end(b); };
     if (op === 'invoke') {
       res.writeHead(200, {
         'content-type': 'application/json', 'x-amzn-requestid': requestId,
         'x-amzn-bedrock-input-token-count': String(inputTokens), 'x-amzn-bedrock-output-token-count': String(outputTokens),
       });
-      return res.end(JSON.stringify(message));
+      return done(Buffer.from(JSON.stringify(results ? { ...message, safeguard_results: results } : message)));
     }
     res.writeHead(200, { 'content-type': 'application/vnd.amazon.eventstream', 'x-amzn-requestid': requestId });
-    res.write(frame({ type: 'message_start', message: { ...message, content: [], usage: { input_tokens: inputTokens, output_tokens: 0 } } }));
+    send(frame({ type: 'message_start', message: { ...message, content: [], usage: { input_tokens: inputTokens, output_tokens: 0 } } }));
     if (toolUse) {
-      res.write(frame({ type: 'content_block_start', index: 0, content_block: { ...toolUse, input: {} } }));
-      res.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: text } }));
+      send(frame({ type: 'content_block_start', index: 0, content_block: { ...toolUse, input: {} } }));
+      send(frame({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: text } }));
     } else {
-      res.write(frame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
+      send(frame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
       for (const piece of text.match(/.{1,24}/gs)) {
-        res.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: piece } }));
+        send(frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: piece } }));
       }
     }
-    res.write(frame({ type: 'content_block_stop', index: 0 }));
-    res.write(frame({ type: 'message_delta', delta: { stop_reason: message.stop_reason }, usage: { output_tokens: outputTokens } }));
-    res.end(frame({
+    send(frame({ type: 'content_block_stop', index: 0 }));
+    send(frame({
+      type: 'message_delta', delta: { stop_reason: message.stop_reason, ...(results ? { safeguard_results: results } : {}) },
+      usage: { output_tokens: outputTokens },
+    }));
+    done(frame({
       type: 'message_stop',
       'amazon-bedrock-invocationMetrics': { inputTokenCount: inputTokens, outputTokenCount: outputTokens },
     }));

@@ -36,7 +36,7 @@
 // see frontend/src/chat/markdownParse.ts), one that starts with "echo " answers
 // with the rest of the prompt as its markdown (a space file link, say), one
 // that starts with "genui" answers with generative UI (```spec fences from
-// fakes/genui/, docs/simple-ui-chat-generative-ui.md: "genui rollout",
+// fakes/genui/: "genui rollout",
 // "genui <name>" for fakes/genui/<name>.jsonl, "genui" alone for every one), a message carrying a ```ui-action fence (a generative UI answer,
 // frontend/src/chat/genui/action.ts) is read back with what it carried and
 // whether the turn had generative UI's system prompt (--append-system-prompt-file,
@@ -315,7 +315,11 @@ const sleeping = new Set();
 let answered = false;
 let interrupted = false;
 const wait = ms => new Promise(r => setTimeout(r, ms));
-function emit(ev) { process.stdout.write(`${JSON.stringify({ ...ev, session_id: sessionId })}\n`); }
+// Claude Code's own `assistant` and `user` lines carry a time; nothing else does (docs/agents/gotchas.md, chat-stream-line-timestamps).
+function emit(ev) {
+  const at = (ev.type === 'assistant' || ev.type === 'user') && !ev.timestamp ? { timestamp: new Date().toISOString() } : {};
+  process.stdout.write(`${JSON.stringify({ ...ev, ...at, session_id: sessionId })}\n`);
+}
 const sleep = ms => new Promise((resolve, reject) => {
   if (interrupted) { reject(INTERRUPTED); return; }
   const s = { reject, timer: setTimeout(() => { sleeping.delete(s); resolve(); }, ms) };

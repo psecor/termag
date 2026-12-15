@@ -39,6 +39,10 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 ROOT=${STAGE_ROOT:-$HOME/.termag-stage}
+# The mirror agent's chats, turns and asks: never ~/.termag, which the real
+# agent recovers from, so neither one takes up or stops the other's turns.
+STATE_DIR=$ROOT/state
+CARRY_PENDING=$STATE_DIR/chats-carry-pending
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 UNITS=(postgres backend relay frontend agent)
 PREFIX=termag-stage
@@ -344,11 +348,7 @@ install_bin() {
 # agent.config.json (0600) and never printed. The URL is the relay's.
 register_box() {
   if [ -f "$ROOT/agent.config.json" ]; then
-    # Older configs: make sure the mirror agent advertises no credential capability.
-    if [ "$(jq -r '.credentials' "$ROOT/agent.config.json")" != false ]; then
-      umask 077; jq -c '. + {credentials:false}' "$ROOT/agent.config.json" >"$ROOT/tmp/agent.config.json" \
-        && mv "$ROOT/tmp/agent.config.json" "$ROOT/agent.config.json"; umask 022
-    fi
+    upgrade_mirror_config
     return 0
   fi
   log "registering this box in staging as '$BOX_NAME'"
@@ -356,10 +356,143 @@ register_box() {
   out=$(api POST /instances "$(jq -nc --arg n "$BOX_NAME" '{name:$n, kind:"external"}')") \
     || die "POST /api/instances failed; a box named '$BOX_NAME' may already exist in staging (stage.sh reset-db starts over)"
   umask 077
-  jq -c --arg url "ws://127.0.0.1:$RELAY_PORT/termag/ws/agent" \
-    '{termag_url:$url, token:.token, reconnect_interval_seconds:5, path_remap:{}, credentials:false}' <<<"$out" >"$ROOT/agent.config.json"
+  jq -c --arg url "ws://127.0.0.1:$RELAY_PORT/termag/ws/agent" --arg s "$STATE_DIR" \
+    '{termag_url:$url, token:.token, reconnect_interval_seconds:5, path_remap:{}, credentials:false, state_dir:$s}' <<<"$out" >"$ROOT/agent.config.json"
   umask 022
   jq -c '{id:.instance.id, name:.instance.name}' <<<"$out" >"$ROOT/box.json"
+}
+
+# An older config: make the mirror agent advertise no credential capability and
+# keep its turns and asks in its own state folder (agent/state-dir.js). Runs
+# before every scripted start of the mirror, so a restart or sync never starts
+# it on ~/.termag, which the real agent recovers from. The token is kept.
+upgrade_mirror_config() {
+  local cfg=$ROOT/agent.config.json had
+  [ -f "$cfg" ] || return 0
+  if [ ! -f "$REPO/agent/state-dir.js" ]; then
+    # A checkout from before state_dir (a sync to an older branch): its agent ignores the key, so
+    # leave the config and any pending carry for a later checkout that has it.
+    log "warning: this checkout's agent predates state_dir, so the mirror runs on ~/.termag as before this change"
+    return 0
+  fi
+  if [ "$(jq -r --arg s "$STATE_DIR" '.credentials == false and .state_dir == $s' "$cfg")" != true ]; then
+    check_state_dir
+    had=$(jq -r '.state_dir // empty' "$cfg") || die "could not read $cfg; the mirror agent was not restarted"
+    # Marked before the config is saved, so a carry that can't run yet is retried.
+    if [ -z "$had" ]; then mkdir -p "$STATE_DIR"; chmod 0700 "$STATE_DIR"; : >"$CARRY_PENDING"; fi
+    log "mirror config: setting credentials:false and state_dir $STATE_DIR"
+    umask 077
+    # A failed write must stop here: restarting the mirror on the old config puts it back on ~/.termag.
+    if ! { jq -c --arg s "$STATE_DIR" '. + {credentials:false, state_dir:$s}' "$cfg" >"$ROOT/tmp/agent.config.json" \
+      && mv "$ROOT/tmp/agent.config.json" "$cfg"; }; then
+      umask 022; die "could not write $cfg; the mirror agent was not restarted"
+    fi
+    umask 022
+  fi
+  [ ! -f "$CARRY_PENDING" ] || carry_mirror_chats
+}
+
+# The mirror agent refuses to start on a state_dir its resume line can't name.
+check_state_dir() {
+  "$NODE" -e 'require(process.argv[1]).resolveStateDir(process.argv[2], process.env.HOME)' "$REPO/agent/state-dir.js" "$STATE_DIR" 2>/dev/null \
+    || die "the mirror agent's state_dir ($STATE_DIR) must be inside $HOME, in folders named with letters, digits, _, . and -; set STAGE_ROOT to one"
+}
+
+# The mirror's first move off ~/.termag: copy the per-chat files (session id,
+# queued and held sends, history) and the stored images and PDFs those sends
+# name, for staging's own workstreams. Only a database that never took a
+# production snapshot has chat keys production can't also have; after a refresh
+# its ids are production's, so nothing is copied and the mirror's chats start
+# fresh. Running turns are not carried, nothing in ~/.termag is removed, and a
+# lookup or copy that fails leaves CARRY_PENDING for the next restart or up.
+# A chat moves whole or not at all: its files are copied to a scratch folder
+# first, a move that fails takes back what moved, and a chat the mirror has
+# begun in $STATE_DIR (chat_started) is left alone, so a retry never puts an old
+# queue into a new session.
+carry_mirror_chats() {
+  local from=$HOME/.termag to=$STATE_DIR keys key f tmp n=0 m=0 kept=0 failed=0
+  if [ ! -d "$from/chats" ]; then rm -f "$CARRY_PENDING"; return 0; fi
+  if [ -f "$ROOT/state/refresh.ok" ]; then
+    log "mirror chats: this database came from a production snapshot, so its chat keys are production's too; staging's chats start fresh in $to/chats (their transcripts stay in ~/.claude/projects)"
+    rm -f "$CARRY_PENDING"; return 0
+  fi
+  if ! keys=$(psql_stage -d termag -c "SELECT \"projectId\" || '--' || id FROM workstreams"); then
+    log "mirror chats: could not list staging's workstreams; nothing copied yet, the next restart or up tries again"
+    return 0
+  fi
+  mkdir -p "$to/chats" "$to/chat-images"; chmod 0700 "$to" "$to/chats" "$to/chat-images"
+  while IFS= read -r key; do
+    [[ $key =~ ^[A-Za-z0-9_-]+--[A-Za-z0-9_-]+$ ]] || continue
+    if chat_started "$to" "$key"; then
+      kept=$((kept + 1)); continue
+    fi
+    compgen -G "$from/chats/$key.*" >/dev/null || [ -d "$from/chat-images/$key" ] || continue
+    tmp=$to/carry.tmp/$key
+    rm -rf "$tmp"; mkdir -p "$tmp/chats" "$tmp/chat-images"
+    carry_one_chat "$from" "$tmp" "$key" && install_carried_chat "$tmp" "$to" "$key" || failed=1
+    rm -rf "$tmp"
+  done <<<"$keys"
+  rm -rf "$to/carry.tmp"
+  if [ "$failed" -ne 0 ]; then
+    log "mirror chats: a copy failed, so the chats it was for were not carried; the next restart or up tries again"
+    return 0
+  fi
+  rm -f "$CARRY_PENDING"
+  log "mirror chats: copied $n chat file(s) and $m image or PDF file(s) of staging's own chats from $from to $to; left $kept chat(s) the mirror had already started; running turns are not carried"
+}
+
+# chat_started <state dir> <key>: the mirror has written anything of its own for
+# the chat: a stored attachment, or any <key>.* file but .bypass-off.json. That
+# one (agent/chat-runner.js reviewBypassOff) is the only per-chat file written
+# without a send or a session, when No prompts is turned off; every other one,
+# .pdf-usage.json included, means a send or a turn has begun.
+chat_started() {
+  local f
+  for f in "$1/chats/$2".*; do
+    [ -e "$f" ] || continue
+    [ "${f##*/}" = "$2.bypass-off.json" ] || return 0
+  done
+  [ -n "$(ls -A "$1/chat-images/$2" 2>/dev/null)" ]
+}
+
+# install_carried_chat <scratch> <to> <key>: move a chat's scratch copy into
+# place, never over a file the mirror already wrote (a preference it set). A move
+# that fails removes the files this call moved, so the chat is not left half
+# carried, and returns 1. Counts into the caller's n and m.
+install_carried_chat() {
+  local tmp=$1 to=$2 key=$3 f dest moved=()
+  for f in "$tmp/chats"/* "$tmp/chat-images/$key"/*; do
+    [ -f "$f" ] || continue
+    case $f in
+      "$tmp/chats/"*) dest=$to/chats/${f##*/} ;;
+      *) dest=$to/chat-images/$key/${f##*/} ;;
+    esac
+    [ ! -e "$dest" ] || continue
+    if mkdir -p "${dest%/*}" && chmod 0700 "${dest%/*}" && mv "$f" "$dest"; then
+      moved+=("$dest")
+    else
+      rm -f ${moved[@]+"${moved[@]}"}
+      return 1
+    fi
+  done
+  for f in ${moved[@]+"${moved[@]}"}; do
+    case $f in "$to/chats/"*) n=$((n + 1)) ;; *) m=$((m + 1)) ;; esac
+  done
+}
+
+# carry_one_chat <from> <scratch> <key>: copy one chat's files and stored
+# attachments into the scratch folder; fails on the first copy that fails.
+carry_one_chat() {
+  local from=$1 tmp=$2 key=$3 f
+  for f in "$from/chats/$key".*; do
+    [ ! -f "$f" ] || cp -p "$f" "$tmp/chats/" || return 1
+  done
+  if [ -d "$from/chat-images/$key" ]; then
+    mkdir -p "$tmp/chat-images/$key" && chmod 0700 "$tmp/chat-images/$key" || return 1
+    for f in "$from/chat-images/$key"/*; do
+      [ ! -f "$f" ] || cp -p "$f" "$tmp/chat-images/$key/" || return 1
+    done
+  fi
 }
 
 box_status() {
@@ -492,6 +625,7 @@ cmd_up() {
   fi
   [ -x "$PG_BIN/initdb" ] || die "no PostgreSQL server binaries found; install postgresql or set STAGE_PG_BIN"
   NODE=$(command -v node)
+  check_state_dir
   [ "$BRANCH" != main ] || log "warning: this checkout is on main; 'sync' refuses to reset main, use an integration branch"
 
   local p u
@@ -582,6 +716,12 @@ cmd_restart() {
   done
   install_deps
   install_bin
+  case " ${units[*]} " in
+    *" agent "*)
+      # The chat carry reads staging's workstreams, so Postgres runs first.
+      if ! unit_active postgres; then log "starting postgres"; sc start "$(unit postgres)"; wait_pg; fi
+      upgrade_mirror_config ;;
+  esac
   for u in "${units[@]}"; do
     log "restarting $u"
     sc restart "$(unit "$u")"
@@ -872,8 +1012,8 @@ link_box() {
     return
   }
   umask 077
-  jq -nc --arg url "ws://127.0.0.1:$RELAY_PORT/termag/ws/agent" --arg t "$token" \
-    '{termag_url:$url, token:$t, reconnect_interval_seconds:5, path_remap:{}, credentials:false}' >"$ROOT/tmp/agent.config.json"
+  jq -nc --arg url "ws://127.0.0.1:$RELAY_PORT/termag/ws/agent" --arg t "$token" --arg s "$STATE_DIR" \
+    '{termag_url:$url, token:$t, reconnect_interval_seconds:5, path_remap:{}, credentials:false, state_dir:$s}' >"$ROOT/tmp/agent.config.json"
   mv "$ROOT/tmp/agent.config.json" "$ROOT/agent.config.json"
   umask 022
   jq -nc --arg id "$id" --arg n "$name" '{id:$id, name:$n}' >"$ROOT/box.json"

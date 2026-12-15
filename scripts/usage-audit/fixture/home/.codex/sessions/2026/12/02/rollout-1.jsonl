@@ -1,0 +1,3 @@
+{"type":"session_meta","timestamp":"2026-12-02T14:00:00Z","payload":{"cwd":"/home/u/termag/projects/p","model_provider":"amazon-bedrock-runtime"}}
+{"type":"turn_context","payload":{"model":"us.openai.gpt-6.1-terra"}}
+{"type":"event_msg","timestamp":"2026-12-02T14:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000000,"cached_input_tokens":800000,"output_tokens":0}}}}

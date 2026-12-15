@@ -11,8 +11,7 @@
 //
 // --repo is the checkout whose Terminal.tsx runs (default: this one), so one
 // copy of the script runs against main and against a branch. --xterm, --fit
-// and --web-links swap in other xterm and addon package directories, such as
-// @xterm/xterm 6.0.0 with @xterm/addon-fit 0.11.0 and addon-web-links 0.12.0.
+// and --web-links swap in other @xterm/xterm and addon package directories.
 // --out writes everything seen as JSON, to diff the live input of two runs.
 // Exits 1 when the live pane throws or anything after the unmount throws,
 // sends input or leaves a mouse listener on the document, and 2 when frontend/
@@ -36,11 +35,22 @@ if (!existsSync(join(frontend, 'node_modules/esbuild'))) {
   console.error(`no frontend/node_modules/esbuild under ${repo}: run npm ci in frontend/`);
   process.exit(2);
 }
-const pkg = {
-  xterm: resolve(opt('xterm', join(frontend, 'node_modules/xterm'))),
-  '@xterm/addon-fit': resolve(opt('fit', join(frontend, 'node_modules/@xterm/addon-fit'))),
-  '@xterm/addon-web-links': resolve(opt('web-links', join(frontend, 'node_modules/@xterm/addon-web-links'))),
-};
+// --xterm stands in for both names, since a checkout on xterm 5 imports `xterm`
+// and one on xterm 6 `@xterm/xterm`. A default a checkout doesn't have is left
+// out; a directory given on the command line has to be a package.
+const packages = [
+  ['xterm', 'xterm', 'node_modules/xterm'],
+  ['@xterm/xterm', 'xterm', 'node_modules/@xterm/xterm'],
+  ['@xterm/addon-fit', 'fit', 'node_modules/@xterm/addon-fit'],
+  ['@xterm/addon-web-links', 'web-links', 'node_modules/@xterm/addon-web-links'],
+];
+const pkg = {};
+for (const [name, flag, fallback] of packages) {
+  const given = opt(flag, null);
+  const dir = resolve(given ?? join(frontend, fallback));
+  if (existsSync(join(dir, 'package.json'))) pkg[name] = dir;
+  else if (given) { console.error(`--${flag} ${given}: no package.json there`); process.exit(2); }
+}
 const versionOf = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
 const out = opt('out', null);
 const playwrightPath = process.env.PLAYWRIGHT_MODULE ?? '/opt/playwright/node_modules/playwright/index.mjs';
@@ -249,7 +259,7 @@ await browser.close();
 const show = s => JSON.stringify(s).replace(/\\u001b/g, '\\e');
 const digest = input => createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 12);
 console.log(`repo ${repo} (${result.head})`);
-console.log(`engine ${Object.values(result.engine).join(', ')}`);
+console.log(`engine ${Object.entries(result.engine).map(([name, got]) => (got.startsWith(`${name}@`) ? got : `${name} -> ${got}`)).join(', ')}`);
 for (const scenario of ['live', 'dragAcrossUnmount', 'unmountWithNoButtonDown']) {
   const r = result[scenario];
   console.log(`\n${scenario}: ${r.pageErrors} page errors, document mouse listeners left: [${r.docMouseListeners.join(', ')}]` +

@@ -306,6 +306,8 @@ function serveRepoList(req, res, auth, path, url, send) {
 const calls = [];
 const keys = new Map();
 const pulls = [];
+// Issues as POST/GET /repos/:o/:r/issues keep them, per repository (the gh stand-in's `gh issue`).
+const issues = [];
 
 // The bare repository the stub serves for owner/name, or null.
 const servedBare = (owner, name) => {
@@ -496,6 +498,7 @@ function graphqlData(query, variables) {
     const heads = gitRoot && existsSync(join(gitRoot, 'pr-heads.json')) ? JSON.parse(readFileSync(join(gitRoot, 'pr-heads.json'), 'utf8')) : {};
     return { repository: { pullRequest: pr ? {
       state: o?.merged ? 'MERGED' : 'OPEN', headRefName: pr.headRefName, isCrossRepository: false,
+      title: pr.title ?? null, author: pr.author ?? null,
       headRefOid: heads[termag ? String(variables?.number) : `${full}#${variables?.number}`] ?? pr.headRefOid ?? String(variables?.number).repeat(10).slice(0, 40).padEnd(40, '0'),
     } : null } };
   }
@@ -751,7 +754,7 @@ createServer((req, res) => {
       if (req.method === 'GET') {
         const q = new URL(req.url, 'http://x').searchParams;
         const head = q.get('head') ?? '';
-        const hits = pulls.filter(p => p.repo === full && (!head || `${owner}:${p.view.head.ref}` === head) && p.view.state === (q.get('state') ?? 'open'));
+        const hits = pulls.filter(p => p.repo === full && (!head || `${owner}:${p.view.head.ref}` === head) && (q.get('state') === 'all' || p.view.state === (q.get('state') ?? 'open')));
         record(`GET ${path}?head=${head} -> 200 (${hits.length}) token=${fp(auth)}`);
         return send(200, hits.map(pullView));
       }
@@ -769,6 +772,38 @@ createServer((req, res) => {
         pulls.push({ repo: full, number, view, user, headRepo });
         record(`POST ${path} -> 201 #${number} head=${b.head} draft=${view.draft} user=${user} token=${fp(auth)}`);
         return send(201, pullView(pulls[pulls.length - 1]));
+      }
+    }
+    // Issues, any repository: listed by state (open, closed or all), opened, and read by number (per repository,
+    // apart from its PRs' numbers).
+    const issuesPath = /^\/repos\/([^/]+)\/([^/]+)\/issues(?:\/(\d+))?$/.exec(path);
+    if (issuesPath) {
+      const [, owner, repo, num] = issuesPath;
+      const full = `${owner}/${repo}`;
+      if (req.method === 'GET' && num) {
+        const issue = issues.find(i => i.repo === full && i.view.number === Number(num));
+        record(`GET ${path} -> ${issue ? 200 : 404} token=${fp(auth)}`);
+        return issue ? send(200, issue.view) : send(404, { message: 'Not Found' });
+      }
+      if (req.method === 'GET') {
+        const state = url.searchParams.get('state') ?? 'open';
+        const hits = issues.filter(i => i.repo === full && (state === 'all' || i.view.state === state)).map(i => i.view).reverse();
+        record(`GET ${path}?state=${state} -> 200 (${hits.length}) token=${fp(auth)}`);
+        return send(200, hits);
+      }
+      if (req.method === 'POST' && !num) {
+        let b;
+        try { b = JSON.parse(body); } catch { return send(400, { message: 'Problems parsing JSON' }); }
+        if (typeof b.title !== 'string' || !b.title.trim()) return send(422, { message: 'Validation Failed', errors: [{ resource: 'Issue', field: 'title', code: 'missing_field' }] });
+        const number = issues.filter(i => i.repo === full).length + 1;
+        const now = new Date().toISOString();
+        const view = {
+          number, state: 'open', title: b.title, body: typeof b.body === 'string' ? b.body : null, labels: [], user: { login: VIEWER },
+          html_url: `https://github.com/${full}/issues/${number}`, created_at: now, updated_at: now,
+        };
+        issues.push({ repo: full, view });
+        record(`POST ${path} -> 201 #${number} token=${fp(auth)}`);
+        return send(201, view);
       }
     }
     // Any repository: one the stub serves as it is (its visibility, its

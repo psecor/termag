@@ -38,11 +38,16 @@
 // changes the page's layout.
 
 import { rename } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const RUNNER = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'agent', 'environment-run.js');
+const checkoutRunner = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'agent', 'environment-run.js');
+const RUNNER = existsSync(checkoutRunner)
+  ? checkoutRunner
+  : join(process.env.TERMAG_CHECKOUT || join(homedir(), 'src', 'termag'), 'agent', 'environment-run.js');
 
 // Brings `dir`'s app up from its environment file, as termag does on a box (termag-env up): setup
 // once, run in tmux session termag-env-<key>, a wait for every port's health, seed. Resolves with

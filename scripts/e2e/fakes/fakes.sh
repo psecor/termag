@@ -19,6 +19,7 @@
 #                      the per-user credential store's KMS key in Floci, and its ARN
 #                      in the backend env; needs FAKE_AWS
 #   E2E_FAKE_CLAUDE=1  stand-in claude CLI on every box, reporting status
+#   E2E_FAKE_CODEX_GENUI=1  stand-in Codex app-server and loopback Responses labels
 #   E2E_T3=1           the desktop app's box bridge: every box's
 #                      agent runs a t3 server (upstream's release archive, pinned by digest
 #                      in fakes/t3.sh, downloaded once into E2E_CACHE_DIR)
@@ -79,6 +80,7 @@
 FAKE_AWS=${E2E_FAKE_AWS:-}
 CREDENTIAL_STORE=${E2E_CREDENTIAL_STORE:-}
 SPACES=${E2E_SPACES:-}
+FAKE_CODEX_GENUI=${E2E_FAKE_CODEX_GENUI:-}
 FAKE_CLAUDE=${E2E_FAKE_CLAUDE:-}
 # E2E_CLAUDE_SIGNED_IN=1: every stand-in box, a launched one too, counts as
 # signed in through the termag gateway (a gateway apiKeyHelper in its
@@ -213,10 +215,13 @@ fakes_check() {
   fi
   # The fake MCP server is on the stack's mcp-upstream-allowlist, which
   # otherwise refuses every MCP server, unless E2E_FLAGS names the list itself.
+  # The mcp-tool-policy flag is served as {} (no restriction), since an unset
+  # one refuses every tools/call, unless E2E_FLAGS names it.
   if [ -n "$FAKE_MCP" ]; then
     FLAGS=$(node -e '
       const v = process.argv[1] ? JSON.parse(process.argv[1]) : {};
       if (!("mcp-upstream-allowlist" in v)) v["mcp-upstream-allowlist"] = ["https://localhost:" + process.argv[2]];
+      if (!("mcp-tool-policy" in v)) v["mcp-tool-policy"] = {};
       process.stdout.write(JSON.stringify(v));
     ' "$FLAGS" "$MCP_PORT")
   fi
@@ -364,6 +369,33 @@ tls_certs() {
 
 # Before the backend starts: services it must reach, and its env.
 fakes_before_backend() {
+  if [ -n "$FAKE_CODEX_GENUI" ]; then
+    local label_port=$((PORT + 2))
+    port_in_use "$label_port" && die "Codex fixture port $label_port is in use"
+    tls_certs
+    start_daemon codex-labels "$here" env -i "${base_env[@]}" node "$fakes_dir/codex-genui" \
+      --label-server "$label_port" "$ROOT/tls/server.pem" "$ROOT/tls/server.key"
+    for _ in $(seq 1 40); do port_in_use "$label_port" && break; sleep 0.25; done
+    port_in_use "$label_port" || die "Codex label fixture did not listen on $label_port"
+    box_extra+=("NODE_EXTRA_CA_CERTS=$ROOT/tls/ca.pem")
+    printf '%s\n' "CODEX_GATEWAY_URL=https://127.0.0.1:$label_port/openai/v1" \
+      CODEX_BEDROCK_MODELS=gpt-6.2-sol=us.openai.gpt-6.2-sol >>"$ROOT/backend.env"
+  fi
+  if [ -n "${E2E_CODEX_CLAUDE_BIN:-}" ]; then
+    local native_port=$((PORT + 3))
+    port_in_use "$native_port" && die "Claude fixture port $native_port is in use"
+    tls_certs
+    start_daemon codex-claude "$here" env -i "${base_env[@]}" node "$fakes_dir/codex-claude-proxy.cjs" \
+      "$native_port" "$ROOT/tls/server.pem" "$ROOT/tls/server.key" "$ROOT"
+    for _ in $(seq 1 40); do port_in_use "$native_port" && break; sleep 0.25; done
+    port_in_use "$native_port" || die "Claude fixture did not listen on $native_port"
+    printf '{"baseUrl":"https://127.0.0.1:%s/fireworks"}\n' "$native_port" >"$ROOT/fireworks-fixture.json"
+    box_extra+=("NODE_EXTRA_CA_CERTS=$ROOT/tls/ca.pem" "ANTHROPIC_BEDROCK_BASE_URL=https://127.0.0.1:$native_port"
+      CLAUDE_CODE_USE_BEDROCK=1 CLAUDE_CODE_SKIP_BEDROCK_AUTH=1)
+    printf '%s\n' "CLAUDE_GATEWAY_URL=https://127.0.0.1:$native_port" CLAUDE_BEDROCK_REGION=us-east-2 \
+      "FIREWORKS_GATEWAY_URL=https://127.0.0.1:$native_port/fireworks" \
+      'CLAUDE_BEDROCK_MODELS=opus=us.anthropic.claude-opus-5-5,sonnet=us.anthropic.claude-sonnet-5-5,haiku=us.anthropic.claude-haiku-4-5-20251001-v1:0' >>"$ROOT/backend.env"
+  fi
   if [ -n "$T3" ]; then
     T3_BIN=$(t3_box_command) || exit 1
     box_extra+=("TERMAG_T3_COMMAND=$T3_BIN")
@@ -556,10 +588,12 @@ EOF
       # The stub's repositories are e2e-org's: one of the stack's orgs, so an environment may name them
       # (backend services/environments.ts reposOutsideOrgs).
       "GITHUB_REPO_ORGS=${GITHUB_REPO_ORGS:-e2e-org,example-org,example-team}")
-    # The box gh stub hands anything not aimed at github.com to the real gh, so
-    # gh can be driven through an orchestrator-side broker.
+    # The box gh stub runs the real gh only for a host in E2E_REAL_GH_HOSTS, so gh can be driven through the
+    # stack's broker while every other host, GitHub's included, is refused.
     real_gh=$(command -v gh || true)
     [ -n "$real_gh" ] && box_extra+=("E2E_REAL_GH=$real_gh")
+    # The one host the real gh may run for: the GitHub broker's listener on this machine, when the stack has one.
+    [ -n "$BROKER_443" ] && box_extra+=("E2E_REAL_GH_HOSTS=localhost")
   fi
   # A stand-in box runs as you, on your machine: what a dotfiles repository
   # runs on a claim is not confined to the box's HOME (deploy/termag-hook-run,
@@ -786,6 +820,14 @@ fakes_box() {
   local name=$1 box=$2
   # E2E_TMUX_FAULTS: box.sh's tmux wrapper reads this file before each call.
   if [ -n "$TMUX_FAULTS" ]; then : >"$box/tmux-fault"; fi
+  if [ -n "$FAKE_CODEX_GENUI" ]; then
+    install -m 0755 "$fakes_dir/codex-genui" "$box/bin/codex"
+  fi
+  if [ -n "${E2E_CODEX_CLAUDE_BIN:-}" ]; then
+    ln -sf "$E2E_CODEX_CLAUDE_BIN" "$box/bin/codex"
+    install -d -m 700 "$box/home/.config/termag"
+    install -m 600 "$ROOT/fireworks-fixture.json" "$box/home/.config/termag/fireworks.json"
+  fi
   [ -n "$CLAUDE_BIN" ] && ln -sf "$CLAUDE_BIN" "$box/bin/claude"
   if [ -n "$CLAUDE_KEYCHAINS" ]; then mkdir -p "$box/home/Library" && ln -sfn "$CLAUDE_KEYCHAINS" "$box/home/Library/Keychains"; fi
   [ -n "$FAKE_CLAUDE" ] && install -m 0755 "$fakes_dir/claude" "$box/bin/claude" \
@@ -814,7 +856,9 @@ fakes_box() {
     ' "$box/home/.claude/settings.json"
   fi
   if [ -n "$FAKE_GITHUB" ]; then
-    install -m 0755 "$fakes_dir/gh" "$box/bin/gh"
+    # The stand-in gh, with the stub's URL in place of its placeholder, and its stub client beside it.
+    sed "s|@E2E_GITHUB_URL@|http://127.0.0.1:$GITHUB_PORT|" "$fakes_dir/gh" >"$box/bin/gh" && chmod 0755 "$box/bin/gh"
+    install -m 0644 "$fakes_dir/gh-stub.mjs" "$box/bin/gh-stub.mjs"
     fakes_box_github_gitconfig "$box/etc/gitconfig"
   fi
   # The agent announces asks only where the real runner is (it greps the file
@@ -848,7 +892,18 @@ fakes_box_github_gitconfig() {
     # has none of your repositories.
     git config -f "$cfg" --add "url.$stub.pushInsteadOf" https://github.com/
   else
+    # Every github.com URL form, fetches as well as pushes: a box never reaches the real github.com.
     git config -f "$cfg" "url.$stub.insteadOf" https://github.com/
+    git config -f "$cfg" --add "url.$stub.insteadOf" git@github.com:
+    git config -f "$cfg" --add "url.$stub.insteadOf" ssh://git@github.com/
+    git config -f "$cfg" --add "url.$stub.insteadOf" http://github.com/
+    # GitHub's other forms: ssh on a port (22, or 443 on ssh.github.com), the git protocol, git+ssh, www and a trailing dot.
+    local u
+    for u in ssh://git@github.com:22/ ssh://git@github.com:443/ ssh://git@ssh.github.com/ ssh://git@ssh.github.com:443/ \
+      git@ssh.github.com: https://www.github.com/ http://www.github.com/ https://github.com./ \
+      git://github.com/ ssh://github.com/ git+ssh://git@github.com/ ssh+git://git@github.com/; do
+      git config -f "$cfg" --add "url.$stub.insteadOf" "$u"
+    done
   fi
   # ssh reads the keys of your passwd entry, not the box's HOME: a push
   # over ssh would be yours.
@@ -985,7 +1040,7 @@ fakes_summary() {
   [ -n "$WARM_POOL" ] && echo "  warm pool $WARM_POOL box(es), reconciled every ${WARM_POOL_TICK}s$try_dotfiles"
   [ -z "$PANE_CLONE" ] && echo "  clones    durable, through termag-project-clone@ on each box (E2E_PANE_CLONE=1 types them into the agent pane)"
   [ -n "$ASK_RUNNER" ] && echo "  asks      every box has deploy/termag-subagent-run, so it takes asks from its first connect"
-  [ -n "$T3" ] && echo "  t3        every box's agent can run $(sed -n 's/^T3_COMMAND=//p' "$ROOT/stack.env") (docs/desktop-t3-bridge.md)"
+  [ -n "$T3" ] && echo "  t3        every box's agent can run $(sed -n 's/^T3_COMMAND=//p' "$ROOT/stack.env")"
   [ -n "$CLAUDE_BIN" ] && echo "  claude    $CLAUDE_BIN on every box's PATH (your own Claude login)"
   [ -n "$FLAGS" ] && echo "  flags     $FLAGS (TERMAG_FLAGS)"
   [ -n "$TMUX_FAULTS" ] && echo "  faults    scripts/e2e/ctl.sh fault box-N hang|attach-delay=S|off"

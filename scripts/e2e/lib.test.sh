@@ -127,5 +127,13 @@ for b in initdb pg_ctl createdb pg_isready; do printf '#!/bin/sh\n' >"$pgbin/$b"
 got=$(PATH="$S:$PATH" bash "$here/../stage/pg-tools.sh" 16 "$C" server 2>&1) \
   || fail 'a complete server cache is reused without fetching' "$pgbin" "$got"
 
+# fakes_check exports the stack's flags whole: JSON with spaces, runs of spaces
+# and a glob character reaches the child shell as one unchanged value.
+export_line=$(grep -m1 '^ *export E2E_FLAGS=' "$here/fakes/fakes.sh")
+[ -n "$export_line" ] || fail 'fakes.sh exports E2E_FLAGS' 'an export E2E_FLAGS= line' 'none'
+flags_json='{"a": true,  "b": "x  *  y", "c": [1, 2]}'
+got=$(env -u E2E_FLAGS FLAGS="$flags_json" bash -c "$export_line"'; bash -c '"'"'printf %s "$E2E_FLAGS"'"'")
+[ "$got" = "$flags_json" ] || fail 'the exported E2E_FLAGS is the whole JSON' "$flags_json" "$got"
+
 if [ "$failures" -eq 0 ]; then echo 'PASS: e2e_leaks reports writes after the marker, and skips older, future-dated and own-work files; pkce_challenge; e2e_tmux_isolation skips a socket that never answers; pg_fetch and the pg-tools.sh server cache'; fi
 [ "$failures" -eq 0 ]

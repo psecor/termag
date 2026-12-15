@@ -1,23 +1,77 @@
 #!/bin/sh
-# Stand-in gh CLI for the e2e boxes (E2E_FAKE_GITHUB=1). Keeps a delivered
-# token in ~/.config/gh/token and records every other call in ~/.config/gh/calls.
-# A call aimed at another host (--hostname/-h, or GH_HOST) goes to the real gh
-# (E2E_REAL_GH), which can only reach that host: github.com stays stubbed.
-if [ -n "${E2E_REAL_GH:-}" ]; then
-  host=${GH_HOST:-github.com}
+# Stand-in gh CLI for the e2e boxes (E2E_FAKE_GITHUB=1). Keeps a delivered token in ~/.config/gh/token, records
+# every call in ~/.config/gh/calls, and answers `gh issue list|create`, `gh pr view|create|list` and `gh api` from
+# the api.github.com stub (fakes/github-stub.mjs) through gh-stub.mjs beside it. Any other command fails with a
+# message saying so: an exit 0 would read, to an agent, as success.
+#
+# It reaches only the stub. The real gh (E2E_REAL_GH) runs for a host only when E2E_REAL_GH_HOSTS names it (the
+# broker, in a stack that has one), and then without GH_REPO and with no URL argument that could name another host.
+# Every other host, however it is spelled, is refused. fakes.sh installs this with @E2E_GITHUB_URL@ replaced by the
+# stub's URL.
+set -f
+stub=${E2E_GITHUB_URL:-@E2E_GITHUB_URL@}
+d="$HOME/.config/gh"; mkdir -p "$d"
+echo "gh $*" >> "$d/calls"
+refuse() { echo "gh $*: $refusal" >&2; exit 1; }
+# The version is a local answer.
+case "$1" in
+  --version|version)
+    if [ -n "${E2E_REAL_GH:-}" ]; then exec env -u GH_HOST -u GH_REPO GH_NO_UPDATE_NOTIFIER=1 "$E2E_REAL_GH" --version; fi
+    echo 'gh version 0.0.0-e2e (scripts/e2e/fakes/gh)'; exit 0 ;;
+esac
+# Every host the call names: --hostname, --hostname= and -h, else GH_HOST. Lowercased, one trailing dot dropped
+# (the same host); anything else about a spelling (a port, userinfo, a path, a space) makes it a different host.
+hosts=
+add() { h=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]'); h=${h%.}; hosts="$hosts
+$h"; }
+prev=
+for a in "$@"; do
+  case $prev in --hostname|-h) add "$a" ;; esac
+  case $a in --hostname=*) add "${a#--hostname=}" ;; esac
+  prev=$a
+done
+# A host named on the command line wins over GH_HOST, as in gh.
+[ -z "$hosts" ] && [ -n "${GH_HOST:-}" ] && add "$GH_HOST"
+host=github.com; first=1; mixed=
+nl='
+'
+IFS=$nl
+for h in $hosts; do
+  if [ -n "$first" ]; then host=$h; first=; elif [ "$h" != "$host" ]; then mixed=1; fi
+done
+unset IFS
+if [ -n "$mixed" ]; then refusal="the call names more than one host, and the e2e stand-in reaches only the stub"; refuse "$@"; fi
+if [ "$host" != github.com ]; then
+  list=$(printf '%s' "${E2E_REAL_GH_HOSTS:-}" | tr '[:upper:],' '[:lower:] ')
+  case " $list " in
+    *" $host "*) allowed=1 ;;
+    *) allowed= ;;
+  esac
+  if [ -z "$allowed" ]; then
+    refusal="$host is not github.com, and the e2e stand-in reaches only the stub (hosts for the real gh: E2E_REAL_GH_HOSTS, ${E2E_REAL_GH_HOSTS:-none set})"; refuse "$@"
+  fi
+  [ -n "${E2E_REAL_GH:-}" ] || { refusal="$host has no real gh to run (E2E_REAL_GH)"; refuse "$@"; }
+  # The real gh, on that host only: no argument that is a URL or names a host of its own.
   prev=
   for a in "$@"; do
-    case $prev in --hostname|-h) host=$a ;; esac
-    case $a in --hostname=*) host=${a#--hostname=} ;; esac
+    case $a in *://*|git@*) refusal="a URL argument could name another host; the e2e stand-in runs the real gh for $host only"; refuse "$@" ;; esac
+    # A joined -hHOST can't be told from a value that starts with -h, so a call with one never runs the real gh.
+    case $a in -h?*) refusal="$a could be a joined -hHOST; the e2e stand-in runs the real gh for $host only"; refuse "$@" ;; esac
+    case $prev in -R|--repo) v=$a ;; *) v= ;; esac
+    case $a in --repo=*) v=${a#--repo=} ;; -R?*) v=${a#-R} ;; esac
+    case $v in */*/*) refusal="a HOST/OWNER/REPO could name another host; the e2e stand-in runs the real gh for $host only"; refuse "$@" ;; esac
     prev=$a
   done
-  [ "$host" != github.com ] && exec "$E2E_REAL_GH" "$@"
+  exec env -u GH_REPO GH_HOST="$host" GH_NO_UPDATE_NOTIFIER=1 "$E2E_REAL_GH" "$@"
 fi
-d="$HOME/.config/gh"; mkdir -p "$d"
-case "$*" in
-  'auth token -h github.com'|'auth token') [ -s "$d/token" ] && cat "$d/token" || exit 1 ;;
-  'auth login --hostname github.com --with-token'|'auth login --with-token') cat > "$d/token"; echo "auth login (stub)" >> "$d/calls" ;;
-  'auth logout -h github.com'|'auth logout') : > "$d/token"; echo "auth logout (stub)" >> "$d/calls" ;;
-  'auth status') if [ -s "$d/token" ]; then echo "github.com: logged in (stub)"; else echo 'not logged in to github.com (stub)'; exit 1; fi ;;
-  *) echo "gh $*" >> "$d/calls" ;;
+case "$1 $2" in
+  'auth token') [ -s "$d/token" ] && cat "$d/token" || { echo 'no oauth token found for github.com' >&2; exit 1; } ;;
+  'auth login') cat > "$d/token" ;;
+  'auth logout') : > "$d/token" ;;
+  'auth status') if [ -s "$d/token" ]; then echo "github.com: logged in (stub)"; else echo 'not logged in to github.com (stub)' >&2; exit 1; fi ;;
+  # git already reaches the stub through the box's system gitconfig (fakes.sh).
+  'auth setup-git') : ;;
+  'issue list'|'issue create'|'pr view'|'pr create'|'pr list'|api\ *)
+    exec node "$(dirname "$0")/gh-stub.mjs" "$stub" "$@" ;;
+  *) echo "gh $*: the e2e stand-in doesn't model this command (scripts/e2e/fakes/gh)" >&2; exit 1 ;;
 esac

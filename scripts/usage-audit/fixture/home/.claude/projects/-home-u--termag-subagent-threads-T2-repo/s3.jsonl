@@ -1,0 +1,2 @@
+{"type":"assistant","timestamp":"2026-12-02T12:00:00Z","requestId":"r4","message":{"id":"m4","model":"accounts/fireworks/models/glm-5p3-flash","usage":{"input_tokens":0,"output_tokens":1000000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"type":"assistant","timestamp":"2026-12-02T12:30:00Z","requestId":"r6","cwd":"/home/u/termag/projects/p","message":{"id":"m6","model":"accounts/acme/models/glm-5p3-flash","usage":{"input_tokens":0,"output_tokens":1000000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

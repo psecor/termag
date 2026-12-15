@@ -159,6 +159,12 @@ CHECKPOINT_DISABLE=1
 # fixtures' repositories live in these two.
 GITHUB_REPO_ORGS=example-org,example-team
 EOF
+# E2E_OPERATON=1: the engine `make operaton-up` runs (docs/e2e-stack.md).
+if [ "${E2E_OPERATON:-}" = 1 ]; then
+  operaton_env="${OPERATON_LOCAL_ENV:-$HOME/.cache/termag-operaton/env}"
+  [ -s "$operaton_env" ] || die "E2E_OPERATON=1: run \`make operaton-up\` first (no $operaton_env)"
+  grep -E '^OPERATON_(URL|REST_PASSWORD)=' "$operaton_env" >>"$ROOT/backend.env"
+fi
 umask 022
 fakes_before_backend
 backend_env=("${base_env[@]}" "DOTENV_CONFIG_PATH=$ROOT/backend.env")
@@ -206,7 +212,7 @@ wait_http "http://localhost:$FRONTEND_PORT/termag/" frontend
 # fake starts after up.sh has exited.
 {
   declare -p ROOT REAL_TMUX EMAIL agent_ws_url base_env box_extra
-  declare -p FAKE_CLAUDE CLAUDE_SIGNED_IN FAKE_GITHUB GITHUB_PORT TMUX_FAULTS CLAUDE_BIN CLAUDE_KEYCHAINS
+  declare -p FAKE_CODEX_GENUI FAKE_CLAUDE CLAUDE_SIGNED_IN FAKE_GITHUB GITHUB_PORT TMUX_FAULTS CLAUDE_BIN CLAUDE_KEYCHAINS
   declare -p T3 REAL_GITHUB PANE_CLONE GITHUB_BROKER ASK_RUNNER POOL_BROKER_CA
 } >"$ROOT/box.env"
 

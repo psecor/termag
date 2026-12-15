@@ -343,7 +343,7 @@ check "with the backend's env, fetch(github.com) reaches the stub's git" 200 "$r
 if command -v gh >/dev/null; then
   "$T1" send-keys -t "$U-sample-ctrl" 'clear; GH_HOST=broker.invalid gh --version | head -n1' Enter
   sleep 1
-  check "the box gh stub hands other hosts to the real gh" 1 \
+  check "the box gh stub answers gh --version with the real gh, whatever GH_HOST says" 1 \
     "$("$T1" capture-pane -p -t "$U-sample-ctrl" | grep -c '^gh version')"
 fi
 "$T1" send-keys -t "$U-sample-ctrl" 'echo tok_e2e | gh auth login --with-token && gh auth status' Enter
@@ -715,7 +715,7 @@ check "an old-style agent (?token=) still connects through :3040" "$plain" \
 check "the backend logs the query form, without the token" 1 \
   "$(grep -c '\[AGENT-WS\] agent for instance .* sent its token in the query string' "$ROOT/logs/backend.log")"
 check "the gateway logs both forms by path, token=header and token=query" "yes yes" \
-  "$(grep -q '"GET /termag/ws/agent HTTP/1.1" 101 .* token=header$' "$ROOT/logs/nginx-access.log" && echo yes || echo no) $(grep -q '"GET /termag/ws/agent HTTP/1.1" 101 .* token=query$' "$ROOT/logs/nginx-access.log" && echo yes || echo no)"
+  "$(grep -q '"GET /termag/ws/agent HTTP/1.1" 101 .* token=header rt=[0-9.]* us=' "$ROOT/logs/nginx-access.log" && echo yes || echo no) $(grep -q '"GET /termag/ws/agent HTTP/1.1" 101 .* token=query rt=[0-9.]* us=' "$ROOT/logs/nginx-access.log" && echo yes || echo no)"
 check "no backend, gateway, box or agent log holds a box token" "" \
   "$(for t in "$b1tok" "$(jq -r .token "$ROOT/boxes/box-2/home/.termag/agent.config.json")"; do grep -l -F -- "$t" "$ROOT"/logs/*.log; done)"
 printf 'AGENT_WS_QUERY_TOKEN=false\nADMIN_USERS=%s\n' "$(curl -s -b "$JAR" "$API/auth/me" | jq -r .email)" >>"$ROOT/backend.env"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of the termag CLI (cli/) against a real local stack: browser
 # sign-in through /auth/cli/authorize (a curl "browser" stands in for xdg-open),
-# whoami, box and project lists, `termag tui` and the TUI's /api/cli/v1 routes,
+# whoami, box and project lists, the CLI API's /api/cli/v1 routes,
 # the box's own credential, box and project lifecycle through the EC2 launch
 # fake, the approval page's CSRF guard, revoking from the web UI, and logout.
 # Runs on its own ports and
@@ -31,12 +31,6 @@ if [ "$repo/cli/package-lock.json" -nt "$repo/cli/node_modules/.package-lock.jso
 fi
 (cd "$repo/cli" && npm run build >"$WORK/cli-build.log" 2>&1) || { cat "$WORK/cli-build.log"; echo "FAIL: cli build"; exit 1; }
 pass "cli builds"
-if [ "$repo/tui/package-lock.json" -nt "$repo/tui/node_modules/.package-lock.json" ]; then
-  (cd "$repo/tui" && npm ci --no-audit --no-fund >"$WORK/tui-install.log" 2>&1) || { cat "$WORK/tui-install.log"; echo "FAIL: tui npm ci"; exit 1; }
-fi
-(cd "$repo/tui" && npm run build >"$WORK/tui-build.log" 2>&1) || { cat "$WORK/tui-build.log"; echo "FAIL: tui build"; exit 1; }
-pass "tui builds"
-
 if ! bash "$here/up.sh" >"$WORK/up.log" 2>&1; then
   cat "$WORK/up.log"
   echo "FAIL: up.sh"
@@ -109,11 +103,6 @@ check "box list (text) shows the seeded project" yes \
 check "project list addresses <box>/<project>" box-1/sample \
   "$(termag project list --host "$API" --json | jq -r '.projects | map(.ref) | join(",")')"
 
-# `termag tui` runs the TUI on the CLI's sign-in, and the TUI reaches its
-# routes under /api/cli/v1 with it.
-tui_ls=$(termag tui --host "$API" ls 2>&1)
-check "termag tui ls with the device sign-in lists the seeded project" yes \
-  "$(grep -Eq ' sample +(working|waiting|idle|not_running|—)' <<<"$tui_ls" && echo yes || echo no)"
 pid=$(curl -s -H "Authorization: Bearer $token" "$API/api/cli/v1/lobby" | jq -r '.projects[] | select(.name == "sample") | .id')
 check "lobby: the seeded project, owned" owner \
   "$(curl -s -H "Authorization: Bearer $token" "$API/api/cli/v1/lobby" | jq -r --arg id "$pid" '.projects[] | select(.id == $id) | .role')"
@@ -151,9 +140,6 @@ box_who=$(HOME="$ROOT/boxes/box-1/home" node "$repo/cli/bin/termag.js" whoami --
 check "on a box: box credential, no login" "box e2e@termag.local" \
   "$(echo "$box_who" | jq -r '"\(.credential.kind) \(.user.email)"')"
 
-box_tui=$(HOME="$ROOT/boxes/box-1/home" node "$repo/cli/bin/termag.js" tui ls 2>&1)
-check "on a box: termag tui ls runs on the box's credentials" yes \
-  "$(grep -Eq ' sample +(working|waiting|idle|not_running|—)' <<<"$box_tui" && echo yes || echo no)"
 
 # Admin tokens share agent_tokens and the tmag_ prefix, but are not box credentials.
 admin_token="tmag_$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"

@@ -2,6 +2,10 @@ node_modules
 dist/
 # cli/install.sh's scratch build, renamed to dist/ once it succeeds
 .dist-build/
+# bun's transient lockfile (removed around bun install; package-lock.json is
+# the lockfile of record)
+bun.lock
+bun.lockb
 .env
 *.js.map
 *.d.ts.map
@@ -49,6 +53,10 @@ packer/termag.bundle.origin
 packer/t3-server.tar.gz
 packer/nitrotpm-ami-id
 packer/nitrotpm-ami-id-box-min
+# The orchestrator bake's packed checkout (packer/scripts/orchestrator-pack.sh)
+packer/termag-src.tgz*
+# CI's marker that it built backend/dist + frontend/dist for the bake (publish-ami.yml)
+/.termag-prebuilt
 
 # Theme of the day: the skill's research, screenshots and PR text
 .termag/theme-of-the-day/out/
