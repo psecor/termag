@@ -17,6 +17,7 @@ import type { ParsedArgs } from './args.js';
 import { authedApi, session } from './commands.js';
 import type { Ctx } from './context.js';
 import { loadLogin, type StoredLogin } from './credentials.js';
+import type { CliError } from './errors.js';
 import { VERSION } from './version.js';
 
 const REPORT_TIMEOUT_MS = 1500;
@@ -36,7 +37,7 @@ export const RUNTIME = 'node';
  * (AWAITED_AT_START). Every other command reports when it finishes, with its
  * exit code.
  */
-export const REPORTED_AT_START: ReadonlySet<string> = new Set(['tui', 'ssh', 'attach', 'ssh-proxy', 'forward', 'events', 'logout']);
+export const REPORTED_AT_START: ReadonlySet<string> = new Set(['ssh', 'attach', 'ssh-proxy', 'forward', 'events', 'logout']);
 export const AWAITED_AT_START: ReadonlySet<string> = new Set(['logout']);
 
 export interface UsageReport {
@@ -51,6 +52,30 @@ export interface UsageReport {
   claudeCode: boolean;
   /** The CLI implementation: this one is always `node` (RUNTIME). */
   runtime: typeof RUNTIME;
+  /** A finished run that failed: which error (usageErrorFields). Never its message. */
+  errorCode?: string;
+  /** A finished run whose failure was an HTTP answer: its status. Absent for a local error. */
+  httpStatus?: number;
+}
+
+/**
+ * An error code fit for a usage report: an enum-like token. The orchestrator's
+ * parseCliUsage holds a report to the same pattern.
+ */
+const ERROR_CODE = /^[a-z][a-z0-9_-]{0,47}$/;
+
+/**
+ * Which error a failed run ended on, for its report: the orchestrator's own
+ * error code when its answer named one (`quota_exceeded`, `file_not_found`,
+ * `rate_limited`), else the CLI's classification of it (`usage`, `timeout`,
+ * `not_found`, `failed`), and the HTTP status when the failure was an answer.
+ * Never the message, which can carry a path.
+ */
+export function usageErrorFields(err: Pick<CliError, 'code' | 'status' | 'body'>): { errorCode: string; httpStatus?: number } {
+  const apiCode = err.body?.code;
+  const errorCode = typeof apiCode === 'string' && ERROR_CODE.test(apiCode) ? apiCode : err.code;
+  const status = err.status;
+  return { errorCode, ...(Number.isInteger(status) && status! >= 100 && status! <= 599 && { httpStatus: status }) };
 }
 
 export type UsageReporter = (args: ParsedArgs, report: UsageReport) => Promise<void>;
@@ -64,7 +89,7 @@ export function usageOptedOut(env: NodeJS.ProcessEnv): boolean {
 export function usageReport(
   ctx: Pick<Ctx, 'env' | 'interactive'>,
   command: string,
-  outcome: { exitCode: number; durationMs: number } | null,
+  outcome: { exitCode: number; durationMs: number; error?: Pick<CliError, 'code' | 'status' | 'body'> } | null,
 ): UsageReport {
   return {
     command,
@@ -74,6 +99,7 @@ export function usageReport(
     interactive: ctx.interactive,
     claudeCode: ctx.env.CLAUDECODE === '1',
     runtime: RUNTIME,
+    ...(outcome?.error && usageErrorFields(outcome.error)),
   };
 }
 

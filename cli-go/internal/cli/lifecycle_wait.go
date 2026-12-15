@@ -22,12 +22,10 @@ var (
 	lcWakeable = map[string]bool{"stopping": true, "stopped": true, "hibernating": true, "hibernated": true, "starting": true}
 )
 
+// lcBox is a box from GET /boxes: what connecting needs, and its size.
 type lcBox struct {
-	ID             string  `json:"id"`
-	Name           string  `json:"name"`
-	State          string  `json:"state"`
-	AgentConnected bool    `json:"agentConnected"`
-	Error          *string `json:"error"`
+	ConnectBox
+	Size *string `json:"size"`
 }
 
 func lcListBoxes(api *Api) ([]lcBox, error) {

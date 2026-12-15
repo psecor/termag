@@ -1,0 +1,30 @@
+Upload a PR body's local screenshots to GitHub and print the body with their URLs.
+
+Usage: termag pr attach <body.md> [--repo <owner/name>] | termag pr attach --check
+
+Finds each image whose source is a local file, ![alt](shots/after.png) or <img src="shots/after.png">,
+  relative to the body file or absolute, uploads it to GitHub as you, and prints the body with the
+  github.com/user-attachments URL in its place. URLs already in the body are left alone, so running it
+  twice is harmless. PNG, JPEG, GIF, WebP, MP4, MOV and WebM, up to 10 MiB each.
+  A video, ![demo](demo.webm) or <video src="demo.webm">, is the one GitHub plays inline: the Markdown form
+  becomes the bare URL alone on its own line, the HTML form keeps its tag.
+  A file is uploaded once: the same bytes, under any name or in a rerun on the original body, get the URL they got
+  before (kept in ~/.cache/termag/pr-attachments.json, per repository).
+--repo <owner/name>: the repository the PR is in (you need push access). Default: this directory's origin remote.
+Then: termag-pr-create <dir>/title.txt <dir>/attached.md, or
+  termag-pr-body --pr <n> <dir>/attached.md > <dir>/marked.md && gh pr edit <n> --body-file <dir>/marked.md
+  (--pr reads the PR's current description and changes only the part between termag's markers,
+  keeping what anyone else added around them: a bot's overview note, preview links)
+Images in code (fenced blocks, `inline`) are left as written.
+--check: prints on (you can attach here) or off (pr-attachments-enabled is off for you, this box can't, or the orchestrator predates it); fails only when it couldn't find out.
+--json: { body, attachments: [{ path, url }] }: the URLs are there, so there is no need to run it again to list them.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

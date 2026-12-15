@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import type { ParsedArgs } from './args.js';
 import type { Ctx } from './context.js';
 import { CliError, EXIT, type ExitCode } from './errors.js';
-import { nodeMajor, TUI_MIN_NODE_MAJOR, tuiNodeHint } from './tui.js';
 
 export interface UpdateDeps {
   /** The checkout this CLI runs from, when the launcher did not say. */
@@ -15,19 +14,19 @@ export interface UpdateDeps {
   run: (cmd: string, args: string[]) => Promise<number>;
   /** The checked-out branch, or null for a detached HEAD. */
   currentBranch: (checkout: string) => Promise<string | null>;
-  /** `process.versions.node` of that Node (a path, or `node` for PATH's), or null if it did not run. */
-  nodeVersion: (node: string) => Promise<string | null>;
   exists: (path: string) => boolean;
   writable: (path: string) => boolean;
 }
 
-export type TuiOutcome = 'rebuilt' | 'not-built' | 'node-too-old';
-
 export const MAIN_BRANCH = 'main';
 
-/** Is there a `node` on PATH for install.sh to find by itself? */
-export function nodeOnPath(env: NodeJS.ProcessEnv, exists: (path: string) => boolean): boolean {
-  return (env.PATH ?? '').split(delimiter).some(dir => dir !== '' && exists(join(dir, 'node')));
+/** The runtime install.sh finds by itself on PATH: `node`, else `bun`, else none. */
+export function runtimeOnPath(env: NodeJS.ProcessEnv, exists: (path: string) => boolean): 'node' | 'bun' | null {
+  const dirs = (env.PATH ?? '').split(delimiter).filter(dir => dir !== '');
+  for (const name of ['node', 'bun'] as const) {
+    if (dirs.some(dir => exists(join(dir, name)))) return name;
+  }
+  return null;
 }
 
 /**
@@ -42,8 +41,8 @@ export function updatePlan(env: NodeJS.ProcessEnv, deps: Pick<UpdateDeps, 'defau
   if (pull) steps.push({ cmd: 'git', args: ['-C', checkout, 'pull', '--ff-only'] });
   const installArgs = [installer];
   if (env.TERMAG_CLI_BIN) installArgs.push('--bin-dir', dirname(env.TERMAG_CLI_BIN));
-  // The launcher falls back to its pinned Node when PATH has none; keep that one.
-  if (!nodeOnPath(env, deps.exists)) installArgs.push('--node', deps.execPath);
+  // The launcher falls back to its pinned runtime when PATH has none; keep that one.
+  if (!runtimeOnPath(env, deps.exists)) installArgs.push('--node', deps.execPath);
   steps.push({ cmd: 'sh', args: installArgs });
   return { checkout, installer, steps };
 }
@@ -68,33 +67,13 @@ export async function runUpdate(ctx: Ctx, args: ParsedArgs, deps: UpdateDeps): P
     }
   }
   for (const step of plan.steps) await runStep(deps, step);
-  const tui = await rebuildTui(ctx, plan.checkout, deps);
-  if (args.json) ctx.out(JSON.stringify({ updated: true, checkout: plan.checkout, pulled: pull, branch, tui }));
+  if (args.json) ctx.out(JSON.stringify({ updated: true, checkout: plan.checkout, pulled: pull, branch }));
   return EXIT.OK;
 }
 
 async function runStep(deps: UpdateDeps, step: { cmd: string; args: string[] }): Promise<void> {
   const code = await deps.run(step.cmd, step.args);
   if (code !== 0) throw new CliError('failed', `\`${step.cmd} ${step.args.join(' ')}\` exited ${code}`);
-}
-
-/**
- * A TUI someone has built (`make install-tui`) is rebuilt with the Node the
- * reinstalled CLI runs on, which is the one `termag tui` starts it with. One
- * never built is left alone, and a Node too old for it gets the hint rather
- * than failing an update whose CLI half already succeeded.
- */
-async function rebuildTui(ctx: Ctx, checkout: string, deps: UpdateDeps): Promise<TuiOutcome> {
-  const installer = join(checkout, 'tui', 'install.sh');
-  if (!deps.exists(installer) || !deps.exists(join(checkout, 'tui', 'dist', 'index.js'))) return 'not-built';
-  const pathNode = nodeOnPath(ctx.env, deps.exists);
-  const version = await deps.nodeVersion(pathNode ? 'node' : deps.execPath);
-  if (!version || nodeMajor(version) < TUI_MIN_NODE_MAJOR) {
-    ctx.err(`termag update: the TUI was not rebuilt. ${tuiNodeHint(version ?? 'an unknown Node', checkout)}`);
-    return 'node-too-old';
-  }
-  await runStep(deps, { cmd: 'sh', args: [installer, '--quiet', ...(pathNode ? [] : ['--node', deps.execPath])] });
-  return 'rebuilt';
 }
 
 function run(cmd: string, args: string[]): Promise<number> {
@@ -113,14 +92,6 @@ function currentBranch(checkout: string): Promise<string | null> {
   });
 }
 
-function nodeVersion(node: string): Promise<string | null> {
-  return new Promise((resolvePromise) => {
-    execFile(node, ['-p', 'process.versions.node'], (err, stdout) => {
-      resolvePromise(err ? null : stdout.trim() || null);
-    });
-  });
-}
-
 function writable(path: string): boolean {
   try { accessSync(path, constants.W_OK); return true; } catch { return false; }
 }
@@ -128,5 +99,5 @@ function writable(path: string): boolean {
 export function cmdUpdate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   // dist/update.js (or src/update.ts under vitest) → the checkout holding cli/.
   const defaultCheckout = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-  return runUpdate(ctx, args, { defaultCheckout, execPath: process.execPath, run, currentBranch, nodeVersion, exists: existsSync, writable });
+  return runUpdate(ctx, args, { defaultCheckout, execPath: process.execPath, run, currentBranch, exists: existsSync, writable });
 }

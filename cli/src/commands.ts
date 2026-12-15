@@ -186,6 +186,25 @@ export function boxSizeCell(b: Pick<Box, 'size' | 'instanceType'>): string {
   return b.instanceType ?? '-';
 }
 
+/**
+ * The DISK column: the volume's size, and `grow running` or `grow unfinished` while a grow is not done.
+ * An unfinished one is a volume that grew but whose file system didn't (a full root can't run the step):
+ * free a little space, then `termag box resize <box> --disk <same GB>`.
+ */
+export function boxDiskCell(b: Pick<Box, 'diskGiB' | 'diskGrow' | 'diskFull'>): string {
+  const size = b.diskGiB ? `${b.diskGiB} GB` : '-';
+  const notes = [
+    ...(b.diskGrow ? [b.diskGrow.state === 'running' ? 'grow running' : 'grow unfinished'] : []),
+    ...(b.diskFull ? [`${b.diskFull.usedPct ?? 100}% full`] : []),
+  ];
+  return notes.length ? `${size} (${notes.join(', ')})` : size;
+}
+
+/** What `box list` says under its table for each full box (backend boxDiskFull.ts): the summary, then the numbered commands. */
+export function diskFullLines(boxes: Array<Pick<Box, 'diskFull'>>): string[] {
+  return boxes.flatMap(b => (b.diskFull ? [`termag: ${b.diskFull.summary}:`, ...b.diskFull.steps.map((s, i) => `  ${i + 1}. ${s}`)] : []));
+}
+
 export async function cmdBoxList(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const s = session(ctx, args);
   const api = await authedApi(ctx, s);
@@ -199,11 +218,12 @@ export async function cmdBoxList(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> 
       b.state === 'failed' && b.error ? `failed: ${b.error}` : b.state,
       // A box with termag setup off says so beside its size.
       (b.resize?.running ? `${boxSizeCell(b)} -> ${b.resize.to} (${b.resize.phase})` : boxSizeCell(b)) + (b.setupEnabled === false ? ', setup off' : ''),
-      b.diskGiB ? `${b.diskGiB} GB` : '-',
+      boxDiskCell(b),
       b.agentConnected ? 'connected' : '-',
       b.projects.map(p => (p.label ? `${p.name} (${p.label})` : p.name)).join(', ') || '-',
     ]),
   ));
+  for (const line of diskFullLines(boxes)) ctx.err(line);
   const unaddressable = boxes.filter(b => !b.addressable).map(b => `"${b.name}"`);
   if (unaddressable.length) {
     ctx.err(`termag: ${unaddressable.join(', ')} can't be used as a box name on the command line (letters, digits, - and _ only); rename in the web UI.`);

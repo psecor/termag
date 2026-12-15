@@ -2,17 +2,33 @@ import { createServer, type Server, type Socket } from 'node:net';
 import type { BearerSource } from '../api.js';
 import { CliError } from '../errors.js';
 import type { Exec } from '../system.js';
+import { createAdmission, type ForwardLimits } from './admission.js';
+import { createCapNotices } from './capNotice.js';
 import { dialForward, forwardUrl, SUBPROTOCOL_V2 } from './dial.js';
 import { portHolder } from './holder.js';
 import { pipe, type Pipe } from './pipe.js';
 import type { ForwardPort } from './ports.js';
-import { CLOSE, describeClose, describeRefusal, RETRY_CODES } from './refusals.js';
+import { CLOSE, describeClose, describeRefusal, RETRY_CODES, WAIT_CODES } from './refusals.js';
 import { RENEW_VALID_FOR_MS, tokenRenewer } from './renew.js';
 
 /** Loopback only, both families. Never a wildcard address. */
 export const LISTEN_HOSTS = ['127.0.0.1', '::1'] as const;
 /** How long Ctrl-C waits for live connections to close with 1000 before dropping them. */
 const STOP_GRACE_MS = 2000;
+/**
+ * How long a connection waits for a slot under the orchestrator's caps, here
+ * (admission.ts) or after its 429 too_many_tunnels, counted from its accept,
+ * before it is closed. Its client sees a slow server meanwhile, not a reset.
+ */
+export const CAP_WAIT_MS = 30_000;
+/** The first pause after a refusal the connection waits out (refusals.ts's WAIT_CODES), doubling to CAP_RETRY_MAX_MS. */
+export const CAP_RETRY_MS = 250;
+export const CAP_RETRY_MAX_MS = 2_000;
+const TUNNEL_RETRY_COOLDOWN_MS = 5_000;
+/** Connections waiting for a slot at once, all ports together; one more is closed at once. */
+export const CAP_QUEUE_MAX = 256;
+/** At most one cap notice per local port in this long, the rest summed up (capNotice.ts). */
+export const CAP_NOTICE_MS = 30_000;
 
 export interface ForwardOptions {
   /** The orchestrator, as the CLI addresses it (`https://…/termag`). */
@@ -36,6 +52,19 @@ export interface ForwardOptions {
   renewEveryMs?: number;
   /** How soon a failed renewal is tried again; default RENEW_RETRY_MS. */
   renewRetryMs?: number;
+  /**
+   * The probe's caps on this user's forwards to the box: past them a connection waits here for a
+   * slot. Unset (or null), only the orchestrator's 429 makes one wait.
+   */
+  limits?: ForwardLimits;
+  /** Default CAP_WAIT_MS. */
+  capWaitMs?: number;
+  /** Default CAP_RETRY_MS. */
+  capRetryMs?: number;
+  /** Default CAP_QUEUE_MAX. */
+  capQueueMax?: number;
+  /** Default CAP_NOTICE_MS. */
+  capNoticeMs?: number;
 }
 
 export interface Listening extends ForwardPort {
@@ -83,11 +112,74 @@ interface Connection {
   held: Held;
   socket: Socket;
   pipe: Pipe | null;
+  /** Ends what it waits on: its dial, its wait for a slot, or a pause after a 429. */
   abort: (() => void) | null;
+  /** Gives back its slot under the caps, once it has one; the relay's end calls it. */
+  release: (() => void) | null;
   done: Promise<void>;
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** What a waiting connection reads at most before it stops reading (and so stops hearing a hang-up). */
+export const WAIT_READ_MAX = 64 * 1024;
+
+/**
+ * Read a waiting connection, so its client's hang-up is heard: an unread socket hears no FIN
+ * (`allowHalfOpen`), and a client that gave up would hold its place among the waiting until
+ * CAP_WAIT_MS. A FIN or a reset calls `gone`; a client that half-closes while it waits is taken
+ * as gone too. The bytes read come back, ahead of any later ones, when `stop` pauses it again,
+ * and `stop` says whether the client left, since its slot may have come as it did. The budget is
+ * the connection's: bytes handed back are read again by the next watch and count again. Past it
+ * the socket isn't read, so a hang-up is heard only at the deadline, as in Go.
+ */
+export function watchHangup(socket: Socket, gone: () => void): () => boolean {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let ended = false;
+  const onData = (c: Buffer) => {
+    chunks.push(c);
+    size += c.length;
+    if (size >= WAIT_READ_MAX) socket.pause();
+  };
+  const onEnd = () => { ended = true; gone(); };
+  const onClose = () => gone();
+  socket.on('data', onData).once('end', onEnd).once('close', onClose);
+  socket.resume();
+  let stopped = false;
+  let left = false;
+  return () => {
+    if (stopped) return left;
+    stopped = true;
+    socket.off('data', onData).off('end', onEnd).off('close', onClose);
+    socket.pause();
+    // An EOF read but whose 'end' is still to come (it is emitted on a later tick) counts too.
+    left = ended || socket.destroyed || eofRead(socket);
+    if (chunks.length && !left) socket.unshift(Buffer.concat(chunks));
+    return left;
+  };
+}
+
+/** Whether the socket has read its peer's FIN, 'end' emitted or not: the stream's own `ended`. */
+function eofRead(socket: Socket): boolean {
+  return socket.readableEnded || (socket as unknown as { _readableState?: { ended?: boolean } })._readableState?.ended === true;
+}
+
+/** A pause that the connection's abort (stop, its port's close) or its client's hang-up ends early. */
+function pause(ms: number, conn: Connection): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      // A hang-up the watch heard as the pause ended: nobody to dial for.
+      if (stop()) conn.socket.destroy();
+      if (conn.abort === done) conn.abort = null;
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    const stop = watchHangup(conn.socket, () => { done(); conn.socket.destroy(); });
+    conn.abort = done;
+  });
+}
 const hostPort = (host: string, port: number) => host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
 
 function listenOn(server: Server, host: string, port: number): Promise<void> {
@@ -127,6 +219,10 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
   const held = new Map<number, Held>();
   const live = new Set<Connection>();
   let stopping = false;
+  // A capability refusal applies to every port for the lifetime of this forward.
+  let boxOutdated = false;
+  // Share an outage across local connections to the same remote port.
+  const tunnelOutages = new Map<number, { retryAt: number; probing: boolean }>();
 
   // One notice per wave: a key is printed once, and forgotten when a connection gets through.
   const shown = new Set<string>();
@@ -147,6 +243,15 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
     // Got one again: the next outage is told too, as `recovered` does for a wave.
     onRenewed: () => { shown.delete('renew'); },
   });
+  // The orchestrator's caps, applied here (admission.ts), and what is said while they hold connections back.
+  const limits = opts.limits ?? { total: null, perPort: null };
+  const capWaitMs = opts.capWaitMs ?? CAP_WAIT_MS;
+  const capQueueMax = opts.capQueueMax ?? CAP_QUEUE_MAX;
+  const admission = createAdmission(limits, { queueMax: capQueueMax });
+  const caps = createCapNotices({
+    box: opts.box.name, admission, limits, listening: () => listening, waitMs: capWaitMs, queueMax: capQueueMax,
+    everyMs: opts.capNoticeMs ?? CAP_NOTICE_MS, notify: opts.notify,
+  });
 
   async function relay(conn: Connection, p: Listening): Promise<void> {
     const { socket } = conn;
@@ -159,6 +264,49 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
       notice(key, line);
       if (!socket.destroyed) socket.destroy();
     };
+    // A slot under the caps first, its socket left paused while it waits: past them it waits here
+    // rather than dial into a 429, until `deadline`. accept() gives the slot back when this ends.
+    const deadline = Date.now() + capWaitMs;
+    const gate = new AbortController();
+    conn.abort = () => gate.abort();
+    // Read only once it has to wait: one admitted at once stays paused for its dial, as before.
+    let stopWatching: (() => boolean) | null = null;
+    const slot = await admission.acquire(p.local, {
+      deadline, signal: gate.signal,
+      onWait: (why) => {
+        stopWatching = watchHangup(socket, () => gate.abort());
+        caps.event(p, { kind: 'wait', why });
+      },
+    });
+    const left = (stopWatching as (() => boolean) | null)?.() ?? false;
+    conn.abort = null;
+    // It hung up as its slot came: give the slot back now, rather than hold it through a dial.
+    if (slot.ok && left) {
+      slot.release();
+      socket.destroy();
+      return;
+    }
+    if (!slot.ok) {
+      if (slot.reason !== 'ended' && !ended()) {
+        totals.failed++;
+        caps.event(p, { kind: 'closed', why: slot.reason });
+      }
+      socket.destroy();
+      return;
+    }
+    // While it waits out a 429, a place among the waiting (admission's holdWait), given back once
+    // its tunnel opens or the relay ends.
+    let capWait: (() => void) | null = null;
+    const endCapWait = () => { capWait?.(); capWait = null; };
+    // The outage entry whose probe slot this connection holds, if any: a probe refused for capacity
+    // keeps it across its pause, so no newer client can take it and make the gate close this one.
+    let probeEntry: { retryAt: number; probing: boolean } | null = null;
+    const releaseProbe = () => {
+      if (probeEntry && tunnelOutages.get(p.port) === probeEntry) probeEntry.probing = false;
+      probeEntry = null;
+    };
+    conn.release = () => { releaseProbe(); endCapWait(); slot.release(); };
+    let capPause = opts.capRetryMs ?? CAP_RETRY_MS;
     // The access token the orchestrator last refused, for one refresh (its signing key was retired, say).
     let rejected: string | undefined;
     for (let attempt = 0; ; attempt++) {
@@ -172,15 +320,61 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
         return;
       }
       if (ended() || socket.destroyed) { socket.destroy(); return; }
+      const outdated = () => fail('box_outdated', `${describeRefusal('box_outdated', { box: opts.box.name, host: opts.host })}; restart this forward after updating the box`);
+      if (boxOutdated) { outdated(); return; }
+      const outage = tunnelOutages.get(p.port);
+      if (outage) {
+        // The holder of the probe slot gets through the gate it already holds: one probe at a time,
+        // but the connection paused between two of its dials isn't shut out by a newer client's.
+        const owns = probeEntry === outage;
+        if (outage.retryAt > Date.now() || (outage.probing && !owns)) {
+          totals.failed++;
+          socket.destroy();
+          return;
+        }
+        outage.probing = true;
+        probeEntry = outage;
+      }
       const dial = dialForward(url, token);
       conn.abort = dial.abort;
       const onGone = () => dial.abort();
       socket.once('close', onGone);
+      // Past a 429, the dial too ends by the deadline: no handshake outlives the wait for a slot.
+      let pastDeadline = false;
+      const bound = capWait ? setTimeout(() => { pastDeadline = true; dial.abort(); }, Math.max(0, deadline - Date.now())) : undefined;
       const outcome = await dial.outcome;
+      clearTimeout(bound);
       socket.off('close', onGone);
       conn.abort = null;
+      const tunnelUnavailable = outcome.kind === 'refused' && outcome.status === 502 &&
+        (outcome.code === 'tunnel_failed' || outcome.code === 'http_502');
+      if (outage && tunnelOutages.get(p.port) === outage) {
+        if (tunnelUnavailable || outcome.kind === 'failed') {
+          outage.retryAt = Date.now() + TUNNEL_RETRY_COOLDOWN_MS;
+          outage.probing = false;
+          probeEntry = null;
+        } else if (outcome.kind === 'refused' && outcome.code === 'too_many_tunnels') {
+          // The orchestrator's caps answered before it tried a tunnel (cliForward.ts): that says
+          // nothing about the tunnel's health. Keep the gate, and this connection's probe slot
+          // through its capacity wait: another client taking it would make the gate close this one.
+        } else {
+          tunnelOutages.delete(p.port);
+          probeEntry = null;
+        }
+      }
+      if (outcome.kind === 'refused' && outcome.code === 'box_outdated') boxOutdated = true;
+      // A typed tunnel failure still gets its first retry before the shared cooldown starts.
+      if (tunnelUnavailable && (attempt !== 0 || (outcome.kind === 'refused' && outcome.code === 'http_502')) && !tunnelOutages.has(p.port)) {
+        tunnelOutages.set(p.port, { retryAt: Date.now() + TUNNEL_RETRY_COOLDOWN_MS, probing: false });
+      }
       if (outcome.kind === 'open' && (ended() || socket.destroyed)) { outcome.ws.close(CLOSE.NORMAL); socket.destroy(); return; }
       if (ended() || socket.destroyed) return;
+      if (pastDeadline && outcome.kind !== 'open') {
+        totals.failed++;
+        caps.event(p, { kind: 'closed', why: 'timeout' });
+        socket.destroy();
+        return;
+      }
       const retry = attempt === 0;
 
       if (outcome.kind === 'failed') {
@@ -188,17 +382,47 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
         return;
       }
       if (outcome.kind === 'refused') {
-        if (retry && RETRY_CODES.has(outcome.code)) { await sleep(opts.retryDelayMs ?? 500); continue; }
+        if (outcome.code === 'box_outdated') { outdated(); return; }
+        if (retry && !(outage && tunnelUnavailable) && RETRY_CODES.has(outcome.code)) { await sleep(opts.retryDelayMs ?? 500); continue; }
         if (outcome.code === 'auth_required' && rejected === undefined) { rejected = token; continue; }
         if (outcome.code === 'auth_required' || outcome.code === 'edge_auth') {
           fail('wave', `${opts.host} refused the CLI's credential; run \`termag login\` (listeners stay up)`);
           return;
         }
         const what = describeRefusal(outcome.code, { box: opts.box.name, host: opts.host, port: p.port, error: outcome.error });
+        // The caps again, held by another forward of yours to this box (a dev stack's forward beside it,
+        // another machine's), or by an orchestrator this CLI has no limits from: wait, never reset.
+        // A port or box with nothing behind it yet (port_closed, box_parked) waits out the same way:
+        // a client closed on it reconnects at once, and the loop of dials is what the caps were for.
+        if (WAIT_CODES.has(outcome.code)) {
+          const left = deadline - Date.now();
+          capWait ??= left > 0 ? admission.holdWait() : null;
+          if (!capWait) {
+            totals.failed++;
+            caps.event(p, { kind: 'closed', why: left > 0 ? 'full' : 'timeout' });
+            socket.destroy();
+            return;
+          }
+          caps.event(p, { kind: 'retry', code: outcome.code, what });
+          await pause(Math.min(capPause, left), conn);
+          capPause = Math.min(capPause * 2, CAP_RETRY_MAX_MS);
+          // A pause that took it to the deadline ends the wait, rather than start one more handshake.
+          if (!ended() && !socket.destroyed && Date.now() >= deadline) {
+            totals.failed++;
+            caps.event(p, { kind: 'closed', why: 'timeout' });
+            socket.destroy();
+            return;
+          }
+          // A wait for a slot isn't the one retry the other refusals and a 1012 get.
+          attempt--;
+          continue;
+        }
         fail(`${p.local}:${outcome.code}`, `${label}: ${outcome.code}: ${what}`);
         return;
       }
 
+      // Through to the box: no longer among the waiting.
+      endCapWait();
       // A port close() releases is ended, not renewed (nor its closes counted as failures: ended()).
       if (outcome.ws.protocol === SUBPROTOCOL_V2) renewer.add(outcome.ws, token, ended);
       // Through once the box answers: an open alone may yet be closed with 1012.
@@ -253,10 +477,10 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
     if (stopping || h.released) { socket.destroy(); return; }
     totals.connections++;
     socket.on('error', () => { /* the relay sees 'close' */ });
-    const conn: Connection = { held: h, socket, pipe: null, abort: null, done: Promise.resolve() };
+    const conn: Connection = { held: h, socket, pipe: null, abort: null, release: null, done: Promise.resolve() };
     conn.done = relay(conn, p)
       .catch((err) => { notice('wave', `relay error: ${(err as Error).message}`); socket.destroy(); })
-      .finally(() => { live.delete(conn); });
+      .finally(() => { conn.release?.(); live.delete(conn); });
     live.add(conn);
   };
 
@@ -292,6 +516,7 @@ export async function startForward(opts: ForwardOptions): Promise<Forward> {
   const shutdown = async (graceMs: number) => {
     stopping = true;
     renewer.stop();
+    caps.stop();
     await release([...held.values()], graceMs);
   };
 

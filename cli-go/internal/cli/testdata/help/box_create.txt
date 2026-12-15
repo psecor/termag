@@ -1,4 +1,4 @@
-Create a box; --size small (2 vCPU, 8 GB), medium (4, 16) or large (4, 32), else your default size; --disk 50 to 300 GB, else 120; --minimal for the lean image; --no-setup to turn termag setup off.
+Create a box; --size small (2 vCPU, 8 GB), medium (4, 16) or large (4, 32), else your default size; --disk 50 to 300 GB, else the repository diskGiB, else the configured default; --minimal for the lean image; --no-setup to turn termag setup off.
 
 Usage: termag box create <name> [--size small|medium|large] [--disk <GB>] [--from <github-url>] [--setup|--no-setup] [--wait] [--timeout <seconds>] [--if-not-exists] [--for-ask] [--minimal]
 

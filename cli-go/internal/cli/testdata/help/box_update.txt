@@ -1,0 +1,13 @@
+Update the termag on a running box to what a current box runs; its tmux panes keep running, and an agent restart is deferred while cloud sessions run.
+
+Usage: termag box update <box>
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Ctx } from './context.js';
 import { run } from './main.js';
-import { contentTypeFor, formatBytes, localTarget, parseRemote } from './space.js';
+import { CliError } from './errors.js';
+import { contentTypeFor, formatBytes, isFileGone, localTarget, parseRemote, retryAfterMs } from './space.js';
 
 /**
  * A stand-in for the orchestrator's /api/cli/v1/spaces routes and for S3
@@ -33,6 +34,10 @@ interface FakeSpaces {
   onS3Get: ((path: string) => void) | null;
   /** Each upload the CLI started: the space, the path and what it said about choosing the space. */
   uploadStarts: Array<{ space: string; path: string; chosen?: string }>;
+  /** Set, every upload start is answered with this status, body and headers (a full space, a throttle). */
+  uploadRefusal: { status: number; body: unknown; headers?: Record<string, string> } | null;
+  /** Set, every single upload's confirm (after the bytes reached storage) is answered with this. */
+  confirmRefusal: { status: number; body: unknown } | null;
   calls: string[];
   close: () => Promise<void>;
 }
@@ -62,6 +67,8 @@ async function startFake(): Promise<FakeSpaces> {
     shareRefusal: null,
     onS3Get: null,
     uploadStarts: [],
+    uploadRefusal: null,
+    confirmRefusal: null,
     calls: [] as string[],
   } satisfies FakeSpaces as FakeSpaces;
   const server: Server = createServer(async (req, res) => {
@@ -108,6 +115,12 @@ async function startFake(): Promise<FakeSpaces> {
     const space = decodeURIComponent(rawSpace);
     if (!fake.spaces.includes(space)) { sendJson(res, 404, { error: 'No such space', code: 'not_found' }); return; }
     const json = req.method === 'GET' || req.method === 'DELETE' ? {} : JSON.parse((await body(req)).toString('utf8') || '{}');
+
+    if (rest === '/boxes' && req.method === 'GET') {
+      const boxes = space === 'team' ? [{ id: 'b1', name: 'alpha', status: 'running', ownerEmail: null, children: [] }] : [];
+      sendJson(res, 200, { boxes, listed: [] });
+      return;
+    }
 
     if (rest === '/members' && req.method === 'GET') {
       sendJson(res, 200, { members: [{ userId: 'u1', email: 'me@example.com', displayName: 'Me', role: 'owner' }], invites: [] });
@@ -166,6 +179,11 @@ async function startFake(): Promise<FakeSpaces> {
     }
     if (rest === '/files/upload') {
       fake.uploadStarts.push({ space, path: json.path, ...(json.chosen ? { chosen: json.chosen } : {}) });
+      if (fake.uploadRefusal) {
+        const r = fake.uploadRefusal;
+        res.writeHead(r.status, { 'Content-Type': 'application/json', ...(r.headers ?? {}) }).end(JSON.stringify(r.body));
+        return;
+      }
       if (json.size <= fake.singleMax) {
         sendJson(res, 200, { kind: 'single', path: json.path, url: `${fake.host}/s3/put?path=${encodeURIComponent(json.path)}`, method: 'PUT', headers: { 'content-type': json.contentType } });
         return;
@@ -175,7 +193,7 @@ async function startFake(): Promise<FakeSpaces> {
       sendJson(res, 200, { kind: 'multipart', path: json.path, uploadId, partBytes: fake.partBytes, partCount: Math.ceil(json.size / fake.partBytes) });
       return;
     }
-    if (rest === '/files/uploaded') { sendJson(res, 200, { ok: true }); return; }
+    if (rest === '/files/uploaded') { sendJson(res, fake.confirmRefusal?.status ?? 200, fake.confirmRefusal?.body ?? { ok: true }); return; }
     const up = /^\/uploads\/([^/]+)(\/parts|\/complete)?$/.exec(rest);
     if (up) {
       const id = decodeURIComponent(up[1]);
@@ -261,6 +279,29 @@ afterEach(async () => {
   await fake.close();
   process.chdir(tmpdir());
   rmSync(home, { recursive: true, force: true });
+});
+
+describe('space boxes listing scope', () => {
+  it.each([
+    ['team', 'BOX    OWNER  STATUS\nalpha  -      running'],
+    ['empty', 'No directly added boxes to list for empty.'],
+  ])('explains the box credential scope for %s', async (space, listing) => {
+    fake.spaces.push('empty');
+    expect(await termag('space', 'boxes', space)).toBe(0);
+    expect(out).toEqual([listing]);
+    expect(err).toEqual([
+      "Box credentials list only directly added boxes. To see inherited boxes you own, choose Share space from the space's menu or sign in with `termag login --device <name>`.",
+    ]);
+  });
+
+  it('keeps the scope note out of JSON output and stderr', async () => {
+    expect(await termag('space', 'boxes', 'team', '--json')).toBe(0);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0])).toEqual({
+      boxes: [{ id: 'b1', name: 'alpha', status: 'running', ownerEmail: null, children: [] }],
+    });
+    expect(err).toEqual([]);
+  });
 });
 
 describe('pure helpers', () => {
@@ -494,6 +535,63 @@ describe('termag space', () => {
   it('reports a missing file as not found (exit 3)', async () => {
     expect(await termag('space', 'get', 'team:nope.txt')).toBe(3);
   });
+
+  it('a put into a full space exits 7, its last stderr line says retry: never', async () => {
+    writeFileSync(join(work, 'a.txt'), 'hello');
+    fake.uploadRefusal = { status: 413, body: { error: 'team is over its quota (107374182412 of 107374182400 bytes, history included)', code: 'quota_exceeded' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(7);
+    expect(err).toEqual([
+      'termag: team is over its quota (107374182412 of 107374182400 bytes, history included)',
+      "termag: retrying will not help (error: quota_exceeded, retry: never) — the space stays full until a space owner frees its history or its quota is raised (`termag space rm` frees nothing: old versions count); a put hours later can succeed only if expired upload reservations free room",
+    ]);
+    err.length = 0;
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt', '--json')).toBe(7);
+    expect(JSON.parse(err.join('\n'))).toEqual({ error: { code: 'refused', message: 'team is over its quota (107374182412 of 107374182400 bytes, history included)', apiCode: 'quota_exceeded', retry: 'never' } });
+    // A file over 5 GiB is refused for good too.
+    err.length = 0;
+    fake.uploadRefusal = { status: 413, body: { error: 'Files are limited to 5 GiB', code: 'file_too_large' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(7);
+    expect(err).toEqual(['termag: Files are limited to 5 GiB', 'termag: retrying will not help (error: file_too_large, retry: never) — a space file is at most 5 GiB: putting the same file again is refused again; split or compress it first']);
+    // Another 413 is a plain failure, as before.
+    err.length = 0;
+    fake.uploadRefusal = { status: 413, body: { error: 'Moving a folder is limited to 1000 files', code: 'move_too_large' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(1);
+    expect(err).toEqual(['termag: Moving a folder is limited to 1000 files']);
+  });
+
+  it('a throttled put exits 8, its last stderr line says retry: backoff with the server\'s Retry-After', async () => {
+    writeFileSync(join(work, 'a.txt'), 'hello');
+    fake.uploadRefusal = { status: 429, body: { error: 'Too many requests; slow down', code: 'rate_limited' }, headers: { 'Retry-After': '30' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(8);
+    expect(err).toEqual([
+      'termag: Too many requests; slow down',
+      "termag: rate-limited; retry only with backoff (error: rate_limited, retry: backoff) — wait at least 30 s (the server's Retry-After), then retry with exponential backoff and jitter, never in a tight loop",
+    ]);
+    err.length = 0;
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt', '--json')).toBe(8);
+    expect(JSON.parse(err.join('\n'))).toEqual({ error: { code: 'throttled', message: 'Too many requests; slow down', apiCode: 'rate_limited', retry: 'backoff', retryAfter: '30' } });
+    // Another 429 is a plain failure, as before.
+    err.length = 0;
+    fake.uploadRefusal = { status: 429, body: { error: 'At most 32', code: 'too_many_tunnels' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(1);
+    expect(err).toEqual(['termag: At most 32']);
+  });
+
+  it('a put whose confirm is throttled after the bytes landed says to check before putting again', async () => {
+    writeFileSync(join(work, 'a.txt'), 'hello');
+    fake.confirmRefusal = { status: 429, body: { error: 'Too many requests; slow down', code: 'rate_limited' } };
+    expect(await termag('space', 'put', 'a.txt', 'team:a.txt')).toBe(8);
+    expect(err).toEqual([
+      'termag: team:a.txt reached storage, but confirming it was rate-limited: Too many requests; slow down',
+      'termag: rate-limited after the file reached storage (error: rate_limited, retry: backoff) — it is probably stored already: check with `termag space ls` before putting it again (another put adds a version, which counts toward the quota); only if it\'s missing, wait, then retry with backoff',
+    ]);
+  });
+
+  it('a put to a space this box is not granted is still not found (exit 3)', async () => {
+    writeFileSync(join(work, 'a.txt'), 'hello');
+    expect(await termag('space', 'put', 'a.txt', 'ghost:a.txt')).toBe(3);
+    expect(err).toEqual(['termag: No such space']);
+  });
 });
 
 describe('Project files and My files', () => {
@@ -557,5 +655,23 @@ describe('Project files and My files', () => {
     expect(spaces.map((x: { name: string; files?: string }) => [x.name, x.files ?? null])).toEqual([
       ['ana-termag', 'project'], ['ana-my-files', 'mine'], ['team', null],
     ]);
+  });
+});
+
+describe('retryAfterMs and isFileGone', () => {
+  it('reads Retry-After as seconds or an HTTP date', () => {
+    const now = Date.parse('2026-12-07T12:00:00Z');
+    expect(retryAfterMs('3', now)).toBe(3000);
+    expect(retryAfterMs('Mon, 07 Dec 2026 12:00:20 GMT', now)).toBe(20_000);
+    expect(retryAfterMs('Mon, 07 Dec 2026 11:00:00 GMT', now)).toBe(0);
+    expect(retryAfterMs('', now)).toBeNull();
+    expect(retryAfterMs(undefined, now)).toBeNull();
+    expect(retryAfterMs('soon', now)).toBeNull();
+  });
+
+  it('tells a file gone from the space apart from a space out of reach', () => {
+    expect(isFileGone(new CliError('not_found', 'No file a in team', 404, { code: 'file_not_found' }))).toBe(true);
+    expect(isFileGone(new CliError('not_found', 'Not found', 404, { code: 'not_found' }))).toBe(false);
+    expect(isFileGone(new Error('x'))).toBe(false);
   });
 });

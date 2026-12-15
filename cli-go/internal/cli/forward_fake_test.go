@@ -43,8 +43,11 @@ type fwdFake struct {
 		status int
 		body   string
 	}
-	behave  map[int]string // echo (default), firehose
-	queue   map[int][]string
+	behave map[int]string // echo (default), firehose
+	queue  map[int][]string
+	// gates holds a "gate" action's upgrade until its port's channel is closed: a handshake a test
+	// holds explicitly with a channel, not a timer. Nil, the action upgrades at once.
+	gates   map[int]chan struct{}
 	total   int
 	v1Only  bool
 	conns   []*fwdFakeConn
@@ -52,6 +55,11 @@ type fwdFake struct {
 	access  map[string]string // access token -> sign-in (device token)
 	refresh int
 	signIn  string
+	// closedAtOpen counts the sockets a closeAfterOpen action has closed, its close handshake done:
+	// a test waits for it so its client sends only once the forward has seen that close.
+	closedAtOpen int
+	// openCloseCode is the code the last closeAfterOpen action closed with.
+	openCloseCode int
 }
 
 func fwdJWT(jti string, n int) string {
@@ -60,7 +68,7 @@ func fwdJWT(jti string, n int) string {
 }
 
 func fwdNewFake(t *testing.T) *fwdFake {
-	f := &fwdFake{t: t, behave: map[int]string{}, queue: map[int][]string{}, access: map[string]string{}, signIn: "dev1"}
+	f := &fwdFake{t: t, behave: map[int]string{}, queue: map[int][]string{}, gates: map[int]chan struct{}{}, access: map[string]string{}, signIn: "dev1"}
 	f.probe.status = 200
 	f.probe.body = `{"ok":true,"capability":"port-forward-v1","maxConnections":128}`
 	f.access[fwdJWT("dev1", 0)] = "dev1"
@@ -136,6 +144,28 @@ func (f *fwdFake) serve(w http.ResponseWriter, r *http.Request) {
 		f.json(w, st, fmt.Sprintf(`{"error":%q,"code":%q}`, parts[3], parts[2]))
 		return
 	}
+	// gate: answer the upgrade once the test closes this port's gate channel (fakeForward.ts's holdUntil).
+	if action == "gate" {
+		f.mu.Lock()
+		ch := f.gates[port]
+		f.mu.Unlock()
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}
+	// hold:<ms>: answer the upgrade only after this long, a slow handshake (fakeForward.ts's holdMs).
+	if strings.HasPrefix(action, "hold:") {
+		ms, _ := strconv.Atoi(strings.TrimPrefix(action, "hold:"))
+		select {
+		case <-time.After(time.Duration(ms) * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+	}
 	protos := []string{fwdSubprotocolV2, fwdSubprotocolV1}
 	if v1Only {
 		protos = []string{fwdSubprotocolV1}
@@ -148,6 +178,10 @@ func (f *fwdFake) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(action, "closeAfterOpen:") {
 		code, _ := strconv.Atoi(strings.TrimPrefix(action, "closeAfterOpen:"))
 		ws.Close(websocket.StatusCode(code), "")
+		f.mu.Lock()
+		f.closedAtOpen++
+		f.openCloseCode = code
+		f.mu.Unlock()
 		return
 	}
 	conn := &fwdFakeConn{port: port, protocol: ws.Subprotocol(), ws: ws}

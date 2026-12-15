@@ -10,9 +10,8 @@ import (
 	"unicode/utf16"
 )
 
-// `termag bug report` (cli/src/bug.ts). bug list/show/triage run in the
-// Node CLI until phase 2 (they take the box's own credential only).
-// TODO(cli-go phase 2): bug list, bug show, bug triage.
+// `termag bug report` (cli/src/bug.ts); bug list is buglist.go, bug show and
+// bug triage bugshow.go (those three take the box's own credential: bugAdminApi).
 
 func init() { register("bug report", cmdBugReport) }
 

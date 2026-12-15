@@ -92,6 +92,14 @@ const (
 // fwdRetryCodes: worth one more try on a new connection.
 var fwdRetryCodes = map[string]bool{"tunnel_failed": true, "draining": true}
 
+// fwdWaitCodes: refusals a connection waits out rather than be closed with: the caps
+// ("too_many_tunnels"), and a port or box with nothing behind it yet ("port_closed",
+// "box_parked"). A client closed on these takes it as transient and reconnects at once — the loop
+// that dialled a box's CockroachDB 253,000 times while it wasn't running (2026-11-10,
+// docs/forward-multiplex/prd.md). The wait is the same as at the caps: up to the connection's
+// deadline, pauses doubling, then it is closed anyway.
+var fwdWaitCodes = map[string]bool{"too_many_tunnels": true, "port_closed": true, "box_parked": true}
+
 func fwdSSHFallback(boxName string, ports []fwdPort) string {
 	flags := make([]string, len(ports))
 	for i, p := range ports {

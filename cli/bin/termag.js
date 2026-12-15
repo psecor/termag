@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const major = Number.parseInt(process.versions.node.split('.')[0], 10);
 if (major < 20) {
-  process.stderr.write(`termag: needs Node.js 20 or newer; ${process.execPath} is ${process.version}\n`);
+  process.stderr.write(`termag: needs Node.js 20 or newer (or a Bun that reports it); ${process.execPath} is ${process.version}\n`);
   process.exit(1);
 }
 

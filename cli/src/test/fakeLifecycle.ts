@@ -24,8 +24,14 @@ export interface FakeBox {
   instanceType?: string | null;
   resize?: { to: string; from: string | null; phase: string; running: boolean; error: string | null } | null;
   diskGiB?: number | null;
+  diskGrow?: { state: 'running' | 'unfinished'; toGb: number; error: string | null };
+  diskFull?: { usedPct: number | null; selfHeals: boolean | null; summary: string; steps: string[] };
   /** 'ask' for a box made with createdFor: 'ask', which the real orchestrator also gives the ask-box policy. */
   createdFor?: string | null;
+  /** What connecting needs (cli/src/connect/target.ts ConnectBox), as the orchestrator sends it. */
+  ec2InstanceId?: string | null;
+  region?: string | null;
+  hostUnixUser?: string | null;
 }
 
 export interface FakeProject {
@@ -67,6 +73,8 @@ export interface FakeLifecycleState {
   stopBlockers: Array<{ check: string; reason: string; forceable: boolean }>;
   /** Why a disk grow is refused now (backend boxDisk.ts: EBS's six hours, say); null lets it through. */
   diskRefusal: { code: string; error: string } | null;
+  /** What POST /boxes/:id/update answers (backend services/boxUpdate.ts OwnerUpdateResult); the default is a running update. */
+  updateAnswer: { status: string; detail: string } & Record<string, unknown>;
   /** Each `from`'s .termag/environment.json as the orchestrator read it: its preset, and the warnings for what it left out. */
   repoFiles: Record<string, { size?: string; diskGiB?: number; setupEnabled?: boolean; warnings?: string[] }>;
   /** Environments by name: their repositories' URLs, and the size their one file says. */
@@ -77,6 +85,9 @@ export interface FakeLifecycleState {
   newProjectFields: Record<string, unknown>;
   /** An orchestrator from before a project create's `model`: it drops it, and the answer leaves it out. */
   projectModelUnknown?: boolean;
+  /** --effort: an orchestrator from before it (drops it), or one that did not keep it, saying why. */
+  effortUnknown?: boolean;
+  effortIgnored?: string;
   /** An archived project the create un-archives with its own model (null: the default), which it keeps. */
   projectModelKept?: string | null;
   /** ask-model-choice-enabled off: the create ignores `model` and says why. */
@@ -100,6 +111,7 @@ export function newLifecycleState(boxes: FakeBox[], projects: FakeProject[]): Fa
   const state: FakeLifecycleState = {
     boxes: structuredClone(boxes), projects: structuredClone(projects),
     provisionPolls: 1, parkPolls: 1, provisionOutcome: 'running', projectWaitsForBox: true, calls: [], cannotHibernate: new Set(), cannotPark: new Set(), idleStopHours: null, defaultSize: null, resizeBlockers: [], stopBlockers: [], repoFiles: {}, diskRefusal: null, environments: {}, setupOff: true,
+    updateAnswer: { status: 'asked', detail: 'runs aaaa, a current box runs bbbb; termag-box-update is running there now, and its tmux panes keep running' },
     imageFloorGiB: null, imageFloorKnown: true, newBoxFields: {}, newProjectFields: {},
   };
   syncBoxProjects(state);
@@ -240,6 +252,16 @@ export function handleLifecycle(
     send(res, 202, { box: b });
     return true;
   }
+  if (method === 'POST' && (m = path.match(/^\/boxes\/([^/]+)\/update$/))) {
+    state.calls.push({ route, body });
+    const b = box(decodeURIComponent(m[1]));
+    if (!b) { send(res, 404, { error: 'Box not found', code: 'not_found' }); return true; }
+    // The backend's refusals are 200s with a status word, except the two the CLI can't act on.
+    if (state.updateAnswer.status === 'outdated') { send(res, 501, { ...state.updateAnswer, code: 'box_outdated', error: state.updateAnswer.detail }); return true; }
+    if (state.updateAnswer.status === 'failed') { send(res, 502, { ...state.updateAnswer, code: 'failed', error: state.updateAnswer.detail }); return true; }
+    send(res, 200, state.updateAnswer);
+    return true;
+  }
   if (method === 'POST' && (m = path.match(/^\/boxes\/([^/]+)\/resize$/))) {
     state.calls.push({ route, body });
     const b = box(decodeURIComponent(m[1]));
@@ -363,8 +385,13 @@ export function handleLifecycle(
     const kept = state.projectModelKept !== undefined;
     const model = typeof body.model !== 'string' || state.projectModelUnknown ? {}
       : state.projectModelIgnored ? { model: kept ? state.projectModelKept : null, ...(kept ? {} : { modelIgnored: state.projectModelIgnored }) }
-      : { model: kept ? state.projectModelKept : body.model };
-    send(res, kept ? 200 : 201, { project: p, restored: kept, repoUrl, ...(repos ? { repos } : {}), ...(env?.warnings?.length ? { warnings: env.warnings } : {}), ...model });
+      // A Fireworks pick comes back as its full id, as the backend's cliLifecyclePrisma.ts answers it.
+      : { model: kept ? state.projectModelKept : /^fireworks(?=$|:)/.test(body.model) ? `fireworks:accounts/fireworks/models/${body.model.split(/[:/]/).pop() === 'fireworks' ? 'kimi-k3' : body.model.split(/[:/]/).pop()}` : body.model };
+    // --effort, as the backend's cliLifecyclePrisma.ts answers it: what main keeps, and why not (effortIgnored).
+    const effort = typeof body.effort !== 'string' || state.effortUnknown ? {}
+      : state.effortIgnored ? { effort: null, effortIgnored: state.effortIgnored }
+      : { effort: body.effort === 'default' ? null : body.effort };
+    send(res, kept ? 200 : 201, { project: p, restored: kept, repoUrl, ...(repos ? { repos } : {}), ...(env?.warnings?.length ? { warnings: env.warnings } : {}), ...model, ...effort });
     return true;
   }
   // Retry on a project whose box failed to launch: a new box of the same name and size, the project moved onto it

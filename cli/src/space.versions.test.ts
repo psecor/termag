@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Ctx } from './context.js';
 import { run } from './main.js';
+import type { UsageReport } from './usage.js';
 import { versionOf, versionsPath } from './spaceVersions.js';
 
 /**
@@ -120,6 +121,8 @@ let fake: Fake;
 let root: string;
 let out: string[];
 let err: string[];
+/** The usage reports the runs above would send (usage.ts). */
+let reports: UsageReport[] = [];
 
 /** A user on a box: their own home, token and version cache. */
 function person(name: 'alice' | 'bob') {
@@ -133,7 +136,7 @@ function person(name: 'alice' | 'bob') {
     readFile: p => { try { return readFileSync(p, 'utf8'); } catch { return null; } },
   });
   const file = (rel: string, text: string) => { const p = join(home, rel); mkdirSync(join(p, '..'), { recursive: true }); writeFileSync(p, text); return p; };
-  return { home, termag: (...argv: string[]) => run(argv, ctx()), file };
+  return { home, termag: (...argv: string[]) => run(argv, ctx(), { report: async (_a, r) => { reports.push(r); } }), file };
 }
 
 const remote = (path: string) => fake.files.get(path)?.body.toString();
@@ -216,7 +219,11 @@ describe('space put checks the version it read', () => {
     alice.file('dir/b.md', 'b2');
     out = [];
     err = [];
+    reports = [];
     expect(await alice.termag('space', 'put', join(alice.home, 'dir'), 'team:dir/', '-r')).toBe(6);
+    // It returns exit 6 rather than throwing; its report still says changed, with no status (a local outcome).
+    expect(reports).toEqual([expect.objectContaining({ exitCode: 6, errorCode: 'changed' })]);
+    expect(reports[0]).not.toHaveProperty('httpStatus');
     expect(remote('dir/a.md')).toBe('a2');
     expect(remote('dir/b.md')).toBe('bob b');
     expect(err.join('\n')).toMatch(/refused team:dir\/b\.md: team:dir\/b\.md changed since you read it/);

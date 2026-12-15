@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import type { Api } from './api.js';
 import type { CommandSpec, ParsedArgs } from './args.js';
 import type { Ctx } from './context.js';
@@ -13,7 +13,7 @@ import { findSecretsInText } from './secretPatterns.js';
 import { checkInSpaces, checkNotLinked, spacesDir } from './spacesPath.js';
 export { checkInSpaces, spacesDir } from './spacesPath.js';
 import { forgetVersions, rememberVersion, rememberVersions, versionOf } from './spaceVersions.js';
-import { SPACE_NAME_RE, api, download, listAll, listSpaces, localTarget, type SpaceView, type TreeFile } from './space.js';
+import { SPACE_NAME_RE, api, download, isFileGone, listAll, listSpaces, localTarget, type SpaceView, type TreeFile } from './space.js';
 
 /**
  * `termag space memory …`: a space's shared agent memory, its `.termag/`
@@ -46,7 +46,7 @@ export const MEMORY_COMMANDS: Record<string, CommandSpec> = {
     summary: 'Load and change a space\'s shared agent memory (.termag/)',
     usage: [
       'termag space memory sync [space] [--if-older 60s]',
-      '       termag space memory context [space] [--session <file>] [--refresh 60s] [--hook SessionStart|UserPromptSubmit]',
+      '       termag space memory context [space] [--session <file>] [--checkout <dir>] [--refresh 60s] [--hook SessionStart|UserPromptSubmit|sessionStart]',
       '       termag space memory ls [space]',
       '       termag space memory add <space> <name> --description <text> [--note <why>] < body',
       '       termag space memory edit <space> <name> [--description <text>] [--note <why>] < body',
@@ -62,6 +62,7 @@ export const MEMORY_COMMANDS: Record<string, CommandSpec> = {
       description: { type: 'string' },
       note: { type: 'string' },
       session: { type: 'string' },
+      checkout: { type: 'string' },
       refresh: { type: 'string' },
       hook: { type: 'string' },
       since: { type: 'string' },
@@ -140,6 +141,31 @@ function writeJsonAtomic(home: string, file: string, value: unknown, mode = 0o60
 export function readState(home: string, space: string): LocalState | null {
   const s = readJson<LocalState>(statePath(home, space));
   return s && s.version === 1 && s.space === space ? s : null;
+}
+
+/** A pin older than this is a turn that never took it down (an agent killed mid-turn): it no longer holds. */
+export const PIN_MAX_MS = 6 * 3600_000;
+
+/** ~/.termag/spaces/.<space>.pins: one file per open chat turn (agent chat-runner) that froze the space's copy. */
+export function pinsDir(home: string, space: string): string { return join(spacesDir(home), `.${checkSpaceName(space)}.pins`); }
+
+/**
+ * Whether an open turn has frozen this space's copy (review 4622790585): it read memory the orchestrator judged,
+ * so no sync swaps another generation in under it until it ends. A stale pin is removed; a linked pins dir is no pin.
+ */
+export function pinned(home: string, space: string, now = Date.now()): boolean {
+  const dir = pinsDir(home, space);
+  try { if (!lstatSync(dir).isDirectory()) return false; } catch { return false; }
+  let live = false;
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const p = join(dir, e.name);
+    try {
+      if (now - lstatSync(p).mtimeMs < PIN_MAX_MS) live = true;
+      else rmSync(p, { force: true });
+    } catch { /* taken down meanwhile */ }
+  }
+  return live;
 }
 
 /** `60s`, `5m`, `1h`, or plain seconds, as milliseconds. */
@@ -407,6 +433,61 @@ function lockDown(dir: string): void {
   chmodSync(dir, 0o755);
 }
 
+/** A swap lock older than this is a killed sync's (agent/chat-guest.js SWAP_LOCK_STALE_MS). */
+export const SWAP_LOCK_STALE_MS = 10_000;
+
+/** Whether the process a lock's `<pid>:<token>` names is gone (this box's: the agent and the CLI share it). */
+function holderGone(content: string): boolean {
+  const pid = Number.parseInt(content.split(':')[0], 10);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; } catch (err) { return (err as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+/**
+ * ~/.termag/spaces/.<space>.swap: held from a sync's last pin check to its swap, and by the agent while it pins
+ * (agent/chat-guest.js takeSwapLock, the same protocol), so a pin and a swap never cross. An exclusive create of
+ * `<pid>:<token>`, waiting up to a second. A stale one (its process gone, or held past SWAP_LOCK_STALE_MS) is broken
+ * by renaming it aside and checking that what moved is the very lock judged stale: one another contender took
+ * meanwhile is linked back, never removed (review 4623256505). The release removes only its own token.
+ */
+/**
+ * Release a swap lock holding `token`, and a copy of it a breaker has renamed aside to link back (`<file>.break-*`),
+ * then read the lock again for a link that landed first: never a lock left under a live pid (review 4623393472).
+ */
+function releaseSwapLock(file: string, token: string): void {
+  const drop = (f: string) => { try { if (readFileSync(f, 'utf8') === token) rmSync(f, { force: true }); } catch { /* gone */ } };
+  drop(file);
+  const prefix = `${basename(file)}.break-`;
+  let names: string[] = [];
+  try { names = readdirSync(dirname(file)); } catch { /* gone */ }
+  for (const n of names) if (n.startsWith(prefix)) drop(join(dirname(file), n));
+  drop(file);
+}
+
+export function swapLock(home: string, space: string): (() => void) | null {
+  const file = checkInSpaces(home, join(spacesDir(home), `.${checkSpaceName(space)}.swap`));
+  const token = `${process.pid}:${randomBytes(8).toString('hex')}`;
+  const read = (f: string) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
+  for (let i = 0; i < 50; i++) {
+    try {
+      writeFileSync(file, token, { flag: 'wx', mode: 0o600 });
+      return () => releaseSwapLock(file, token);
+    } catch { /* held */ }
+    const held = read(file);
+    let age = 0;
+    try { age = Date.now() - lstatSync(file).mtimeMs; } catch { continue; }
+    if (held !== null && (holderGone(held) || age > SWAP_LOCK_STALE_MS)) {
+      const aside = `${file}.break-${randomBytes(4).toString('hex')}`;
+      try { renameSync(file, aside); } catch { continue; }
+      if (read(aside) !== held) { try { linkSync(aside, file); } catch { /* a third took it: theirs stands */ } }
+      rmSync(aside, { force: true });
+      continue;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  return null;
+}
+
 /** One sync per space at a time, across processes; a stale lock (a killed sync) is taken over. */
 function lock(home: string, space: string): (() => void) | null {
   checkInSpaces(home, spacesDir(home));
@@ -469,7 +550,8 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
   mkdirSync(spacesDir(home), { recursive: true, mode: 0o700 });
   checkInSpaces(home, spaceDir(home, space));
   const prev = readState(home, space);
-  if (prev && opts.ifOlderMs !== undefined && Date.now() - Date.parse(prev.syncedAt) < opts.ifOlderMs) {
+  // A pinned copy stays as it is (no fetch, so a space lost or turned off shows once the pin is down).
+  if (prev && ((prev.enabled && pinned(home, space)) || (opts.ifOlderMs !== undefined && Date.now() - Date.parse(prev.syncedAt) < opts.ifOlderMs))) {
     return { kind: 'fresh', space, generation: prev.generation, withheld: prev.withheld.length, skipped: prev.skipped.length };
   }
   const release = lock(home, space);
@@ -493,7 +575,7 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
       const f = byRel.get(rel)!;
       wanted[rel] = { etag: f.etag ?? `${f.size}:${f.modifiedAt ?? ''}`, size: f.size, modifiedAt: f.modifiedAt };
     }
-    const generation = generationOf(wanted);
+    let generation = generationOf(wanted);
     const dir = spaceDir(home, space);
     const writersKey = JSON.stringify(info.writers) + info.role + String(info.writable);
     if (prev?.enabled && prev.generation === generation && existsSync(join(dir, 'index.md')) && (prev as LocalState & { writersKey?: string }).writersKey === writersKey) {
@@ -502,6 +584,7 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
     }
 
     const staging = mkdtempSync(join(spacesDir(home), `.staging-${space}-`));
+    let oldCopy: string | null = null;
     try {
       const files = join(staging, 'files');
       mkdirSync(files, { recursive: true });
@@ -514,7 +597,19 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
           mkdirSync(dirname(target), { recursive: true });
           copyFileSync(old, target);
         } else {
-          await download(ctx, a, space, ROOT + rel, target);
+          // What came, by its own ETag: the listing's may be of the version before a write in between, and the
+          // orchestrator judges a session on these (agent/chat-guest.js memoryLoadedOf).
+          let got: Awaited<ReturnType<typeof download>>;
+          try {
+            got = await download(ctx, a, space, ROOT + rel, target);
+          } catch (err) {
+            // Listed, but not there when asked for: withheld, not a failed sync. It stays in the generation,
+            // so the next refresh is "unchanged" rather than asking for it again (a hook refreshes every turn).
+            if (!isFileGone(err)) throw err;
+            withheld.push({ path: rel, reason: 'the space listed it but did not have it when loaded' });
+            continue;
+          }
+          if (got.etag && got.etag !== wanted[rel].etag) wanted[rel] = { ...wanted[rel], etag: got.etag };
         }
         // The listing said one size; what came may differ (a write in between): the cap holds for what is on disk.
         const size = statSync(target).size;
@@ -523,6 +618,9 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
         loaded[rel] = { ...wanted[rel], size };
       }
 
+      // A write that landed during the downloads changed an ETag: the generation is of what came (review
+      // 4497257586), so it names these contents and the next refresh compares against them.
+      generation = generationOf(wanted);
       // The index and the plugin are made from what loaded, never from the listing.
       const read = (rel: string) => readFileSync(join(files, ...rel.split('/')), 'utf8');
       const memories = Object.keys(loaded).filter(r => kindOf(r)?.kind === 'memory').map(rel => {
@@ -567,10 +665,24 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
       lockDown(files);
       if (existsSync(plugin)) lockDown(plugin);
       chmodSync(join(staging, 'index.md'), 0o444);
-      // Swap in whole: a reader sees the old copy or the new one, never half of each.
-      const old = existsSync(dir) ? `${dir}.old-${randomBytes(4).toString('hex')}` : null;
-      if (old) renameSync(dir, old);
-      renameSync(staging, dir);
+      // The pins again, under the swap lock the agent pins under (agent/chat-guest.js pinMemory): a turn that pinned
+      // since the check above keeps its copy, and one that pins after this sees the new copy (review 4623082837).
+      const releaseSwap = swapLock(home, space);
+      if (!releaseSwap) { removeTree(home, staging); return { kind: 'busy', space }; }
+      try {
+        if (prev?.enabled && pinned(home, space)) {
+          removeTree(home, staging);
+          return { kind: 'fresh', space, generation: prev.generation, withheld: prev.withheld.length, skipped: prev.skipped.length };
+        }
+        // Swap in whole: a reader sees the old copy or the new one, never half of each.
+        const old = existsSync(dir) ? `${dir}.old-${randomBytes(4).toString('hex')}` : null;
+        if (old) renameSync(dir, old);
+        renameSync(staging, dir);
+        if (old) oldCopy = old;
+      } finally {
+        releaseSwap();
+      }
+      const old = oldCopy;
       chmodSync(dir, 0o700);
       if (old) removeTree(home, old);
       // What the agent can read now (the copy): the version a later edit says it replaces, unless it read another since.
@@ -588,6 +700,17 @@ export async function syncSpace(ctx: Ctx, a: Api, space: string, opts: { ifOlder
 
 // ---- context ----
 
+/** How contextFor reads the copy (a test swaps it between the reads). */
+export interface ContextReads {
+  state: (home: string, space: string) => LocalState | null;
+  index: (file: string) => string | null;
+  /** Whether a sync is swapping the copy now (its swap lock is held); a test sets it. */
+  swapping?: (home: string, space: string) => boolean;
+}
+/** How many 20 ms waits contextFor gives a sync's swap before it says the copy changed (about a second). */
+const SWAP_GAP_WAITS = 50;
+const defaultReads: ContextReads = { state: readState, index: file => { try { return readFileSync(file, 'utf8'); } catch { return null; } } };
+
 export type ContextResult =
   | { kind: 'start'; space: string; generation: string | null; index: string; indexPath: string; pluginDir: string | null }
   | { kind: 'notice'; space: string; generation: string | null; notice: string; indexPath: string }
@@ -599,12 +722,35 @@ export type ContextResult =
  * differs from what it last saw, or nothing. A session file for another space
  * starts over.
  */
-export function contextFor(home: string, space: string | null, sessionFile: string | null): ContextResult {
-  const state = space ? readState(home, space) : null;
+export function contextFor(home: string, space: string | null, sessionFile: string | null, reads: ContextReads = defaultReads): ContextResult {
   const dir = space ? spaceDir(home, space) : '';
   const indexPath = join(dir, 'index.md');
+  // State and index of one generation: a sync swaps the whole copy, and a swap between two reads would give the
+  // session a view of one generation and an index of another (review 4622782071). Read state, index, state again.
+  // A read that finds no copy while a sync is swapping (it holds the swap lock between moving the old copy aside and
+  // the new one in) is that gap, not a space that is off: read again once the swap is done (review 4637506116).
+  let state: LocalState | null = null;
+  let index: string | null = null;
+  const swapping = reads.swapping ?? ((h: string, s: string) => existsSync(join(spacesDir(h), `.${s}.swap`)));
+  for (let tries = 0, gapWaits = 0; space;) {
+    if (tries === 3 || gapWaits === SWAP_GAP_WAITS) throw new CliError('changed', `The memory copy of ${space} changed while it was read; try again`);
+    const before = reads.state(home, space);
+    index = before?.enabled ? reads.index(indexPath) : null;
+    const after = reads.state(home, space);
+    if (before && after && before.syncedAt === after.syncedAt && before.generation === after.generation && before.enabled === after.enabled) {
+      state = after;
+      break;
+    }
+    if (!before || !after) {
+      if (!before && !after && !swapping(home, space)) break;
+      gapWaits++;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      continue;
+    }
+    tries++;
+  }
   const session = sessionFile ? readJson<SessionView>(sessionFile) : null;
-  const on = Boolean(space && state?.enabled && existsSync(indexPath));
+  const on = Boolean(space && state?.enabled && index !== null);
   if (!on || !space || !state) {
     if (session && sessionFile && !session.off) {
       writeJsonAtomic(home, sessionFile, { ...session, off: true });
@@ -617,7 +763,7 @@ export function contextFor(home: string, space: string | null, sessionFile: stri
   if (!session || session.space !== space || !sessionFile) {
     if (sessionFile) writeJsonAtomic(home, sessionFile, view);
     const pluginDir = join(dir, 'plugin');
-    return { kind: 'start', space, generation: state.generation, index: readFileSync(indexPath, 'utf8'), indexPath, pluginDir: existsSync(join(pluginDir, '.claude-plugin', 'plugin.json')) ? pluginDir : null };
+    return { kind: 'start', space, generation: state.generation, index: index!, indexPath, pluginDir: existsSync(join(pluginDir, '.claude-plugin', 'plugin.json')) ? pluginDir : null };
   }
   if (session.off) {
     writeJsonAtomic(home, sessionFile, { ...view, startedAt: session.startedAt });
@@ -682,11 +828,30 @@ export function sessionPlace(home: string, cwd: unknown): { project: string; wor
  * orchestrator without the route, a project made by hand). {space: null} is
  * No space: nothing loads.
  */
+type HookInput = {
+  session_id?: unknown;
+  cwd?: unknown;
+  workspace_roots?: unknown;
+  cursor_version?: unknown;
+};
+
+function hookCwd(hookInput: HookInput | null): unknown {
+  if (typeof hookInput?.cwd === 'string' && hookInput.cwd) return hookInput.cwd;
+  if (Array.isArray(hookInput?.workspace_roots) && typeof hookInput.workspace_roots[0] === 'string' && hookInput.workspace_roots[0]) {
+    return hookInput.workspace_roots[0];
+  }
+  return undefined;
+}
+
+function isCursorPayload(hookInput: HookInput | null): boolean {
+  return typeof hookInput?.cursor_version === 'string' && hookInput.cursor_version.length > 0;
+}
+
 async function sessionSpace(
-  ctx: Ctx, args: ParsedArgs, hookInput: { cwd?: unknown } | null, sessionFile: string | null,
+  ctx: Ctx, args: ParsedArgs, hookInput: HookInput | null, sessionFile: string | null,
 ): Promise<{ space: string | null } | undefined> {
   if (args.args[1] || ctx.env.TERMAG_SPACE) return undefined;
-  const place = sessionPlace(ctx.home, hookInput?.cwd);
+  const place = sessionPlace(ctx.home, hookCwd(hookInput));
   if (!place) return undefined;
   const cache = sessionFile ? sessionFile.replace(/\.json$/, '.space.json') : null;
   const cached = cache ? readJson<{ project?: unknown; workstream?: unknown; space?: unknown }>(cache) : null;
@@ -732,12 +897,23 @@ async function cmdSync(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
 
 async function cmdContext(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const hook = typeof args.options.hook === 'string' ? args.options.hook : null;
-  if (hook && hook !== 'SessionStart' && hook !== 'UserPromptSubmit') throw usage('--hook is SessionStart or UserPromptSubmit');
+  if (hook && hook !== 'SessionStart' && hook !== 'UserPromptSubmit' && hook !== 'sessionStart') {
+    throw usage('--hook is SessionStart, UserPromptSubmit or sessionStart');
+  }
+  // --checkout (a Codex pane's session, agent/codex-pane-memory.js) is the Go CLI's alone. Refused here, so a box
+  // still on this CLI loads nothing rather than the box's default in place of the chat's own space (or its No space).
+  if (args.options.checkout !== undefined) throw usage('--checkout needs the Go CLI (cli-go)');
   // The chat runner keeps its own session view and system prompt (agent/space-memory.js): a hook must not add to it.
   if (hook && ctx.env.TERMAG_SPACE_MEMORY_MANAGED === '1') return EXIT.OK;
-  let hookInput: { session_id?: unknown; cwd?: unknown } | null = null;
+  let hookInput: HookInput | null = null;
   if (hook && ctx.readStdin) {
     try { hookInput = JSON.parse(await ctx.readStdin()); } catch { hookInput = null; }
+  }
+  // Cursor imports Claude's ~/.claude/settings.json hooks but ignores their
+  // hookSpecificOutput; Cursor's own ~/.cursor/hooks.json calls --hook sessionStart.
+  // Skip Claude hooks under Cursor so they never advance the session state file first.
+  if ((hook === 'SessionStart' || hook === 'UserPromptSubmit') && isCursorPayload(hookInput)) {
+    return EXIT.OK;
   }
   const run = async (): Promise<ContextResult> => {
     let a: Api | null = null;
@@ -775,8 +951,12 @@ async function cmdContext(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
     // A hook never fails the prompt: anything wrong prints nothing.
     let r: ContextResult;
     try { r = await run(); } catch { return EXIT.OK; }
-    const text = r.kind === 'start' && hook === 'SessionStart' ? r.index : r.kind === 'notice' ? r.notice : null;
-    if (text) ctx.out(json({ hookSpecificOutput: { hookEventName: hook, additionalContext: text } }));
+    const isStart = hook === 'SessionStart' || hook === 'sessionStart';
+    const text = r.kind === 'start' && isStart ? r.index : r.kind === 'notice' ? r.notice : null;
+    if (text) {
+      if (hook === 'sessionStart') ctx.out(json({ additional_context: text }));
+      else ctx.out(json({ hookSpecificOutput: { hookEventName: hook, additionalContext: text } }));
+    }
     return EXIT.OK;
   }
   const r = await run();

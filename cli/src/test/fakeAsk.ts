@@ -58,12 +58,20 @@ export interface FakeAskState {
    * it, echoes it and keeps it on the thread; `'unknown'`, one from before it,
    * which drops it; `{ ignored }`, one whose box can't honour it, saying why.
    */
-  model?: 'unknown' | { ignored: string; later?: true };
+  model?: 'unknown' | { ignored: string; later?: true; inherited?: true };
+  /**
+   * A new thread with no --model (backend askService.ts): `model` from the asking chat or termag's default for asks
+   * (`from`), and `note`, why one was not applied.
+   */
+  taken?: { model?: string; from?: 'chat' | 'default'; note?: string };
+  /** `--effort`, as `model`: unset, taken and echoed; `'unknown'`, an orchestrator from before it; `{ ignored }`, said why. */
+  effort?: 'unknown' | { ignored: string };
   /**
    * The cancel response's `stop`: unset, the run stopped. `{ stopped: false }`
    * is a box that cannot stop it (no ask-cancel-v1, or no answer), so the turn
    * may still finish.
    */
+  remainingQueued?: { message: string; preview: string }[];
   cancelStop?: { stopped: boolean; detail: string };
 }
 
@@ -103,7 +111,8 @@ function view(s: FakeAskState, m: FakeAskMessage, consume: boolean) {
     ...(s.stored !== undefined ? { replyStored: kept, replyKept: s.stored !== 'no-key' } : {}),
     ...(m.status === 'superseded' ? { supersededBy: m.supersededBy ?? null } : {}),
     ...(s.model !== 'unknown' ? { model: s.model?.ignored ? null : m.model ?? null } : {}),
-    ...(typeof s.model === 'object' && m.model ? { modelIgnored: s.model.ignored } : {}),
+    ...(typeof s.model === 'object' && (m.model || s.model.inherited) ? { modelIgnored: s.model.ignored } : {}),
+    ...(typeof s.model === 'object' && s.model.inherited ? { modelFallback: true } : {}),
     publish: done ? s.publish ?? { status: s.pr ? 'published' : 'none', detail: null } : null,
     pr: done ? s.pr : null,
     ...(s.prs ? { prs: done ? s.prs : [] } : {}),
@@ -145,14 +154,14 @@ export function handleAsk(s: FakeAskState, route: string, query: URLSearchParams
       m = { message: id, thread, target: String(body.target), status: 'working', hop: 0, hops, polls: 0, handedOut: 0, delivered: false };
       // The thread's stored choice: this --model, else the one its last message ran on.
       const kept = [...s.messages.values()].filter(x => x.thread === thread).at(-1)?.model;
-      const model = s.model === 'unknown' ? undefined : typeof body.model === 'string' ? body.model : kept;
+      const model = s.model === 'unknown' ? undefined : typeof body.model === 'string' ? body.model : kept ?? s.taken?.model;
       if (model) m.model = model;
       s.messages.set(id, m);
     }
     if (s.failAsk > 0) { s.failAsk -= 1; gateway502(); return true; }
     // --pr: the orchestrator answers with the PR it checked and its head branch.
     const target = typeof body.pr === 'string' ? { targetPr: Number(/(\d+)\/?$/.exec(body.pr)?.[1]), branch: 'termag-alice/oldthread' } : {};
-    send(res, 202, { thread: m.thread, message: m.message, status: m.status, hop: 0, hops: m.hops, target: m.target, branch: `termag-alice/${m.thread}`, ...target, ...(s.notify && body.notify !== false ? { notify: s.notify } : {}), ...(replayed ? { replayed } : {}), ...(typeof body.model === 'string' && s.model !== 'unknown' ? { model: body.model, ...(s.model?.ignored && !s.model.later ? { modelIgnored: s.model.ignored } : {}) } : {}), ...(s.stored !== undefined ? { replyKept: s.stored !== 'no-key' } : {}), ...steer, ...(s.queued ? { queued: true, status: 'submitted', ...(typeof s.queued === 'string' ? { queuedFor: s.queued } : {}) } : {}) });
+    send(res, 202, { thread: m.thread, message: m.message, status: m.status, hop: 0, hops: m.hops, target: m.target, branch: `termag-alice/${m.thread}`, ...target, ...(s.notify && body.notify !== false ? { notify: s.notify } : {}), ...(replayed ? { replayed } : {}), ...(typeof body.model === 'string' && s.model !== 'unknown' ? { model: body.model, ...(s.model?.ignored && !s.model.later ? { modelIgnored: s.model.ignored } : {}) } : {}), ...(typeof s.model === 'object' && s.model.inherited && !s.model.later && typeof body.model !== 'string' ? { modelIgnored: s.model.ignored } : {}), ...(typeof body.model !== 'string' && !body.threadId && s.taken?.model ? { model: s.taken.model, modelFrom: s.taken.from ?? 'chat' } : {}), ...(typeof body.model !== 'string' && !body.threadId && s.taken?.note ? { modelNote: s.taken.note } : {}), ...(typeof body.effort === 'string' && s.effort !== 'unknown' ? { effort: body.effort, ...(s.effort?.ignored ? { effortIgnored: s.effort.ignored } : {}) } : {}), ...(s.stored !== undefined ? { replyKept: s.stored !== 'no-key' } : {}), ...steer, ...(s.queued ? { queued: true, status: 'submitted', ...(typeof s.queued === 'string' ? { queuedFor: s.queued } : {}) } : {}) });
     return true;
   }
   if (route === 'GET /ask/targets') {
@@ -167,10 +176,10 @@ export function handleAsk(s: FakeAskState, route: string, query: URLSearchParams
   if (cancel) {
     const m = s.messages.get(cancel[1]);
     if (!m) { send(res, 404, { error: 'Message not found', code: 'not_found' }); return true; }
-    if (m.status === 'canceled') { send(res, 200, { ...view(s, m, false), stop: null }); return true; }
+    if (m.status === 'canceled') { send(res, 200, { ...view(s, m, false), stop: null, remainingQueued: s.remainingQueued }); return true; }
     if (m.status !== 'working') { send(res, 409, { error: `Can't cancel: the message is already ${m.status}`, code: 'finished' }); return true; }
     m.status = 'canceled';
-    send(res, 200, { ...view(s, m, false), stop: s.cancelStop ?? { stopped: true, detail: 'the run was stopped' } });
+    send(res, 200, { ...view(s, m, false), stop: s.cancelStop ?? { stopped: true, detail: 'the run was stopped' }, remainingQueued: s.remainingQueued });
     return true;
   }
   const match = /^GET \/ask\/messages\/([^/]+)$/.exec(route);

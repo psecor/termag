@@ -34,7 +34,19 @@ type fakeSpaces struct {
 	files     map[string]map[string]fakeFile // space -> path -> file
 	memory404 bool
 	failS3    map[string]bool
+	// raceOnGet: space:path -> a body written as S3 serves the GET, after the listing (a write in between).
+	raceOnGet map[string]string
+	// raceOnPut: space:path -> a body written after the upload was signed and before its S3 PUT, so storage
+	// refuses the PUT's condition (the orchestrator's own pre-sign check passed).
+	raceOnPut map[string]string
+	// ghosts: space:path -> listed by the tree, but files/download answers 404 file_not_found (gone in between).
+	ghosts map[string]bool
+	// downloads: space:path -> files/download requests for it.
+	downloads map[string]int
 	srv       *httptest.Server
+	// writes: the requests that change something or read the change log (method, URI, body, and an
+	// S3 PUT's condition headers), for comparing the writes of space memory add/edit/rm and log.
+	writes []string
 }
 
 func (f *fakeSpaces) etag(body string) string {
@@ -55,6 +67,11 @@ func (f *fakeSpaces) reset() {
 	big := strings.Repeat("x", 9000)
 	f.memory404 = false
 	f.failS3 = map[string]bool{}
+	f.raceOnGet = map[string]string{}
+	f.raceOnPut = map[string]string{}
+	f.ghosts = map[string]bool{}
+	f.downloads = map[string]int{}
+	f.writes = nil
 	f.files = map[string]map[string]fakeFile{
 		"s1": {
 			".termag/prompt.md":            {"Be kind to the build.\n", "2026-11-01T10:00:00.000Z"},
@@ -88,6 +105,9 @@ func (f *fakeSpaces) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := r.URL.Path
+	if f.serveWrites(w, r) {
+		return
+	}
 	if strings.HasPrefix(p, "/s3/") {
 		rest := strings.TrimPrefix(p, "/s3/")
 		space, path, _ := strings.Cut(rest, "/")
@@ -96,11 +116,17 @@ func (f *fakeSpaces) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte("<Error><Code>InternalError</Code></Error>"))
 			return
 		}
+		if body, ok := f.raceOnGet[space+":"+path]; ok {
+			delete(f.raceOnGet, space+":"+path)
+			f.files[space][path] = fakeFile{body, "2026-11-12T10:00:00.000Z"}
+		}
 		file, ok := f.files[space][path]
 		if !ok {
 			w.WriteHeader(404)
 			return
 		}
+		// As S3 does: the ETag of the bytes served.
+		w.Header().Set("ETag", f.etag(file.body))
 		_, _ = w.Write([]byte(file.body))
 		return
 	}
@@ -128,6 +154,11 @@ func (f *fakeSpaces) serve(w http.ResponseWriter, r *http.Request) {
 		space := strings.TrimSuffix(strings.TrimPrefix(p, "/spaces/"), "/files/download")
 		var body struct{ Path string }
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.downloads[space+":"+body.Path]++
+		if f.ghosts[space+":"+body.Path] {
+			f.writeJSON(w, 404, `{"error":"No file `+body.Path+` in `+space+`","code":"file_not_found"}`)
+			return
+		}
 		file, ok := f.files[space][body.Path]
 		if !ok {
 			f.writeJSON(w, 404, `{"error":"No such file"}`)
@@ -336,6 +367,11 @@ func paritySteps(home string) []parityStep {
 			f.files["s1"][".termag/memory/broken.md"] = fakeFile{"---\nname: broken\ndescription: bytes \xe2\x82 and \xff\xfe here\n---\n", "2026-11-10T09:00:00.000Z"}
 		}},
 		{name: "many index", args: []string{"space", "memory", "context", "s1"}},
+		// A write lands between the listing and the download: both CLIs record what came (review 4590636204).
+		{name: "raced download", args: []string{"space", "memory", "sync", "s1", "--json"}, before: func(f *fakeSpaces) {
+			f.files["s1"][".termag/memory/a.md"] = fakeFile{"---\nname: a\ndescription: Listed\n---\nlisted\n", "2026-11-11T10:00:00.000Z"}
+			f.raceOnGet["s1:.termag/memory/a.md"] = "---\nname: a\ndescription: Raced\n---\nsomeone else's\n"
+		}},
 		{name: "bad sub", args: []string{"space", "memory", "nope"}},
 		{name: "bad hook", args: []string{"space", "memory", "context", "--hook", "Stop"}},
 		{name: "mirror json", args: []string{"space", "sync", "--json"}},
@@ -430,6 +466,44 @@ func TestSpaceMemoryAlternatesWithNode(t *testing.T) {
 		if got != nodeOut[i] {
 			t.Errorf("alternating, step %s (%s) differs from Node alone:\n--- node\n%s\n--- alternating\n%s", s.name, cli[0], nodeOut[i], got)
 		}
+	}
+}
+
+// A write between the listing and the download: the Go CLI records the ETag of the bytes that came, and the
+// generation of what came, as the Node CLI does (review 4590636204). No Node needed.
+func TestSpaceMemorySyncRecordsTheETagOfWhatCame(t *testing.T) {
+	goBin := goBinary(t)
+	f := newFakeSpaces()
+	defer f.srv.Close()
+	home := filepath.Join(t.TempDir(), "home")
+	defer chmodWritable(home)
+	freshHome(t, home, f.srv.URL)
+	raced := "---\nname: a\ndescription: Raced\n---\nsomeone else's\n"
+	listed := f.etag(f.files["s1"][".termag/memory/a.md"].body)
+	f.mu.Lock()
+	f.raceOnGet["s1:.termag/memory/a.md"] = raced
+	f.mu.Unlock()
+	if r := runCLI(t, []string{goBin, "space", "memory", "sync", "s1", "--json"}, home, ""); r.code != 0 {
+		t.Fatalf("sync: %d %s %s", r.code, r.stdout, r.stderr)
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".termag", "spaces", "s1", "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Generation string                           `json:"generation"`
+		Files      map[string]struct{ Etag string } `json:"files"`
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Files["memory/a.md"].Etag; got != f.etag(raced) || got == listed {
+		t.Errorf("recorded %s; want the raced bytes' %s, not the listing's %s", got, f.etag(raced), listed)
+	}
+	// The generation names what came: the next sync sees nothing new.
+	r := runCLI(t, []string{goBin, "space", "memory", "sync", "s1", "--json"}, home, "")
+	if !strings.Contains(r.stdout, `"unchanged"`) {
+		t.Errorf("second sync: %s", r.stdout)
 	}
 }
 

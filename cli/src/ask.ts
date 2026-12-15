@@ -36,8 +36,8 @@ export const ASK_COMMANDS: Record<string, CommandSpec> = {
   ask: {
     summary: "Ask another project's agent; prints its answer and a draft PR for any commits (a --thread follow-up while it works joins the running turn)",
     // A --thread follow-up while the thread's turn works goes into that turn where the box can take it ("Steering a working ask").
-    usage: 'termag ask <box>/<project>[@<workstream>][:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>] [--thread <id>] [--update-pr <n>] [--no-wait] [--no-notify] [--timeout <seconds>]\n'
-      + '       termag ask --new-box [--size small|medium|large] [--disk <GB>] [--from <box/project|template|github-url>... | --environment <name>] <box>/<project>[:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>] [--no-wait] [--no-notify]\n'
+    usage: 'termag ask <box>/<project>[@<workstream>][:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>] [--effort <level>] [--thread <id>] [--update-pr <n>] [--no-wait] [--no-notify] [--timeout <seconds>]\n'
+      + '       termag ask --new-box [--size small|medium|large] [--disk <GB>] [--from <box/project|template|github-url>... | --environment <name>] <box>/<project>[:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>] [--effort <level>] [--no-wait] [--no-notify]\n'
       + '       termag ask --reply <message> [--no-wait] [--timeout <seconds>]\n'
       + '       termag ask --cancel <message>\n'
       + '       termag ask --inbox\n'
@@ -49,6 +49,7 @@ export const ASK_COMMANDS: Record<string, CommandSpec> = {
     options: {
       title: { type: 'string' },
       model: { type: 'string' },
+      effort: { type: 'string' },
       thread: { type: 'string' },
       'update-pr': { type: 'string' },
       'no-wait': { type: 'boolean' },
@@ -73,14 +74,28 @@ export const ASK_COMMANDS: Record<string, CommandSpec> = {
       + '--model <model>  The model the turn runs on: opus, sonnet or haiku (the gateway\'s pinned Opus, Sonnet or\n'
       + '                 Haiku), or fireworks:<model> for an open-weight model on Fireworks, by its id or its last part\n'
       + '                 (fireworks:kimi-k3, or fireworks alone for your default; the simple UI\'s model picker lists\n'
-      + '                 yours). Claude stays the default, and the one to use for code and PRs. The thread keeps it:\n'
-      + '                 follow-ups without --model run on it too, and one with --model switches it from that turn on\n'
-      + '                 (--model sonnet takes a Fireworks thread back to Claude). Without it, the thread\'s model, else\n'
-      + '                 the box\'s default. With --new-box the new project starts on a Claude tier too. An orchestrator\n'
-      + '                 or box agent too old for a Claude tier runs the ask anyway, on its default, and says --model\n'
-      + '                 was ignored. A Fireworks ask is never run on Claude instead: one that can\'t run as asked is\n'
-      + '                 refused with the reason (fireworks_unavailable; on an orchestrator too old for --model the\n'
-      + '                 CLI cancels it and exits 1).\n'
+      + '                 yours). The thread keeps it: follow-ups without --model run on it too, and one with --model\n'
+      + '                 switches it from that turn on (--model sonnet takes a Fireworks thread back to Claude).\n'
+      + '                 Vercel AI Gateway takes vercel:<provider/model> and uses your connected key.\n'
+      + '                 codex:<model> (e.g. codex:gpt-6.2-sol, or codex alone for Codex\'s default; termag models <box>\n'
+      + '                 lists them) runs the turn on Codex on that GPT model (needs Codex on for you, and a box agent\n'
+      + '                 that runs asks on Codex); like Fireworks, one that can\'t run is refused (codex_unavailable),\n'
+      + '                 never run on Claude. Without it, the thread\'s model; a new thread starts on termag\'s default\n'
+      + '                 for your asks when one is set for you (it may be a Fireworks or Vercel model), unless the chat\n'
+      + '                 that asked runs on Fireworks, Codex or Vercel, or the project on Fireworks or Vercel, which it\n'
+      + '                 then starts on; else (asked from a chat) that chat\'s model, else the project\'s, else the box\'s\n'
+      + '                 default; pass --model opus for a task that needs Claude. A model taken this way that the box\n'
+      + '                 can\'t run is not used, and termag says why. With --new-box the new project starts on a Claude\n'
+      + '                 tier too. An orchestrator or box agent too old for a Claude tier runs the ask anyway, on its\n'
+      + '                 default, and says --model was ignored. A Fireworks ask is never run on Claude instead: one\n'
+      + '                 that can\'t run as asked is refused with the reason (fireworks_unavailable; on an orchestrator\n'
+      + '                 too old for --model the CLI cancels it and exits 1).\n'
+      + '--effort <level>  The effort the turn runs at: low, medium, high, xhigh or max (Claude Code\'s --effort), or\n'
+      + '                 default to clear the thread\'s. The thread keeps it, as it keeps --model, and a follow-up at\n'
+      + '                 another effort waits for a turn of its own. A Fireworks model takes none (refused, exit 1);\n'
+      + '                 termag models lists what each model takes. Without it, the thread\'s, else the model\'s\n'
+      + '                 default. Behind effort-choice-enabled: off, or on an older box agent, the ask runs at the\n'
+      + '                 default and says --effort was ignored.\n'
       + '--update-pr <n>  The pull request to publish to: <n>, <owner>/<name>#<n> or its github.com URL. Without it, a run\n'
       + '                 whose branch builds on exactly one open pull request you opened publishes there anyway; name one\n'
       + "                 when it builds on a stack of yours, or to override. It must be open, in the project's repository\n"
@@ -89,8 +104,8 @@ export const ASK_COMMANDS: Record<string, CommandSpec> = {
       + '--new-box        Ask on a box of its own: makes <box> and <project> for this ask when they are not there yet\n'
       + '                 (an existing one is used as it is), waits for the box, then asks. The box is sized like any\n'
       + "                 (--size, else the repositories' .termag/environment.json, the largest of them, else your default)\n"
-      + "                 with a disk of --disk GB (50 to 300, else the repositories' diskGiB, else 120), is\n"
-      + '                 always with termag setup on (a repository\'s "setupEnabled": false is overridden, and said: the run needs it),\n'
+      + "                 with a disk of --disk GB (50 to 300, else the repositories' diskGiB, else the configured default),\n"
+      + '                 is always with termag setup on (a repository\'s "setupEnabled": false is overridden, and said: the run needs it),\n'
       + '                 stopped when idle and never hibernated, and is recorded as made for the thread; the simple UI\n'
       + '                 shows only its asks. --timeout covers the wait for a new box too.\n'
       + '--from <src>     What the project starts from: another project (<box>/<project>), a template or a GitHub URL.\n'
@@ -149,6 +164,11 @@ export interface AskMessage {
   model?: string | null;
   /** Why the tier it asked for did not reach its turn (it ran on the box's default); absent when it did, or none was asked. */
   modelIgnored?: string | null;
+  /** `modelIgnored` is an inherited chat model that fell back (the ask named no --model). */
+  modelFallback?: boolean;
+  /** The effort its turn ran at (null: the default), and why an asked one did not reach it. */
+  effort?: string | null;
+  effortIgnored?: string | null;
 }
 
 interface AskPr { key: string; url: string; number: number; branch: string | null }
@@ -183,6 +203,14 @@ interface AskStarted {
   model?: string | null;
   /** Why the turn won't run on that --model (a headless run, an older box agent). */
   modelIgnored?: string;
+  /** A new thread with no --model took the asking chat's model (`chat`) or termag's default for asks (`default`) as `model`; absent from older orchestrators. */
+  modelFrom?: 'chat' | 'default';
+  /** Why a new thread does not start on the asking chat's model or termag's default (its box can't run it), and what it starts on instead. */
+  modelNote?: string;
+  /** The --effort the orchestrator took; absent from orchestrators before --effort. */
+  effort?: string | null;
+  /** Why the turn won't run at it (the flag off, an older box agent, a headless run). */
+  effortIgnored?: string;
 }
 
 /** The message states are A2A's TaskState names. */
@@ -238,6 +266,9 @@ export function a2aTask(m: AskMessage) {
         ...(m.notice ? { notice: m.notice } : {}),
         ...(m.model ? { model: m.model } : {}),
         ...(m.modelIgnored ? { modelIgnored: m.modelIgnored } : {}),
+        // Its effort likewise (termag ask --effort): what it runs at, and why an asked-for one was ignored.
+        ...(m.effort ? { effort: m.effort } : {}),
+        ...(m.effortIgnored ? { effortIgnored: m.effortIgnored } : {}),
       },
     },
   };
@@ -256,6 +287,8 @@ function startedTask(s: AskStarted) {
         // As a2aTask's: the tier the turn runs on, and why an asked-for one was ignored.
         ...(s.model && !s.modelIgnored ? { model: s.model } : {}),
         ...(s.modelIgnored ? { modelIgnored: s.modelIgnored } : {}),
+        ...(s.effort && s.effort !== 'default' && !s.effortIgnored ? { effort: s.effort } : {}),
+        ...(s.effortIgnored ? { effortIgnored: s.effortIgnored } : {}),
       },
     },
   };
@@ -502,11 +535,18 @@ function commitsState(m: AskMessage): string {
   return m.publish.status === 'published' ? 'pushed' : m.publish.status;
 }
 
-function prColumn(m: AskMessage): string {
+/**
+ * A message's inbox rows: the first carries every column and its first PR,
+ * and each other PR of the thread gets a row of its own under it, the PR
+ * column only, so every PR is a whole URL a terminal can open.
+ */
+function inboxRows(m: AskMessage): string[][] {
   const prs = prsOf(m);
-  if (!prs.length) return '-';
-  return prs.length > 1 ? `${prs[0].url} (+${prs.length - 1})` : prs[0].url;
+  const first = [m.message, m.thread, m.target, m.status, replyState(m), commitsState(m), prs[0]?.url ?? '-', m.notice ?? '-', m.model ?? '-', m.title ?? ''];
+  return [first, ...prs.slice(1).map(p => first.map((_, i) => (i === INBOX_PR_COLUMN ? p.url : '')))];
 }
+
+const INBOX_PR_COLUMN = 6;
 
 async function cmdInbox(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const api = await authedApi(ctx, session(ctx, args));
@@ -515,7 +555,7 @@ async function cmdInbox(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   if (messages.length === 0) { ctx.out('Nothing submitted, working or finished in the last day.'); return EXIT.OK; }
   ctx.out(table(
     ['MESSAGE', 'THREAD', 'TARGET', 'STATUS', 'REPLY', 'COMMITS', 'PR', 'NOTICE', 'MODEL', 'TITLE'],
-    messages.map(m => [m.message, m.thread, m.target, m.status, replyState(m), commitsState(m), prColumn(m), m.notice ?? '-', m.model ?? '-', m.title ?? '']),
+    messages.flatMap(inboxRows),
   ));
   return EXIT.OK;
 }
@@ -629,10 +669,17 @@ async function cmdFind(ctx: Ctx, args: ParsedArgs, query: string): Promise<ExitC
 
 async function cmdCancel(ctx: Ctx, args: ParsedArgs, id: string): Promise<ExitCode> {
   const api = await authedApi(ctx, session(ctx, args));
-  const m = await api.request<AskMessage & { stop: { stopped: boolean; detail: string } | null }>('POST', `/ask/messages/${id}/cancel`);
+  const m = await api.request<AskMessage & { stop: { stopped: boolean; detail: string } | null; remainingQueued?: { message: string; preview: string }[] }>('POST', `/ask/messages/${id}/cancel`);
   if (args.json) { ctx.out(json(a2aTask(m))); return EXIT.OK; }
   ctx.out(m.stop ? `Canceled ${m.message} on ${m.target}: ${m.stop.detail}.` : `${m.message} on ${m.target} was already canceled.`);
   ctx.out(`thread: ${m.thread}`);
+  const queued = Array.isArray(m.remainingQueued) ? m.remainingQueued.filter(row =>
+    row && typeof row.message === 'string' && ID_RE.test(row.message) && typeof row.preview === 'string' &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(row.message + row.preview)) : [];
+  if (queued.length) {
+    ctx.out('Queued follow-ups on this thread may still run:');
+    for (const row of queued) ctx.out(`  ${row.message}  ${row.preview}`.trimEnd());
+  }
   return EXIT.OK;
 }
 
@@ -683,12 +730,27 @@ function newBoxOptions(args: ParsedArgs, target: string): NewBoxLaunch | null {
 
 /** A Fireworks model as `--model` names it: `fireworks`, or `fireworks:<id>` (a full id, or its last part). */
 const FIREWORKS_MODEL_RE = /^fireworks(?::[A-Za-z0-9._/-]{1,200})?$/;
+/** A Codex GPT model as `--model` names it, `codex:<id>`, or `codex` alone for Codex's default (backend services/askModel.ts parseAskModel takes both and checks the id against the GPT models). */
+const CODEX_MODEL_RE = /^codex(?::[a-z0-9][a-z0-9.-]{0,80})?$/;
+const VERCEL_MODEL_RE = /^vercel:[a-z0-9-]+\/[a-z0-9._-]{1,120}$/;
 
 /**
  * `termag ask --model`: a Claude tier (any case), or a Fireworks model,
  * which the orchestrator checks against
  * your fireworks-models; null without it.
  */
+/** The chat's effort levels (backend services/chatEffort.ts CHAT_EFFORTS), and `default` to clear a thread's. */
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** `termag ask --effort`: a level (any case) or `default`; null without it. Which a model takes is the orchestrator's check. */
+export function askEffortOption(args: ParsedArgs): string | null {
+  const raw = args.options.effort;
+  if (raw === undefined) return null;
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (EFFORT_LEVELS.includes(value) || value === 'default') return value;
+  throw usage(`--effort takes ${EFFORT_LEVELS.join(', ')}, or default`);
+}
+
 export function askModelOption(args: ParsedArgs): string | null {
   const raw = args.options.model;
   if (raw === undefined) return null;
@@ -696,7 +758,12 @@ export function askModelOption(args: ParsedArgs): string | null {
   if (CLAUDE_MODELS.includes(value.toLowerCase())) return value.toLowerCase();
   const fw = /^fireworks(?=$|:)/i.test(value) ? `fireworks${value.slice('fireworks'.length)}` : value;
   if (FIREWORKS_MODEL_RE.test(fw) && fw !== 'fireworks:') return fw;
-  throw usage(`--model takes ${CLAUDE_MODELS.join(', ')}, or fireworks:<model> for a Fireworks model (e.g. fireworks:kimi-k3)`);
+  const vercel = value.replace(/^vercel:/i, 'vercel:');
+  if (VERCEL_MODEL_RE.test(vercel)) return vercel;
+  // `codex:<id>`, in any ASCII case (Codex's GPT model ids are lower case); only ASCII folds, as the Go CLI's does.
+  const codex = value.replace(/[A-Z]/g, c => c.toLowerCase());
+  if (CODEX_MODEL_RE.test(codex)) return codex;
+  throw usage(`--model takes ${CLAUDE_MODELS.join(', ')}, fireworks:<model> for a Fireworks model (e.g. fireworks:kimi-k3), vercel:<provider/model>, or codex:<model> for a GPT model on Codex (e.g. codex:gpt-6.2-sol, or codex for its default)`);
 }
 
 /**
@@ -739,7 +806,10 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const cancel = args.options.cancel;
   const find = args.options.find;
   if (args.options.model !== undefined && (args.options.inbox === true || args.options.targets === true || find !== undefined || cancel !== undefined || reply !== undefined)) {
-    throw usage('--model goes with an ask: termag ask <box>/<project> <prompt|-> --model opus|sonnet|haiku|fireworks:<model>');
+    throw usage('--model goes with an ask: termag ask <box>/<project> <prompt|-> --model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>');
+  }
+  if (args.options.effort !== undefined && (args.options.inbox === true || args.options.targets === true || find !== undefined || cancel !== undefined || reply !== undefined)) {
+    throw usage('--effort goes with an ask: termag ask <box>/<project> <prompt|-> --effort low|medium|high|xhigh|max|default');
   }
   if (args.options.inbox === true) {
     if (args.args.length || reply !== undefined || cancel !== undefined || args.options.targets === true || find !== undefined) throw usage('--inbox takes no other arguments');
@@ -763,8 +833,9 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
     if (args.args.length || typeof reply !== 'string' || !ID_RE.test(reply)) throw usage('Usage: termag ask --reply <message>');
     const api = await authedApi(ctx, s, { timeoutMs: REQUEST_TIMEOUT_MS });
     const m = await waitForMessage(ctx, api, reply, args);
-    // The message's own --model, answered together or not (the orchestrator's answeredTogether keeps it).
-    if (m.modelIgnored) ctx.err(`termag: warning: its --model was ignored: ${m.modelIgnored}`);
+    // The message's own --model, answered together or not (the orchestrator's answeredTogether keeps it). An
+    // inherited chat model names no --model, so say that instead of blaming a flag the asker never passed.
+    if (m.modelIgnored) ctx.err(`termag: warning: ${m.modelFallback ? 'the inherited model was not used' : 'its --model was ignored'}: ${m.modelIgnored}`);
     if (args.json) ctx.out(json(a2aTask(m)));
     else printMessage(ctx, m);
     return exitFor(m);
@@ -787,11 +858,12 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const pr = typeof rawPr === 'string' ? rawPr.trim() : undefined;
   if (rawPr !== undefined && !(pr && PR_RE.test(pr))) throw usage('--update-pr takes a pull request: <n>, <owner>/<name>#<n> or its github.com URL');
   const model = askModelOption(args);
+  const effort = askEffortOption(args);
   const prompt = await readPrompt(ctx, rawPrompt);
   if (!prompt.trim()) throw usage('The prompt is empty');
 
   const api = await authedApi(ctx, s, { timeoutMs: REQUEST_TIMEOUT_MS });
-  // A new project's agent row takes a Claude tier; a Fireworks model goes with the ask alone, whose thread keeps it.
+  // A new project's agent row takes a Claude tier; a Fireworks or Codex model goes with the ask alone, whose thread keeps it.
   const made = launch ? await makeAskBox(ctx, api, target, launch, args, model && CLAUDE_MODELS.includes(model) ? model : null) : { madeBox: false, repos: [] };
   const madeBox = made.madeBox;
   let askAt = target;
@@ -807,7 +879,7 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const sender = await askSender(ctx);
   const body = {
     target: askAt, prompt, messageId: id, ...(thread ? { threadId: thread } : {}), ...(title ? { title } : {}), ...(sender ? { sender } : {}),
-    ...(pr ? { pr } : {}), ...(madeBox ? { newBox: true } : {}), ...(model ? { model } : {}),
+    ...(pr ? { pr } : {}), ...(madeBox ? { newBox: true } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
     ...(args.options['no-notify'] === true ? { notify: false } : {}),
   };
 
@@ -839,10 +911,18 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   } else if (!args.json && started.queuedBehind) {
     ctx.err(`termag: ${started.queuedBehind} is still working and its turn can't take this follow-up${started.steerRefused ? ` (${started.steerRefused})` : ''}; it is queued as the next turn on the thread, with a reply of its own`);
   }
+  // A new thread without --model starts on termag's default for asks, else the asking chat's model, unless the
+  // target can't run it; the note says why one was not used.
+  if (!args.json && started.modelFrom === 'chat' && started.model) {
+    ctx.err(`termag: this new thread runs on ${started.model}, the model of the chat that asked (--model chooses another)`);
+  } else if (!args.json && started.modelFrom === 'default' && started.model) {
+    ctx.err(`termag: this new thread runs on ${started.model}, termag's default for your asks (--model chooses another)`);
+  }
+  if (!args.json && started.modelNote) ctx.err(`termag: note: ${started.modelNote}`);
   // An older orchestrator drops --model, and an older box agent can't take it. A Claude tier still runs, on
   // the default, and says so; a Fireworks model may not run on Claude, so the ask is canceled and refused
   // (the orchestrator took it already: nothing local can stop it before this 202).
-  if (model && started.model === undefined && FIREWORKS_MODEL_RE.test(model)) {
+  if (model && started.model === undefined && (FIREWORKS_MODEL_RE.test(model) || CODEX_MODEL_RE.test(model) || VERCEL_MODEL_RE.test(model))) {
     // A 200 cancels the message; its `stop` says whether the run on the box ended too. A box that cannot
     // stop runs (no ask-cancel-v1, or no answer) leaves the Claude turn going: say that, never that it stopped.
     let outcome: string;
@@ -864,6 +944,8 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   }
   if (model && started.model === undefined) ctx.err(`termag: warning: --model ${model} was ignored: the orchestrator predates it; the ask runs on the thread's model, else the box's default`);
   else if (model && started.modelIgnored) ctx.err(`termag: warning: --model ${model} was ignored: ${started.modelIgnored}`);
+  if (effort && effort !== 'default' && started.effort === undefined) ctx.err(`termag: warning: --effort ${effort} was ignored: the orchestrator predates it; the ask runs at the default effort`);
+  else if (effort && started.effortIgnored) ctx.err(`termag: warning: --effort ${effort} was ignored: ${started.effortIgnored}`);
   if (!args.json && started.targetPr) ctx.err(`termag: the thread publishes to PR #${started.targetPr} (${started.branch})${pr ? '' : ', as it remembers'}`);
   // A new thread with no name shows as its id: say once how to name it. Only a tip, never an error.
   if (!thread && !title && !args.json) ctx.err(`termag: tip: name this thread with --title "<short, specific name>", e.g. ${TITLE_EXAMPLE}; untitled, it shows as ask-<thread id>`);
@@ -874,6 +956,8 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
     ctx.err(`termag: ${waitFor} (the orchestrator holds it, so it runs even if this command stops)`);
   }
   if (args.options['no-wait'] === true) {
+    // A replayed queued ask that fell back carries the reason here even though no poll follows; no --model named it.
+    if (!model && started.modelIgnored) ctx.err(`termag: warning: the inherited model was not used: ${started.modelIgnored}`);
     if (args.json) ctx.out(json(startedTask(started)));
     else {
       // The orchestrator will tell this session.
@@ -892,6 +976,9 @@ export async function cmdAsk(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const m = await waitForMessage(ctx, api, started.message, args, !args.json);
   // A queued ask (a parked box, a clone, a turn before it) learns only when it starts that its --model was ignored.
   if (model && !started.modelIgnored && m.modelIgnored) ctx.err(`termag: warning: --model ${model} was ignored: ${m.modelIgnored}`);
+  // A model inherited from the asking chat (no --model to name) says the same when its start could not apply it.
+  else if (!model && m.modelIgnored) ctx.err(`termag: warning: ${m.modelIgnored}`);
+  if (effort && effort !== 'default' && !started.effortIgnored && m.effortIgnored) ctx.err(`termag: warning: --effort ${effort} was ignored: ${m.effortIgnored}`);
   if (args.json) ctx.out(json(a2aTask(m)));
   else printMessage(ctx, m);
   return exitFor(m);

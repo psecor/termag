@@ -248,14 +248,116 @@ var askScenarios = []askScenario{
 		s.messages[0].Status, s.messages[0].supersededBy = "superseded", "message0002"
 	}, argv: []string{"ask", "--reply", "message0001"}},
 	{name: "--model sonnet", argv: []string{"ask", "devbox/webapp", "x", "--model", "SONNET", "--no-wait"}},
+	{name: "--effort xhigh", argv: []string{"ask", "devbox/webapp", "x", "--effort", "XHigh", "--no-wait"}},
+	{name: "--effort on an orchestrator that predates it", setup: func(s *fakeAsk) { s.effort = "unknown" }, argv: []string{"ask", "devbox/webapp", "x", "--effort", "high", "--no-wait"}},
+	{name: "--effort ignored (the flag off)", setup: func(s *fakeAsk) { s.effort = "ignored:choosing the effort is not on for you yet" }, argv: []string{"ask", "devbox/webapp", "x", "--effort", "max", "--no-wait", "--json"}},
+	{name: "--effort that is not a level", argv: []string{"ask", "devbox/webapp", "x", "--effort", "ultra"}, exit: 2},
+	{name: "--effort with --inbox", argv: []string{"ask", "--inbox", "--effort", "high"}, exit: 2},
 	{name: "--model on an orchestrator that predates it", setup: func(s *fakeAsk) { s.model = "unknown" }, argv: []string{"ask", "devbox/webapp", "x", "--model", "opus", "--no-wait"}},
+	{name: "a new thread on the asking chat's model", setup: func(s *fakeAsk) { s.model = "chat:codex:gpt-6.2-sol" }, argv: []string{"ask", "devbox/webapp", "x", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: this new thread runs on codex:gpt-6.2-sol, the model of the chat that asked (--model chooses another)") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+		}},
+	{name: "a new thread on termag's default for asks", setup: func(s *fakeAsk) { s.model = "default:fireworks:accounts/fireworks/models/glm-5p3-flash" }, argv: []string{"ask", "devbox/webapp", "x", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: this new thread runs on fireworks:accounts/fireworks/models/glm-5p3-flash, termag's default for your asks (--model chooses another)") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+		}},
+	{name: "a new thread not on the asking chat's model", setup: func(s *fakeAsk) { s.model = "note:devbox's agent cannot run an ask on Codex yet" }, argv: []string{"ask", "devbox/webapp", "x", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: note: devbox's agent cannot run an ask on Codex yet") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+		}},
 	{name: "--model ignored by the box", setup: func(s *fakeAsk) { s.model = "ignored:a headless run" }, argv: []string{"ask", "devbox/webapp", "x", "--model", "opus", "--no-wait", "--json"}},
+	{name: "an inherited model that fell back says why, with no --model to name", setup: func(s *fakeAsk) {
+		s.queued = "box"
+		s.model = "fallback:sonnet:this thread did not start on the asking chat's model (opus): opus is off; it ran on sonnet"
+	}, argv: []string{"ask", "devbox/webapp", "x"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: warning: this thread did not start on the asking chat's model (opus)") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+		}},
+	{name: "a reply about an inherited model that was not used does not blame --model", setup: func(s *fakeAsk) {
+		seedWorking(s, "message0001", "thread00001", "devbox/webapp")
+		s.model = "fallback:sonnet:this thread did not start on the asking chat's model (opus): opus is off; it ran on sonnet"
+	}, argv: []string{"ask", "--reply", "message0001"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: warning: the inherited model was not used: this thread did not start on the asking chat's model (opus)") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+			if strings.Contains(r.stderr, "its --model was ignored") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+		}},
+	{name: "a --no-wait replay with an inherited fallback says why, keeping JSON unchanged", setup: func(s *fakeAsk) {
+		s.model = "fallback:sonnet:this thread did not start on the asking chat's model (opus): opus is off; it ran on sonnet"
+	}, argv: []string{"ask", "devbox/webapp", "x", "--no-wait", "--json"},
+		checks: func(t *testing.T, r cliRun) {
+			if !strings.Contains(r.stderr, "termag: warning: the inherited model was not used: this thread did not start on the asking chat's model (opus)") {
+				t.Errorf("stderr %s", r.stderr)
+			}
+			if !strings.Contains(r.stdout, `"modelIgnored": "this thread did not start`) {
+				t.Errorf("stdout %s", r.stdout)
+			}
+		}},
 	{name: "a Fireworks model on an orchestrator that predates --model", setup: func(s *fakeAsk) { s.model = "unknown" },
 		argv: []string{"ask", "devbox/webapp", "x", "--model", "Fireworks:kimi-k3"}, exit: 1},
+	{name: "--model codex: with --effort high", argv: []string{"ask", "devbox/webapp", "x", "--model", "CODEX:GPT-6.2-SOL", "--effort", "high", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if len(r.asks) != 1 || !strings.Contains(r.asks[0], `"model":"codex:gpt-6.2-sol"`) || !strings.Contains(r.asks[0], `"effort":"high"`) {
+				t.Errorf("asks %v", r.asks)
+			}
+		}},
+	{name: "--model codex alone, for Codex's default", argv: []string{"ask", "devbox/webapp", "x", "--model", "Codex", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if len(r.asks) != 1 || !strings.Contains(r.asks[0], `"model":"codex"`) {
+				t.Errorf("asks %v", r.asks)
+			}
+		}},
+	{name: "--model codexx", argv: []string{"ask", "devbox/webapp", "x", "--model", "codexx"}, exit: 2},
+	{name: "bare codex on an orchestrator that predates --model", setup: func(s *fakeAsk) { s.model = "unknown" },
+		argv: []string{"ask", "devbox/webapp", "x", "--model", "codex"}, exit: 1},
+	{name: "--model codex: with no model id", argv: []string{"ask", "devbox/webapp", "x", "--model", "codex:"}, exit: 2},
+	{name: "--model vercel: with a full model id", argv: []string{"ask", "devbox/webapp", "x", "--model", "VERCEL:meta/muse-ember", "--no-wait"},
+		checks: func(t *testing.T, r cliRun) {
+			if len(r.asks) != 1 || !strings.Contains(r.asks[0], `"model":"vercel:meta/muse-ember"`) {
+				t.Errorf("asks %v", r.asks)
+			}
+		}},
+	{name: "--model vercel: with a bare model id", argv: []string{"ask", "devbox/webapp", "x", "--model", "vercel:muse-ember"}, exit: 2},
+	{name: "--model codex: with a space", argv: []string{"ask", "devbox/webapp", "x", "--model", "codex:gpt 6"}, exit: 2},
+	{name: "a Codex model on an orchestrator that predates --model", setup: func(s *fakeAsk) { s.model = "unknown" },
+		argv: []string{"ask", "devbox/webapp", "x", "--model", "codex:gpt-6.2-sol", "--effort", "high"}, exit: 1},
 	{name: "who asks: a chat turn, and the Claude session", env: map[string]string{"TERMAG_PROJECT_ID": "p1", "TERMAG_WORKSTREAM": "main", "CLAUDE_CODE_SESSION_ID": "0123abcd-ef"},
 		argv: []string{"ask", "devbox/webapp", "x", "--no-wait"}},
-	{name: "--cancel", setup: func(s *fakeAsk) { seedWorking(s, "message0001", "thread00001", "devbox/webapp") }, argv: []string{"ask", "--cancel", "message0001"}},
-	{name: "--cancel --json", setup: func(s *fakeAsk) { seedWorking(s, "message0001", "thread00001", "devbox/webapp") }, argv: []string{"ask", "--cancel", "message0001", "--json"}},
+	{name: "--cancel against an older server", setup: func(s *fakeAsk) { seedWorking(s, "message0001", "thread00001", "devbox/webapp") }, argv: []string{"ask", "--cancel", "message0001"}, checks: func(t *testing.T, r cliRun) {
+		if strings.Contains(r.stdout, "queued follow-ups") || strings.Contains(r.stdout, "Queued follow-ups") {
+			t.Errorf("unexpected queue notice: %s", r.stdout)
+		}
+	}},
+	{name: "--cancel with queued follow-ups", setup: seedCancelQueue, argv: []string{"ask", "--cancel", "message0001"}, checks: func(t *testing.T, r cliRun) {
+		want := "Canceled message0001 on devbox/webapp: the run was stopped.\nthread: thread00001\nQueued follow-ups on this thread may still run:\n  message0003  Check the rollout before lunch\n  message0002  Summarize the latest results…"
+		if strings.TrimRight(r.stdout, "\n") != want {
+			t.Errorf("unexpected cancellation output: %q", r.stdout)
+		}
+		t.Logf("$ termag ask --cancel message0001\n%s", r.stdout)
+	}},
+	{name: "--cancel --json", setup: seedCancelQueue, argv: []string{"ask", "--cancel", "message0001", "--json"}, checks: func(t *testing.T, r cliRun) {
+		var task struct {
+			ID     string `json:"id"`
+			Status struct {
+				State string `json:"state"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(r.stdout), &task); err != nil || task.ID != "message0001" || task.Status.State != "TASK_STATE_CANCELED" || strings.Contains(r.stdout, "message0003") || strings.Contains(r.stdout, "remainingQueued") {
+			t.Errorf("expected JSON for the canceled task, got: %s", r.stdout)
+		}
+	}},
 	{name: "--cancel a finished ask", setup: func(s *fakeAsk) {
 		seedWorking(s, "message0001", "thread00001", "devbox/webapp")
 		s.messages[0].Status = "completed"
@@ -267,6 +369,35 @@ var askScenarios = []askScenario{
 		seedWorking(s, "message0002", "thread00002", "lab/api@fix")
 		s.messages[1].Status = "completed"
 	}, argv: []string{"ask", "--inbox"}},
+	{name: "--inbox lists every PR of a multi-repo ask, one per row", setup: func(s *fakeAsk) {
+		s.pr = map[string]any{"url": "https://github.com/example-org/terraform/pull/28908", "number": 28908, "branch": "a"}
+		s.prs = []map[string]any{
+			{"key": "", "url": "https://github.com/example-org/terraform/pull/28908", "number": 28908, "branch": "a"},
+			{"key": "modules", "url": "https://github.com/example-org/terraform-modules/pull/6766", "number": 6766, "branch": "a-modules"},
+			{"key": "docs", "url": "https://github.com/example-org/terraform/pull/28909", "number": 28909, "branch": nil}}
+		seedWorking(s, "message0001", "thread00001", "devbox/terraform")
+		s.messages[0].Status = "completed"
+		seedWorking(s, "message0002", "thread00002", "lab/api@fix")
+	}, argv: []string{"ask", "--inbox"}, checks: func(t *testing.T, r cliRun) {
+		for _, u := range []string{"terraform/pull/28908", "terraform-modules/pull/6766", "terraform/pull/28909"} {
+			if !strings.Contains(r.stdout, "https://github.com/example-org/"+u) {
+				t.Errorf("stdout lacks %s: %s", u, r.stdout)
+			}
+		}
+		if strings.Contains(r.stdout, "(+") {
+			t.Errorf("stdout still counts PRs: %s", r.stdout)
+		}
+	}},
+	{name: "--inbox --json lists every PR", setup: func(s *fakeAsk) {
+		s.pr = map[string]any{"url": "https://github.com/o/r/pull/7", "number": 7, "branch": "a"}
+		s.prs = []map[string]any{{"key": "", "url": "https://github.com/o/r/pull/7", "number": 7, "branch": "a"}, {"key": "docs", "url": "https://github.com/o/s/pull/8", "number": 8, "branch": nil}}
+		seedWorking(s, "message0001", "thread00001", "devbox/webapp")
+		s.messages[0].Status = "completed"
+	}, argv: []string{"ask", "--inbox", "--json"}, checks: func(t *testing.T, r cliRun) {
+		if !strings.Contains(r.stdout, `"url": "https://github.com/o/r/pull/7"`) || !strings.Contains(r.stdout, `"url": "https://github.com/o/s/pull/8"`) {
+			t.Errorf("stdout %s", r.stdout)
+		}
+	}},
 	{name: "--inbox --json", setup: func(s *fakeAsk) {
 		seedWorking(s, "message0001", "thread00001", "devbox/webapp")
 		s.messages[0].Status = "failed"
@@ -363,7 +494,7 @@ func TestReplyEnvelopeDefusesClosingTag(t *testing.T) {
 func TestHandlersAreCommands(t *testing.T) {
 	for name := range handlers {
 		if specByName[name] == nil {
-			t.Errorf("handler %q is not a command in spec_gen.go", name)
+			t.Errorf("handler %q is not a command in spec.go", name)
 		}
 	}
 }
@@ -384,5 +515,14 @@ func TestAskTitleCountsCodePointsAsNodeDoes(t *testing.T) {
 	}
 	if _, err := askTitle("  \t "); err == nil || !strings.HasPrefix(err.Error(), "--title is empty") {
 		t.Errorf("blank: %v", err)
+	}
+}
+
+func seedCancelQueue(s *fakeAsk) {
+	seedWorking(s, "message0001", "thread00001", "devbox/webapp")
+	s.remainingQueued = []map[string]string{
+		{"message": "message0003", "preview": "Check the rollout before lunch"},
+		{"message": "message0002", "preview": "Summarize the latest results…"},
+		{"message": "message0004", "preview": "unsafe\n\x1b[2J"},
 	}
 }

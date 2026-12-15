@@ -7,6 +7,7 @@ import type { Api } from './api.js';
 import { CliError } from './errors.js';
 import { autoParkLine, findBox, parseProjectRef, startAndWait, waitForRunning } from './lifecycle.js';
 import { run } from './main.js';
+import type { UsageReport } from './usage.js';
 import { BOXES, startFakeOrchestrator, type FakeOrchestrator } from './test/fakeOrchestrator.js';
 
 let home: string;
@@ -389,6 +390,47 @@ describe('termag project create', () => {
     expect(await run(['project', 'create', 'devbox/cx', '--agent', 'claude', '--model', 'gpt-5'], ctx())).toBe(2);
     expect(stderr()).toContain('--model takes opus, sonnet, haiku');
     expect(mutations()).toEqual(['POST /projects']);
+  });
+
+  it('--model codex:<model> sends the GPT pick for the chat only, and takes it back quietly', async () => {
+    expect(await run(['project', 'create', 'devbox/gpt', '--agent', 'claude-chat', '--model', 'Codex:gpt-6.2-sol'], ctx())).toBe(0);
+    expect(orch.lifecycle.calls).toEqual([{ route: 'POST /projects', body: { boxId: 'i1', name: 'gpt', agent: 'claude-chat', model: 'codex:gpt-6.2-sol' } }]);
+    expect(stderr()).toBe('');
+    expect(await run(['project', 'create', 'devbox/gpt2', '--agent', 'claude', '--model', 'codex:gpt-6.2-sol'], ctx())).toBe(2);
+    expect(stderr()).toContain('--model codex:gpt-6.2-sol runs in the chat; use --agent claude-chat or codex-chat');
+    expect(await run(['project', 'create', 'devbox/gpt2', '--agent', 'claude-chat', '--model', 'codex:'], ctx())).toBe(2);
+    expect(mutations()).toEqual(['POST /projects']);
+  });
+
+  it('--model fireworks:<model> sends the Fireworks pick for an agent that runs there, and takes its full id back quietly', async () => {
+    expect(await run(['project', 'create', 'devbox/kimi', '--agent', 'claude-chat', '--model', 'Fireworks:kimi-k3'], ctx())).toBe(0);
+    expect(await run(['project', 'create', 'devbox/pi', '--agent', 'pi', '--model', 'fireworks'], ctx())).toBe(0);
+    expect(orch.lifecycle.calls).toEqual([
+      { route: 'POST /projects', body: { boxId: 'i1', name: 'kimi', agent: 'claude-chat', model: 'fireworks:kimi-k3' } },
+      { route: 'POST /projects', body: { boxId: 'i1', name: 'pi', agent: 'pi', model: 'fireworks' } },
+    ]);
+    expect(stderr()).toBe('');
+    expect(await run(['project', 'create', 'devbox/cu', '--agent', 'cursor', '--model', 'fireworks:kimi-k3'], ctx())).toBe(2);
+    expect(stderr()).toContain("--model fireworks:kimi-k3 runs on Fireworks, and cursor can't; use --agent claude, claude-chat, pi");
+    expect(await run(['project', 'create', 'devbox/cu', '--agent', 'claude', '--model', 'fireworks:'], ctx())).toBe(2);
+    expect(stderr()).toContain('--model fireworks:<model> names a Fireworks model');
+    expect(mutations()).toEqual(['POST /projects', 'POST /projects']);
+  });
+
+  it('--effort sends the level for main\'s row, and says when it was not kept', async () => {
+    expect(await run(['project', 'create', 'devbox/think', '--agent', 'claude-chat', '--effort', 'XHigh'], ctx())).toBe(0);
+    expect(orch.lifecycle.calls.at(-1)).toEqual({ route: 'POST /projects', body: { boxId: 'i1', name: 'think', agent: 'claude-chat', effort: 'xhigh' } });
+    expect(stderr()).toBe('');
+    orch.lifecycle.effortIgnored = 'choosing the effort is not on for you yet (flag effort-choice-enabled)';
+    expect(await run(['project', 'create', 'devbox/think2', '--agent', 'claude-chat', '--effort', 'max'], ctx())).toBe(0);
+    expect(stderr()).toContain('termag: warning: --effort max was ignored: choosing the effort is not on for you yet');
+    err = [];
+    orch.lifecycle.effortIgnored = undefined;
+    orch.lifecycle.effortUnknown = true;
+    expect(await run(['project', 'create', 'devbox/think3', '--agent', 'claude-chat', '--effort', 'max'], ctx())).toBe(0);
+    expect(stderr()).toContain('--effort max was ignored: the orchestrator predates it');
+    expect(await run(['project', 'create', 'devbox/think4', '--agent', 'claude-chat', '--effort', 'ultra'], ctx())).toBe(2);
+    expect(stderr()).toContain('--effort takes low, medium, high, xhigh, max, or default');
   });
 
   it('--model on an orchestrator from before it makes the project anyway, and says the model was ignored', async () => {
@@ -837,7 +879,10 @@ describe('termag project create --new-box', () => {
   });
 
   it('says the box is kept and how to retry when the project is refused', async () => {
-    expect(await run(['project', 'create', 'newbox/app', '--new-box', '--agent', 'claude', '--from', 'nope'], ctx())).toBe(2);
+    const reports: UsageReport[] = [];
+    expect(await run(['project', 'create', 'newbox/app', '--new-box', '--agent', 'claude', '--from', 'nope'], ctx(), { report: async (_a, r) => { reports.push(r); } })).toBe(2);
+    // The retry advice keeps the refusal's HTTP status for the usage report.
+    expect(reports).toEqual([expect.objectContaining({ errorCode: expect.any(String), httpStatus: 400 })]);
     expect(stderr()).toContain('Box newbox is still being created, but the project was not created: from must be a template');
     expect(stderr()).toContain('Retry with `termag project create newbox/app --agent claude --from nope`');
     expect(box('newbox')).toBeDefined();
@@ -1039,6 +1084,48 @@ describe('helpers and help', () => {
     for (const c of ['box create', 'box start', 'box stop', 'box set', 'box rename', 'box resize', 'box rm', 'project create', 'project rename', 'project archive']) {
       expect(stdout()).toContain(c);
     }
+  });
+});
+
+describe('termag box update', () => {
+  it('asks the box to update and says its panes keep running', async () => {
+    expect(await run(['box', 'update', 'devbox'], ctx())).toBe(0);
+    expect(orch.lifecycle.calls).toEqual([{ route: 'POST /boxes/i1/update', body: {} }]);
+    expect(stdout()).toBe('devbox: termag-box-update is running there now; its tmux panes keep running, and the box reports the version it reaches');
+  });
+
+  it('--json carries the answer\'s status', async () => {
+    expect(await run(['box', 'update', 'devbox', '--json'], ctx())).toBe(0);
+    expect(lastJson()).toMatchObject({ box: { id: 'i1', name: 'devbox' }, update: 'asked' });
+  });
+
+  it('a full box with an old agent: the line, then the warning and its commands on stderr, and in --json', async () => {
+    const warning = "This run will likely fail: devbox's disk is 100% full and its agent predates the low-disk fixes (2026-11-20): updates and disk grows fail until it has room. Free a little space on the box first:\n  1. on the box: `sudo journalctl --vacuum-size=100M`";
+    orch.lifecycle.updateAnswer = { status: 'asked', detail: `runs aaaa; termag-box-update is running there now\n\n${warning}`, warning };
+    expect(await run(['box', 'update', 'devbox'], ctx())).toBe(0);
+    expect(stdout()).toBe('devbox: termag-box-update is running there now; its tmux panes keep running, and the box reports the version it reaches');
+    expect(stderr()).toContain("termag: This run will likely fail: devbox's disk is 100% full");
+    expect(stderr()).toContain('termag:   1. on the box: `sudo journalctl --vacuum-size=100M`');
+    expect(await run(['box', 'update', 'devbox', '--json'], ctx())).toBe(0);
+    expect(lastJson()).toMatchObject({ update: 'asked', warning });
+  });
+
+  it('prints the answer\'s own words for a status it has none for', async () => {
+    orch.lifecycle.updateAnswer = { status: 'skipped', detail: 'the box is not connected here; start it (`termag box start devbox`) and ask again' };
+    expect(await run(['box', 'update', 'devbox'], ctx())).toBe(0);
+    expect(stdout()).toBe('devbox: the box is not connected here; start it (`termag box start devbox`) and ask again');
+  });
+
+  it('says current without asking the box again', async () => {
+    orch.lifecycle.updateAnswer = { status: 'current', detail: 'runs bbbb, as a current box does' };
+    expect(await run(['box', 'update', 'devbox'], ctx())).toBe(0);
+    expect(stdout()).toBe('devbox: already runs what a current box runs; nothing to do');
+  });
+
+  it('an agent too old for the update RPC is a failure with its words', async () => {
+    orch.lifecycle.updateAnswer = { status: 'outdated', detail: 'the agent predates box-update-v1, so nothing can ask this box to update; a new box (termag box rm, then termag box create) is the way on' };
+    expect(await run(['box', 'update', 'devbox'], ctx())).not.toBe(0);
+    expect(stderr()).toMatch(/predates box-update-v1/);
   });
 });
 

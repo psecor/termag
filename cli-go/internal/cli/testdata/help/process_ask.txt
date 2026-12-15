@@ -1,0 +1,19 @@
+Ask a person from an agent step; it resumes in the same session with their answer.
+
+Usage: termag process ask --question <text> [--evidence <text>] [--recommendation <text>] [--choice <choice>]... --attempt <id> --lease <token>
+
+An agent step's tool, for the run on the box: name the attempt and its lease as
+  the step's brief gives them, with --attempt and --lease (or TERMAG_PROCESS_ATTEMPT and TERMAG_PROCESS_LEASE).
+It works only from the box the attempt's run is on, while the attempt is live; after result or ask the step is over.
+The step stops at a needs_person incident until one of the space's editors or owners answers; then it runs again in
+  this session with the answer in its brief. At most 3 asks per step: a fourth fails the step for a person to look at.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

@@ -1,0 +1,23 @@
+Add a record to a process's project by hand: it may start an instance or end a wait.
+
+Usage: termag process input <process> --kind <kind> [--keys <type:value>,...] [--entities <type:value>,...] [--file <json>|-] [--summary <text>] [--dedupe <key>]
+
+Agent processes: BPMN processes the engine runs, behind agent-processes-enabled.
+A process is named as <space>:<slug> (its project files space and slug) or by its id. Every command first asks the orchestrator
+  whether agent processes are on for you (the flag, and a process engine configured there).
+Adding a record needs an editor or owner of the process's project, as a person: from `termag` signed in on a laptop, not a
+  box's own credential or a sign-in made on a box.
+The record belongs to the process's project, as any input's record does: each of the project's processes with a message start named
+  <process>/<kind> starts an instance, and a wait of any of them on the message <kind>/<type>:<value> (e.g. ci-result/sha:${sha}) ends for a record with that key. With neither, it is held, and a wait that
+  opens for it later gets it. --file: the record's body, a JSON file of at most 64 KiB (- reads stdin). The same kind, keys and
+  body twice in a project is one record; --dedupe names it yourself.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

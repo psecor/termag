@@ -1,0 +1,50 @@
+Send a message into one of your own chat sessions, on any of your boxes.
+
+Usage: termag send <target> (<text> | -) [--no-reply] [--re <id>] [--from <label>] [--reply-to <target>] [--no-wake]
+       termag send --find <words> (<text> | -) [options]
+       termag send --address
+
+The message goes in as your own prompt: the session runs it at its normal tier and with its approvals,
+exactly as if you had typed it. It steers into a running turn, or queues behind it, as your chat's Enter does
+(Settings, Chat). A session whose box is parked is woken. Only your own chat sessions: not a shared one, not a
+terminal pane.
+
+Targets:
+  <box>/<project>[@<workstream>]   a session by name (main when no workstream is named)
+  ws:<workstream id>               a session by id: what --address prints and replies use
+  ask:<thread>                     an ask thread's chat
+  self                             the session this runs in
+  --find <words>                   your chat session whose title or address holds every word; several matches
+                                   are listed (exit 3), never guessed
+
+The text is one argument, or `-` to read it from stdin. Text that starts with a dash goes after `--`.
+
+The session receives:
+  <termag-message id="<id>" from="<label>" sender="ws:<your session>" reply="expected">
+  <body>
+  …your text…
+  </body>
+  <reply-with>termag send ws:<your session> --re <id> "<your reply>"</reply-with>
+  </termag-message>
+
+--no-reply        An FYI: the message says no reply is needed (reply="none", no <reply-with>).
+--re <id>         This is a reply to message <id>: it joins that conversation, one hop on.
+--from <label>    Who it says it is from (at most 80 characters). From a session it is the session's
+                  title; from a laptop, "your laptop".
+--reply-to <t>    Where a reply goes, instead of the session this runs in. From a laptop, or anywhere termag
+                  can't check the session, there is no reply address without it, and the message says so.
+--no-wake         Don't start a parked box: refuse (box_parked) instead.
+--address         Print this session's own address, to hand out.
+
+Prints the message's id and what the session did with it: started a turn, queued behind the running one, went
+into the running turn, or waits for its box to wake.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

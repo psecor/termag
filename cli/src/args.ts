@@ -3,7 +3,9 @@ import { CONNECT_COMMANDS } from './connect/specs.js';
 import { usage } from './errors.js';
 import { LIFECYCLE_ALIASES, LIFECYCLE_COMMANDS } from './lifecycle.js';
 import { ASK_COMMANDS } from './ask.js';
+import { SEND_COMMANDS } from './send.js';
 import { SPACE_ALIASES, SPACE_COMMANDS } from './space.js';
+import { COMMENT_ALIASES, COMMENT_COMMANDS } from './comment.js';
 import { MEMORY_COMMANDS } from './spaceMemory.js';
 import { SYNC_COMMANDS } from './spaceSync.js';
 import { HANDOFF_COMMANDS } from './handoff.js';
@@ -12,6 +14,9 @@ import { PREVIEW_COMMANDS } from './preview/command.js';
 import { AUTOMATION_ALIASES, AUTOMATION_COMMANDS } from './automation.js';
 import { BUG_COMMANDS } from './bug.js';
 import { FEEDBACK_COMMANDS } from './feedback.js';
+import { CHAT_READ_COMMAND } from './chatRead.js';
+import { MODELS_COMMANDS } from './models.js';
+import { ATTACH_COMMANDS } from './attach.js';
 import { ENVIRONMENT_ALIASES, ENVIRONMENT_COMMANDS } from './environment.js';
 import { EVENTS_COMMANDS } from './events/command.js';
 
@@ -37,10 +42,12 @@ export const GLOBAL_OPTIONS: OptionSpec = {
 };
 
 export const COMMANDS: Record<string, CommandSpec> = {
-  tui: {
-    summary: 'Open the terminal UI: your projects, live status, peek and attach',
-    usage: 'termag tui [ls [filter]]',
-    maxArgs: 8,
+  'demo-voice eligibility': { summary: 'Check demo voice access', usage: 'termag demo-voice eligibility [--language <code>] [--json]', options: { language: { type: 'string' } }, maxArgs: 0 },
+  'demo-voice narrate': {
+    summary: 'Record a scene in your enrolled demo voice',
+    usage: 'termag demo-voice narrate --text-file <utf8-script> --output <wav> [--direct] [--language <code>]',
+    options: { language: { type: 'string' }, 'text-file': { type: 'string' }, output: { type: 'string' }, direct: { type: 'boolean' } },
+    maxArgs: 0,
   },
   login: {
     summary: 'Sign this device in through the browser',
@@ -51,9 +58,10 @@ export const COMMANDS: Record<string, CommandSpec> = {
   logout: { summary: 'Sign this device out and revoke its token', usage: 'termag logout', maxArgs: 0 },
   whoami: { summary: 'Show the signed-in user and the orchestrator', usage: 'termag whoami', maxArgs: 0 },
   doctor: {
-    summary: 'Check this machine\'s termag setup and offer to fix what is missing',
-    usage: 'termag doctor [--yes]',
-    maxArgs: 0,
+    summary: 'Check this machine\'s termag setup and offer to fix what is missing; --connect runs one command over the real path to a box',
+    usage: 'termag doctor [--connect [<box>]] [--yes]',
+    options: { connect: { type: 'boolean' } },
+    maxArgs: 1,
   },
   'box list': { summary: 'List your boxes', usage: 'termag box list', maxArgs: 0 },
   'project list': { summary: 'List your projects as <box>/<project>', usage: 'termag project list', maxArgs: 0 },
@@ -62,13 +70,45 @@ export const COMMANDS: Record<string, CommandSpec> = {
   ...FORWARD_COMMANDS,
   ...PREVIEW_COMMANDS,
   ...ASK_COMMANDS,
+  'chat read': CHAT_READ_COMMAND,
+  ...SEND_COMMANDS,
+  // Run by the Go CLI only (cli-go/internal/cli/launch.go): declared here for its help and the generated spec.
+  launch: {
+    summary: 'Start a new session of your own from the one this runs in, with a title and a first prompt',
+    usage: 'termag launch --title <title> (<prompt> | -)',
+    options: { title: { type: 'string' } },
+    maxArgs: 1,
+    details: `Starts a real new session, as New session in the web app would: a new checkout of the project this
+session is in, on the box Runs on: Auto picks (your own box when Auto would make a new one), on this
+session's model where it has one (else the default), titled --title as if you had renamed it. The prompt
+is its first message, sent as yours once the session is up.
+
+It answers at once, before the box wakes or the clone finishes, and prints the new session's address,
+ws:<workstream id>, which termag send takes. With --json it prints an object with the address,
+workstreamId, projectId, projectName and workstream, and where and on what model it started.
+
+The new session is yours, not this one's agent: it reports nothing back, is not listed under this
+session, and goes on if this one ends. To hear from it, termag send it a message that asks for a reply.
+
+It starts read-only, whatever this session's access, and on a Claude model when this session runs Codex
+(which termag runs only with Full access). To give it Full access, open it in termag and trust it there.
+
+Run it from a chat turn or an agent pane on your box. The prompt is one argument, or \`-\` to read it
+from stdin. A prompt that starts with a dash goes after \`--\`.
+
+Example:
+  termag launch --title "Fix the flaky login test" "The e2e login test fails one run in five; find out why"`,
+  },
   ...SPACE_COMMANDS,
+  ...COMMENT_COMMANDS,
   ...MEMORY_COMMANDS,
   ...SYNC_COMMANDS,
   ...HANDOFF_COMMANDS,
   ...AUTOMATION_COMMANDS,
   ...BUG_COMMANDS,
   ...FEEDBACK_COMMANDS,
+  ...MODELS_COMMANDS,
+  ...ATTACH_COMMANDS,
   ...ENVIRONMENT_COMMANDS,
   ...EVENTS_COMMANDS,
   update: {
@@ -85,11 +125,12 @@ const ALIASES: Record<string, string> = {
   'preview ls': 'preview list',
   ...LIFECYCLE_ALIASES,
   ...SPACE_ALIASES,
+  ...COMMENT_ALIASES,
   ...AUTOMATION_ALIASES,
   ...ENVIRONMENT_ALIASES,
 };
 
-const GROUPS = new Set(['box', 'project', 'space', 'automation', 'bug', 'environment', 'env', 'preview']);
+const GROUPS = new Set(['demo-voice', 'box', 'chat', 'project', 'space', 'comment', 'automation', 'bug', 'environment', 'env', 'preview', 'pr']);
 
 export interface ParsedArgs {
   command: string | null;

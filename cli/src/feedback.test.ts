@@ -115,7 +115,9 @@ describe('termag feedback', () => {
 
   it("passes the orchestrator's refusal through", async () => {
     orch.feedback.refuse = { status: 429, error: 'At most 20 pieces of feedback an hour from one box; try again later', code: 'rate_limited' };
-    expect(await run(['feedback', 'great'], ctx())).toBe(1);
+    // A 429 rate_limited is throttled: exit 8, and the last line says to retry only with backoff.
+    expect(await run(['feedback', 'great'], ctx())).toBe(8);
+    expect(err.at(-1)).toMatch(/\(error: rate_limited, retry: backoff\)/);
     expect(err.join('\n')).toMatch(/At most 20 pieces of feedback an hour/);
   });
 

@@ -49,7 +49,7 @@ func wsDial(ctx context.Context, c *Ctx, rawURL, token string, subprotocols []st
 	dctx, cancel := context.WithTimeout(ctx, wsHandshakeTimeout)
 	defer cancel()
 	h := http.Header{}
-	h.Set("User-Agent", "termag-cli/"+Version)
+	h.Set("User-Agent", "termag-cli-go/"+Version)
 	if token != "" {
 		h.Set("Authorization", "Bearer "+token)
 	}

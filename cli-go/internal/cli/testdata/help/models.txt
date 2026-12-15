@@ -1,0 +1,25 @@
+List the models you may pick with --model, Fireworks and Codex included where they are on for you.
+
+Usage: termag models [<box>]
+
+One row per model: the agent (--agent) it runs under, where its calls go (INFERENCE), what --model
+  takes for it, and the --effort levels it takes (- for none, as on Fireworks). The list is the orchestrator's, the same as the web's model pickers, read for you: Fireworks
+  models appear when the fireworks-models flag lists them for you, Codex's GPT models with chat-codex-enabled.
+  project create takes any of them with its agent (--agent and --model); automation create|edit the
+  claude-chat ones but Codex's; termag ask the Claude tiers, Fireworks and Codex's GPT models
+  (--model codex:<id>, or codex alone for Codex's default).
+<box>  Also what an ask on that box may run on: an ask's Fireworks models and Codex's GPT models are read
+       for you and the box, as termag ask checks them. Asks on Fireworks have their own switch
+       (ask-fireworks-enabled); asks on Codex need chat-codex-enabled and a box agent that runs them
+       (ask-codex-v1), and a project capped below Full access still can't. The reason is shown when
+       there are none.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

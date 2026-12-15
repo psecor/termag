@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -167,34 +166,11 @@ func browserLogin(c *Ctx, host, deviceName, boxToken string) (*tokenResponse, er
 	return &tok, nil
 }
 
-// runDoctor runs the Node CLI's doctor after a sign-in, as login.ts does (doctor is not ported
-// yet). With --json it returns doctor's JSON for login's own; without, doctor prints and offers fixes.
-func runDoctor(c *Ctx, a *ParsedArgs) json.RawMessage {
-	args := []string{"doctor"}
-	if a.Host != nil {
-		args = append(args, "--host", *a.Host)
-	}
-	if a.JSON {
-		args = append(args, "--json")
-	} else if a.Yes {
-		args = append(args, "--yes")
-	}
-	if c.Node == nil {
-		return json.RawMessage("null")
-	}
-	_, out, err := c.Node(args, a.JSON)
-	if err != nil {
-		c.Err("termag: " + err.Error())
-		return json.RawMessage("null")
-	}
-	if a.JSON {
-		out = strings.TrimSpace(out)
-		if json.Valid([]byte(out)) {
-			return json.RawMessage(out)
-		}
-		return json.RawMessage("null")
-	}
-	return nil
+// loginDoctor runs doctor after a sign-in, as commands.ts's login does: it prints and offers fixes,
+// or with --json its report goes in login's own. An error (a bad --host, say) ends the login run
+// as it does in Node.
+func loginDoctor(c *Ctx, a *ParsedArgs) (*doctorReport, error) {
+	return doctorRun(c, a, doctorOptions{Print: !a.JSON, Fix: !a.JSON, Yes: a.Yes})
 }
 
 func cmdLogin(c *Ctx, a *ParsedArgs) (int, error) {
@@ -212,7 +188,10 @@ func cmdLogin(c *Ctx, a *ParsedArgs) (int, error) {
 			c.Out(fmt.Sprintf("On this box termag uses the box's own credentials: signed in to %s as %s.", s.Target.Host, w.User.Email))
 			c.Out("")
 		}
-		doctor := runDoctor(c, a)
+		doctor, err := loginDoctor(c, a)
+		if err != nil {
+			return 0, err
+		}
 		if a.JSON {
 			o := withHost(s.Target.Host, w.raw)
 			o.Set("doctor", doctor)
@@ -245,7 +224,10 @@ func cmdLogin(c *Ctx, a *ParsedArgs) (int, error) {
 		c.Out(fmt.Sprintf("Stays signed in while used at least weekly, until %s at the latest.", FormatDate(tok.MaxExpiresAt)))
 		c.Out("")
 	}
-	doctor := runDoctor(c, a)
+	doctor, err := loginDoctor(c, a)
+	if err != nil {
+		return 0, err
+	}
 	if a.JSON {
 		c.Out(JSONText(newObject().Set("host", s.Target.Host).Set("user", tok.User).Set("deviceName", tok.DeviceName).
 			Set("expiresAt", tok.ExpiresAt).Set("maxExpiresAt", tok.MaxExpiresAt).Set("doctor", doctor)))

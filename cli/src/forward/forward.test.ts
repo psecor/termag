@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { connect, createServer, Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ParsedArgs } from '../args.js';
 import { bearerFor, session } from '../commands.js';
 import type { Ctx } from '../context.js';
@@ -11,7 +11,7 @@ import { run } from '../main.js';
 import type { Exec } from '../system.js';
 import { installFakeForward, type FakeForward } from '../test/fakeForward.js';
 import { startFakeOrchestrator, type FakeOrchestrator } from '../test/fakeOrchestrator.js';
-import { startForward, type Forward, type ForwardOptions } from './forwarder.js';
+import { startForward, WAIT_READ_MAX, watchHangup, type Forward, type ForwardOptions } from './forwarder.js';
 import { parsePortSpecs } from './ports.js';
 import { RENEW_VALID_FOR_MS } from './renew.js';
 
@@ -90,6 +90,15 @@ async function until(cond: () => boolean, ms = 3000): Promise<void> {
     if (Date.now() > end) throw new Error('timed out waiting');
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+}
+
+/** Waits for a notice containing `text`, on real time (some tests mock Date.now). */
+async function untilNotice(text: string, ms = 3000): Promise<void> {
+  for (let i = 0; i < Math.ceil(ms / 10); i++) {
+    if (err.some(line => line.includes(text))) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error(`no notice containing ${JSON.stringify(text)}: ${JSON.stringify(err)}`);
 }
 
 const echoRoundTrip = async (port: number, host?: string) => {
@@ -407,16 +416,181 @@ describe('retries and refusals', () => {
     }
   });
 
-  it('gives up after the one retry, with one notice for the wave', async () => {
-    fwd.queue.set(3000, Array.from({ length: 4 }, () => ({ refuse: { status: 502, code: 'tunnel_failed' } })));
-    const { forward, ports: [port] } = await start(['3000:' + await freePort()]);
+  it('latches box_outdated across ports until the forward is restarted', async () => {
+    for (const remote of [3000, 3001]) {
+      fwd.queue.set(remote, Array.from({ length: 13 }, () => ({ refuse: { status: 501, code: 'box_outdated' } })));
+    }
+    const { forward, ports: [port, other] } = await start(['3000:' + await freePort(), '3001:' + await freePort()]);
     await client(port).ended;
-    await client(port).ended;
-    expect(fwd.dials).toHaveLength(4);
-    expect(err).toEqual([`devbox:3000 (localhost:${port}): tunnel_failed: the orchestrator couldn't open a tunnel to devbox in time`]);
-    expect(forward.totals()).toMatchObject({ connections: 2, failed: 2 });
-    // The listener survived: the next connection gets through.
-    await echoRoundTrip(port);
+    await Promise.all(Array.from({ length: 12 }, (_, i) => client(i % 2 ? port : other).ended));
+    expect(fwd.dials).toHaveLength(1);
+    expect(err).toEqual([expect.stringContaining('restart this forward after updating the box')]);
+    await forward.stop();
+    fwd.queue.delete(3000);
+    const { ports: [restarted] } = await start(['3000:' + await freePort()]);
+    await echoRoundTrip(restarted);
+  });
+
+  it.each([
+    ['tunnel_failed', 2],
+    ['', 1],
+  ] as const)('bounds repeated 502 dials (%j) and recovers on the same listener', async (code, initialDials) => {
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      fwd.queue.set(3000, Array.from({ length: 26 }, () => ({ refuse: { status: 502, code: code || undefined } })));
+      const { ports: [port, other] } = await start(['3000:' + await freePort(), '3001:' + await freePort()]);
+      await client(port).ended;
+      const failedAt = Date.now();
+      await Promise.all(Array.from({ length: 12 }, () => client(port).ended));
+      expect(fwd.dials).toHaveLength(initialDials);
+      await echoRoundTrip(other);
+      clock.mockReturnValue(failedAt + 5_001);
+      await Promise.all(Array.from({ length: 12 }, () => client(port).ended));
+      expect(fwd.dials).toHaveLength(initialDials + 2);
+      fwd.queue.delete(3000);
+      clock.mockReturnValue(failedAt + 10_002);
+      await echoRoundTrip(port);
+      await echoRoundTrip(port);
+      expect(fwd.dials).toHaveLength(initialDials + 4);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  // Devin on #2414: a capacity refusal answers before the orchestrator tries a tunnel, so it must not
+  // clear the port's tunnel-outage gate and let every waiting client dial a tunnel still down.
+  it('keeps the tunnel outage gate through a capacity refusal', async () => {
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      fwd.queue.set(3000, [
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 429, code: 'too_many_tunnels', error: 'At most 128 forwarded connections to one box' } },
+      ]);
+      const { ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 60_000 });
+      // One request dials twice, sees the tunnel down, and leaves the port's gate.
+      await client(port).ended;
+      expect(fwd.dials).toHaveLength(2);
+      const failedAt = Date.now();
+      clock.mockReturnValue(failedAt + 6_000); // past the cooldown
+      // Past the gate, one connection probes and is refused for capacity. That is not a recovery:
+      // the probe keeps the gate's slot while it pauses (60 s), so newer clients cannot dial.
+      const probe = client(port);
+      await untilNotice('too_many_tunnels');
+      expect(fwd.dials).toHaveLength(3);
+      let dialled = false;
+      const again = new Promise<'dialled'>(resolve => { fwd.onDial = () => { dialled = true; resolve('dialled'); }; });
+      const b = client(port);
+      const c = client(port);
+      const outcome = await Promise.race([
+        Promise.all([b.ended, c.ended]).then(() => 'closed' as const),
+        again,
+      ]);
+      expect(outcome).toBe('closed');
+      expect(dialled).toBe(false);
+      expect(fwd.dials).toHaveLength(3);
+      probe.socket.destroy();
+      b.socket.destroy();
+      c.socket.destroy();
+    } finally {
+      fwd.onDial = undefined;
+      clock.mockRestore();
+    }
+  });
+
+  // Bugbot/Devin on #2414: the probe slot a capacity-refused waiter holds must survive its pause. If
+  // it is released, a newer client takes it, dials, and the gate then closes the waiter when it wakes.
+  it('keeps a capacity-refused probe\'s place through its wait', async () => {
+    const clock = vi.spyOn(Date, 'now');
+    let releaseHeld!: () => void;
+    const held = new Promise<void>(resolve => { releaseHeld = resolve; });
+    try {
+      fwd.queue.set(3000, [
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 429, code: 'too_many_tunnels', error: 'At most 128 forwarded connections to one box' } },
+        { holdUntil: held },
+      ]);
+      const { ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 300 });
+      await client(port).ended;
+      const failedAt = Date.now();
+      clock.mockReturnValue(failedAt + 6_000); // past the cooldown
+      const waits = client(port);
+      await untilNotice('too_many_tunnels'); // the probe now waits out the capacity refusal
+      let fourth!: () => void;
+      const nextDial = new Promise<void>(resolve => { fourth = resolve; });
+      fwd.onDial = () => fourth();
+      // A newer client arrives during the waiter's pause. With the slot kept it is the one closed;
+      // with the slot released it takes over and the waiter is closed when it wakes.
+      const newer = client(port);
+      const who = await Promise.race([
+        waits.ended.then(() => 'waiter' as const),
+        newer.ended.then(() => 'newer' as const),
+      ]);
+      expect(who).toBe('newer');
+      await nextDial; // the waiter kept probing: the next dial is its own
+      expect(fwd.dials).toHaveLength(4);
+      expect(waits.socket.destroyed).toBe(false);
+      newer.socket.destroy();
+      waits.socket.destroy();
+    } finally {
+      fwd.onDial = undefined;
+      releaseHeld();
+      clock.mockRestore();
+    }
+  });
+
+  // Devin on #2414: a waiter that hangs up mid-wait must give the probe slot back, or the port stays
+  // closed to new connections for good. A client arriving after it leaves has to get through.
+  it('releases the probe slot when a capacity waiter hangs up', async () => {
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      fwd.queue.set(3000, [
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 502, code: 'tunnel_failed' } },
+        { refuse: { status: 429, code: 'too_many_tunnels', error: 'At most 128 forwarded connections to one box' } },
+      ]);
+      const { ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 60_000 });
+      await client(port).ended;
+      const failedAt = Date.now();
+      clock.mockReturnValue(failedAt + 6_000); // past the cooldown
+      const waits = client(port);
+      await untilNotice('too_many_tunnels'); // it holds the port's probe slot while it waits
+      waits.socket.destroy(); // it hangs up mid-wait: the slot must be given back
+      let dialledOnce!: () => void;
+      const dialled = new Promise<void>(resolve => { dialledOnce = resolve; });
+      fwd.onDial = () => dialledOnce();
+      // A later client gets through. Until the cleanup lands it may still be closed at the gate;
+      // without the release, every one of these is closed and this never recovers.
+      const payload = 'after the waiter';
+      let recovered = false;
+      for (let i = 0; i < 100 && !recovered; i++) {
+        const c = client(port);
+        c.socket.write(payload);
+        // A gated client is closed by the forward: with bytes still unread that can be a reset
+        // ('close' only), a clean FIN ('end' only, since the socket is half-open: 'close' waits for
+        // us). Either means "retry"; race both, plus the dial we are actually waiting for.
+        const gone = Promise.race([c.ended, c.closed]);
+        const who = await Promise.race([
+          gone.then(() => 'closed' as const),
+          dialled.then(() => 'dialled' as const),
+        ]);
+        if (who === 'dialled') {
+          // It was dialled, so the fake orchestrator upgrades it and echoes the bytes back: wait
+          // for the echo, not just the dial, to prove the connection really works again.
+          for (let n = 0; n < 300 && c.text() !== payload; n++) await new Promise(resolve => setTimeout(resolve, 10));
+          recovered = c.text() === payload;
+          c.socket.destroy();
+          break;
+        }
+        c.socket.destroy();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(recovered).toBe(true);
+    } finally {
+      fwd.onDial = undefined;
+      clock.mockRestore();
+    }
   });
 
   it('does not retry port_refused, and prints the code with the port\'s name and the agent\'s reason', async () => {
@@ -860,5 +1034,309 @@ describe('termag forward', () => {
     expect(await run(['forward', 'devbox'], ctx())).toBe(2);
     expect(await run(['forward', 'nope', '3000'], ctx())).toBe(3);
     expect(err.at(-1)).toMatch(/No box named "nope"/);
+  });
+});
+
+describe("the orchestrator's caps", () => {
+  const share = (port: number, n: number) => `devbox:3000 (localhost:${port}): ${n} connection${n === 1 ? ' is' : 's are'} open on this port, the most the orchestrator gives one port; `
+    + `new ones wait up to 30 s for a free slot. A program on this machine keeps connecting to localhost:${port}: \`lsof -nP -iTCP:${port} -sTCP:ESTABLISHED\` names it`;
+  const BOX_CAP = { refuse: { status: 429, code: 'too_many_tunnels', error: 'At most 128 forwarded connections to one box' } };
+  const PORT_CLOSED = { refuse: { status: 502, code: 'port_closed' } };
+  const BOX_PARKED = { refuse: { status: 409, code: 'box_parked' } };
+
+  it("holds a connection past its port's share until a slot frees, never dialing it into a refusal", async () => {
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { limits: { total: 128, perPort: 1 } });
+    const a = client(port);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    const b = client(port);
+    b.socket.write('b');
+    await until(() => err.length === 1);
+    expect(err).toEqual([share(port, 1)]);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(fwd.dials).toHaveLength(1);
+    expect(b.text()).toBe('');
+    a.socket.end();
+    await a.ended;
+    // b waited with its bytes unread; once a's slot is free they go over.
+    await until(() => b.text() === 'b');
+    expect(fwd.dials).toHaveLength(2);
+    b.socket.end();
+    await b.ended;
+    expect(forward.totals()).toMatchObject({ connections: 2, failed: 0 });
+    expect(err).toHaveLength(1);
+  });
+
+  it('holds every port at the total, and the next free slot goes to whichever port waits', async () => {
+    const [p1, p2] = [await freePort(), await freePort()];
+    const { forward } = await start([`3000:${p1}`, `3001:${p2}`], { limits: { total: 1, perPort: null } });
+    const a = client(p1);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    const b = client(p2);
+    b.socket.write('b');
+    await until(() => err.length === 1);
+    expect(err[0]).toBe(`devbox:3001 (localhost:${p2}): this forward holds 1 connection to devbox: 1 on localhost:${p1} (devbox:3000), the most the orchestrator allows; new ones wait up to 30 s for a free slot`);
+    a.socket.end();
+    await a.ended;
+    await until(() => b.text() === 'b');
+    b.socket.destroy();
+    await until(() => forward.totals().connections === 2);
+  });
+
+  it('closes a connection that waited capWaitMs for a slot, and counts it failed', async () => {
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { limits: { total: null, perPort: 1 }, capWaitMs: 300 });
+    const a = client(port);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    const b = client(port);
+    const started = Date.now();
+    await b.ended;
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    expect(fwd.dials).toHaveLength(1);
+    expect(forward.totals().failed).toBe(1);
+    // Within the window: its closing goes into the next summary, not a line of its own.
+    expect(err).toEqual([share(port, 1).replace('up to 30 s', 'up to 0 s')]);
+    a.socket.destroy();
+  });
+
+  it("waits out the orchestrator's 429 too_many_tunnels rather than reset the connection, saying so once", async () => {
+    fwd.queue.set(3000, [BOX_CAP, BOX_CAP]);
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 20 });
+    await echoRoundTrip(port);
+    expect(fwd.dials).toHaveLength(3);
+    expect(err).toEqual([
+      `devbox:3000 (localhost:${port}): too_many_tunnels: the orchestrator refused another connection to devbox: At most 128 forwarded connections to one box; `
+        + `it waits up to 30 s for a free slot (this forward holds 1 connection to devbox: 1 on localhost:${port} (devbox:3000))`,
+    ]);
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 0 });
+  });
+
+  it('waits out a port_closed refusal the same way rather than reset the connection, and gets through when the port opens', async () => {
+    fwd.queue.set(3000, [PORT_CLOSED, PORT_CLOSED]);
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 20 });
+    await echoRoundTrip(port);
+    expect(fwd.dials).toHaveLength(3);
+    expect(err).toEqual([
+      `devbox:3000 (localhost:${port}): port_closed: nothing listens on port 3000 on devbox; `
+        + `it waits up to 30 s and tries again (this forward holds 1 connection to devbox: 1 on localhost:${port} (devbox:3000))`,
+    ]);
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 0 });
+  });
+
+  it('closes a connection the orchestrator still refuses with box_parked at capWaitMs, counting it failed', async () => {
+    fwd.queue.set(3000, Array.from({ length: 50 }, () => BOX_PARKED));
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 20, capWaitMs: 200 });
+    const c = client(port);
+    await c.ended;
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 1 });
+    // Pauses doubling from capRetryMs bound the dials, where a reset loop had one per client.
+    expect(fwd.dials.length).toBeGreaterThan(2);
+    expect(fwd.dials.length).toBeLessThan(12);
+  });
+
+  it('keeps the one retry on tunnel_failed for after a wait out of a 429', async () => {
+    fwd.queue.set(3000, [BOX_CAP, { refuse: { status: 502, code: 'tunnel_failed' } }]);
+    const { ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 20 });
+    await echoRoundTrip(port);
+    expect(fwd.dials).toHaveLength(3);
+  });
+
+  it('closes a connection the orchestrator still refuses at capWaitMs', async () => {
+    fwd.queue.set(3000, Array.from({ length: 50 }, () => BOX_CAP));
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 20, capWaitMs: 200 });
+    const c = client(port);
+    await c.ended;
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 1 });
+    expect(fwd.dials.length).toBeGreaterThan(2);
+    expect(fwd.dials.length).toBeLessThan(12);
+  });
+
+  it('never dials past the deadline after a 429: a pause ends it, and a slow handshake is cut there', async () => {
+    fwd.queue.set(3000, [BOX_CAP, { holdMs: 2000 }]);
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 50, capWaitMs: 400 });
+    const c = client(port);
+    const started = Date.now();
+    await c.ended;
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 1 });
+    expect(fwd.conns).toHaveLength(0);
+    // And with only 429s, the last pause ends at the deadline: no dial after it.
+    fwd.queue.set(3000, Array.from({ length: 50 }, () => BOX_CAP));
+    const d = client(port);
+    await d.ended;
+    const dials = fwd.dials.length;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(fwd.dials.length).toBe(dials);
+  });
+
+  it('counts the waits out of a 429 against capQueueMax, with no limits from the probe', async () => {
+    fwd.queue.set(3000, Array.from({ length: 200 }, () => BOX_CAP));
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 50, capQueueMax: 1 });
+    const a = client(port);
+    await until(() => err.length === 1);
+    const b = client(port);
+    await b.ended;
+    expect(forward.totals()).toMatchObject({ connections: 2, failed: 1 });
+    a.socket.destroy();
+  });
+
+  it('ends connections waiting for a slot at once on Ctrl-C', async () => {
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { limits: { total: null, perPort: 1 } });
+    const a = client(port);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    const b = client(port);
+    await until(() => err.length === 1);
+    const started = Date.now();
+    await forward.stop();
+    expect(Date.now() - started).toBeLessThan(1500);
+    await b.ended;
+    expect(forward.totals().failed).toBe(0);
+  });
+
+  it("takes the probe's caps for `termag forward`", async () => {
+    fwd.probe = { status: 200, body: { ok: true, capability: 'port-forward-v1', maxConnections: 128, maxConnectionsPerPort: 1 } };
+    const local = await freePort();
+    let interrupt!: () => void;
+    const interrupted = new Promise<void>(resolve => { interrupt = resolve; });
+    const running = run(['forward', 'devbox', `3000:${local}`], ctx({ untilInterrupted: () => interrupted }));
+    await until(() => out.some(l => l.startsWith('Forwarding')));
+    const a = client(local);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    const b = client(local);
+    await until(() => err.length === 1);
+    expect(err[0]).toBe(`termag forward: ${share(local, 1)}`);
+    a.socket.destroy();
+    b.socket.destroy();
+    interrupt();
+    expect(await running).toBe(0);
+  });
+});
+
+describe('a client that hangs up while its connection waits', () => {
+  const BOX_CAP = { refuse: { status: 429, code: 'too_many_tunnels', error: 'At most 128 forwarded connections to one box' } };
+
+  it('gives up its place in the queue at once, and its bytes still go over for one that stays', async () => {
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { limits: { total: null, perPort: 1 }, capQueueMax: 1 });
+    const a = client(port);
+    a.socket.write('a');
+    await until(() => a.text() === 'a');
+    // A client that gives up: connects, waits, closes (a FIN, as a timed-out database client does).
+    const gone = client(port);
+    gone.socket.write('x');
+    await until(() => err.length === 1);
+    gone.socket.end();
+    await gone.ended;
+    // Its place is free: the next one waits rather than being closed as one past capQueueMax.
+    const b = client(port);
+    b.socket.write('b1');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    b.socket.write('b2');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(forward.totals().failed).toBe(0);
+    a.socket.end();
+    await a.ended;
+    await until(() => b.text() === 'b1b2');
+    b.socket.end();
+    await b.ended;
+    expect(fwd.dials).toHaveLength(2);
+    expect(forward.totals()).toMatchObject({ connections: 3, failed: 0 });
+  });
+
+  it('keeps every byte of a large request through several waits out of a 429', async () => {
+    fwd.queue.set(3000, [BOX_CAP, BOX_CAP, BOX_CAP]);
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 30 });
+    const sent = Buffer.alloc(200 * 1024);
+    for (let i = 0; i < sent.length; i++) sent[i] = i % 251;
+    const c = client(port);
+    const echoed: Buffer[] = [];
+    c.socket.on('data', d => echoed.push(d));
+    c.socket.write(sent);
+    await until(() => c.bytes() === sent.length, 10_000);
+    expect(Buffer.concat(echoed).equals(sent)).toBe(true);
+    c.socket.end();
+    await c.ended;
+    expect(fwd.dials).toHaveLength(4);
+    expect(forward.totals()).toMatchObject({ connections: 1, failed: 0, bytesUp: sent.length });
+  });
+
+  it('ends a wait out of a 429, with no dial after it', async () => {
+    fwd.queue.set(3000, Array.from({ length: 200 }, () => BOX_CAP));
+    const { forward, ports: [port] } = await start(['3000:' + await freePort()], { capRetryMs: 400 });
+    const c = client(port);
+    await until(() => err.length === 1);
+    const started = Date.now();
+    c.socket.end();
+    await c.ended;
+    expect(Date.now() - started).toBeLessThan(300);
+    const dials = fwd.dials.length;
+    await new Promise(resolve => setTimeout(resolve, 600));
+    expect(fwd.dials.length).toBe(dials);
+    expect(forward.totals().failed).toBe(0);
+  });
+});
+
+describe('watchHangup', () => {
+  /** A connection as the forward accepts it (paused, half-open), and its client. */
+  async function pair(): Promise<{ server: Socket; client: Socket; close: () => Promise<void> }> {
+    let accepted!: (s: Socket) => void;
+    const got = new Promise<Socket>(resolve => { accepted = resolve; });
+    const srv = createServer({ allowHalfOpen: true, pauseOnConnect: true }, s => accepted(s));
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const client = connect({ port: (srv.address() as { port: number }).port, host: '127.0.0.1', allowHalfOpen: true });
+    client.on('error', () => {});
+    const server = await got;
+    server.on('error', () => {});
+    return { server, client, close: async () => { client.destroy(); server.destroy(); await new Promise(resolve => srv.close(resolve)); } };
+  }
+
+  it('hands back what it read, at most WAIT_READ_MAX, and reads it again next time without doubling it', async () => {
+    const { server, client, close } = await pair();
+    const sent = Buffer.alloc(200 * 1024, 7);
+    client.write(sent);
+    const stop = watchHangup(server, () => {});
+    await new Promise(resolve => setTimeout(resolve, 200));
+    expect(stop()).toBe(false);
+    expect(server.readableLength).toBeGreaterThanOrEqual(WAIT_READ_MAX);
+    // A second watch reads the handed-back bytes again: still one connection's budget.
+    const again = watchHangup(server, () => {});
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(again()).toBe(false);
+    const got: Buffer[] = [];
+    server.on('data', c => got.push(c));
+    server.resume();
+    await until(() => got.reduce((n, c) => n + c.length, 0) === sent.length);
+    expect(Buffer.concat(got).equals(sent)).toBe(true);
+    await close();
+  });
+
+  it("says the client left when its FIN is read but 'end' is still to come", async () => {
+    const { server, client, close } = await pair();
+    let gone = 0;
+    // Past the budget the watch pauses with bytes unread, so the FIN that follows is read
+    // into the stream but 'end' waits for them: only the stream's own state says so.
+    const stop = watchHangup(server, () => { gone++; });
+    client.write(Buffer.alloc(WAIT_READ_MAX + 1024, 1));
+    await until(() => server.isPaused());
+    // The EOF a read brings, set the way the socket sets it (whether a paused socket reads ahead
+    // to it depends on the Node version and the platform): 'end' is emitted on a later tick at
+    // the soonest, so stop, run in this one, has only the stream's state to go on.
+    server.push(null);
+    expect(stop()).toBe(true);
+    expect(gone).toBe(0);
+    await close();
+  });
+
+  it('says the client left, whether or not `gone` ran first', async () => {
+    const { server, client, close } = await pair();
+    let gone = 0;
+    const stop = watchHangup(server, () => { gone++; });
+    client.end('bye');
+    await until(() => gone > 0);
+    expect(stop()).toBe(true);
+    expect(stop()).toBe(true);
+    await close();
   });
 });

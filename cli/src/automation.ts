@@ -1,5 +1,6 @@
 import type { Api, Box } from './api.js';
 import type { CommandSpec, ParsedArgs } from './args.js';
+import { EFFORT_DETAILS, effortOption, effortWarning } from './effort.js';
 import { authedApi, session } from './commands.js';
 import type { Ctx } from './context.js';
 import { CliError, EXIT, usage, type ErrorCode, type ExitCode } from './errors.js';
@@ -40,6 +41,8 @@ const schedule = {
 } as const;
 const settings = {
   tier: { type: 'string' },
+  model: { type: 'string' },
+  effort: { type: 'string' },
   'max-minutes': { type: 'string' },
   'no-pr': { type: 'boolean' },
   'wake-box': { type: 'boolean' },
@@ -71,7 +74,24 @@ const ALERT_DETAILS = [
   'X-Termag-Signature: t=<unix>,v1=<HMAC-SHA256 of "<t>.<body>">. The secret is printed once, when set.',
 ].join('\n');
 
+const INCOMING_DETAILS = [
+  '--incoming-webhook gives the automation a secret URL another tool POSTs to (Jira Automation\'s',
+  '"Send web request", an alerting tool, a script); each call is an event, and events that arrive',
+  'together (within --settle, 10s by default, at most 10m) become one run whose brief carries them',
+  'as data. The URL is printed once; `termag automation incoming-url` shows it again. With no',
+  'schedule flags, the webhook is its only trigger. A box\'s own credential can\'t add or show one.',
+].join('\n');
+
 const SCHEDULE_USAGE = '(--every <15m|30m|1h|6h|1d|1w> [--at <HH:MM>] | --at <HH:MM> [--weekdays] | --cron "<m h dom mon dow>") [--tz <zone>]';
+
+const MODEL_DETAILS = [
+  '--model <model> is what its runs start on: opus, sonnet or haiku, or fireworks:<model> for an open-weight',
+  'model on Fireworks (fireworks:kimi-k3, a full model ID, or fireworks alone for your default).',
+  'Use vercel:<provider/model> to run on Vercel AI Gateway with your connected key.',
+  'Without it, Sonnet. An edit changes the next run. A run already going keeps',
+  'its own. default on an edit goes back to Sonnet.',
+  EFFORT_DETAILS,
+].join('\n');
 
 const SPACE_DETAILS = [
   '--space <name> attaches the automation to a space you can write to (editor or owner). Its files',
@@ -91,13 +111,17 @@ export const AUTOMATION_COMMANDS: Record<string, CommandSpec> = {
   },
   'automation create': {
     summary: 'Create an automation: a project whose prompt a fresh agent runs on a schedule; --preview shows the next runs and creates nothing',
-    usage: `termag automation create <box>/<name> ${SCHEDULE_USAGE} [--from <github-url|template|box/project>]\n`
-      + '       [--tier full|read] [--max-minutes <n>] [--no-pr] [--wake-box] [--space <name>]\n'
+    usage: `termag automation create <box>/<name> [${SCHEDULE_USAGE}] [--incoming-webhook [--settle <10s|2m>]]\n`
+      + '       [--from <github-url|template|box/project>]\n'
+      + '       [--model <model>] [--effort <level>] [--tier full|read] [--max-minutes <n>] [--no-pr] [--wake-box] [--space <name>]\n'
       + `       ${ALERT_USAGE}\n`
       + '       [--paused] [--preview] <prompt|->',
-    options: { ...schedule, ...settings, ...spaceOptions, ...alertOptions, from: { type: 'string' }, paused: { type: 'boolean' }, preview: { type: 'boolean' } },
+    options: {
+      ...schedule, ...settings, ...spaceOptions, ...alertOptions, from: { type: 'string' }, paused: { type: 'boolean' }, preview: { type: 'boolean' },
+      'incoming-webhook': { type: 'boolean' }, settle: { type: 'string' },
+    },
     maxArgs: 2,
-    details: `${SPACE_DETAILS}\n\n${ALERT_DETAILS}`,
+    details: `${INCOMING_DETAILS}\n\n${MODEL_DETAILS}\n\n${SPACE_DETAILS}\n\n${ALERT_DETAILS}`,
   },
   'automation show': {
     summary: 'Show an automation: its schedule, space folder, next runs and last runs with their state',
@@ -108,7 +132,7 @@ export const AUTOMATION_COMMANDS: Record<string, CommandSpec> = {
   'automation edit': {
     summary: 'Change an automation\'s schedule, prompt, name, space or settings; any change clears a pause',
     usage: `termag automation edit <automation> [${SCHEDULE_USAGE}] [--prompt <text|->] [--name <new-name>]\n`
-      + '       [--tier full|read] [--max-minutes <n>] [--pr|--no-pr] [--wake-box|--no-wake-box]\n'
+      + '       [--model <model>|default] [--effort <level>|default] [--tier full|read] [--max-minutes <n>] [--pr|--no-pr] [--wake-box|--no-wake-box]\n'
       + '       [--space <name>|--no-space]\n'
       + `       ${ALERT_USAGE} [--no-alert] [--health-alerts] [--no-webhook]`,
     options: {
@@ -117,7 +141,7 @@ export const AUTOMATION_COMMANDS: Record<string, CommandSpec> = {
       'no-alert': { type: 'boolean' }, 'health-alerts': { type: 'boolean' }, 'no-webhook': { type: 'boolean' },
     },
     maxArgs: 1,
-    details: `${SPACE_DETAILS}\n\n${ALERT_DETAILS}\n--no-alert clears the prefix and the regex; --no-webhook removes the webhook and its secret.\n\n`
+    details: `${MODEL_DETAILS}\n\n${SPACE_DETAILS}\n\n${ALERT_DETAILS}\n--no-alert clears the prefix and the regex; --no-webhook removes the webhook and its secret.\n\n`
       + '--space with another space leaves the files in the old one where they are: the orchestrator\n'
       + 'does not copy them. --no-space detaches it; its files stay in the space.',
   },
@@ -146,6 +170,40 @@ export const AUTOMATION_COMMANDS: Record<string, CommandSpec> = {
     usage: 'termag automation rm <automation> [--yes]',
     maxArgs: 1,
   },
+  'automation incoming-add': {
+    summary: 'Give an automation an incoming webhook: a secret URL whose calls start runs; the URL is printed once',
+    usage: 'termag automation incoming-add <automation> [--settle <10s|2m>]',
+    options: { settle: { type: 'string' } },
+    maxArgs: 1,
+    details: INCOMING_DETAILS,
+  },
+  'automation incoming-url': {
+    summary: 'Show an incoming webhook\'s whole URL, with its secret',
+    usage: 'termag automation incoming-url <automation> [<trigger>]',
+    maxArgs: 2,
+  },
+  'automation incoming-rotate': {
+    summary: 'Give an incoming webhook a new secret: the old URL stops working at once, and the new one is printed',
+    usage: 'termag automation incoming-rotate <automation> [<trigger>]',
+    maxArgs: 2,
+  },
+  'automation incoming-revoke': {
+    summary: 'Revoke an incoming webhook\'s URL: its calls answer 404 until a rotate; its events stay',
+    usage: 'termag automation incoming-revoke <automation> [<trigger>]',
+    maxArgs: 2,
+  },
+  'automation incoming-rm': {
+    summary: 'Remove an incoming webhook trigger and its secret; its events stay',
+    usage: 'termag automation incoming-rm <automation> [<trigger>]',
+    maxArgs: 2,
+  },
+  'automation events': {
+    summary: 'List what arrived at an automation\'s incoming webhooks, and whether each started a run, merged or was skipped',
+    usage: 'termag automation events <automation> [--run <run>]',
+    options: { run: { type: 'string' } },
+    maxArgs: 1,
+    details: 'With --run, the events of that run, oldest first, as its brief had them. --json adds their whole payloads. From a box, which is what a run uses, the text the sender chose is left out: it gets each event\'s outcome and size.',
+  },
 };
 
 export const AUTOMATION_ALIASES: Record<string, string> = {
@@ -171,14 +229,35 @@ export interface RunView {
   durationSec: number | null;
 }
 
+/**
+ * What starts an automation, as one string: `<cron> <zone>` for the one
+ * schedule every automation had before triggers (so that output reads as
+ * it always has), else the triggers in words.
+ */
+export function triggersText(a: Pick<AutomationView, 'schedule' | 'timezone' | 'triggers' | 'triggersLabel'>): string {
+  const t = a.triggers;
+  if (!t || (t.length === 1 && t[0].kind === 'schedule' && a.schedule)) return a.schedule ? `${a.schedule} ${a.timezone}` : '-';
+  return a.triggersLabel || t.map(x => x.words).join(' · ') || '-';
+}
+
+/** Whether triggersText is the plain `<cron> <zone>` of one schedule. */
+function onlyOneSchedule(a: Pick<AutomationView, 'schedule' | 'triggers'>): boolean {
+  return !a.triggers || (a.triggers.length === 1 && a.triggers[0].kind === 'schedule' && !!a.schedule);
+}
+
 export interface AutomationView {
   id: string;
   projectId: string;
   projectName: string;
   instanceId: string | null;
   repoUrl: string | null;
-  schedule: string;
-  timezone: string;
+  /** The first schedule trigger's cron and zone; null when it has none. */
+  schedule: string | null;
+  timezone: string | null;
+  /** Every trigger, ORed (absent from orchestrators before triggers). */
+  triggers?: Array<{ id: string; kind: string; spec: string; words: string; url?: string | null; revokedAt?: string | null; lastEventAt?: string | null }>;
+  /** The triggers in words, joined with ' · ' (absent from orchestrators before triggers). */
+  triggersLabel?: string;
   prompt: string;
   tier: string;
   enabled: boolean;
@@ -207,6 +286,14 @@ export interface AutomationView {
   /** The space it lives in, and its folder there; null with no space (absent from orchestrators before spaces). */
   spaceName?: string | null;
   spaceFolder?: string | null;
+  /** What the next run starts on: main's agent row (absent from orchestrators before the model choice). */
+  chatProvider?: string | null;
+  backend?: string | null;
+  model?: string | null;
+  /** The effort its runs start at (null: the default); absent from orchestrators before --effort. */
+  effort?: string | null;
+  /** Why an asked --effort was not kept (effort-choice-enabled off). */
+  effortIgnored?: string;
   runs?: RunView[];
 }
 
@@ -309,7 +396,50 @@ function settingsBody(args: ParsedArgs): Record<string, unknown> {
   if (args.options['wake-box'] === true && args.options['no-wake-box'] === true) throw usage('--wake-box and --no-wake-box contradict each other');
   if (args.options['wake-box'] === true) out.wakeBox = true;
   if (args.options['no-wake-box'] === true) out.wakeBox = false;
+  const model = str(args, 'model');
+  if (model !== undefined) out.modelArg = modelArg(model);
+  const effort = effortOption(args);
+  if (effort) out.effort = effort;
   return out;
+}
+
+/** A Fireworks model as `--model` names it: `fireworks`, or `fireworks:<id>` (a full id, or its last part). */
+const FIREWORKS_MODEL = /^fireworks(?::[A-Za-z0-9._/-]{1,200})?$/;
+
+/**
+ * `--model`: a Claude tier, `fireworks[:<model>]`, or `default` (an edit's way back to Sonnet), as the
+ * orchestrator's modelArg takes it (backend routes/cliAutomations.ts), which resolves and checks it.
+ */
+export function modelArg(raw: string): string {
+  const value = raw.trim();
+  const lower = value.toLowerCase();
+  if (['opus', 'sonnet', 'haiku', 'default'].includes(lower)) return lower;
+  const fw = /^fireworks(?=$|:)/i.test(value) ? `fireworks${value.slice('fireworks'.length)}` : value;
+  if (FIREWORKS_MODEL.test(fw) && fw !== 'fireworks:') return fw;
+  const vercel = value.replace(/^vercel:/i, 'vercel:');
+  if (/^vercel:[a-z0-9-]+\/[a-z0-9._-]{1,120}$/.test(vercel)) return vercel;
+  throw usage('--model takes opus, sonnet, haiku, fireworks:<model>, or vercel:<provider/model>. On an edit, it also takes default.');
+}
+
+/** Whether the view starts on the --model asked for; an orchestrator from before `modelArg` drops it and says nothing. */
+export function modelApplied(asked: string, a: Pick<AutomationView, 'backend' | 'model'>): boolean {
+  if (asked === 'default') return a.backend == null && (a.model == null || a.model === 'sonnet');
+  // A named Fireworks model must be the one stored (its full id, or its last segment); bare `fireworks` is the
+  // owner's default, which the CLI can't resolve, so any Fireworks model counts.
+  if (asked.startsWith('fireworks:')) {
+    const want = asked.slice('fireworks:'.length);
+    return a.backend === 'fireworks' && !!a.model && (a.model === want || (!want.includes('/') && a.model.split('/').pop() === want));
+  }
+  if (asked === 'fireworks') return a.backend === 'fireworks';
+  if (asked.startsWith('vercel:')) return a.backend === 'vercel' && a.model === asked.slice('vercel:'.length);
+  return a.backend == null && (a.model ?? 'sonnet') === asked;
+}
+
+/** The view's model: main's row, as the next run starts on it (absent from orchestrators before it). */
+export function modelOf(a: Pick<AutomationView, 'backend' | 'model'>): string {
+  if (a.backend === 'fireworks') return a.model ? `${a.model.split('/').pop()} on Fireworks (fireworks:${a.model})` : 'Fireworks, your default';
+  if (a.backend === 'vercel') return a.model ? `${a.model} on Vercel AI Gateway (vercel:${a.model})` : 'Vercel AI Gateway default';
+  return a.model ?? 'sonnet (the default)';
 }
 
 /**
@@ -510,7 +640,7 @@ async function cmdList(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
     shown.map(a => [
       refOf(a, boxes),
       a.id,
-      `${a.schedule} ${a.timezone}`,
+      triggersText(a),
       stateOf(a),
       a.next[0] ? formatDate(a.next[0]) : '-',
       a.lastRun ? `${runState(a.lastRun)} ${formatDate(a.lastRun.scheduledFor)}` : '-',
@@ -529,11 +659,15 @@ async function cmdCreate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const ref = arg(args, 0, '<box>/<name>', 'automation create');
   const { box: boxName, project: name } = parseProjectRef(ref);
   const cron = scheduleOptions(args);
-  if (!cron) throw usage(`An automation needs a schedule: ${SCHEDULE_USAGE}`);
+  const incoming = args.options['incoming-webhook'] === true;
+  if (!cron && !incoming) throw usage(`An automation needs a trigger: ${SCHEDULE_USAGE}, or --incoming-webhook`);
+  const settle = str(args, 'settle');
+  if (settle !== undefined && !incoming) throw usage('--settle goes with --incoming-webhook');
   const timezone = str(args, 'tz') ?? localTimezone();
   const api = await automationApi(ctx, args);
 
   if (args.options.preview === true) {
+    if (!cron) throw usage('--preview shows a schedule\'s next runs; give one');
     const p = await api.request<Preview>('POST', '/automations/preview', { schedule: cron, timezone });
     if (args.json) ctx.out(json(p));
     else printPreview(ctx, p);
@@ -549,19 +683,31 @@ async function cmdCreate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const box = findBox(await listBoxes(api), boxName);
   if (!box) throw new CliError('not_found', `No box named "${boxName}". Run \`termag box list\`.`);
   const from = str(args, 'from');
+  // With an incoming webhook the triggers go as a list; a schedule alone as the fields every orchestrator takes.
+  const triggers = incoming
+    ? { triggers: [...(cron ? [`schedule[${cron}] tz=${timezone}`] : []), settle === undefined ? 'webhook' : `webhook settle=${settle}`] }
+    : { schedule: cron, timezone };
   const body: Record<string, unknown> = {
-    name, instanceId: box.id, schedule: cron, timezone, prompt, ...settingsBody(args), ...alertsBody(args), ...inSpace,
+    name, instanceId: box.id, ...triggers, prompt, ...settingsBody(args), ...alertsBody(args), ...inSpace,
     ...(from !== undefined ? { from } : {}),
     ...(args.options.paused === true ? { enabled: false } : {}),
   };
-  const res = await api.request<{ project: { id: string; name: string }; automation: AutomationView; next: string[]; webhookSecret?: string }>('POST', '/automations', body)
+  const res = await api.request<{ project: { id: string; name: string }; automation: AutomationView; next: string[]; webhookSecret?: string; incomingWebhooks?: MintedUrl[]; warning?: string }>('POST', '/automations', body)
     .catch(err => spaceError(err, inSpace.spaceName));
   const a = res.automation;
+  // Before the JSON return: a dropped --model is said on stderr whatever stdout carries.
+  if (typeof body.modelArg === 'string') warnIgnoredModel(ctx, body.modelArg, a);
+  const effortSaid = typeof body.effort === 'string' ? effortWarning(body.effort, { effort: a.effort, effortIgnored: (res as { effortIgnored?: string }).effortIgnored }) : null;
+  if (effortSaid) ctx.err(`termag: warning: ${effortSaid}`);
   if (args.json) { ctx.out(json({ ref: `${box.name}/${a.projectName}`, ...res })); return EXIT.OK; }
-  ctx.out(`Created automation ${box.name}/${a.projectName} (${a.id}): ${a.schedule} ${a.timezone}, ${a.tier} tier${a.enabled ? '' : ', paused'}.`);
+  ctx.out(`Created automation ${box.name}/${a.projectName} (${a.id}): ${triggersText(a)}, ${a.tier} tier${a.enabled ? '' : ', paused'}.`);
+  if (typeof body.modelArg === 'string' && modelApplied(body.modelArg, a)) ctx.out(`Model: ${modelOf(a)}`);
+  if (typeof body.effort === 'string' && !effortSaid && a.effort) ctx.out(`Effort: ${a.effort}`);
   if (a.enabled && res.next.length) ctx.out(`Next runs: ${res.next.map(formatDate).join(', ')}`);
   if (a.spaceName) ctx.out(`Its files live in ${spaceOf(a)}`);
   for (const line of webhookSecretLines({ webhook: a.webhook, webhookSecret: res.webhookSecret })) ctx.out(line);
+  for (const m of res.incomingWebhooks ?? []) for (const line of mintedLines(m)) ctx.out(line);
+  if (res.warning) ctx.out(`Note: ${res.warning}`);
   ctx.out(`Run it now with \`termag automation run ${box.name}/${a.projectName}\`.`);
   return EXIT.OK;
 }
@@ -578,17 +724,20 @@ async function cmdShow(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   if (args.json) { ctx.out(json({ ref, ...a, runs })); return EXIT.OK; }
   ctx.out(`${ref} (${a.id})`);
   const rows: Array<[string, string]> = [
-    ['Schedule', `${a.schedule} (${a.timezone})`],
+    onlyOneSchedule(a) ? ['Schedule', `${a.schedule} (${a.timezone})`] : ['Triggers', triggersText(a)],
     ['State', stateOf(a) + (a.owner ? '' : ', shared with you')],
     ...(a.boxStartFailures ? [['Box', boxStartFailures(a.boxStartFailures)] as [string, string]] : []),
     ['Next runs', a.next.map(formatDate).join(', ') || '-'],
+    ...(a.backend !== undefined || a.model !== undefined ? [['Model', modelOf(a)] as [string, string]] : []),
+    ...(a.effort ? [['Effort', a.effort] as [string, string]] : []),
     ['Tier', `${a.tier}, at most ${a.maxRunMinutes} min a run${a.prOnChange ? ', opens a draft PR when it commits' : ''}${a.wakeBox ? ', wakes its box' : ''}`],
     ['Repository', a.repoUrl ?? '-'],
     ['Space', spaceOf(a)],
     ...(a.alertTarget !== undefined ? [['Alerts', alertsOf(a) + sendErrorsOf(a, Date.now())] as [string, string]] : []),
     ...(a.webhook ? [['Webhook', `${a.webhook.host} (run.done, run.failed, automation.paused)`] as [string, string]] : []),
+    ...incomingOf(a).map(t => ['Incoming', incomingLine(t)] as [string, string]),
     ['Prompt', oneLine(a.prompt, 100)],
-    ['Web', `${api.host}/automations/${a.projectId}`],
+    ['Web', `${api.host}/labs/automations/${encodeURIComponent(a.projectId)}`],
   ];
   const width = Math.max(...rows.map(([k]) => k.length)) + 1;
   for (const [k, v] of rows) ctx.out(`${(k + ':').padEnd(width)} ${v}`);
@@ -636,16 +785,27 @@ async function cmdEdit(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
     // The automation's name is its project's: renamed as `termag project rename` renames it.
     await api.request('POST', `/projects/${encodeURIComponent(a.projectId)}/rename`, { name: newName });
     // The PATCH's answer is the only place a new webhook secret ever appears: keep it past the refresh.
-    const { webhookSecret } = a;
-    a = { ...(await api.request<AutomationView>('GET', `/automations/${encodeURIComponent(a.id)}`)), ...(webhookSecret ? { webhookSecret } : {}) };
+    // The PATCH's own words (a one-time webhook secret, why an --effort was not kept) don't come back on a GET.
+    const { webhookSecret, effortIgnored } = a;
+    a = { ...(await api.request<AutomationView>('GET', `/automations/${encodeURIComponent(a.id)}`)), ...(webhookSecret ? { webhookSecret } : {}), ...(effortIgnored ? { effortIgnored } : {}) };
   }
   const boxes = await listBoxes(api);
+  if (typeof body.modelArg === 'string') warnIgnoredModel(ctx, body.modelArg, a);
+  const effortSaid = typeof body.effort === 'string' ? effortWarning(body.effort, a) : null;
+  if (effortSaid) ctx.err(`termag: warning: ${effortSaid}`);
   if (args.json) { ctx.out(json({ ref: refOf(a, boxes), ...a })); return EXIT.OK; }
-  ctx.out(`Updated ${refOf(a, boxes)}${newName !== undefined ? ` (was ${ref})` : ''}: ${a.schedule} ${a.timezone}, ${stateOf(a)}.`);
+  ctx.out(`Updated ${refOf(a, boxes)}${newName !== undefined ? ` (was ${ref})` : ''}: ${triggersText(a)}, ${stateOf(a)}.`);
+  if (typeof body.modelArg === 'string' && modelApplied(body.modelArg, a)) ctx.out(`Model: ${modelOf(a)}`);
+  if (typeof body.effort === 'string' && !effortSaid) ctx.out(`Effort: ${a.effort ?? 'the default'}`);
   if (a.next.length) ctx.out(`Next runs: ${a.next.map(formatDate).join(', ')}`);
   if (before) for (const line of spaceMoveNote(before, a)) ctx.out(line);
   for (const line of webhookSecretLines(a)) ctx.out(line);
   return EXIT.OK;
+}
+
+/** A warning on stderr when the orchestrator did not take --model (one from before `modelArg` drops it silently). */
+function warnIgnoredModel(ctx: Ctx, asked: string, a: AutomationView): void {
+  if (!modelApplied(asked, a)) ctx.err(`termag: warning: the orchestrator ignored --model ${asked} (it predates it); runs start on ${modelOf(a)}`);
 }
 
 /** What `edit` says when the space changed: where the files are now, and that the old space's stay. */
@@ -711,7 +871,126 @@ async function cmdRm(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   return EXIT.OK;
 }
 
+interface MintedUrl { triggerId: string; url: string; warning?: string }
+type IncomingTrigger = NonNullable<AutomationView['triggers']>[number];
+
+function incomingOf(a: Pick<AutomationView, 'triggers'>): IncomingTrigger[] {
+  return (a.triggers ?? []).filter(t => t.kind === 'webhook');
+}
+
+/** One incoming webhook, for `show`: its id, its masked URL or that it is revoked, and when it was last called. */
+export function incomingLine(t: IncomingTrigger): string {
+  const where = t.revokedAt ? 'revoked (rotate it for a new URL)' : t.url ?? '-';
+  return `${t.id} ${where} · ${t.words}${t.lastEventAt ? ` · last call ${formatDate(t.lastEventAt)}` : ''}`;
+}
+
+/** What add and rotate print: the whole URL, once. */
+export function mintedLines(m: MintedUrl): string[] {
+  return [
+    `Incoming webhook ${m.triggerId}: ${m.url}`,
+    'The URL is the secret: anyone who has it can start runs. POST JSON or text to it; `termag automation incoming-url` shows it again.',
+  ];
+}
+
+/** The automation's incoming webhook a command names: the one given, or its only one. */
+async function incomingTarget(ctx: Ctx, args: ParsedArgs, command: string): Promise<{ api: Api; id: string; ref: string; triggerId: string }> {
+  const api = await automationApi(ctx, args);
+  const { id, ref } = await resolveAutomation(api, arg(args, 0, '<automation>', command));
+  const given = args.args[1];
+  if (given) return { api, id, ref, triggerId: given };
+  const a = await api.request<AutomationView>('GET', `/automations/${encodeURIComponent(id)}`);
+  const hooks = incomingOf(a);
+  if (hooks.length === 1) return { api, id, ref, triggerId: hooks[0].id };
+  if (hooks.length === 0) throw new CliError('not_found', `${ref} has no incoming webhook; \`termag automation incoming-add ${ref}\` adds one.`);
+  throw usage(`${ref} has ${hooks.length} incoming webhooks; name one: ${hooks.map(t => t.id).join(', ')}`);
+}
+
+const triggerPath = (id: string, triggerId: string, rest = '') => `/automations/${encodeURIComponent(id)}/triggers/${encodeURIComponent(triggerId)}${rest}`;
+
+async function cmdIncomingAdd(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const api = await automationApi(ctx, args);
+  const { id, ref } = await resolveAutomation(api, arg(args, 0, '<automation>', 'automation incoming-add'));
+  const settle = str(args, 'settle');
+  const m = await api.request<MintedUrl>('POST', `/automations/${encodeURIComponent(id)}/triggers`, { kind: 'webhook', ...(settle !== undefined ? { settle } : {}) });
+  if (args.json) { ctx.out(json({ ref, triggerId: m.triggerId, url: m.url, ...(m.warning ? { warning: m.warning } : {}) })); return EXIT.OK; }
+  for (const line of mintedLines(m)) ctx.out(line);
+  if (m.warning) ctx.out(`Note: ${m.warning}`);
+  return EXIT.OK;
+}
+
+async function cmdIncomingUrl(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const { api, id, ref, triggerId } = await incomingTarget(ctx, args, 'automation incoming-url');
+  const m = await api.request<MintedUrl>('GET', triggerPath(id, triggerId, '/url'));
+  ctx.out(args.json ? json({ ref, ...m }) : m.url);
+  return EXIT.OK;
+}
+
+async function cmdIncomingRotate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const { api, id, ref, triggerId } = await incomingTarget(ctx, args, 'automation incoming-rotate');
+  const m = await api.request<MintedUrl>('POST', triggerPath(id, triggerId, '/rotate'));
+  if (args.json) { ctx.out(json({ ref, ...m })); return EXIT.OK; }
+  ctx.out(`Rotated ${triggerId} of ${ref}: the old URL stops working now.`);
+  for (const line of mintedLines(m)) ctx.out(line);
+  return EXIT.OK;
+}
+
+async function cmdIncomingRevoke(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const { api, id, ref, triggerId } = await incomingTarget(ctx, args, 'automation incoming-revoke');
+  await api.request('POST', triggerPath(id, triggerId, '/revoke'));
+  if (args.json) ctx.out(json({ ref, triggerId, revoked: true }));
+  else ctx.out(`Revoked ${triggerId} of ${ref}: its URL answers 404; \`termag automation incoming-rotate ${ref} ${triggerId}\` makes a new one.`);
+  return EXIT.OK;
+}
+
+async function cmdIncomingRm(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const { api, id, ref, triggerId } = await incomingTarget(ctx, args, 'automation incoming-rm');
+  await api.request('DELETE', triggerPath(id, triggerId));
+  if (args.json) ctx.out(json({ ref, triggerId, removed: true }));
+  else ctx.out(`Removed ${triggerId} from ${ref}.`);
+  return EXIT.OK;
+}
+
+export interface EventView {
+  id: string;
+  triggerId: string | null;
+  receivedAt: string;
+  state: string;
+  reason: string | null;
+  outcome: string;
+  run: { id: string; name: string; state: string } | null;
+  contentType: string | null;
+  bytes: number;
+  /** True when the server left the sender's text out for this caller (a box's credential). */
+  textHidden?: boolean;
+  preview: string;
+  payload?: unknown;
+}
+
+async function cmdEvents(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const api = await automationApi(ctx, args);
+  const { id, ref } = await resolveAutomation(api, arg(args, 0, '<automation>', 'automation events'));
+  const run = str(args, 'run');
+  const params = new URLSearchParams();
+  if (run !== undefined) params.set('run', run);
+  if (args.json) params.set('full', '1');
+  const q = params.size ? `?${params}` : '';
+  const res = await api.request<{ events: EventView[] }>('GET', `/automations/${encodeURIComponent(id)}/events${q}`);
+  if (args.json) { ctx.out(json({ ref, ...res })); return EXIT.OK; }
+  if (res.events.length === 0) { ctx.out(run !== undefined ? `Run ${run} of ${ref} has no events.` : `No events for ${ref} yet.`); return EXIT.OK; }
+  ctx.out(table(
+    ['ARRIVED', 'OUTCOME', 'BYTES', 'PAYLOAD'],
+    res.events.map(e => [formatDate(e.receivedAt), e.outcome, String(e.bytes), e.textHidden ? '(not shown on a box)' : e.preview === '' ? '(empty body)' : oneLine(e.preview, 60)]),
+  ));
+  return EXIT.OK;
+}
+
 export const AUTOMATION_HANDLERS: Record<string, (ctx: Ctx, args: ParsedArgs) => Promise<ExitCode>> = {
+  'automation incoming-add': cmdIncomingAdd,
+  'automation incoming-url': cmdIncomingUrl,
+  'automation incoming-rotate': cmdIncomingRotate,
+  'automation incoming-revoke': cmdIncomingRevoke,
+  'automation incoming-rm': cmdIncomingRm,
+  'automation events': cmdEvents,
   'automation list': cmdList,
   'automation create': cmdCreate,
   'automation show': cmdShow,

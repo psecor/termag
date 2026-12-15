@@ -23,6 +23,15 @@ export type RefusalCode =
 /** Worth one more try on a new connection: an overlap deploy's dial-back or a draining process. */
 export const RETRY_CODES: ReadonlySet<string> = new Set(['tunnel_failed', 'draining']);
 
+/**
+ * Refusals a connection waits out rather than be closed with: the caps (`too_many_tunnels`), and a
+ * port or box with nothing behind it yet (`port_closed`, `box_parked`). A client closed on these
+ * takes it as transient and reconnects at once — the loop that dialled a box's CockroachDB 253,000
+ * times while it wasn't running (2026-11-10). The wait is the same
+ * as at the caps: up to the connection's deadline, pauses doubling, then it is closed anyway.
+ */
+export const WAIT_CODES: ReadonlySet<string> = new Set(['too_many_tunnels', 'port_closed', 'box_parked']);
+
 /** The WebSocket close codes of contract section 4. */
 export const CLOSE = {
   NORMAL: 1000,

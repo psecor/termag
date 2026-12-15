@@ -71,12 +71,17 @@ func TestHookIsQuietWhenManaged(t *testing.T) {
 	}
 }
 
-func TestUnportedMemoryFallsBack(t *testing.T) {
-	for _, sub := range []string{"add", "edit", "rm", "log", "pane-claude"} {
+// Every space memory subcommand runs in Go: none hands its run to Node. add, edit and rm without a
+// name are usage errors, and pane-claude without a key is exit 2 with nothing said.
+func TestNoMemorySubcommandFallsBack(t *testing.T) {
+	for _, sub := range []string{"add", "edit", "rm"} {
 		a := &ParsedArgs{Args: []string{sub}}
-		if _, err := cmdSpaceMemory(&Ctx{}, a); err != errFallback {
+		if _, err := cmdSpaceMemory(&Ctx{}, a); err == errFallback || err == nil || !strings.HasPrefix(err.Error(), "Usage: termag space memory "+sub) {
 			t.Errorf("%s: %v", sub, err)
 		}
+	}
+	if code, err := cmdSpaceMemory(&Ctx{}, &ParsedArgs{Args: []string{"pane-claude"}}); code != ExitUsage || err != nil {
+		t.Errorf("pane-claude: %d %v", code, err)
 	}
 }
 
@@ -89,6 +94,27 @@ func TestHookWithoutMemory(t *testing.T) {
 	a, _ := ParseCommandLine([]string{"space", "memory", "context", "--hook", "SessionStart"})
 	if code, err := cmdSpaceMemory(c, a); code != 0 || err != nil || len(out) != 0 {
 		t.Fatalf("%d %v %v", code, err, out)
+	}
+}
+
+func TestCursorSessionStartHookAndImportedGuard(t *testing.T) {
+	home := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(home, ".termag", "spaces"), 0o700)
+	cursorJSON := `{"session_id":"cursor-1234","cursor_version":"2026.11.22-e9042b2","workspace_roots":["/tmp/ws"]}`
+	for _, claudeHook := range []string{"SessionStart", "UserPromptSubmit"} {
+		var out []string
+		c := &Ctx{Env: map[string]string{}, Home: home, Stdin: strings.NewReader(cursorJSON), Out: func(s string) { out = append(out, s) }, Err: func(string) {}, Now: time.Now}
+		a, _ := ParseCommandLine([]string{"space", "memory", "context", "--hook", claudeHook})
+		if code, err := cmdSpaceMemory(c, a); code != 0 || err != nil || len(out) != 0 {
+			t.Fatalf("%s under Cursor should be silent: %d %v %v", claudeHook, code, err, out)
+		}
+	}
+	var out []string
+	c := &Ctx{Env: map[string]string{}, Home: home, Stdin: strings.NewReader(cursorJSON), Out: func(s string) { out = append(out, s) }, Err: func(string) {}, Now: time.Now}
+	a, _ := ParseCommandLine([]string{"space", "memory", "context", "--hook", "sessionStart"})
+	// Cursor's own sessionStart is answered, with nothing to say when no space has memory.
+	if code, err := cmdSpaceMemory(c, a); code != 0 || err != nil || len(out) != 0 {
+		t.Fatalf("sessionStart: %d %v %v", code, err, out)
 	}
 }
 

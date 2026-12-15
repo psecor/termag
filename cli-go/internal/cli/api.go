@@ -31,12 +31,18 @@ type BearerSource func(ctx context.Context, rejected string, validFor time.Durat
 
 // Api is the client for the orchestrator's /api/cli/v1 (api.ts).
 type Api struct {
-	Host    string
-	Token   string       // a fixed bearer, or ""
-	Source  BearerSource // asked before every request when set
-	Client  *http.Client
-	Timeout time.Duration
+	Host             string
+	Token            string       // a fixed bearer, or ""
+	Source           BearerSource // asked before every request when set
+	Client           *http.Client
+	Timeout          time.Duration
+	MaxResponseBytes int64 // zero keeps the default response handling
+	// Headers go on every request besides the CLI's own (an agent step's lease, process_attempt.go).
+	Headers map[string]string
 }
+
+// octetBody is a request body sent as raw bytes rather than JSON (api.ts's requestBytes).
+type octetBody []byte
 
 // cliRequest is the URL, headers and body of a request to the CLI API.
 type cliRequest struct {
@@ -47,12 +53,17 @@ type cliRequest struct {
 }
 
 func newCLIRequest(host, method, path string, body any, token string) (cliRequest, error) {
-	h := map[string]string{"Accept": "application/json", "User-Agent": "termag-cli/" + Version}
+	h := map[string]string{"Accept": "application/json", "User-Agent": "termag-cli-go/" + Version}
 	if token != "" {
 		h["Authorization"] = "Bearer " + token
 	}
 	r := cliRequest{URL: host + apiPrefix + path, Method: method, Headers: h}
-	if body != nil {
+	if b, ok := body.(octetBody); ok {
+		// requestBytes (api.ts): the bytes as sent, as application/octet-stream.
+		h["Content-Type"] = "application/octet-stream"
+		s := string(b)
+		r.Body = &s
+	} else if body != nil {
 		h["Content-Type"] = "application/json"
 		s := CompactJSON(body)
 		r.Body = &s
@@ -83,6 +94,14 @@ func (a *Api) Request(ctx context.Context, method, path string, body any, out an
 
 // RequestRaw is Request returning the answer's JSON as sent (nil for a 204).
 func (a *Api) RequestRaw(ctx context.Context, method, path string, body any) (json.RawMessage, error) {
+	res, err := a.requestResponse(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	return a.decode(res)
+}
+
+func (a *Api) requestResponse(ctx context.Context, method, path string, body any) (*rawResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -110,7 +129,7 @@ func (a *Api) RequestRaw(ctx context.Context, method, path string, body any) (js
 			}
 		}
 	}
-	return a.decode(res)
+	return res, nil
 }
 
 func (a *Api) client() *http.Client {
@@ -142,13 +161,23 @@ func (a *Api) send(parent context.Context, method, path string, body any, token 
 	for k, v := range req.Headers {
 		hr.Header.Set(k, v)
 	}
+	for k, v := range a.Headers {
+		hr.Header.Set(k, v)
+	}
 	res, err := a.client().Do(hr)
 	if err == nil {
 		defer res.Body.Close()
 		var text []byte
 		// A 204's body, and a redirect's, is never read.
 		if res.StatusCode != 204 && !(res.StatusCode >= 300 && res.StatusCode < 400) {
-			text, err = io.ReadAll(res.Body)
+			reader := io.Reader(res.Body)
+			if a.MaxResponseBytes > 0 {
+				reader = io.LimitReader(reader, a.MaxResponseBytes+1)
+			}
+			text, err = io.ReadAll(reader)
+			if a.MaxResponseBytes > 0 && int64(len(text)) > a.MaxResponseBytes {
+				return nil, newErr("failed", "Orchestrator response exceeded the size limit")
+			}
 		}
 		if err == nil {
 			return &rawResponse{status: res.StatusCode, headers: res.Header, text: text}, nil
@@ -268,6 +297,13 @@ func (a *Api) decode(res *rawResponse) (json.RawMessage, error) {
 		e.Code = "conflict"
 	case st == 412:
 		e.Code = "changed"
+	// Permanent until a person acts (the space is full, history included, or the file is over 5 GiB): exit 7, retry: never.
+	case st == 413 && (code == "quota_exceeded" || code == "file_too_large"):
+		e.Code = "refused"
+	// Transient, but only with backoff: exit 8, retry: backoff.
+	case st == 429 && code == "rate_limited":
+		e.Code = "throttled"
+		e.RetryAfter = strings.TrimSpace(res.headers.Get("Retry-After"))
 	default:
 		e.Code = "failed"
 	}

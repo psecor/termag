@@ -1,13 +1,11 @@
 package cli
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 )
 
@@ -15,7 +13,7 @@ import (
 // argv, environment and terminal, by exec (the process becomes Node; its exit code is Node's).
 
 // errFallback, returned by a handler before it has done anything, hands the run to Node
-// (`ask --new-box`, the parts of `space memory` that are not ported yet).
+// (`space ls/get/url/rm/mv/share/unshare` with Project files or My files in play).
 var errFallback = errors.New("fallback to the Node CLI")
 
 // cliCheckout is the termag checkout the Node CLI runs from: TERMAG_CLI_CHECKOUT (the launcher
@@ -83,30 +81,4 @@ func execNode(c *Ctx, argv []string) error {
 		return newErr("failed", "could not run the Node CLI: "+err.Error())
 	}
 	return nil
-}
-
-// runNodeChild runs the Node CLI as a child on this terminal; with capture, its stdout is returned.
-func runNodeChild(args []string, capture bool) (int, string, error) {
-	env := environMap()
-	node, script, err := nodeCommand(env)
-	if err != nil {
-		return 0, "", err
-	}
-	cmd := exec.Command(node, append([]string{script}, args...)...)
-	cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
-	var out bytes.Buffer
-	if capture {
-		cmd.Stdout = &out
-	} else {
-		cmd.Stdout = os.Stdout
-	}
-	err = cmd.Run()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return ee.ExitCode(), out.String(), nil
-	}
-	if err != nil {
-		return 0, "", err
-	}
-	return 0, strings.TrimRight(out.String(), "\n"), nil
 }

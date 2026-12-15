@@ -1,0 +1,19 @@
+Give an automation an incoming webhook: a secret URL whose calls start runs; the URL is printed once.
+
+Usage: termag automation incoming-add <automation> [--settle <10s|2m>]
+
+--incoming-webhook gives the automation a secret URL another tool POSTs to (Jira Automation's
+"Send web request", an alerting tool, a script); each call is an event, and events that arrive
+together (within --settle, 10s by default, at most 10m) become one run whose brief carries them
+as data. The URL is printed once; `termag automation incoming-url` shows it again. With no
+schedule flags, the webhook is its only trigger. A box's own credential can't add or show one.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

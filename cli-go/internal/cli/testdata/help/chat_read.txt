@@ -1,0 +1,19 @@
+Read the conversation text for a Termag chat URL.
+
+Usage: termag chat read <Termag chat URL> [--approval <id>] [--json]
+
+Copy the chat URL (…/p/<project>?ws=<workstream>), from the desktop chat or Phone view (…/m/p/…). Without ws, read main.
+A signed-in device can read chats it can open in Termag. On a box, open the printed link
+in a browser as the box owner and approve, then rerun with the printed --approval ID.
+The approval lets this box read just that chat for five minutes. Reading uses available
+history without waking the chat's box. JSON includes messages, stored and incomplete.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

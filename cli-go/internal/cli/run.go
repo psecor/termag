@@ -20,15 +20,20 @@ var handlers = map[string]Handler{
 	"whoami":       cmdWhoami,
 	"box list":     cmdBoxList,
 	"project list": cmdProjectList,
-	// TODO(cli-go phase 2): tui (launcher only), update (stays git pull + install.sh), doctor,
-	// the box lifecycle (box create/start/stop/keep/set/rename/resize/rm), project create/rename/archive,
-	// handoff, automation *, environment *, bug list/show/triage, space share/unshare/
-	// create/members/boxes/slack, space memory add/edit/rm/log, preview *.
+	// box start/stop/keep/set/rm register themselves (lifecycle.go), doctor too (doctor.go),
+	// bug list too (buglist.go), bug show and triage too (bugshow.go), pr attach too (attach.go),
+	// update too (update.go: still git pull + install.sh), preview list too (preview_list.go),
+	// preview publish/revoke/request too (preview_publish.go), preview run too (preview_run.go),
+	// project create too (projectcreate.go), box create too (boxcreate.go), box update/rename/resize,
+	// project rename and project archive too (boxchange.go), send, feedback, models and handoff too (send.go, feedback.go,
+	// models.go, handoff.go), automation list/show/create/edit/pause/resume/run/stop/rm too (automation.go),
+	// space unshare/create/members too (spacemanage.go), space slack too (spaceslack.go),
+	// environment list/create too (environment.go), show/edit/share/unshare/history/delete too (environment_manage.go).
 	// events, forward, ssh, ssh-proxy, ssh-config and attach register themselves (events.go, forward.go, connect.go).
 }
 
 // register adds a handler. Command files' init() can run before spec.go's (files init in name
-// order), so the check that name is in spec_gen.go is a test (TestHandlersAreCommands), not here.
+// order), so the check that name is in spec.go is a test (TestHandlersAreCommands), not here.
 func register(name string, h Handler) { handlers[name] = h }
 
 // Ported says whether the Go binary runs this command itself.
@@ -36,9 +41,26 @@ func Ported(command string) bool { _, ok := handlers[command]; return ok }
 
 func reportError(c *Ctx, err *CliError, asJSON bool) {
 	if asJSON {
-		c.Err(CompactJSON(newObject().Set("error", newObject().Set("code", err.Code).Set("message", err.Message))))
+		e := newObject().Set("code", err.Code).Set("message", err.Message)
+		// A named refusal (termag preview run's launcher_missing, say) is a field of its own, for
+		// scripts, after message (main.ts's reportError, #1520): only a string refusal in the
+		// error's body, "" included; any other value, or none, adds nothing.
+		if refusal, ok := err.Body["refusal"].(string); ok {
+			e.Set("refusal", refusal)
+		}
+		// Exit 7 and 8 say which API error it was and whether to retry, as fields (the text's guidance line).
+		if retry := err.RetryPolicy(); retry != "" {
+			e.Set("apiCode", err.BodyString("code")).Set("retry", retry)
+			if err.RetryAfter != "" {
+				e.Set("retryAfter", err.RetryAfter)
+			}
+		}
+		c.Err(CompactJSON(newObject().Set("error", e)))
 	} else {
 		c.Err("termag: " + err.Message)
+		if g := err.RetryGuidance(); g != "" {
+			c.Err("termag: " + g)
+		}
 	}
 }
 
@@ -61,6 +83,17 @@ func Run(argv []string, c *Ctx) (code int) {
 	args, err := ParseCommandLine(argv)
 	if err != nil {
 		e := asCliError(err)
+		// Behind a box's launcher (cli/install.sh's cli-go block sets TERMAG_CLI_GO_LAUNCHER), this
+		// binary's command table can be older than the checkout's Node CLI it stands in front of:
+		// the checkout moved on (a pull, a branch, local edits) before a binary for it was
+		// installed. A line Go can't parse may be one Node can, so Node parses it, and reports the
+		// same error when it is one. Anywhere else Go reports it (TestUnportedCommandsFallBackWithTheirArgv).
+		// On a checkout behind main the binary can be newer than its Node too (main's newest build,
+		// deploy/termag-cli-go-install --ancestor-ok): Node then runs the line as it would with no
+		// Go build at all, which is the person's own checkout's behaviour.
+		if e.Code == "usage" && c.Env["TERMAG_CLI_GO_LAUNCHER"] == "1" {
+			return fallback(c, argv, asJSON)
+		}
 		reportError(c, e, asJSON)
 		return e.ExitCode()
 	}
@@ -97,15 +130,27 @@ func Run(argv []string, c *Ctx) (code int) {
 	if errors.Is(err, errFallback) {
 		return fallback(c, argv, args.JSON)
 	}
+	var failed *CliError
 	if err != nil {
-		e := asCliError(err)
-		reportError(c, e, args.JSON)
-		code = e.ExitCode()
+		failed = asCliError(err)
+		reportError(c, failed, args.JSON)
+		code = failed.ExitCode()
 	}
+	failed = reportedError(code, failed)
 	if !atStart {
-		reportUsage(c, args, newUsageReport(c, args.Command, &code, time.Since(started)))
+		reportUsage(c, args, newUsageReport(c, args.Command, &code, time.Since(started)).withError(failed))
 	}
 	return code
+}
+
+// reportedError is the error a finished run's usage report names: the one it failed with, or for
+// exit 6 with none (a folder's space put that collected refused writes and returned the code) a
+// "changed" with no HTTP status, since it is a local outcome, not one answer.
+func reportedError(code int, failed *CliError) *CliError {
+	if failed == nil && code == ExitChanged {
+		return newErr("changed", "")
+	}
+	return failed
 }
 
 // runHandler turns a panic into exit 1, as an uncaught error is in Node.

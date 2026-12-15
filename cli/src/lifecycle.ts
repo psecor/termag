@@ -1,5 +1,6 @@
 import type { Api, Box, Project } from './api.js';
 import type { CommandSpec, ParsedArgs } from './args.js';
+import { EFFORT_DETAILS, effortOption, effortWarning } from './effort.js';
 import { authedApi, boxSpecText, session } from './commands.js';
 import type { Ctx } from './context.js';
 import { CliError, EXIT, usage, type ExitCode } from './errors.js';
@@ -51,7 +52,7 @@ export const FOR_ASK_DEPRECATED = 'termag: --for-ask is deprecated: `termag ask 
 
 export const LIFECYCLE_COMMANDS: Record<string, CommandSpec> = {
   'box create': {
-    summary: 'Create a box; --size small (2 vCPU, 8 GB), medium (4, 16) or large (4, 32), else your default size; --disk 50 to 300 GB, else 120; --minimal for the lean image; --no-setup to turn termag setup off',
+    summary: 'Create a box; --size small (2 vCPU, 8 GB), medium (4, 16) or large (4, 32), else your default size; --disk 50 to 300 GB, else the repository diskGiB, else the configured default; --minimal for the lean image; --no-setup to turn termag setup off',
     usage: 'termag box create <name> [--size small|medium|large] [--disk <GB>] [--from <github-url>] [--setup|--no-setup] [--wait] [--timeout <seconds>] [--if-not-exists] [--for-ask] [--minimal]',
     options: { size, disk, from: { type: 'string' }, setup, 'no-setup': noSetup, wait, timeout, 'if-not-exists': ifNotExists, 'for-ask': forAsk, minimal: { type: 'boolean' } as const },
     maxArgs: 1,
@@ -60,6 +61,11 @@ export const LIFECYCLE_COMMANDS: Record<string, CommandSpec> = {
     summary: 'Start a stopped box; its projects come back on their own',
     usage: 'termag box start <box> [--wait] [--timeout <seconds>]',
     options: { wait, timeout },
+    maxArgs: 1,
+  },
+  'box update': {
+    summary: 'Update the termag on a running box to what a current box runs; its tmux panes keep running, and an agent restart is deferred while cloud sessions run',
+    usage: 'termag box update <box>',
     maxArgs: 1,
   },
   'box stop': {
@@ -99,13 +105,19 @@ export const LIFECYCLE_COMMANDS: Record<string, CommandSpec> = {
   },
   'project create': {
     summary: 'Create a project on a box, or on a new box with --new-box (at --size, else the repository\'s or environment\'s or your default size)',
-    usage: 'termag project create <box>/<name> --agent <agent> [--model opus|sonnet|haiku] [--from <template|github-url|box/project> | --environment <name>] [--new-box [--size small|medium|large] [--disk <GB>] [--setup|--no-setup] [--timeout <seconds>]] [--if-not-exists] [--for-ask]',
-    options: { agent: { type: 'string' }, model: { type: 'string' }, from: { type: 'string' }, environment: { type: 'string' }, 'new-box': { type: 'boolean' }, size, disk, setup, 'no-setup': noSetup, timeout, 'if-not-exists': ifNotExists, 'for-ask': forAsk },
+    usage: 'termag project create <box>/<name> --agent <agent> [--model opus|sonnet|haiku|fireworks:<model>|codex:<model>] [--effort <level>] [--from <template|github-url|box/project> | --environment <name>] [--new-box [--size small|medium|large] [--disk <GB>] [--setup|--no-setup] [--timeout <seconds>]] [--if-not-exists] [--for-ask]',
+    options: { agent: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, from: { type: 'string' }, environment: { type: 'string' }, 'new-box': { type: 'boolean' }, size, disk, setup, 'no-setup': noSetup, timeout, 'if-not-exists': ifNotExists, 'for-ask': forAsk },
     details: '--environment <name>  Start from an environment: the project holds its repositories, a\n'
       + "                      multi-repo project for two or more, and with --new-box the box is sized by its definition\n"
       + '                      (--size and --disk still win). Instead of --from.\n'
-      + '--model <tier>        The Claude model its main workstream starts on, in its agent pane and its chat: opus,\n'
-      + '                      sonnet or haiku. Claude Code (--agent claude) only; without it, the default.',
+      + '--model <model>       What its main workstream starts on, in its agent pane and its chat: opus, sonnet or haiku\n'
+      + '                      (Claude Code: --agent claude or claude-chat), or fireworks:<model> for an open-weight model on\n'
+      + '                      Fireworks, by its id or its last part (fireworks:kimi-k3, or fireworks alone for your default;\n'
+      + '                      --agent claude, claude-chat or selfhost). termag models lists yours. A Fireworks model\n'
+      + '                      that is not on for you is refused, never swapped for Claude. codex:<model> (e.g.\n'
+      + '                      codex:gpt-6.2-sol) starts the chat on Codex on that GPT model (--agent claude-chat; needs\n'
+      + '                      Codex on for you in the chat). Without it, the default.\n'
+      + `${EFFORT_DETAILS}`,
     maxArgs: 1,
   },
   'project rename': {
@@ -268,7 +280,7 @@ function sizeOption(args: ParsedArgs): string | undefined {
 /**
  * --disk, the new box's root disk in GB: a whole number from 50 to 300, checked
  * here so a typo is a usage error before anything is asked of the
- * orchestrator; undefined without it, when the box gets the repository's or 120.
+ * orchestrator; undefined without it, when the box gets the repository's or the configured default.
  */
 export function diskOption(args: ParsedArgs): number | undefined {
   const raw = args.options.disk;
@@ -478,6 +490,24 @@ async function cmdBoxStart(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const { box, started } = args.options.wait ? await startAndWait(ctx, api, found, timeoutS, args.json) : await sendStart(api, found);
   const text = started ? `Starting ${box.name} (${box.state}).` : `${box.name} is already ${box.state}.`;
   return emitBox(ctx, args, box, { started }, args.options.wait ? `${box.name} is running.` : text);
+}
+
+/** What `box update` prints for each answer (backend services/boxUpdate.ts OwnerUpdateStatus). */
+const UPDATE_TEXT: Record<string, string> = {
+  asked: 'termag-box-update is running there now; its tmux panes keep running, and the box reports the version it reaches',
+  current: 'already runs what a current box runs; nothing to do',
+};
+
+async function cmdBoxUpdate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
+  const ref = arg(args, 0, 'the box', 'box update');
+  const api = await lifecycleApi(ctx, args);
+  const box = await resolveBox(api, ref);
+  const r = await api.request<{ status: string; detail: string; warning?: string }>('POST', `/boxes/${encodeURIComponent(box.id)}/update`);
+  // A full box whose agent predates the low-disk fixes (backend boxUpdate.ts fullDiskWarning): the run likely
+  // fails, and the commands that free space first. Under the line on stderr, as `box list` says its full disks.
+  const warning = typeof r.warning === 'string' && r.warning ? r.warning : null;
+  if (warning && !args.json) for (const line of warning.split('\n')) ctx.err(`termag: ${line}`);
+  return emitBox(ctx, args, box, { update: r.status, ...(warning ? { warning } : {}) }, `${box.name}: ${UPDATE_TEXT[r.status] ?? r.detail}`);
 }
 
 async function cmdBoxStop(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
@@ -774,6 +804,8 @@ export interface ProjectInput {
   name: string; agent: string; from?: string | string[]; environment?: string; forAsk?: boolean;
   /** --model: the Claude tier the project's main workstream starts on (its pane and its chat); Claude Code's agents only. */
   model?: string;
+  /** --effort: what its chat turns run at (cli/src/effort.ts); `default` is none. */
+  effort?: string;
   /**
    * The environment's checkouts, which the create is held to: read by
    * ensureProject (pinEnvironment) only when it makes the project, once, and
@@ -824,16 +856,25 @@ export async function ensureProject(
   if (input.environment && input.environmentRepos) body.environmentRepos = input.environmentRepos;
   if (input.forAsk) body.createdFor = 'ask';
   if (input.model) body.model = input.model;
+  if (input.effort) body.effort = input.effort;
   try {
-    const res = await api.request<{ project: Project; repoUrl?: string | null; restored?: boolean; repos?: Array<{ name: string; url: string }>; warnings?: string[]; model?: string | null; modelIgnored?: string }>('POST', '/projects', body);
+    const res = await api.request<{ project: Project; repoUrl?: string | null; restored?: boolean; repos?: Array<{ name: string; url: string }>; warnings?: string[]; model?: string | null; modelIgnored?: string; effort?: string | null; effortIgnored?: string }>('POST', '/projects', body);
     // An orchestrator from before `model` makes the project all the same, on its default.
     // A restore first: it keeps its own model whatever else the orchestrator says (an older one sends no `restored` model).
-    const unmodelled = !input.model || res.model === input.model ? []
+    // A Fireworks pick comes back as its full id (fireworks:<id>), whatever short name it was asked by.
+    const applied = !input.model || res.model === input.model
+      || (isFireworksModel(input.model) && isFireworksModel(res.model) && res.restored !== true);
+    const unmodelled = applied ? []
       : res.restored === true && res.model !== undefined ? [`${res.project.ref} was restored from the archive and keeps its model (${res.model ?? 'the default'}); --model ${input.model} applies only to a new project`]
       : res.modelIgnored ? [`--model ${input.model} was ignored: ${res.modelIgnored}; ${res.project.ref} starts on its default model`]
       : res.model === undefined ? [`the orchestrator ignored --model ${input.model} (it predates it); ${res.project.ref} starts on its default model`]
       : [`${res.project.ref} was restored from the archive and keeps its model (${res.model ?? 'the default'}); --model ${input.model} applies only to a new project`];
-    const warnings = [...(res.warnings ?? []), ...unmodelled];
+    // A restore keeps its own effort, as its model; else the orchestrator says why one was not kept (effort.ts).
+    const effortSaid = !input.effort ? null
+      : res.restored === true && input.effort === 'default' ? (res.effort ? `${res.project.ref} was restored from the archive and keeps its effort (${res.effort}); --effort default applies only to a new project` : null)
+      : res.restored === true && res.effort !== undefined ? (res.effort === input.effort ? null : `${res.project.ref} was restored from the archive and keeps its effort (${res.effort ?? 'the default'}); --effort ${input.effort} applies only to a new project`)
+      : effortWarning(input.effort, res);
+    const warnings = [...(res.warnings ?? []), ...unmodelled, ...(effortSaid ? [effortSaid] : [])];
     return {
       project: res.project, created: true, repoUrl: res.repoUrl ?? null, restored: res.restored === true,
       ...(res.repos ? { repos: res.repos } : {}), ...(warnings.length ? { warnings } : {}),
@@ -868,26 +909,45 @@ function createdText(result: ProjectCreated, agent: string): string {
   return `Created ${project.ref} (${project.provider ?? agent})${cloning}.`;
 }
 
-/** Claude Code's agents, the ones --model applies to (backend services/modelChoices.ts isClaudeCode). */
+/** Claude Code's agents, the ones a Claude tier applies to (backend services/modelChoices.ts isClaudeCode). */
 const CLAUDE_AGENTS = ['claude', 'claude-chat'];
+/** The agents a Codex GPT model goes with: the chat, which it puts on Codex (backend routes/cliLifecycle.ts parseProjectModel). */
+const CODEX_AGENTS = ['claude-chat', 'codex-chat'];
+/** The agents that run on Fireworks (backend providers/registry.ts `backends`). */
+const FIREWORKS_AGENTS = ['claude', 'claude-chat', 'pi'];
 
 /** `--model`'s values: Claude's tiers, as the orchestrator takes them (backend services/claudeChatModel.ts CLAUDE_CHAT_TIERS). */
 export const CLAUDE_MODELS = ['opus', 'sonnet', 'haiku'];
 
-/** --model, checked (`termag ask`, `project create`): a tier, or null without it. */
-export function claudeModelOption(args: ParsedArgs): string | null {
-  const raw = args.options.model;
-  if (raw === undefined) return null;
-  const model = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (!CLAUDE_MODELS.includes(model)) throw usage(`--model takes ${CLAUDE_MODELS.join(', ')}`);
-  return model;
+/** A Fireworks model as `--model` names it: `fireworks`, or `fireworks:<id>` (a full id, or its last part). */
+const FIREWORKS_MODEL = /^fireworks(?::[A-Za-z0-9._/-]{1,200})?$/;
+
+/** A Fireworks pick, as the orchestrator answers it back (`fireworks:<full id>`) or as it was asked. */
+export function isFireworksModel(model: string | null | undefined): boolean {
+  return typeof model === 'string' && /^fireworks(?=$|:)/.test(model);
 }
 
-/** `project create --model`: a Claude tier, for a Claude Code agent only; null without it. */
+/** `project create --model`: a Claude tier for a Claude Code agent, or a Fireworks model for one that runs there; null without it. */
 export function projectModelOption(args: ParsedArgs, agent: string): string | null {
-  const model = claudeModelOption(args);
-  if (model && !CLAUDE_AGENTS.includes(agent)) throw usage(`--model picks a Claude model, and ${agent} is not Claude Code; leave it out, or use --agent claude`);
-  return model;
+  const raw = args.options.model;
+  if (raw === undefined) return null;
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  const fw = /^fireworks(?=$|:)/i.test(value) ? `fireworks${value.slice('fireworks'.length)}` : null;
+  if (fw !== null) {
+    if (!FIREWORKS_MODEL.test(fw) || fw === 'fireworks:') throw usage('--model fireworks:<model> names a Fireworks model, e.g. fireworks:kimi-k3 (termag models lists yours)');
+    if (!FIREWORKS_AGENTS.includes(agent)) throw usage(`--model ${fw} runs on Fireworks, and ${agent} can't; use --agent ${FIREWORKS_AGENTS.join(', ')}`);
+    return fw;
+  }
+  // `codex:<id>`: one of Codex's GPT models, in the chat (the orchestrator puts it on Codex's chat, codex-chat).
+  if (/^codex:/i.test(value)) {
+    const id = value.slice('codex:'.length);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) throw usage('--model codex:<model> names one of Codex\'s GPT models, e.g. codex:gpt-6.2-sol (termag models lists them)');
+    if (!CODEX_AGENTS.includes(agent)) throw usage(`--model codex:${id} runs in the chat; use --agent ${CODEX_AGENTS.join(' or ')}`);
+    return `codex:${id}`;
+  }
+  if (!CLAUDE_MODELS.includes(value.toLowerCase())) throw usage(`--model takes ${CLAUDE_MODELS.join(', ')}, fireworks:<model> for a Fireworks model, or codex:<model> for a GPT model (termag models lists yours)`);
+  if (!CLAUDE_AGENTS.includes(agent)) throw usage(`--model picks a Claude model, and ${agent} is not Claude Code; leave it out, or use --agent claude`);
+  return value.toLowerCase();
 }
 
 async function cmdProjectCreate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
@@ -914,7 +974,8 @@ async function cmdProjectCreate(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> {
   const ifNotExists = args.options['if-not-exists'] === true;
   const api = await lifecycleApi(ctx, args);
   const model = projectModelOption(args, agent);
-  const input: ProjectInput = { name: ref.project, agent, from, ...(environment ? { environment } : {}), forAsk: args.options['for-ask'] === true, ...(model ? { model } : {}) };
+  const effort = effortOption(args);
+  const input: ProjectInput = { name: ref.project, agent, from, ...(environment ? { environment } : {}), forAsk: args.options['for-ask'] === true, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
   if (input.forAsk) ctx.err(FOR_ASK_DEPRECATED);
 
   if (!newBox) {
@@ -973,7 +1034,7 @@ export async function projectOnNewBox(
   }
   const refused = (err: CliError, boxName: string, state: string) => {
     const retry = opts.retry ?? `termag project create ${boxName}/${ref.project} --agent ${agent}${from ? ` --from ${[from].flat().join(' --from ')}` : ''}${environment ? ` --environment ${environment}` : ''}`;
-    return new CliError(err.code, `Box ${boxName} is ${state}, but the project was not created: ${err.message.replace(/\.$/, '')}. Retry with \`${retry}\``);
+    return new CliError(err.code, `Box ${boxName} is ${state}, but the project was not created: ${err.message.replace(/\.$/, '')}. Retry with \`${retry}\``, err.status, err.body);
   };
   const done = (box: Box, result: ProjectCreated): NewBoxProject => ({ box, boxCreated: made.created, claimed: made.claimed, result });
   let result: ProjectCreated | null = null;
@@ -1063,6 +1124,7 @@ async function cmdProjectArchive(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> 
 export const LIFECYCLE_HANDLERS: Record<string, (ctx: Ctx, args: ParsedArgs) => Promise<ExitCode>> = {
   'box create': cmdBoxCreate,
   'box start': cmdBoxStart,
+  'box update': cmdBoxUpdate,
   'box stop': cmdBoxStop,
   'box keep': cmdBoxKeep,
   'box set': cmdBoxSet,

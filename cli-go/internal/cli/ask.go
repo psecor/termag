@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
@@ -42,6 +43,9 @@ var (
 	askIDRE          = regexp.MustCompile(`^[a-z0-9]{8,40}$`)
 	askPRRE          = regexp.MustCompile(`^(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#?\d{1,9}|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d{1,9}/?)$`)
 	fireworksModelRE = regexp.MustCompile(`^fireworks(?::[A-Za-z0-9._/-]{1,200})?$`)
+	// ask.ts's CODEX_MODEL_RE: a Codex GPT model, `codex:<id>`, which the orchestrator checks against its GPT models.
+	codexModelRE     = regexp.MustCompile(`^codex(?::[a-z0-9][a-z0-9.-]{0,80})?$`)
+	vercelModelRE    = regexp.MustCompile(`^vercel:[a-z0-9-]+/[a-z0-9._-]{1,120}$`)
 	claudeSessionRE  = regexp.MustCompile(`^[A-Za-z0-9-]{8,64}$`)
 	untrustedCloseRE = regexp.MustCompile(`(?i)</untrusted-reply`)
 )
@@ -98,12 +102,15 @@ type askMessage struct {
 		Status string  `json:"status"`
 		Detail *string `json:"detail"`
 	}
-	SupersededBy *string
-	AnsweredWith *string
-	Notice       *string
-	Model        *string
-	ModelIgnored *string
-	prs          []askPr
+	SupersededBy  *string
+	AnsweredWith  *string
+	Notice        *string
+	Model         *string
+	ModelIgnored  *string
+	ModelFallback bool
+	Effort        *string
+	EffortIgnored *string
+	prs           []askPr
 }
 
 func rawOf(o *Object, k string) json.RawMessage {
@@ -138,11 +145,14 @@ func parseAskMessage(raw json.RawMessage) (*askMessage, error) {
 			Status string  `json:"status"`
 			Detail *string `json:"detail"`
 		} `json:"publish"`
-		SupersededBy *string `json:"supersededBy"`
-		AnsweredWith *string `json:"answeredWith"`
-		Notice       *string `json:"notice"`
-		Model        *string `json:"model"`
-		ModelIgnored *string `json:"modelIgnored"`
+		SupersededBy  *string `json:"supersededBy"`
+		AnsweredWith  *string `json:"answeredWith"`
+		Notice        *string `json:"notice"`
+		Model         *string `json:"model"`
+		ModelIgnored  *string `json:"modelIgnored"`
+		ModelFallback bool    `json:"modelFallback"`
+		Effort        *string `json:"effort"`
+		EffortIgnored *string `json:"effortIgnored"`
 	}
 	if err := json.Unmarshal(raw, &t); err != nil {
 		return nil, newErr("failed", "Unexpected answer from the orchestrator: "+err.Error())
@@ -154,7 +164,7 @@ func parseAskMessage(raw json.RawMessage) (*askMessage, error) {
 	m := &askMessage{raw: o, Message: t.Message, Thread: t.Thread, Title: t.Title, Target: t.Target, Status: t.Status,
 		CreatedAt: t.CreatedAt, StartedAt: t.StartedAt, CompletedAt: t.CompletedAt, Error: t.Error, Reply: t.Reply,
 		ReplyBytes: t.ReplyBytes, ReplyDelivered: t.ReplyDelivered, ReplyStored: t.ReplyStored, ReplyKept: t.ReplyKept,
-		Publish: t.Publish, SupersededBy: t.SupersededBy, AnsweredWith: t.AnsweredWith, Notice: t.Notice, Model: t.Model, ModelIgnored: t.ModelIgnored}
+		Publish: t.Publish, SupersededBy: t.SupersededBy, AnsweredWith: t.AnsweredWith, Notice: t.Notice, Model: t.Model, ModelIgnored: t.ModelIgnored, ModelFallback: t.ModelFallback, Effort: t.Effort, EffortIgnored: t.EffortIgnored}
 	// prsOf: m.prs ?? (m.pr ? [{ key: '', ...m.pr }] : [])
 	if prs := rawOf(o, "prs"); prs != nil && string(prs) != "null" {
 		var items []json.RawMessage
@@ -291,6 +301,12 @@ func a2aTask(m *askMessage) *Object {
 	if truthy(m.ModelIgnored) {
 		termag.Set("modelIgnored", *m.ModelIgnored)
 	}
+	if truthy(m.Effort) {
+		termag.Set("effort", *m.Effort)
+	}
+	if truthy(m.EffortIgnored) {
+		termag.Set("effortIgnored", *m.EffortIgnored)
+	}
 	return newObject().Set("id", m.Message).Set("contextId", m.Thread).Set("status", status).Set("artifacts", artifacts).
 		Set("metadata", newObject().Set("termag", termag))
 }
@@ -316,6 +332,13 @@ type askStarted struct {
 	Model        *string `json:"model"`
 	ModelIgnored string  `json:"modelIgnored"`
 	hasModel     bool
+	// A new thread with no --model took the asking chat's model ("chat") or termag's default for asks ("default"), or why it did not (ModelNote).
+	ModelFrom string `json:"modelFrom"`
+	ModelNote string `json:"modelNote"`
+	// --effort, as Model: absent from orchestrators before it (hasEffort false).
+	Effort        *string `json:"effort"`
+	EffortIgnored string  `json:"effortIgnored"`
+	hasEffort     bool
 }
 
 func startedTask(c *Ctx, s *askStarted) *Object {
@@ -333,6 +356,12 @@ func startedTask(c *Ctx, s *askStarted) *Object {
 	}
 	if s.ModelIgnored != "" {
 		termag.Set("modelIgnored", s.ModelIgnored)
+	}
+	if truthy(s.Effort) && *s.Effort != "default" && s.EffortIgnored == "" {
+		termag.Set("effort", *s.Effort)
+	}
+	if s.EffortIgnored != "" {
+		termag.Set("effortIgnored", s.EffortIgnored)
 	}
 	return newObject().Set("id", s.Message).Set("contextId", s.Thread).
 		Set("status", newObject().Set("state", a2aStateOf(s.Status)).Set("timestamp", isoString(c.now()))).
@@ -624,6 +653,7 @@ func postAsk(c *Ctx, api *Api, body *Object, id string, a *ParsedArgs) (*askStar
 			s.raw = newObject()
 			_ = s.raw.UnmarshalJSON(raw)
 			_, s.hasModel = s.raw.Get("model")
+			_, s.hasEffort = s.raw.Get("effort")
 			return &s, nil
 		}
 		ce, transient := isTransient(err)
@@ -764,14 +794,25 @@ func replyState(m *askMessage) string {
 	return "dropped"
 }
 
-func prColumn(m *askMessage) string {
-	if len(m.prs) == 0 {
-		return "-"
+// inboxPrColumn is the PR column's index in the inbox table.
+const inboxPrColumn = 6
+
+// inboxRows is a message's inbox rows: the first carries every column and its
+// first PR, and each other PR of the thread gets a row of its own under it,
+// the PR column only, so every PR is a whole URL a terminal can open.
+func inboxRows(m *askMessage) [][]string {
+	pr := "-"
+	if len(m.prs) > 0 {
+		pr = m.prs[0].URL
 	}
-	if len(m.prs) > 1 {
-		return fmt.Sprintf("%s (+%d)", m.prs[0].URL, len(m.prs)-1)
+	rows := [][]string{{m.Message, m.Thread, m.Target, m.Status, replyState(m), commitsState(m), pr,
+		strOr(m.Notice, "-"), strOr(m.Model, "-"), strOr(m.Title, "")}}
+	for _, p := range m.prs[min(1, len(m.prs)):] {
+		row := make([]string, len(rows[0]))
+		row[inboxPrColumn] = p.URL
+		rows = append(rows, row)
 	}
-	return m.prs[0].URL
+	return rows
 }
 
 func askApi(c *Ctx, a *ParsedArgs, timeout time.Duration) (*Api, error) {
@@ -815,8 +856,7 @@ func cmdAskInbox(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 	var rows [][]string
 	for _, m := range msgs {
-		rows = append(rows, []string{m.Message, m.Thread, m.Target, m.Status, replyState(m), commitsState(m), prColumn(m),
-			strOr(m.Notice, "-"), strOr(m.Model, "-"), strOr(m.Title, "")})
+		rows = append(rows, inboxRows(m)...)
 	}
 	c.Out(Table([]string{"MESSAGE", "THREAD", "TARGET", "STATUS", "REPLY", "COMMITS", "PR", "NOTICE", "MODEL", "TITLE"}, rows))
 	return ExitOK, nil
@@ -1137,10 +1177,31 @@ func cmdAskCancel(c *Ctx, a *ParsedArgs, id string) (int, error) {
 		c.Out(fmt.Sprintf("%s on %s was already canceled.", m.Message, m.Target))
 	}
 	c.Out("thread: " + m.Thread)
+	var queue struct {
+		RemainingQueued []struct {
+			Message string `json:"message"`
+			Preview string `json:"preview"`
+		} `json:"remainingQueued"`
+	}
+	if json.Unmarshal(raw, &queue) == nil {
+		shown := false
+		for _, row := range queue.RemainingQueued {
+			if !askIDRE.MatchString(row.Message) || strings.ContainsFunc(row.Preview, func(r rune) bool {
+				return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
+			}) {
+				continue
+			}
+			if !shown {
+				c.Out("Queued follow-ups on this thread may still run:")
+				shown = true
+			}
+			c.Out(strings.TrimRightFunc("  "+row.Message+"  "+row.Preview, unicode.IsSpace))
+		}
+	}
 	return ExitOK, nil
 }
 
-// askModelOption is --model: a Claude tier (any case) or a Fireworks model; "" without it.
+// askModelOption is --model: a Claude tier (any case), a Fireworks model, or a Codex GPT model; "" without it.
 func askModelOption(a *ParsedArgs) (string, error) {
 	if !a.Has("model") {
 		return "", nil
@@ -1160,7 +1221,45 @@ func askModelOption(a *ParsedArgs) (string, error) {
 	if fireworksModelRE.MatchString(fw) && fw != "fireworks:" {
 		return fw, nil
 	}
-	return "", usageError(fmt.Sprintf("--model takes %s, or fireworks:<model> for a Fireworks model (e.g. fireworks:kimi-k3)", strings.Join(claudeModels, ", ")))
+	vercel := value
+	if hasPrefixFold(vercel, "vercel:") {
+		vercel = "vercel:" + vercel[len("vercel:"):]
+	}
+	if vercelModelRE.MatchString(vercel) {
+		return vercel, nil
+	}
+	// codex:<id>, or codex alone for Codex's default, in any ASCII case; only ASCII folds, as ask.ts's does.
+	codex := strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, value)
+	if codexModelRE.MatchString(codex) {
+		return codex, nil
+	}
+	return "", usageError(fmt.Sprintf("--model takes %s, fireworks:<model> for a Fireworks model (e.g. fireworks:kimi-k3), vercel:<provider/model>, or codex:<model> for a GPT model on Codex (e.g. codex:gpt-6.2-sol, or codex for its default)", strings.Join(claudeModels, ", ")))
+}
+
+// effortLevels is ask.ts's EFFORT_LEVELS (backend services/chatEffort.ts CHAT_EFFORTS).
+var effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+// askEffortOption is --effort: a level (any case) or "default"; "" without it.
+func askEffortOption(a *ParsedArgs) (string, error) {
+	if !a.Has("effort") {
+		return "", nil
+	}
+	raw, _ := a.Str("effort")
+	value := strings.ToLower(strings.TrimFunc(raw, isJSWhitespace))
+	if value == "default" {
+		return value, nil
+	}
+	for _, e := range effortLevels {
+		if value == e {
+			return value, nil
+		}
+	}
+	return "", usageError(fmt.Sprintf("--effort takes %s, or default", strings.Join(effortLevels, ", ")))
 }
 
 func isClaudeModel(m string) bool {
@@ -1192,7 +1291,10 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	find, hasFind := a.Options["find"]
 	inbox, targets := a.Bool("inbox"), a.Bool("targets")
 	if a.Has("model") && (inbox || targets || hasFind || hasCancel || hasReply) {
-		return 0, usageError("--model goes with an ask: termag ask <box>/<project> <prompt|-> --model opus|sonnet|haiku|fireworks:<model>")
+		return 0, usageError("--model goes with an ask: termag ask <box>/<project> <prompt|-> --model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>")
+	}
+	if a.Has("effort") && (inbox || targets || hasFind || hasCancel || hasReply) {
+		return 0, usageError("--effort goes with an ask: termag ask <box>/<project> <prompt|-> --effort low|medium|high|xhigh|max|default")
 	}
 	if inbox {
 		if len(a.Args) > 0 || hasReply || hasCancel || targets || hasFind {
@@ -1238,7 +1340,12 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 			return 0, err
 		}
 		if truthy(m.ModelIgnored) {
-			c.Err("termag: warning: its --model was ignored: " + *m.ModelIgnored)
+			// An inherited chat model names no --model: say that instead of blaming a flag the asker never passed.
+			if m.ModelFallback {
+				c.Err("termag: warning: the inherited model was not used: " + *m.ModelIgnored)
+			} else {
+				c.Err("termag: warning: its --model was ignored: " + *m.ModelIgnored)
+			}
 		}
 		if a.JSON {
 			c.Out(JSONText(a2aTask(m)))
@@ -1247,12 +1354,7 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 		}
 		return askExitFor(m), nil
 	}
-	// --new-box makes the box and the project (lifecycle.ts): the Node CLI runs it until that is ported.
-	// TODO(cli-go phase 2): port projectOnNewBox and run --new-box here.
-	if a.Bool("new-box") {
-		return 0, errFallback
-	}
-
+	newBox := a.Bool("new-box")
 	var target, rawPrompt string
 	hasPrompt := false
 	if len(a.Args) > 0 {
@@ -1262,7 +1364,11 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 		rawPrompt, hasPrompt = a.Args[1], true
 	}
 	if target == "" || !hasPrompt {
-		return 0, usageError("Usage: " + strings.TrimSpace(strings.Split(specByName["ask"].Usage, "\n")[0]))
+		line := 0
+		if newBox {
+			line = 1
+		}
+		return 0, usageError("Usage: " + strings.TrimSpace(strings.Split(specByName["ask"].Usage, "\n")[line]))
 	}
 	if !askRefRE.MatchString(target) {
 		return 0, usageError(fmt.Sprintf("\"%s\" is not <box>/<project>[@<workstream>][:<repo>]", target))
@@ -1271,9 +1377,9 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	if hasThread && (!thread.IsStr || !askIDRE.MatchString(thread.Str)) {
 		return 0, usageError("--thread takes a thread id")
 	}
-	// newBoxOptions without --new-box: its options go with it.
-	if a.Has("size") || a.Has("disk") || len(a.Lists["from"]) > 0 || a.Has("from") || a.Has("environment") {
-		return 0, usageError("--size, --disk, --from and --environment go with --new-box, which makes the box and the project")
+	launch, err := askNewBoxOptions(a, target, hasThread)
+	if err != nil {
+		return 0, err
 	}
 	title := ""
 	if rawTitle, ok := a.Str("title"); ok || a.Has("title") {
@@ -1294,6 +1400,10 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	effort, err := askEffortOption(a)
+	if err != nil {
+		return 0, err
+	}
 	prompt, err := readPrompt(c, rawPrompt)
 	if err != nil {
 		return 0, err
@@ -1305,7 +1415,34 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// A new project's agent row takes a Claude tier; a Fireworks or Codex model goes with the ask alone, whose thread keeps it.
+	var made askMadeBox
+	if launch != nil {
+		projectModel := ""
+		if isClaudeModel(model) {
+			projectModel = model
+		}
+		if made, err = makeAskBox(c, api, target, launch, a, projectModel); err != nil {
+			return 0, err
+		}
+	}
 	askAt := target
+	pickRepo := launch != nil && launch.repo == ""
+	firstRepo := func(repo string) {
+		askAt = strings.Split(target, ":")[0] + ":" + repo
+		which := "the project's first repository"
+		if launch.environment != "" {
+			which = "the environment's first repository"
+		} else if len(launch.froms) > 1 {
+			which = "the first --from's checkout"
+		}
+		if !a.JSON {
+			c.Err(fmt.Sprintf("termag: asking %s, %s; name another as %s:<repo>", askAt, which, strings.Split(target, ":")[0]))
+		}
+	}
+	if pickRepo && len(made.repos) > 0 && made.repos[0] != "" {
+		firstRepo(made.repos[0])
+	}
 	newID := newAskMessageID
 	if c.NewMessageID != nil {
 		newID = c.NewMessageID
@@ -1324,8 +1461,14 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	if pr != "" {
 		body.Set("pr", pr)
 	}
+	if made.madeBox {
+		body.Set("newBox", true)
+	}
 	if model != "" {
 		body.Set("model", model)
+	}
+	if effort != "" {
+		body.Set("effort", effort)
 	}
 	if a.Bool("no-notify") {
 		body.Set("notify", false)
@@ -1336,8 +1479,19 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 
 	started, err := postAsk(c, api, body, id, a)
+	if err != nil && pickRepo && askAt == target {
+		// A multi-repo project there already: the ask names the first repository the orchestrator lists.
+		if rej, ok := isRejection(err); ok && rej.BodyString("code") == "repo_required" {
+			if repos, _ := rej.Body["repos"].([]any); len(repos) > 0 {
+				if first, ok := repos[0].(string); ok {
+					firstRepo(first)
+					body.Set("target", askAt)
+					started, err = postAsk(c, api, body, id, a)
+				}
+			}
+		}
+	}
 	if err != nil {
-		// pickRepo is --new-box's alone, so a repo_required refusal passes through here.
 		if rej, ok := isRejection(err); ok && rej.BodyString("code") == "box_offline" && !a.Bool("no-wait") {
 			woke, werr := wakeBox(c, api, askAt, a)
 			if werr != nil {
@@ -1369,7 +1523,21 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 		}
 		c.Err(fmt.Sprintf("termag: %s is still working and its turn can't take this follow-up%s; it is queued as the next turn on the thread, with a reply of its own", started.QueuedBehind, why))
 	}
-	if model != "" && !started.hasModel && fireworksModelRE.MatchString(model) {
+	// A new thread asked from a chat starts on that chat's model, and one nobody picked a model for on termag's default
+	// for asks, unless the target can't run it; the note says why one was not used.
+	if !a.JSON && started.Model != nil && *started.Model != "" {
+		switch started.ModelFrom {
+		case "chat":
+			c.Err(fmt.Sprintf("termag: this new thread runs on %s, the model of the chat that asked (--model chooses another)", *started.Model))
+		case "default":
+			c.Err(fmt.Sprintf("termag: this new thread runs on %s, termag's default for your asks (--model chooses another)", *started.Model))
+		}
+	}
+	if !a.JSON && started.ModelNote != "" {
+		c.Err("termag: note: " + started.ModelNote)
+	}
+	// A Fireworks or Codex model may not run on Claude: an orchestrator that drops --model gets the ask canceled.
+	if model != "" && !started.hasModel && (fireworksModelRE.MatchString(model) || codexModelRE.MatchString(model) || vercelModelRE.MatchString(model)) {
 		var outcome string
 		raw, cerr := api.RequestRaw(context.Background(), "POST", "/ask/messages/"+started.Message+"/cancel", nil)
 		if cerr != nil {
@@ -1412,6 +1580,11 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	} else if model != "" && started.ModelIgnored != "" {
 		c.Err(fmt.Sprintf("termag: warning: --model %s was ignored: %s", model, started.ModelIgnored))
 	}
+	if effort != "" && effort != "default" && !started.hasEffort {
+		c.Err(fmt.Sprintf("termag: warning: --effort %s was ignored: the orchestrator predates it; the ask runs at the default effort", effort))
+	} else if effort != "" && started.EffortIgnored != "" {
+		c.Err(fmt.Sprintf("termag: warning: --effort %s was ignored: %s", effort, started.EffortIgnored))
+	}
 	if !a.JSON && started.TargetPr != 0 {
 		remembers := ", as it remembers"
 		if pr != "" {
@@ -1432,6 +1605,10 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 		c.Err(fmt.Sprintf("termag: %s (the orchestrator holds it, so it runs even if this command stops)", waitFor))
 	}
 	if a.Bool("no-wait") {
+		// A replayed queued ask that fell back carries the reason here even though no poll follows; no --model named it.
+		if model == "" && started.ModelIgnored != "" {
+			c.Err("termag: warning: the inherited model was not used: " + started.ModelIgnored)
+		}
 		if a.JSON {
 			c.Out(JSONText(startedTask(c, started)))
 			return ExitOK, nil
@@ -1465,6 +1642,12 @@ func cmdAsk(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 	if model != "" && started.ModelIgnored == "" && truthy(m.ModelIgnored) {
 		c.Err(fmt.Sprintf("termag: warning: --model %s was ignored: %s", model, *m.ModelIgnored))
+	} else if model == "" && truthy(m.ModelIgnored) {
+		// A model inherited from the asking chat (no --model to name): its start says why it was not applied.
+		c.Err("termag: warning: " + *m.ModelIgnored)
+	}
+	if effort != "" && effort != "default" && started.EffortIgnored == "" && truthy(m.EffortIgnored) {
+		c.Err(fmt.Sprintf("termag: warning: --effort %s was ignored: %s", effort, *m.EffortIgnored))
 	}
 	if a.JSON {
 		c.Out(JSONText(a2aTask(m)))

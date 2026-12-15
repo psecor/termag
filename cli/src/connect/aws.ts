@@ -40,6 +40,8 @@ export interface PreflightOptions {
   interactive: boolean;
   /** Where `aws sso login` may read and write. ssh-proxy keeps stdout for ssh's traffic. */
   loginStdio: StdioOptions;
+  /** Report-only callers (doctor --connect): never write ~/.aws/config — a missing profile throws instead of being installed. */
+  noWrite?: boolean;
 }
 
 function firstLine(text: string): string {
@@ -97,7 +99,9 @@ export async function preflight(ctx: Ctx, settings: AwsSettings, opts: Preflight
     throw new CliError('failed', `The AWS Session Manager plugin is needed to reach boxes; install session-manager-plugin: ${PLUGIN_INSTALL}`);
   }
 
-  const { wrote, legacy } = await ensureProfile(ctx, settings, awsPath);
+  // noWrite turns off the one write preflight can make: a caller that only
+  // reports (doctor --connect) gets the missing-profile error instead.
+  const { wrote, legacy } = await ensureProfile(ctx, opts.noWrite ? { ...settings, writesProfile: false } : settings, awsPath);
 
   const identityArgs = ['sts', 'get-caller-identity', '--profile', settings.profile, '--output', 'json'];
   const identity = await capture(awsPath, identityArgs, ctx.env);

@@ -23,9 +23,13 @@ export type BoxBehaviour =
 
 /** One dial's fate, consumed in order; when none is queued, the port's behaviour. */
 export type DialAction =
-  | { refuse: { status: number; code: string; error?: string } }
+  | { refuse: { status: number; code?: string; error?: string } }
   /** Upgrade, then close at once with this code (as a draining process does). */
-  | { closeAfterOpen: number };
+  | { closeAfterOpen: number }
+  /** Answer the upgrade only after this long: a slow handshake. */
+  | { holdMs: number }
+  /** Answer the upgrade once this resolves: a handshake held explicitly by a test, not a timer. */
+  | { holdUntil: Promise<void> };
 
 export interface ForwardConn {
   port: number;
@@ -61,6 +65,8 @@ export interface FakeForward {
   urls: string[];
   /** An orchestrator from before v2: it picks termag-forward.v1 and relays every text frame. */
   v1Only: boolean;
+  /** Test hook: called as each forward request arrives, before any hold or upgrade. */
+  onDial?: (port: number) => void;
 }
 
 const FORWARD_PATH = /^\/termag\/api\/cli\/v1\/boxes\/([^/]+)\/forward\/([^/?]+)$/;
@@ -105,6 +111,7 @@ export function installFakeForward(orch: FakeOrchestrator): FakeForward {
     const port = Number(m[2]);
     const authorization = req.headers.authorization ?? null;
     fake.dials.push({ url, authorization, protocol: (req.headers['sec-websocket-protocol'] as string) ?? null, port });
+    fake.onDial?.(port);
     if (url.includes('token') || !validBearer(authorization)) { refuse(socket, 401, { error: 'Unknown token', code: 'auth_required' }); return; }
     if (!(Number.isInteger(port) && port >= 1 && port <= 65535)) { refuse(socket, 400, { error: 'bad port', code: 'bad_port' }); return; }
     const action = fake.queue.get(port)?.shift();
@@ -112,10 +119,14 @@ export function installFakeForward(orch: FakeOrchestrator): FakeForward {
       refuse(socket, action.refuse.status, { error: action.refuse.error ?? action.refuse.code, code: action.refuse.code });
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    const upgrade = () => wss.handleUpgrade(req, socket, head, (ws) => {
       if (action && 'closeAfterOpen' in action) { ws.close(action.closeAfterOpen); return; }
       serve(ws, port, orch.accessTokens.get(authorization!.slice(7)) ?? null);
     });
+    if (action && 'holdUntil' in action) {
+      void action.holdUntil.then(() => { if (!socket.destroyed) upgrade(); }, () => {});
+    } else if (action && 'holdMs' in action) setTimeout(() => { if (!socket.destroyed) upgrade(); }, action.holdMs);
+    else upgrade();
   };
 
   /** `signIn`: the device token the connection's bearer was minted from. */

@@ -18,21 +18,72 @@ import (
 	"time"
 )
 
-// The golden fixtures are the Node CLI's own output (tools/genspec.mjs).
+// The golden fixtures are the Node CLI's own output, frozen at the codegen inversion;
 
 func TestHelpMatchesNodeForEveryCommand(t *testing.T) {
-	top, err := os.ReadFile("testdata/help/_top.txt")
+	const topPath = "testdata/help/_top.txt"
+	updating := os.Getenv("TERMAG_UPDATE_FIXTURES") == "1"
+	if updating {
+		if err := os.WriteFile(topPath, []byte(HelpText("")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		top, err := os.ReadFile(topPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := HelpText(""); got != string(top) {
+			t.Errorf("top-level help differs:\n%s", got)
+		}
+	}
+	// The count is derived, not hard-coded, so two branches that each add a command don't both edit
+	// one line: every command has a help fixture and every fixture but _top.txt a command (one per
+	// spec.go entry), and no name is listed twice.
+	fixtures, err := filepath.Glob(filepath.Join("testdata", "help", "*.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := HelpText(""); got != string(top) {
-		t.Errorf("top-level help differs:\n%s", got)
-	}
-	if len(commandSpecs) != 68 {
-		t.Errorf("want 68 commands, have %d", len(commandSpecs))
+	have := map[string]bool{}
+	for _, f := range fixtures {
+		have[filepath.Base(f)] = true
 	}
 	for _, s := range commandSpecs {
-		want, err := os.ReadFile(filepath.Join("testdata", "help", strings.ReplaceAll(s.Name, " ", "_")+".txt"))
+		delete(have, strings.ReplaceAll(s.Name, " ", "_")+".txt")
+	}
+	if updating {
+		for stale := range have { // a removed command's fixture (_top.txt stays; it was rewritten above)
+			if stale == "_top.txt" {
+				continue
+			}
+			t.Logf("removing stale fixture %s", stale)
+			if err := os.Remove(filepath.Join("testdata", "help", stale)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	} else if len(have) > 1 || (len(have) == 1 && !have["_top.txt"]) {
+		t.Errorf("help fixtures with no command: %v; run `make -C cli-go generate`", have)
+	}
+	if updating {
+		// Each command's fixture is (re)written below, from this binary's own output.
+		for _, s := range commandSpecs {
+			path := filepath.Join("testdata", "help", strings.ReplaceAll(s.Name, " ", "_")+".txt")
+			if err := os.WriteFile(path, []byte(HelpText(s.Name)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	if len(commandSpecs) == 0 {
+		t.Fatal("spec.go has no commands")
+	}
+	if want := len(fixtures) - 1; len(commandSpecs) != want || len(specByName) != want {
+		t.Errorf("spec.go has %d commands (%d distinct names), testdata/help has %d command fixtures: "+
+			"run `make -C cli-go generate` and commit cli-go/internal/cli",
+			len(commandSpecs), len(specByName), want)
+	}
+	for _, s := range commandSpecs {
+		path := filepath.Join("testdata", "help", strings.ReplaceAll(s.Name, " ", "_")+".txt")
+		want, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +107,12 @@ func TestEveryHelpProbeExitsZero(t *testing.T) {
 }
 
 func TestParserMatchesNode(t *testing.T) {
-	raw, err := os.ReadFile("testdata/parse.json")
+	const path = "testdata/parse.json"
+	if os.Getenv("TERMAG_UPDATE_FIXTURES") == "1" {
+		writeParseFixtures(t, path)
+		return
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +145,59 @@ func TestParserMatchesNode(t *testing.T) {
 		if !reflect.DeepEqual(g, w) {
 			t.Errorf("%q:\n got %s\nwant %s", tc.Argv, b, tc.Result)
 		}
+	}
+}
+
+// writeParseFixtures is the `make -C cli-go generate` half of the parser fixture: the same case
+// list the generators pinned, each line's verdict this parser gives now. While the Node CLI exists
+// the fixture is Node's verdict, matched exactly; an update rewrites it in this parser's own
+// words, which is what it pins once Node is gone.
+func writeParseFixtures(t *testing.T, path string) {
+	cases := [][]string{
+		{}, {"--help"}, {"-h"}, {"--version"}, {"--version", "--json"}, {"help"}, {"help", "box"}, {"help", "box", "ls"}, {"help", "space", "memory"},
+		{"help", "nope"}, {"box"}, {"box", "--help"}, {"env"}, {"bogus"}, {"box", "bogus"}, {"whoami", "extra"}, {"whoami", "--bogus"},
+		{"whoami", "--json=1"}, {"whoami", "--host"}, {"whoami", "--host", "--json"}, {"whoami", "--host=x"}, {"whoami", "-x"},
+		{"login", "--device", "a", "--device", "b"}, {"ask", "a/b", "hi", "--from", "x", "--from", "y"}, {"space", "get", "-r", "a:b"},
+		{"space", "get", "-rh"}, {"space", "ls", "--", "--json"}, {"box", "ls"}, {"project", "ls", "--json"}, {"ssh", "b", "-L", "1:localhost:1", "--json"},
+		{"ssh", "--host", "h", "b", "--", "ls", "-la"}, {"space", "memory", "context", "--hook", "SessionStart", "--refresh", "60s"},
+		{"space", "put", "-", "x:y"}, {"whoami", "-"}, {"space", "ls", "-1"}, {"update", "--no-pull"}, {"ask", "--inbox", "--json"},
+		{"bug", "report", "--title", "x", "-"}, {"space", "rm", "-rf", "x:y"}, {"events", "--json", "--yes"}, {"help", "forward"},
+		{"forward", "--help"}, {"doctor", "--help"}, {"whoami", "--help", "extra", "extra2"},
+		{"feedback", "--kind", "idea", "--", "- the sidebar is confusing"}, {"feedback", "- the sidebar is confusing"},
+	}
+	type parsed struct {
+		Argv   []string        `json:"argv"`
+		Result json.RawMessage `json:"result,omitempty"`
+		Error  string          `json:"error,omitempty"`
+		Code   string          `json:"code,omitempty"`
+	}
+	out := make([]parsed, len(cases))
+	for i, argv := range cases {
+		got, err := ParseCommandLine(argv)
+		if err != nil {
+			ce, _ := err.(*CliError)
+			if ce != nil {
+				out[i] = parsed{Argv: argv, Error: ce.Message, Code: ce.Code}
+				continue
+			}
+			out[i] = parsed{Argv: argv, Error: err.Error()}
+			continue
+		}
+		b, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v any
+		_ = json.Unmarshal(b, &v)
+		b, _ = json.Marshal(v)
+		out[i] = parsed{Argv: argv, Result: b}
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(b, '\n'), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -264,13 +373,17 @@ func TestUnportedCommandsFallBackWithTheirArgv(t *testing.T) {
 	FallbackHook = func(argv []string) int { got = argv; return 42 }
 	defer func() { FallbackHook = nil }()
 	c, _, _ := testCtx(t)
-	if code := Run([]string{"doctor", "--yes"}, c); code != 42 || !reflect.DeepEqual(got, []string{"doctor", "--yes"}) {
-		t.Errorf("doctor: exit %d, argv %v", code, got)
+	// Every command is ported now, so stand an unported one up by dropping a handler: the
+	// fallback hands argv on unchanged, and a parse error is reported by Go, never handed on.
+	saved := handlers["whoami"]
+	delete(handlers, "whoami")
+	defer func() { handlers["whoami"] = saved }()
+	if code := Run([]string{"whoami", "--json"}, c); code != 42 || !reflect.DeepEqual(got, []string{"whoami", "--json"}) {
+		t.Errorf("whoami unported: exit %d, argv %v", code, got)
 	}
-	// A parse error is reported by Go, never handed on.
 	got = nil
-	if code := Run([]string{"doctor", "--bogus"}, c); code != 2 || got != nil {
-		t.Errorf("a bad doctor line: exit %d, argv %v", code, got)
+	if code := Run([]string{"whoami", "--bogus"}, c); code != 2 || got != nil {
+		t.Errorf("a bad whoami line: exit %d, argv %v", code, got)
 	}
 }
 
@@ -281,13 +394,17 @@ func TestFallbackErrorsFollowTheJSONFlag(t *testing.T) {
 	checkout := t.TempDir()
 	script := filepath.Join(checkout, "cli", "bin", "termag.js")
 	msg := "this command runs in the Node CLI, and " + script + " is missing; run `make install-cli` in the termag checkout"
+	// Every command is ported now, so stand an unported one up by dropping its handler.
+	saved := handlers["whoami"]
+	delete(handlers, "whoami")
+	defer func() { handlers["whoami"] = saved }()
 	for _, tc := range []struct {
 		argv       []string
 		wantStderr string
 	}{
-		{[]string{"doctor", "--json"}, CompactJSON(newObject().Set("error", newObject().Set("code", "failed").Set("message", msg))) + "\n"},
-		{[]string{"--json", "doctor"}, CompactJSON(newObject().Set("error", newObject().Set("code", "failed").Set("message", msg))) + "\n"},
-		{[]string{"doctor"}, "termag: " + msg + "\n"},
+		{[]string{"whoami", "--json"}, CompactJSON(newObject().Set("error", newObject().Set("code", "failed").Set("message", msg))) + "\n"},
+		{[]string{"--json", "whoami"}, CompactJSON(newObject().Set("error", newObject().Set("code", "failed").Set("message", msg))) + "\n"},
+		{[]string{"whoami"}, "termag: " + msg + "\n"},
 	} {
 		c, out, errb := testCtx(t)
 		c.Env["TERMAG_CLI_CHECKOUT"] = checkout
@@ -299,9 +416,9 @@ func TestFallbackErrorsFollowTheJSONFlag(t *testing.T) {
 	// The golden shape, spelled out once.
 	c, _, errb := testCtx(t)
 	c.Env["TERMAG_CLI_CHECKOUT"] = checkout
-	Run([]string{"doctor", "--json"}, c)
+	Run([]string{"whoami", "--json"}, c)
 	if want := `{"error":{"code":"failed","message":` + strconv.Quote(msg) + `}}` + "\n"; errb.String() != want {
-		t.Errorf("doctor --json: stderr %q, want %q", errb.String(), want)
+		t.Errorf("whoami --json: stderr %q, want %q", errb.String(), want)
 	}
 }
 
@@ -351,7 +468,7 @@ func TestRefreshOn401AndSave(t *testing.T) {
 				w.Write([]byte(`{"error":"expired"}`))
 				return
 			}
-			if !strings.HasPrefix(r.Header.Get("User-Agent"), "termag-cli/") {
+			if !strings.HasPrefix(r.Header.Get("User-Agent"), "termag-cli-go/") {
 				t.Errorf("User-Agent %q", r.Header.Get("User-Agent"))
 			}
 			w.Write([]byte(`{"user":{"email":"a@b.c","unixUsername":"ab","displayName":"A"},"credential":{"kind":"device","deviceName":"test-host","expiresAt":"2027-02-01T00:00:00.000Z","maxExpiresAt":"2027-06-01T00:00:00.000Z"}}`))
@@ -469,6 +586,14 @@ func TestApiErrorMapping(t *testing.T) {
 		{422, "application/json", `{"error":"x","code":"github-required"}`, "precondition", "x"},
 		{400, "application/json", `{"error":"lapsed","code":"invalid_grant"}`, "auth_required", "lapsed"},
 		{500, "application/json", `{}`, "failed", "HTTP 500"},
+		// Exit 7 and 8: only these API codes; another 413 or 429 is still a plain failure.
+		{413, "application/json", `{"error":"full","code":"quota_exceeded"}`, "refused", "full"},
+		{413, "application/json", `{"error":"too big","code":"file_too_large"}`, "refused", "too big"},
+		{413, "application/json", `{"error":"too many","code":"move_too_large"}`, "failed", "too many"},
+		{429, "application/json", `{"error":"slow down","code":"rate_limited"}`, "throttled", "slow down"},
+		{429, "application/json", `{"error":"busy","code":"too_many_tunnels"}`, "failed", "busy"},
+		{429, "application/json", `{"error":"slow"}`, "failed", "slow"},
+		{404, "application/json", `{"error":"Not found","code":"quota_exceeded"}`, "not_found", "Not found"},
 	}
 	for _, tc := range cases {
 		srv, _ := fakeOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
@@ -529,13 +654,36 @@ func TestProxyEnvironmentIsHonoured(t *testing.T) {
 	}
 }
 
+func TestBoxListFullDisk(t *testing.T) {
+	srv, _ := fakeOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"boxes":[{"name":"full","addressable":true,"state":"running","agentConnected":true,"error":null,"projects":[],"size":"small","instanceType":"m8g.large","diskGiB":150,
+		 "diskGrow":{"state":"unfinished","toGb":150,"error":"x"},
+		 "diskFull":{"usedPct":100,"selfHeals":false,"summary":"full's disk is 100% full","steps":["on the box: ` + "`sudo journalctl --vacuum-size=100M`" + `","on your laptop: ` + "`termag box update full`" + `"]}}]}`))
+	})
+	c, out, errb := testCtx(t)
+	c.Env["TERMAG_URL"] = srv.URL + "/termag"
+	writeLogin(t, c, srv.URL+"/termag", time.Hour)
+	if code := Run([]string{"box", "list"}, c); code != 0 {
+		t.Fatal(errb.String())
+	}
+	// As the Node CLI's boxDiskCell and diskFullLines print it.
+	if !strings.Contains(out.String(), "150 GB (grow unfinished, 100% full)") {
+		t.Errorf("box list:\n%s", out.String())
+	}
+	want := "termag: full's disk is 100% full:\n  1. on the box: `sudo journalctl --vacuum-size=100M`\n  2. on your laptop: `termag box update full`\n"
+	if errb.String() != want {
+		t.Errorf("stderr %q, want %q", errb.String(), want)
+	}
+}
+
 func TestBoxAndProjectTables(t *testing.T) {
 	srv, _ := fakeOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/termag/api/cli/v1/boxes":
 			w.Write([]byte(`{"boxes":[
-			 {"name":"a","addressable":true,"state":"running","agentConnected":true,"error":null,"projects":[{"id":"1","name":"p","label":"space orchestrator for s"}],"size":"large","instanceType":"m7g.2xlarge","diskGiB":200,"setupEnabled":false},
+			 {"name":"a","addressable":true,"state":"running","agentConnected":true,"error":null,"projects":[{"id":"1","name":"p","label":"space orchestrator for s"}],"size":"large","instanceType":"m7g.2xlarge","diskGiB":200,"diskGrow":{"state":"unfinished","toGb":200,"error":"no space left"},"setupEnabled":false},
 			 {"name":"b c","addressable":false,"state":"failed","agentConnected":false,"error":"boom","projects":[],"size":"4vcpu-32gib","instanceType":null,"resize":{"to":"large","phase":"resizing","running":true}}]}`))
 		case "/termag/api/cli/v1/projects":
 			w.Write([]byte(`{"projects":[{"ref":"a/p","provider":"claude","status":"needs_input_now","waitingReason":null},{"ref":"a/q","provider":null,"status":"waiting","waitingReason":"permission"}]}`))
@@ -548,9 +696,9 @@ func TestBoxAndProjectTables(t *testing.T) {
 		t.Fatal(errb.String())
 	}
 	// As the Node CLI prints it for the same answer (checked side by side).
-	want := "BOX  STATE         SIZE                               DISK    AGENT      PROJECTS\n" +
-		"a    running       large (m7g.2xlarge), setup off     200 GB  connected  p (space orchestrator for s)\n" +
-		"b c  failed: boom  4 vCPU, 32 GB -> large (resizing)  -       -          -\n"
+	want := "BOX  STATE         SIZE                               DISK                      AGENT      PROJECTS\n" +
+		"a    running       large (m7g.2xlarge), setup off     200 GB (grow unfinished)  connected  p (space orchestrator for s)\n" +
+		"b c  failed: boom  4 vCPU, 32 GB -> large (resizing)  -                         -          -\n"
 	if out.String() != want {
 		t.Errorf("box list:\n%q\nwant\n%q", out.String(), want)
 	}
@@ -710,5 +858,84 @@ func TestRefreshAfterLogoutDoesNotRestoreTheLogin(t *testing.T) {
 	}
 	if LoadLogin(path, host) != nil || posts.Load() != 0 {
 		t.Fatalf("the login came back (posts %d)", posts.Load())
+	}
+}
+
+// A finished run's report says which error it ended on (F3): the orchestrator's code and the HTTP
+// status for a refused request, the CLI's own code alone for a local error, neither for a success.
+func TestUsageReportCarriesTheErrorCodeAndStatus(t *testing.T) {
+	var got []string
+	srv, _ := fakeOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/termag/api/cli/v1/usage" {
+			b := new(bytes.Buffer)
+			b.ReadFrom(r.Body)
+			got = append(got, b.String())
+			w.WriteHeader(204)
+			return
+		}
+		if r.URL.Path == "/termag/api/cli/v1/projects" {
+			w.Write([]byte(`{"projects":[]}`))
+			return
+		}
+		w.WriteHeader(413)
+		w.Write([]byte(`{"error":"team is over its quota (2048 of 1024 bytes, history included) at /home/a/notes.txt","code":"quota_exceeded"}`))
+	})
+	newRun := func() *Ctx {
+		c, _, _ := testCtx(t)
+		delete(c.Env, "TERMAG_TELEMETRY")
+		c.Env["TERMAG_URL"] = srv.URL + "/termag"
+		writeLogin(t, c, srv.URL+"/termag", time.Hour)
+		return c
+	}
+	file := filepath.Join(t.TempDir(), "notes.txt")
+	os.WriteFile(file, []byte("hello"), 0o600)
+	code := Run([]string{"space", "put", file, "team:notes.txt"}, newRun())
+	if code != ExitRefused || len(got) != 1 || !strings.Contains(got[0], `"command":"space put"`) || !strings.HasSuffix(got[0], `"runtime":"go","errorCode":"quota_exceeded","httpStatus":413}`) {
+		t.Errorf("413 put: exit %d, reports %v", code, got)
+	}
+	if len(got) == 1 && strings.Contains(got[0], "notes.txt") {
+		t.Errorf("the report carries the message: %s", got[0])
+	}
+	got = nil
+	if code := Run([]string{"project", "list"}, newRun()); code != 0 || len(got) != 1 || strings.Contains(got[0], "errorCode") || strings.Contains(got[0], "httpStatus") {
+		t.Errorf("success: exit %d, reports %v", code, got)
+	}
+	c := newRun()
+	r := newUsageReport(c, "space put", new(int), time.Millisecond).withError(usageError("Give a file: /home/a/secret.txt"))
+	if b, _ := json.Marshal(r); !strings.HasSuffix(string(b), `"runtime":"go","errorCode":"usage"}`) {
+		t.Errorf("local usage error: %s", b)
+	}
+	for _, tc := range []struct {
+		e    *CliError
+		code string
+		st   int
+	}{
+		{&CliError{Code: "not_found", Status: 404, Body: map[string]any{"code": "file_not_found"}}, "file_not_found", 404},
+		{&CliError{Code: "failed", Status: 429, Body: map[string]any{"code": "rate_limited"}}, "rate_limited", 429},
+		{&CliError{Code: "failed", Status: 500, Body: map[string]any{"code": "Bad Code /tmp/x"}}, "failed", 500},
+		{&CliError{Code: "not_found", Status: 404, Body: map[string]any{"error": "No such space"}}, "not_found", 404},
+		{newErr("timeout", "Timed out"), "timeout", 0},
+		// A folder's space put that returned exit 6 with refused writes: changed, no status.
+		{reportedError(ExitChanged, nil), "changed", 0},
+	} {
+		r := usageReport{}.withError(tc.e)
+		st := 0
+		if r.HTTPStatus != nil {
+			st = *r.HTTPStatus
+		}
+		if r.ErrorCode != tc.code || st != tc.st {
+			t.Errorf("%+v: %q %d", tc.e, r.ErrorCode, st)
+		}
+	}
+}
+
+func TestReportedErrorOnlyFillsExitChanged(t *testing.T) {
+	if reportedError(ExitOK, nil) != nil {
+		t.Error("a success got an error code")
+	}
+	e := newErr("not_found", "x")
+	if reportedError(ExitNotFound, e) != e {
+		t.Error("a thrown error was replaced")
 	}
 }

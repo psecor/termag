@@ -6,6 +6,7 @@ import { handleEnvironments, newEnvironmentsState, type FakeEnvironmentsState } 
 import { handleDoctor, newDoctorState, type FakeDoctorState } from './fakeDoctor.js';
 import { handleBugs, newBugsState, type FakeBugsState } from './fakeBugs.js';
 import { handleFeedback, newFeedbackState, type FakeFeedbackState } from './fakeFeedback.js';
+import { handleSend, newSendState, type FakeSendState } from './fakeSend.js';
 import { handlePreview, newPreviewState, type FakePreviewState } from './fakePreview.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -31,8 +32,8 @@ export interface FakeOrchestrator {
   doctor: FakeDoctorState;
   /** Every request, in order; `search` is its query string (`?a=b`, or empty). */
   requests: Array<{ method: string; path: string; auth: string | null; search: string }>;
-  /** Overrides for a path, e.g. to simulate an ALB redirect or an old orchestrator. */
-  override: Map<string, (res: ServerResponse) => void>;
+  /** Overrides for a path, e.g. to simulate an ALB redirect or an old orchestrator; the request and its URL for those that read them. */
+  override: Map<string, (res: ServerResponse, req: IncomingMessage, url: URL) => void>;
   lifecycle: FakeLifecycleState;
   ask: FakeAskState;
   handoff: FakeHandoffState;
@@ -42,6 +43,8 @@ export interface FakeOrchestrator {
   bugs: FakeBugsState;
   /** `termag feedback` (fakeFeedback.ts). */
   feedback: FakeFeedbackState;
+  /** `termag send` (fakeSend.ts). */
+  send: FakeSendState;
   /** `termag preview` (fakePreview.ts). */
   preview: FakePreviewState;
   /** WebSocket upgrades (the forward socket, fakeForward.ts); unset, they are dropped. */
@@ -82,7 +85,7 @@ export async function startFakeOrchestrator(): Promise<FakeOrchestrator> {
     boxTokens: new Set<string>(),
     doctor: newDoctorState(),
     requests: [] as FakeOrchestrator['requests'],
-    override: new Map<string, (res: ServerResponse) => void>(),
+    override: new Map<string, (res: ServerResponse, req: IncomingMessage, url: URL) => void>(),
     lifecycle: newLifecycleState(BOXES, PROJECTS),
     ask: newAskState(),
     handoff: newHandoffState(),
@@ -90,6 +93,7 @@ export async function startFakeOrchestrator(): Promise<FakeOrchestrator> {
     environments: newEnvironmentsState(),
     bugs: newBugsState(),
     feedback: newFeedbackState(),
+    send: newSendState(),
     preview: newPreviewState(),
     upgrade: null as FakeOrchestrator['upgrade'],
   };
@@ -100,7 +104,7 @@ export async function startFakeOrchestrator(): Promise<FakeOrchestrator> {
     const auth = req.headers.authorization ?? null;
     fake.requests.push({ method: req.method ?? '', path, auth, search: url.search });
     const override = fake.override.get(path);
-    if (override) { override(res); return; }
+    if (override) { override(res, req, url); return; }
 
     if (path === '/auth/cli/authorize' && req.method === 'GET') {
       const port = url.searchParams.get('port');
@@ -180,10 +184,11 @@ export async function startFakeOrchestrator(): Promise<FakeOrchestrator> {
         const body = await readJson(req);
         if (handleAsk(fake.ask, route, url.searchParams, body, res)) return;
         if (handleHandoff(fake.handoff, route, body, res)) return;
-        if (handleAutomations(fake.automations, route, body, isBox, res)) return;
+        if (handleAutomations(fake.automations, route, body, isBox, res, url.searchParams)) return;
         if (handleEnvironments(fake.environments, route, body, isBox, res)) return;
         if (handleBugs(fake.bugs, route, url.searchParams, body, isBox, res)) return;
         if (handleFeedback(fake.feedback, route, body, isBox, res)) return;
+        if (handleSend(fake.send, route, url.searchParams, body, isBox, res)) return;
         if (handlePreview(fake.preview, route, url.searchParams, body, isBox, res, !!device?.onBox)) return;
         if (handleLifecycle(fake.lifecycle, route, body, isBox, res)) return;
         sendJson(res, 404, { error: 'No such CLI endpoint', code: 'not_found' });

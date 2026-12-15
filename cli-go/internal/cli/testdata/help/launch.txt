@@ -1,0 +1,34 @@
+Start a new session of your own from the one this runs in, with a title and a first prompt.
+
+Usage: termag launch --title <title> (<prompt> | -)
+
+Starts a real new session, as New session in the web app would: a new checkout of the project this
+session is in, on the box Runs on: Auto picks (your own box when Auto would make a new one), on this
+session's model where it has one (else the default), titled --title as if you had renamed it. The prompt
+is its first message, sent as yours once the session is up.
+
+It answers at once, before the box wakes or the clone finishes, and prints the new session's address,
+ws:<workstream id>, which termag send takes. With --json it prints an object with the address,
+workstreamId, projectId, projectName and workstream, and where and on what model it started.
+
+The new session is yours, not this one's agent: it reports nothing back, is not listed under this
+session, and goes on if this one ends. To hear from it, termag send it a message that asks for a reply.
+
+It starts read-only, whatever this session's access, and on a Claude model when this session runs Codex
+(which termag runs only with Full access). To give it Full access, open it in termag and trust it there.
+
+Run it from a chat turn or an agent pane on your box. The prompt is one argument, or `-` to read it
+from stdin. A prompt that starts with a dash goes after `--`.
+
+Example:
+  termag launch --title "Fix the flaky login test" "The e2e login test fails one run in five; find out why"
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

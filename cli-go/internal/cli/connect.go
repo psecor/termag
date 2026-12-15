@@ -276,10 +276,7 @@ func cmdSshConfig(c *Ctx, a *ParsedArgs) (int, error) {
 	var projects struct {
 		Projects []ConnectProject `json:"projects"`
 	}
-	if err := api.Request(context.Background(), "GET", "/boxes", nil, &boxes); err != nil {
-		return 0, err
-	}
-	if err := api.Request(context.Background(), "GET", "/projects", nil, &projects); err != nil {
+	if err := sshcFetchBoth(api, &boxes, &projects); err != nil {
 		return 0, err
 	}
 	hosts := sshHosts(user, boxes.Boxes, projects.Projects)
@@ -326,6 +323,26 @@ func cmdSshConfig(c *Ctx, a *ParsedArgs) (int, error) {
 
 var jsDecimalRE = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
 
+// jsRadixNumber is Number("0x…"), "0o…" or "0b…" after the prefix: one or more digits of that base
+// (no sign, no separator), NaN otherwise; past 2^53 it rounds as a double does.
+func jsRadixNumber(digits string, base int) float64 {
+	if digits == "" {
+		return math.NaN()
+	}
+	f := 0.0
+	for _, r := range digits {
+		if r >= 'A' && r <= 'F' {
+			r += 'a' - 'A' // ASCII only: Number() reads no other letters as digits
+		}
+		d := strings.IndexRune("0123456789abcdef", r)
+		if d < 0 || d >= base {
+			return math.NaN()
+		}
+		f = f*float64(base) + float64(d)
+	}
+	return f
+}
+
 // jsNumberOf is Number(s) for the texts a flag carries (NaN for anything else).
 func jsNumberOf(s string) float64 {
 	t := jsTrim(s)
@@ -333,10 +350,11 @@ func jsNumberOf(s string) float64 {
 	case t == "":
 		return 0
 	case strings.HasPrefix(t, "0x") || strings.HasPrefix(t, "0X"):
-		if n, err := strconv.ParseUint(t[2:], 16, 64); err == nil {
-			return float64(n)
-		}
-		return math.NaN()
+		return jsRadixNumber(t[2:], 16)
+	case strings.HasPrefix(t, "0o") || strings.HasPrefix(t, "0O"):
+		return jsRadixNumber(t[2:], 8)
+	case strings.HasPrefix(t, "0b") || strings.HasPrefix(t, "0B"):
+		return jsRadixNumber(t[2:], 2)
 	case t == "Infinity" || t == "+Infinity":
 		return math.Inf(1)
 	case t == "-Infinity":
@@ -407,7 +425,7 @@ func cmdSshProxy(c *Ctx, a *ParsedArgs) (int, error) {
 	target := box
 	if wakes {
 		c.Err(fmt.Sprintf("termag: %s is %s; bringing it up before connecting (--wake)", box.Name, box.State))
-		up, err := lcStartAndWait(c, api, lcBox{ID: box.ID, Name: box.Name, State: box.State, AgentConnected: box.AgentConnected, Error: box.Error}, timeoutS, false)
+		up, err := lcStartAndWait(c, api, lcBox{ConnectBox: *box}, timeoutS, false)
 		if err != nil {
 			return 0, err
 		}
@@ -430,4 +448,22 @@ func cmdSshProxy(c *Ctx, a *ParsedArgs) (int, error) {
 		"ssm", "start-session", "--target", instanceID, "--document-name", settings.Document,
 		"--parameters", "portNumber=" + port, "--region", region, "--profile", settings.Profile,
 	}, c.Env, inheritStdio()), nil
+}
+
+// sshcFetchBoth asks for /boxes and /projects at once, as Node's Promise.all does (commands.ts):
+// one round trip, not two, which on a laptop is most of what ssh-config takes. The first to fail is
+// the error, as Promise.all rejects with the first rejection, and the other is cancelled. A token
+// refresh the two need is one refresh (freshAccess's refreshMu).
+func sshcFetchBoth(api *Api, boxes, projects any) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := make(chan error, 2)
+	go func() { errc <- api.Request(ctx, "GET", "/boxes", nil, boxes) }()
+	go func() { errc <- api.Request(ctx, "GET", "/projects", nil, projects) }()
+	for i := 0; i < 2; i++ {
+		if err := <-errc; err != nil {
+			return err
+		}
+	}
+	return nil
 }

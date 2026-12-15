@@ -395,7 +395,7 @@ func mirrorSpace(c *Ctx, api *Api, space string) (mirrorResult, error) {
 	files := newObject()
 	sizes := map[string]float64{}
 	var seen []seenVersion
-	downloaded := 0
+	downloaded, missing := 0, 0
 	for _, f := range copy {
 		// The path first; then clearWay removes a link (or file) in the way without following it,
 		// checking each removal is root's before it is made, and fails rather than reach through a
@@ -420,6 +420,13 @@ func mirrorSpace(c *Ctx, api *Api, space string) (mirrorResult, error) {
 		if !had || have.Etag != etag || statErr != nil || float64(st.Size()) != f.Size {
 			staged := filepath.Join(stage, fmt.Sprint(downloaded))
 			got, err := download(c, api, space, f.Path, staged, nil)
+			if isFileGone(err) {
+				// Listed, but not there when asked for: not present, and not a failed sync (which a watch
+				// would only run again). Not copied, so prune removes an old local copy.
+				skipped = append(skipped, pathReason{f.Path, "not in the space when downloaded"})
+				missing++
+				continue
+			}
 			if err != nil {
 				return mirrorResult{}, err
 			}
@@ -466,7 +473,7 @@ func mirrorSpace(c *Ctx, api *Api, space string) (mirrorResult, error) {
 	for _, k := range files.Keys() {
 		bytes += sizes[k]
 	}
-	return mirrorResult{Kind: "synced", Space: space, Dir: dir, Files: len(copy), Bytes: bytes, Downloaded: downloaded, Removed: removed, Skipped: skipped}, nil
+	return mirrorResult{Kind: "synced", Space: space, Dir: dir, Files: len(copy) - missing, Bytes: bytes, Downloaded: downloaded, Removed: removed, Skipped: skipped}, nil
 }
 
 // removeMirror: a copy this CLI made (it has a state file), removed with its state.

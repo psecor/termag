@@ -1,0 +1,15 @@
+List what arrived at an automation's incoming webhooks, and whether each started a run, merged or was skipped.
+
+Usage: termag automation events <automation> [--run <run>]
+
+With --run, the events of that run, oldest first, as its brief had them. --json adds their whole payloads. From a box, which is what a run uses, the text the sender chose is left out: it gets each event's outcome and size.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

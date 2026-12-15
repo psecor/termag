@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'node:http';
-import type { AutomationView, RunView } from '../automation.js';
+import type { AutomationView, EventView, RunView } from '../automation.js';
 
 /**
  * The orchestrator's automation routes on /api/cli/v1 (backend
@@ -8,6 +8,8 @@ import type { AutomationView, RunView } from '../automation.js';
  * answers the next mutating call with an error, as a handler would. A
  * space's folder is fixed as routes/automations.ts fixes it,
  * `.termag/automations/<automation id>`, written when a space is attached.
+ * An incoming webhook's secret is refused to a box credential (`box_secret`),
+ * as the real routes refuse it.
  */
 export interface FakeAutomationsState {
   automations: AutomationView[];
@@ -16,7 +18,25 @@ export interface FakeAutomationsState {
   refuse: { status: number; error: string; code?: string } | null;
   /** The minimum interval the preview reports, in minutes. */
   minIntervalMinutes: number;
+  /** Each automation's events, newest first, as GET …/events answers. */
+  events: Map<string, EventView[]>;
+  /** An orchestrator from before `modelArg` (`--model`): it drops the field and says nothing. */
+  modelArgUnknown?: boolean;
+  /** --effort not kept (effort-choice-enabled off), with this reason. */
+  effortIgnored?: string;
 }
+
+/** `modelArg` as the orchestrator stores it on main's row (backend routes/cliAutomations.ts modelArgChoice). */
+function fakeModel(arg: unknown): { backend: string | null; model: string | null } | null {
+  if (typeof arg !== 'string') return null;
+  if (arg === 'default') return { backend: null, model: null };
+  if (arg.startsWith('fireworks')) return { backend: 'fireworks', model: `accounts/fireworks/models/${arg === 'fireworks' ? 'kimi-k3' : arg.split(/[:/]/).pop()}` };
+  return { backend: null, model: arg };
+}
+
+const BOX_SECRET = { error: 'A webhook URL is a secret, and this credential lives on a box', code: 'box_secret' };
+const hookUrl = (triggerId: string, n: number) => `https://termag.example/termag/api/hooks/${triggerId}/whin_secret${n}`;
+let minted = 0;
 
 export function run(id: string, extra: Partial<RunView> = {}): RunView {
   return {
@@ -32,7 +52,7 @@ export function automation(id: string, extra: Partial<AutomationView> = {}): Aut
     schedule: '0 * * * *', timezone: 'UTC', prompt: 'Triage new issues.\nBe brief.', tier: 'full', enabled: true,
     prOnChange: true, wakeBox: false, maxRunMinutes: 60, pausedReason: null, nextRunAt: '2026-10-27T13:00:00.000Z',
     next: ['2026-10-27T13:00:00.000Z', '2026-10-27T14:00:00.000Z', '2026-10-27T15:00:00.000Z'], lastRun: null, owner: true,
-    spaceName: null, spaceFolder: null,
+    spaceName: null, spaceFolder: null, effort: null,
     ...extra,
   };
 }
@@ -44,6 +64,7 @@ export function newAutomationsState(): FakeAutomationsState {
     calls: [],
     refuse: null,
     minIntervalMinutes: 15,
+    events: new Map(),
   };
 }
 
@@ -59,7 +80,7 @@ function gapOf(schedule: string): number {
   return m ? Number(m[1]) : 60;
 }
 
-export function handleAutomations(s: FakeAutomationsState, route: string, body: Record<string, unknown>, isBox: boolean, res: ServerResponse): boolean {
+export function handleAutomations(s: FakeAutomationsState, route: string, body: Record<string, unknown>, isBox: boolean, res: ServerResponse, query?: URLSearchParams): boolean {
   const [method, path] = route.split(' ');
   const visible = () => s.automations.filter(a => !isBox || a.instanceId === 'i1');
   const find = (id: string) => visible().find(a => a.id === id || a.projectId === id) ?? null;
@@ -86,16 +107,59 @@ export function handleAutomations(s: FakeAutomationsState, route: string, body: 
   if (route === 'POST /automations') {
     s.calls.push({ route, body });
     if (refused()) return true;
+    const picked = s.modelArgUnknown ? null : fakeModel(body.modelArg);
     const spaceName = typeof body.spaceName === 'string' ? body.spaceName : null;
     const spaceFolder = spaceName ? fixedFolder(String(body.name)) : null;
+    const specs = Array.isArray(body.triggers) ? body.triggers.map(String) : null;
+    const hooks = (specs ?? []).filter(t => t.startsWith('webhook'));
+    if (hooks.length && isBox) { send(res, 403, BOX_SECRET); return true; }
+    const sched = specs?.find(t => t.startsWith('schedule['));
+    const schedule = specs ? sched ? /^schedule\[(.*)\]/.exec(sched)![1] : null : String(body.schedule);
+    const timezone = specs ? sched ? /tz=(\S+)/.exec(sched)![1] : null : String(body.timezone);
+    const incoming = hooks.map((spec, i) => ({ id: `${body.name}-hook${i + 1}`, kind: 'webhook', spec, words: 'incoming webhook', url: `https://termag.example/termag/api/hooks/${body.name}-hook${i + 1}/whin_…`, revokedAt: null, lastEventAt: null }));
     const a = automation(String(body.name), {
-      instanceId: String(body.instanceId), schedule: String(body.schedule), timezone: String(body.timezone),
+      instanceId: String(body.instanceId), schedule, timezone,
       prompt: String(body.prompt), enabled: body.enabled !== false, tier: (body.tier as string) ?? 'full',
-      spaceName, spaceFolder,
+      spaceName, spaceFolder, chatProvider: 'claude-chat', backend: picked?.backend ?? null, model: picked?.model ?? null,
+      effort: typeof body.effort === 'string' && body.effort !== 'default' && !s.effortIgnored ? body.effort : null,
+      ...(specs ? { triggers: incoming, triggersLabel: [schedule ? `${schedule} (${timezone})` : null, ...incoming.map(t => t.words)].filter(Boolean).join(' · ') } : {}),
+      ...(schedule ? {} : { next: [], nextRunAt: null }),
     });
     s.automations.push(a);
-    send(res, 201, { project: { id: a.projectId, name: a.projectName }, automation: a, next: a.next });
+    const incomingWebhooks = incoming.map(t => ({ triggerId: t.id, url: hookUrl(t.id, ++minted) }));
+    send(res, 201, { project: { id: a.projectId, name: a.projectName }, automation: a, next: a.next, ...(incomingWebhooks.length ? { incomingWebhooks, ...(body.wakeBox === true ? {} : { warning: 'Wake box is off: a call that arrives while the box is asleep waits.' }) } : {}), ...(typeof body.effort === 'string' && s.effortIgnored ? { effortIgnored: s.effortIgnored } : {}) });
     return true;
+  }
+  if ((m = path.match(/^\/automations\/([^/]+)\/(triggers|events)(?:\/([^/]+))?(?:\/(url|rotate|revoke))?$/))) {
+    s.calls.push({ route, body });
+    const a = find(decodeURIComponent(m[1]));
+    if (!a) { send(res, 404, { error: 'Automation not found', code: 'not_found' }); return true; }
+    const [, , what, tid, action] = m;
+    if (what === 'events') {
+      const runId = query?.get('run');
+      const all = s.events.get(a.id) ?? [];
+      // A box (what a run's shell is) gets the outcome and size of each event, never what the sender chose.
+      const events = (runId ? all.filter(e => e.run?.id === runId).reverse() : all)
+        .map(e => (isBox ? { ...e, preview: '', contentType: null, payload: undefined, textHidden: true } : query?.get('full') ? { ...e, textHidden: false } : { ...e, payload: undefined, textHidden: false }));
+      send(res, 200, { events, webhookRunsPerHour: 6 });
+      return true;
+    }
+    const secretOp = (method === 'POST' && !tid) || action === 'url' || action === 'rotate';
+    if (secretOp && isBox) { send(res, 403, BOX_SECRET); return true; }
+    a.triggers ??= [];
+    if (method === 'POST' && !tid) {
+      const t = { id: `${a.id}-hook${a.triggers.length + 1}`, kind: 'webhook', spec: body.settle ? `webhook settle=${body.settle}` : 'webhook', words: 'incoming webhook', url: null as string | null, revokedAt: null as string | null, lastEventAt: null };
+      t.url = `https://termag.example/termag/api/hooks/${t.id}/whin_…`;
+      a.triggers.push(t);
+      send(res, 201, { triggerId: t.id, url: hookUrl(t.id, ++minted), ...(a.wakeBox === false ? { warning: 'Wake box is off: a call that arrives while the box is asleep waits.' } : {}) });
+      return true;
+    }
+    const t = a.triggers.find(x => x.id === decodeURIComponent(tid ?? ''));
+    if (!t) { send(res, 404, { error: 'Trigger not found', code: 'not_found' }); return true; }
+    if (action === 'url') { send(res, 200, { triggerId: t.id, url: hookUrl(t.id, minted) }); return true; }
+    if (action === 'rotate') { t.revokedAt = null; send(res, 200, { triggerId: t.id, url: hookUrl(t.id, ++minted) }); return true; }
+    if (action === 'revoke') { t.revokedAt = '2026-10-27T12:00:00.000Z'; send(res, 200, { triggerId: t.id, revoked: true }); return true; }
+    if (method === 'DELETE') { a.triggers = a.triggers.filter(x => x !== t); send(res, 200, { triggerId: t.id, removed: true }); return true; }
   }
   if ((m = path.match(/^\/automations\/([^/]+)$/))) {
     const a = find(decodeURIComponent(m[1]));
@@ -108,14 +172,17 @@ export function handleAutomations(s: FakeAutomationsState, route: string, body: 
     if (!a) { send(res, 404, { error: 'Automation not found', code: 'not_found' }); return true; }
     if (refused()) return true;
     if (method === 'PATCH') {
-      const { spaceName: askedSpace, webhook, ...rest } = body as { spaceName?: string | null; webhook?: { url: string } | null };
+      const { spaceName: askedSpace, webhook, modelArg, effort, ...rest } = body as { spaceName?: string | null; webhook?: { url: string } | null; modelArg?: unknown; effort?: unknown };
+      if (typeof effort === 'string' && !s.effortIgnored) a.effort = effort === 'default' ? null : effort;
+      const picked = s.modelArgUnknown ? null : fakeModel(modelArg);
+      if (picked) Object.assign(a, picked);
       const nextSpace = askedSpace !== undefined ? askedSpace : a.spaceName ?? null;
       const nextFolder = !nextSpace ? null : nextSpace !== a.spaceName ? fixedFolder(a.id) : a.spaceFolder ?? fixedFolder(a.id);
       Object.assign(a, rest, { pausedReason: null, spaceName: nextSpace, spaceFolder: nextFolder });
       // The orchestrator keeps only the host, and shows the secret in this answer alone.
       if (webhook !== undefined) a.webhook = webhook ? { host: new URL(webhook.url).host } : null;
       a.next = a.enabled ? a.next.length ? a.next : ['2026-10-27T13:00:00.000Z'] : [];
-      send(res, 200, webhook ? { ...a, webhookSecret: 'whsec_test' } : a);
+      send(res, 200, { ...(webhook ? { ...a, webhookSecret: 'whsec_test' } : a), ...(typeof effort === 'string' && s.effortIgnored ? { effortIgnored: s.effortIgnored } : {}) });
       return true;
     }
     if (method === 'DELETE') {

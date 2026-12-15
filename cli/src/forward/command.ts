@@ -6,7 +6,7 @@ import { CliError, EXIT, usage, type ExitCode } from '../errors.js';
 import { isMissingWs } from '../lazyWs.js';
 import { formatBytes } from '../space.js';
 import { parsePortSpecs } from './ports.js';
-import { probeForward } from './probe.js';
+import { forwardLimits, probeForward } from './probe.js';
 import type { Totals } from './forwarder.js';
 
 export const FORWARD_COMMANDS: Record<string, CommandSpec> = {
@@ -72,6 +72,7 @@ export async function cmdForward(ctx: Ctx, args: ParsedArgs): Promise<ExitCode> 
     token: bearerFor(ctx, s),
     exec: ctx.exec,
     notify: line => ctx.err(`termag forward: ${line}`),
+    limits: forwardLimits(probe),
   });
   if (args.json) {
     ctx.out(JSON.stringify({ box: { id: box.id, name: box.name }, listening: forward.listening }));

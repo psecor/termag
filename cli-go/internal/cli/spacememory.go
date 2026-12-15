@@ -15,8 +15,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -756,6 +758,148 @@ func lockDown(dir string) error {
 	return os.Chmod(dir, 0o755)
 }
 
+// pinMaxAge: a pin older than this is a turn that never took it down (an agent killed mid-turn); it no longer holds.
+const pinMaxAge = 6 * time.Hour
+
+// memPinsDir is ~/.termag/spaces/.<space>.pins: one file per open chat turn (agent chat-runner) that froze the copy.
+func memPinsDir(home, space string) string { return filepath.Join(spacesDir(home), "."+space+".pins") }
+
+// memPinned: whether an open turn froze this space's copy (review 4622790585), so no sync swaps another generation
+// in under it. A stale pin is removed; a linked pins dir is no pin.
+func memPinned(c *Ctx, home, space string) bool {
+	dir := memPinsDir(home, space)
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	live := false
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		st, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if c.now().Sub(st.ModTime()) < pinMaxAge {
+			live = true
+		} else {
+			_ = os.Remove(p)
+		}
+	}
+	return live
+}
+
+// swapCopy swaps the staged copy in for dir, unless an open turn pinned the copy since the sync's first check: the
+// pins are checked again under the swap lock the agent pins under (agent/chat-guest.js pinMemory), so a turn that
+// pins after this sees the new copy (review 4623082837). Returns the old copy's path to remove, or the result the
+// sync ends with instead (fresh: pinned; busy: the lock stayed held), the staged copy removed.
+func swapCopy(c *Ctx, home, space, staging, dir string, prev *localState) (string, *syncResult, error) {
+	releaseSwap, err := memSwapLock(c, home, space)
+	if err != nil {
+		return "", nil, err
+	}
+	if releaseSwap == nil {
+		_ = removeTree(home, staging)
+		return "", &syncResult{Kind: "busy", Space: space}, nil
+	}
+	defer releaseSwap()
+	if prev != nil && prev.Enabled && memPinned(c, home, space) {
+		_ = removeTree(home, staging)
+		return "", &syncResult{Kind: "fresh", Space: space, Generation: prev.Generation, Withheld: len(prev.Withheld), Skipped: len(prev.Skipped)}, nil
+	}
+	old := ""
+	if occupiedFollow(dir) {
+		old = dir + ".old-" + randomHex(4)
+		if err := os.Rename(dir, old); err != nil {
+			return "", nil, err
+		}
+	}
+	return old, nil, os.Rename(staging, dir)
+}
+
+// swapLockStale: a swap lock older than this is a killed sync's (agent/chat-guest.js SWAP_LOCK_STALE_MS).
+const swapLockStale = 10 * time.Second
+
+// lockHolderGone: whether the process a lock's "<pid>:<token>" names is gone (this box's: the agent and the CLI
+// share it).
+func lockHolderGone(content string) bool {
+	pid, err := strconv.Atoi(strings.SplitN(content, ":", 2)[0])
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+// memSwapLock is ~/.termag/spaces/.<space>.swap: held from a sync's last pin check to its swap, and by the agent
+// while it pins (agent/chat-guest.js takeSwapLock, the same protocol), so a pin and a swap never cross. An
+// exclusive create of "<pid>:<token>", waiting up to a second. A stale one (its process gone, or held past
+// swapLockStale) is broken by renaming it aside and checking that what moved is the very lock judged stale: one
+// another contender took meanwhile is linked back, never removed (review 4623256505). The release removes only its
+// own token. Nil (and no error) when it stays held.
+// releaseMemSwapLock releases a swap lock holding token, and a copy of it a breaker has renamed aside to link back
+// (<file>.break-*), then reads the lock again for a link that landed first: never a lock left under a live pid
+// (review 4623393472).
+func releaseMemSwapLock(file, token string) {
+	drop := func(f string) {
+		if b, err := os.ReadFile(f); err == nil && string(b) == token {
+			_ = os.Remove(f)
+		}
+	}
+	drop(file)
+	if names, err := os.ReadDir(filepath.Dir(file)); err == nil {
+		prefix := filepath.Base(file) + ".break-"
+		for _, n := range names {
+			if strings.HasPrefix(n.Name(), prefix) {
+				drop(filepath.Join(filepath.Dir(file), n.Name()))
+			}
+		}
+	}
+	drop(file)
+}
+
+func memSwapLock(c *Ctx, home, space string) (func(), error) {
+	file, err := checkInSpaces(home, filepath.Join(spacesDir(home), "."+space+".swap"))
+	if err != nil {
+		return nil, err
+	}
+	token := fmt.Sprintf("%d:%s", os.Getpid(), randomHex(8))
+	read := func(f string) (string, bool) {
+		b, err := os.ReadFile(f)
+		return string(b), err == nil
+	}
+	for i := 0; i < 50; i++ {
+		f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString(token)
+			f.Close()
+			return func() { releaseMemSwapLock(file, token) }, nil
+		}
+		held, ok := read(file)
+		st, err := os.Lstat(file)
+		if err != nil {
+			continue
+		}
+		if ok && (lockHolderGone(held) || time.Since(st.ModTime()) > swapLockStale) {
+			aside := file + ".break-" + randomHex(4)
+			if os.Rename(file, aside) != nil {
+				continue
+			}
+			if moved, _ := read(aside); moved != held {
+				_ = os.Link(aside, file) // a third took it meanwhile: theirs stands
+			}
+			_ = os.Remove(aside)
+			continue
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil, nil
+}
+
 // memLock: one sync per space at a time, across processes; a stale lock is taken over.
 func memLock(c *Ctx, home, space string) (func(), error) {
 	if _, err := checkInSpaces(home, spacesDir(home)); err != nil {
@@ -984,6 +1128,10 @@ func syncSpace(c *Ctx, api *Api, space string, opts syncOpts) (res syncResult, e
 		return res, err
 	}
 	prev := readMemState(home, space)
+	// A pinned copy stays as it is (no fetch, so a space lost or turned off shows once the pin is down).
+	if prev != nil && prev.Enabled && memPinned(c, home, space) {
+		return syncResult{Kind: "fresh", Space: space, Generation: prev.Generation, Withheld: len(prev.Withheld), Skipped: len(prev.Skipped)}, nil
+	}
 	if prev != nil && opts.ifOlder != nil {
 		if t, ok := parseJSDate(prev.SyncedAt); ok && c.now().Sub(t) < *opts.ifOlder {
 			return syncResult{Kind: "fresh", Space: space, Generation: prev.Generation, Withheld: len(prev.Withheld), Skipped: len(prev.Skipped)}, nil
@@ -1106,8 +1254,24 @@ func buildCopy(c *Ctx, api *Api, space, staging, dir string, prev *localState, i
 			if err := copyFile(old, target); err != nil {
 				return res, err
 			}
-		} else if _, err := download(c, api, space, memoryRoot+rel, target, nil); err != nil {
-			return res, err
+		} else {
+			// What came, by its own ETag: the listing's may be of the version before a write in between, and the
+			// orchestrator judges a session on these (agent/chat-guest.js memoryLoadedOf; review 4590636204).
+			got, err := download(c, api, space, memoryRoot+rel, target, nil)
+			if isFileGone(err) {
+				// Listed, but not there when asked for: withheld, not a failed sync. It stays in the generation,
+				// so the next refresh is "unchanged" rather than asking for it again (and again: a hook refreshes
+				// every turn, and one box sent thousands of these 404s a week).
+				withheld = append(withheld, pathReason{rel, "the space listed it but did not have it when loaded"})
+				continue
+			}
+			if err != nil {
+				return res, err
+			}
+			if w := wanted.files[rel]; got.Etag != "" && got.Etag != w.Etag {
+				w.Etag = got.Etag
+				wanted.set(rel, w)
+			}
 		}
 		st, err := os.Stat(target)
 		if err != nil {
@@ -1134,6 +1298,9 @@ func buildCopy(c *Ctx, api *Api, space, staging, dir string, prev *localState, i
 		loaded.set(rel, lf)
 	}
 
+	// A write that landed during the downloads changed an ETag: the generation is of what came, so it names these
+	// contents and the next refresh compares against them.
+	generation = generationOf(wanted)
 	read := func(rel string) string {
 		b, _ := os.ReadFile(filepath.Join(append([]string{files}, strings.Split(rel, "/")...)...))
 		return nodeUTF8(b)
@@ -1239,15 +1406,12 @@ func buildCopy(c *Ctx, api *Api, space, staging, dir string, prev *localState, i
 	if err := os.Chmod(filepath.Join(staging, "index.md"), 0o444); err != nil {
 		return res, err
 	}
-	old := ""
-	if occupiedFollow(dir) {
-		old = dir + ".old-" + randomHex(4)
-		if err := os.Rename(dir, old); err != nil {
-			return res, err
-		}
-	}
-	if err := os.Rename(staging, dir); err != nil {
+	old, held, err := swapCopy(c, home, space, staging, dir, prev)
+	if err != nil {
 		return res, err
+	}
+	if held != nil {
+		return *held, nil
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return res, err
@@ -1302,14 +1466,64 @@ func nullable(s string) any {
 
 // contextFor: with no session file yet, the index (and the file records what it was given);
 // after that, a notice when what is there differs from what it last saw, or nothing.
+// memContextReads is how contextFor reads the copy (a test swaps it between the reads).
+var memContextReads = struct {
+	state    func(home, space string) *localState
+	index    func(file string) ([]byte, error)
+	swapping func(home, space string) bool
+}{readMemState, os.ReadFile, memSwapping}
+
+// memSwapGapWaits: how many 20 ms waits contextFor gives a sync's swap before it says the copy changed (about a second).
+const memSwapGapWaits = 50
+
+// memSwapping: whether a sync is swapping the space's copy now (its swap lock is held).
+func memSwapping(home, space string) bool {
+	_, err := os.Lstat(filepath.Join(spacesDir(home), "."+space+".swap"))
+	return err == nil
+}
+
+func sameMemGeneration(a, b *localState) bool {
+	return a.SyncedAt == b.SyncedAt && a.Enabled == b.Enabled && ((a.Generation == nil && b.Generation == nil) || (a.Generation != nil && b.Generation != nil && *a.Generation == *b.Generation))
+}
+
 func contextFor(c *Ctx, home, space, sessionFile string) (contextResult, error) {
 	var state *localState
+	var index []byte
 	dir := ""
 	if space != "" {
-		state = readMemState(home, space)
 		dir = spaceDirOf(home, space)
 	}
 	indexPath := filepath.Join(dir, "index.md")
+	// State and index of one generation: a sync swaps the whole copy, and a swap between two reads would give the
+	// session a view of one generation and an index of another (review 4622782071). Read state, index, state again.
+	// A read that finds no copy while a sync is swapping (it holds the swap lock between moving the old copy aside
+	// and the new one in) is that gap, not a space that is off: read again once the swap is done (review 4637506116).
+	for tries, gapWaits := 0, 0; space != ""; {
+		if tries == 3 || gapWaits == memSwapGapWaits {
+			return contextResult{}, newErr("changed", fmt.Sprintf("The memory copy of %s changed while it was read; try again", space))
+		}
+		before := memContextReads.state(home, space)
+		index = nil
+		if before != nil && before.Enabled {
+			if b, err := memContextReads.index(indexPath); err == nil {
+				index = b
+			}
+		}
+		after := memContextReads.state(home, space)
+		if before != nil && after != nil && sameMemGeneration(before, after) {
+			state = after
+			break
+		}
+		if before == nil || after == nil {
+			if before == nil && after == nil && !memContextReads.swapping(home, space) {
+				break
+			}
+			gapWaits++
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		tries++
+	}
 	var session *Object
 	if sessionFile != "" {
 		session = readJSONObject(sessionFile)
@@ -1325,7 +1539,7 @@ func contextFor(c *Ctx, home, space, sessionFile string) (contextResult, error) 
 			sessOff = jsTruthy(x)
 		}
 	}
-	on := space != "" && state != nil && state.Enabled && occupiedFollow(indexPath)
+	on := space != "" && state != nil && state.Enabled && index != nil
 	if !on {
 		if session != nil && !sessOff {
 			session.Set("off", true)
@@ -1350,10 +1564,7 @@ func contextFor(c *Ctx, home, space, sessionFile string) (contextResult, error) 
 				return contextResult{}, err
 			}
 		}
-		b, err := os.ReadFile(indexPath)
-		if err != nil {
-			return contextResult{}, err
-		}
+		b := index
 		pluginDir := filepath.Join(dir, "plugin")
 		var pd any
 		if occupiedFollow(filepath.Join(pluginDir, ".claude-plugin", "plugin.json")) {
@@ -1521,13 +1732,30 @@ func sessionPlace(home string, cwd any) (project, workstream string, ok bool) {
 
 var jsonSuffixRE = regexp.MustCompile(`\.json$`)
 
+func hookCwd(hookInput map[string]any) any {
+	if s, ok := hookInput["cwd"].(string); ok && s != "" {
+		return s
+	}
+	if roots, ok := hookInput["workspace_roots"].([]any); ok && len(roots) > 0 {
+		if s, ok := roots[0].(string); ok && s != "" {
+			return s
+		}
+	}
+	return nil
+}
+
+func isCursorPayload(hookInput map[string]any) bool {
+	s, ok := hookInput["cursor_version"].(string)
+	return ok && s != ""
+}
+
 // sessionSpace: the space a hook's own session was started in. defined false keeps the box default;
 // space "" with defined true is "no space".
 func sessionSpace(c *Ctx, a *ParsedArgs, hookInput map[string]any, sessionFile string) (space string, defined bool) {
 	if len(a.Args) > 1 && a.Args[1] != "" || c.Env["TERMAG_SPACE"] != "" {
 		return "", false
 	}
-	project, workstream, ok := sessionPlace(c.Home, hookInput["cwd"])
+	project, workstream, ok := sessionPlace(c.Home, hookCwd(hookInput))
 	if !ok {
 		return "", false
 	}
@@ -1644,7 +1872,9 @@ func cmdMemSync(c *Ctx, a *ParsedArgs) (int, error) {
 func runContext(c *Ctx, a *ParsedArgs, hook string, hookInput map[string]any) (contextResult, error) {
 	sessionFile := sessionFileFor(c, a, hookInput)
 	ownSpace, ownDefined := "", false
-	if hook != "" {
+	// A hook's session, or one --checkout names (a Codex pane's, agent/codex-pane-memory.js): the space its chat was
+	// started in, or none for No space, as a Claude pane's hooks load it.
+	if hook != "" || hookInput != nil {
 		ownSpace, ownDefined = sessionSpace(c, a, hookInput, sessionFile)
 	}
 	if ownDefined && ownSpace == "" {
@@ -1713,8 +1943,8 @@ func runContext(c *Ctx, a *ParsedArgs, hook string, hookInput map[string]any) (c
 
 func cmdMemContext(c *Ctx, a *ParsedArgs) (int, error) {
 	hook, _ := a.Str("hook")
-	if hook != "" && hook != "SessionStart" && hook != "UserPromptSubmit" {
-		return 0, usageError("--hook is SessionStart or UserPromptSubmit")
+	if hook != "" && hook != "SessionStart" && hook != "UserPromptSubmit" && hook != "sessionStart" {
+		return 0, usageError("--hook is SessionStart, UserPromptSubmit or sessionStart")
 	}
 	// The chat runner keeps its own session view and system prompt: a hook must not add to it.
 	if hook != "" && c.Env["TERMAG_SPACE_MEMORY_MANAGED"] == "1" {
@@ -1729,6 +1959,12 @@ func cmdMemContext(c *Ctx, a *ParsedArgs) (int, error) {
 			}
 		}
 	}
+	// Cursor imports Claude's ~/.claude/settings.json hooks but ignores their
+	// hookSpecificOutput; Cursor's own ~/.cursor/hooks.json calls --hook sessionStart.
+	// Skip Claude hooks under Cursor so they never advance the session state file first.
+	if (hook == "SessionStart" || hook == "UserPromptSubmit") && isCursorPayload(hookInput) {
+		return ExitOK, nil
+	}
 	if hook != "" {
 		// A hook never fails the prompt: anything wrong prints no memory.
 		var r *contextResult
@@ -1738,9 +1974,10 @@ func cmdMemContext(c *Ctx, a *ParsedArgs) (int, error) {
 				r = &res
 			}
 		}()
+		isStart := hook == "SessionStart" || hook == "sessionStart"
 		memory := ""
 		if r != nil {
-			if r.kind == "start" && hook == "SessionStart" {
+			if r.kind == "start" && isStart {
 				memory = r.index
 			} else if r.kind == "notice" {
 				memory = r.note
@@ -1751,11 +1988,22 @@ func cmdMemContext(c *Ctx, a *ParsedArgs) (int, error) {
 			parts = append(parts, memory)
 		}
 		if text := strings.Join(parts, "\n\n"); text != "" {
-			c.Out(JSONText(newObject().Set("hookSpecificOutput", newObject().Set("hookEventName", hook).Set("additionalContext", text))))
+			if hook == "sessionStart" {
+				c.Out(JSONText(newObject().Set("additional_context", text)))
+			} else {
+				c.Out(JSONText(newObject().Set("hookSpecificOutput", newObject().Set("hookEventName", hook).Set("additionalContext", text))))
+			}
 		}
 		return ExitOK, nil
 	}
-	r, err := runContext(c, a, "", nil)
+	var checkoutInput map[string]any
+	if dir, ok := a.Str("checkout"); ok && dir != "" {
+		if !filepath.IsAbs(dir) {
+			return 0, usageError("--checkout is an absolute path")
+		}
+		checkoutInput = map[string]any{"cwd": dir}
+	}
+	r, err := runContext(c, a, "", checkoutInput)
 	if err != nil {
 		return 0, err
 	}
@@ -1898,9 +2146,14 @@ func cmdSpaceMemory(c *Ctx, a *ParsedArgs) (int, error) {
 		return cmdMemLs(c, a)
 	case "cat":
 		return cmdMemCat(c, a)
-	case "add", "edit", "rm", "log", "pane-claude":
-		// TODO(cli-go phase 2): space memory add/edit/rm/log; pane-claude is probably dead (inventory §4).
-		return 0, errFallback
+	case "add", "edit":
+		return cmdMemAddEdit(c, a, argAt(a, 0))
+	case "rm":
+		return cmdMemRm(c, a)
+	case "log":
+		return cmdMemLog(c, a)
+	case "pane-claude":
+		return cmdMemPaneClaude(c, a)
 	}
 	return 0, usageError("Usage: " + specByName["space memory"].Usage)
 }

@@ -37,9 +37,6 @@ type Ctx struct {
 	PostInBackground func(req BackgroundRequest)
 	// Confirm asks a yes/no question on the terminal; only called when Interactive.
 	Confirm func(question string) bool
-	// Node runs the Node CLI with these arguments as a child with this terminal (login's doctor).
-	// It returns the exit code and, when capture is set, stdout.
-	Node func(args []string, capture bool) (int, string, error)
 	// Sleep waits (tests make it instant).
 	Sleep        func(d time.Duration)
 	LoginTimeout time.Duration
@@ -186,7 +183,6 @@ func DefaultCtx() *Ctx {
 		Now:              time.Now,
 		PostInBackground: postInBackground,
 		Confirm:          confirmOnTerminal,
-		Node:             runNodeChild,
 		Sleep:            time.Sleep,
 		Cwd: func() string {
 			d, _ := os.Getwd()

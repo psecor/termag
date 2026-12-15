@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -17,7 +18,7 @@ import (
 const reportTimeout = 1500 * time.Millisecond
 
 // reportedAtStart: commands that report as they start (most run until someone ends them).
-var reportedAtStart = map[string]bool{"tui": true, "ssh": true, "attach": true, "ssh-proxy": true, "forward": true, "events": true, "logout": true}
+var reportedAtStart = map[string]bool{"ssh": true, "attach": true, "ssh-proxy": true, "forward": true, "events": true, "logout": true}
 
 // awaitedAtStart: logout revokes the sign-in its report would go with, so it waits for it first.
 var awaitedAtStart = map[string]bool{"logout": true}
@@ -34,6 +35,31 @@ type usageReport struct {
 	// Runtime tells the orchestrator's cli.command event (termag.runtime) this Go binary from the
 	// Node CLI, which sends "node" in the same place (cli/src/usage.ts RUNTIME, #1701).
 	Runtime string `json:"runtime"`
+	// ErrorCode and HTTPStatus say which error a failed run ended on (withError); never its message.
+	ErrorCode  string `json:"errorCode,omitempty"`
+	HTTPStatus *int   `json:"httpStatus,omitempty"`
+}
+
+// reportErrorCode is an error code fit for a report, an enum-like token, as parseCliUsage holds it.
+var reportErrorCode = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,47}$`)
+
+// withError is the report of a run that failed with e (usage.ts usageErrorFields): the
+// orchestrator's own error code when its answer named one (quota_exceeded, file_not_found,
+// rate_limited), else the CLI's classification (usage, timeout, not_found, failed), and the
+// HTTP status when the failure was an answer. Never the message, which can carry a path.
+func (r usageReport) withError(e *CliError) usageReport {
+	if e == nil {
+		return r
+	}
+	r.ErrorCode = e.Code
+	if api := e.BodyString("code"); reportErrorCode.MatchString(api) {
+		r.ErrorCode = api
+	}
+	if e.Status >= 100 && e.Status <= 599 {
+		st := e.Status
+		r.HTTPStatus = &st
+	}
+	return r
 }
 
 // usageRuntime is this CLI's implementation, as the usage report names it.

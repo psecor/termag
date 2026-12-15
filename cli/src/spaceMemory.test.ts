@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Ctx } from './context.js';
 import { run } from './main.js';
 import {
-  LIMITS, contextFor, defaultSpace, generationOf, kindOf, memoryPutRefusal, noticeOf, parseDuration, parseFront, planLoad, renderIndex, secretReason, sessionPlace, spaceDir,
+  LIMITS, PIN_MAX_MS, contextFor, defaultSpace, generationOf, kindOf, memoryPutRefusal, noticeOf, parseDuration, parseFront, planLoad, pinsDir, readState, renderIndex, secretReason, sessionPlace, spaceDir, spacesDir, swapLock,
 } from './spaceMemory.js';
 
 /**
@@ -36,6 +36,8 @@ interface Fake {
   /** GET /session-space's answers by `project@workstream`; one missing is a 404. */
   sessionSpaces: Map<string, string | null>;
   sessionAsks: string[];
+  /** Called as S3 serves a GET, before it reads the file: a write landing between the listing and the download. */
+  onGet?: (path: string) => void;
   close: () => Promise<void>;
 }
 
@@ -61,9 +63,11 @@ async function startFake(): Promise<Fake> {
     const url = new URL(req.url ?? '/', 'http://x');
     const p = url.pathname;
     if (p === '/s3/get') {
+      fake.onGet?.(url.searchParams.get('path')!);
       const f = fake.files.get(url.searchParams.get('path')!);
       if (!f) { res.writeHead(404).end(); return; }
-      res.writeHead(200).end(f);
+      // As S3 does: the ETag of the bytes served.
+      res.writeHead(200, { ETag: etagOf(f) }).end(f);
       return;
     }
     if (p === '/s3/put') {
@@ -359,6 +363,22 @@ describe('sync', () => {
     expect(existsSync(spaceDir(home, 'team'))).toBe(false);
   });
 
+  it('records the ETag of the bytes that came, not the listing\'s, when a write lands in between (review 4496914807)', async () => {
+    const path = '.termag/memory/bugbot.md';
+    const listed = etagOf(fake.files.get(path)!);
+    const changed = Buffer.from(memory('bugbot', 'someone else rewrote this'));
+    fake.onGet = p => { if (p === path) fake.files.set(path, changed); };
+    expect(await termag('space', 'memory', 'sync', 'team')).toBe(0);
+    fake.onGet = undefined;
+    const state = JSON.parse(readFileSync(local('state.json'), 'utf8')) as { files: Record<string, { etag: string }> };
+    expect(state.files['memory/bugbot.md'].etag).toBe(etagOf(changed));
+    expect(state.files['memory/bugbot.md'].etag).not.toBe(listed);
+    expect(readFileSync(local('files', 'memory', 'bugbot.md'), 'utf8')).toContain('someone else rewrote this');
+    // The generation names what came, so the next sync sees nothing new (review 4497257586).
+    expect(await termag('space', 'memory', 'sync', 'team')).toBe(0);
+    expect(JSON.parse(readFileSync(local('state.json'), 'utf8')).generation).toBe((state as unknown as { generation: string }).generation);
+  });
+
   it('is fresh within --if-older, and unchanged when nothing changed', async () => {
     await termag('space', 'memory', 'sync', 'team', '--json');
     expect(JSON.parse(out.at(-1)!).kind).toBe('synced');
@@ -368,6 +388,70 @@ describe('sync', () => {
     expect(JSON.parse(out.at(-1)!).kind).toBe('unchanged');
   });
 
+  it('leaves a copy an open turn pinned as it is, and swaps once the pin is stale (review 4622790585)', async () => {
+    await termag('space', 'memory', 'sync', 'team');
+    const index = readFileSync(local('index.md'), 'utf8');
+    const generation = readState(home, 'team')!.generation;
+    mkdirSync(pinsDir(home, 'team'), { recursive: true });
+    const pin = join(pinsDir(home, 'team'), 'turn-1');
+    writeFileSync(pin, '');
+    put('.termag/memory/new-fact.md', memory('new-fact', 'Written mid-turn'));
+    await termag('space', 'memory', 'sync', 'team', '--json');
+    expect(JSON.parse(out.at(-1)!)).toEqual(expect.objectContaining({ kind: 'fresh', generation }));
+    expect(readFileSync(local('index.md'), 'utf8')).toBe(index);
+    expect(readState(home, 'team')!.generation).toBe(generation);
+    const old = (Date.now() - PIN_MAX_MS - 60_000) / 1000;
+    utimesSync(pin, old, old);
+    await termag('space', 'memory', 'sync', 'team', '--json');
+    expect(JSON.parse(out.at(-1)!).kind).toBe('synced');
+    expect(readFileSync(local('index.md'), 'utf8')).toContain('new-fact');
+    expect(existsSync(pin)).toBe(false);
+  });
+
+  it('negative: a pin written while a sync downloads (after its first pin check) still stops its swap; a held swap lock is busy (review 4623082837)', async () => {
+    await termag('space', 'memory', 'sync', 'team');
+    const index = readFileSync(local('index.md'), 'utf8');
+    const generation = readState(home, 'team')!.generation;
+    put('.termag/memory/new-fact.md', memory('new-fact', 'Written mid-turn'));
+    const pin = join(pinsDir(home, 'team'), 'turn-2');
+    // An open turn pins (agent/chat-guest.js pinMemory) while this sync is already past its first check.
+    fake.onGet = () => { mkdirSync(pinsDir(home, 'team'), { recursive: true }); writeFileSync(pin, ''); };
+    await termag('space', 'memory', 'sync', 'team', '--json');
+    fake.onGet = undefined;
+    expect(JSON.parse(out.at(-1)!)).toEqual(expect.objectContaining({ kind: 'fresh', generation }));
+    expect(readFileSync(local('index.md'), 'utf8')).toBe(index);
+    expect(readdirSync(spacesDir(home)).filter(n => n.startsWith('.staging-'))).toEqual([]);
+    rmSync(pin);
+    // A turn pinning right now holds the swap lock: the sync swaps nothing.
+    const swap = join(spacesDir(home), '.team.swap');
+    writeFileSync(swap, `${process.pid}:pinning`);
+    await termag('space', 'memory', 'sync', 'team', '--json');
+    expect(JSON.parse(out.at(-1)!).kind).toBe('busy');
+    expect(readFileSync(local('index.md'), 'utf8')).toBe(index);
+    // A holder that is gone is stale at once (review 4623256505): the sync breaks it and swaps.
+    writeFileSync(swap, '999999999:gone');
+    await termag('space', 'memory', 'sync', 'team', '--json');
+    expect(JSON.parse(out.at(-1)!).kind).toBe('synced');
+    expect(existsSync(swap)).toBe(false);
+    // A release removes only its own lock.
+    const release = swapLock(home, 'team')!;
+    writeFileSync(swap, `${process.pid}:another`);
+    release();
+    expect(readFileSync(swap, 'utf8')).toBe(`${process.pid}:another`);
+    rmSync(swap);
+    // A release while a breaker has the lock aside to link back (review 4623393472): the copy aside goes, so the
+    // link back finds nothing; and a link back that landed first is removed too. No lock is left under this pid.
+    for (const linkedBack of [false, true]) {
+      const mine = swapLock(home, 'team')!;
+      const aside = `${swap}.break-0000`;
+      renameSync(swap, aside);
+      if (linkedBack) linkSync(aside, swap);
+      mine();
+      expect(existsSync(aside)).toBe(false);
+      expect(existsSync(swap)).toBe(false);
+    }
+  });
+
   it('loads the box\'s first explicit grant when no space is named', async () => {
     await termag('space', 'memory', 'sync', '--json');
     expect(JSON.parse(out.at(-1)!)).toEqual(expect.objectContaining({ kind: 'synced', space: 'team' }));
@@ -375,6 +459,13 @@ describe('sync', () => {
 });
 
 describe('context', () => {
+  it('refuses --checkout (a Codex pane\'s, Go only): nothing loads, never the box\'s default in the chat\'s place', async () => {
+    const session = join(home, 'pane.json');
+    expect(await termag('space', 'memory', 'context', '--session', session, '--checkout', join(home, 'termag/projects/p1'), '--json')).toBe(2);
+    expect(err.join('\n')).toContain('--checkout needs the Go CLI');
+    expect(existsSync(session)).toBe(false);
+  });
+
   it('gives a session the index once, then a notice once per change, then nothing', async () => {
     const session = join(home, 's.json');
     await termag('space', 'memory', 'context', 'team', '--session', session, '--refresh', '60s', '--json');
@@ -393,6 +484,41 @@ describe('context', () => {
     expect(notice.notice).toContain('+1 memory (new-fact)');
     await termag('space', 'memory', 'context', 'team', '--session', session, '--json');
     expect(JSON.parse(out.at(-1)!).kind).toBe('none');
+  });
+
+  it('gives a session the state and index of one generation, though a sync swaps the copy between reads (review 4622782071)', async () => {
+    await termag('space', 'memory', 'sync', 'team');
+    const a = readState(home, 'team')!;
+    const b = { ...a, generation: 'gen-b', syncedAt: new Date(Date.now() + 1000).toISOString() };
+    const session = join(home, 's.json');
+    // The first round: state A, then a swap in to B before the index read (index B), then state B: read again.
+    let calls = 0;
+    const r = contextFor(home, 'team', session, {
+      state: () => (++calls === 1 ? a : b),
+      index: () => 'index of B',
+    });
+    expect(r).toEqual(expect.objectContaining({ kind: 'start', generation: 'gen-b', index: 'index of B' }));
+    expect(JSON.parse(readFileSync(session, 'utf8')).generation).toBe('gen-b');
+    // A copy that keeps changing: an error, and no session file written.
+    const other = join(home, 's2.json');
+    let n = 0;
+    expect(() => contextFor(home, 'team', other, {
+      state: () => ({ ...a, generation: `gen-${n}`, syncedAt: new Date(Date.now() + n++).toISOString() }),
+      index: () => 'whichever',
+    })).toThrow(/changed while it was read/);
+    expect(existsSync(other)).toBe(false);
+  });
+
+  it('reads again in a sync\'s swap gap instead of calling the space off; no copy and no swap is off at once (review 4637506116)', async () => {
+    await termag('space', 'memory', 'sync', 'team');
+    const b = readState(home, 'team')!;
+    const session = join(home, 's-gap.json');
+    // The second read lands in the gap: the old copy moved aside, the new one not yet in, the swap lock held.
+    let calls = 0;
+    const r = contextFor(home, 'team', session, { state: () => (++calls === 2 ? null : b), index: () => 'index', swapping: () => true });
+    expect(r).toEqual(expect.objectContaining({ kind: 'start', generation: b.generation }));
+    expect(JSON.parse(readFileSync(session, 'utf8')).off).toBeUndefined();
+    expect(contextFor(home, 'team', null, { state: () => null, index: () => null, swapping: () => false })).toEqual({ kind: 'off', space: 'team' });
   });
 
   it('tells a session once that memory stopped loading', async () => {
@@ -430,6 +556,26 @@ describe('context', () => {
     env.TERMAG_SPACE_MEMORY_MANAGED = '1';
     await termag('space', 'memory', 'context', '--hook', 'SessionStart');
     expect(out).toEqual([]);
+  });
+
+  it('answers Cursor sessionStart with additional_context and workspace_roots, and skips imported Claude hooks under Cursor', async () => {
+    put('.termag/prompt.md', '# design prompt\n');
+    fake.spaces.push({ name: 'design', access: { kind: 'explicit' } });
+    fake.sessionSpaces.set('app@fix-login', 'design');
+    const ws = join(home, 'termag', 'projects', 'app', '.worktrees', 'fix-login');
+    // Cursor imports ~/.claude/settings.json and runs SessionStart with cursor_version in stdin:
+    // must be a no-op so it does not consume the session state before Cursor's own sessionStart runs.
+    stdin = JSON.stringify({ session_id: 'cursor-1234', hook_event_name: 'sessionStart', cursor_version: '2026.11.22-e9042b2', workspace_roots: [ws] });
+    await termag('space', 'memory', 'context', '--hook', 'SessionStart', '--refresh', '60s');
+    expect(out).toEqual([]);
+    await termag('space', 'memory', 'context', '--hook', 'UserPromptSubmit', '--refresh', '60s');
+    expect(out).toEqual([]);
+    // Cursor's own sessionStart hook returns { additional_context } and resolves the space from workspace_roots[0].
+    await termag('space', 'memory', 'context', '--hook', 'sessionStart', '--refresh', '60s');
+    const hook = JSON.parse(out.at(-1)!);
+    expect(hook.hookSpecificOutput).toBeUndefined();
+    expect(hook.additional_context).toContain('Shared memory of the termag space design');
+    expect(fake.sessionAsks).toEqual(['app@fix-login']);
   });
 
   it('loads the space a session in a project\'s checkout was started in, asking once a session', async () => {

@@ -1,6 +1,6 @@
-Check this machine's termag setup and offer to fix what is missing.
+Check this machine's termag setup and offer to fix what is missing; --connect runs one command over the real path to a box.
 
-Usage: termag doctor [--yes]
+Usage: termag doctor [--connect [<box>]] [--yes]
 
 Global flags:
   --json          Machine-readable output

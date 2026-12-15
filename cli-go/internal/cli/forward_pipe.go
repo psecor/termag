@@ -53,6 +53,10 @@ type fwdPipeOpts struct {
 	onBytes         func(up, down int)
 	pingEvery       time.Duration
 	pending         []byte // bytes read from the TCP side by an earlier, untouched dial
+	// firstSendHold, when set, replaces fwdFirstSendHold. Tests use it: what they pin is that
+	// a close the read side sees within the hold leaves the client untouched, and how soon a
+	// goroutine runs under -race on a busy CI runner is not that.
+	firstSendHold time.Duration
 }
 
 type fwdPipe struct {
@@ -80,17 +84,26 @@ type fwdPipe struct {
 	// heard closes once the read side has had its first message or close (see upstream).
 	heard     chan struct{}
 	heardOnce sync.Once
+	// downQ and upInFlight are what queued (webapp_git.go) reads: the queue to the local side and
+	// the frame being written up.
+	downQ      *fwdDownQueue
+	upInFlight int
 }
 
 // fwdFirstSendHold: on a dial that may be redialed untouched, the first bytes wait this long for
 // a close that came with the upgrade (a draining orchestrator's 1012). Node sees such a close
 // before the socket's first data event, as both arrive in one read; here the reader is another
-// goroutine, so the first send gives it this moment to see it.
+// goroutine, so the first send gives it this moment to see it. It is a bound on that goroutine's
+// scheduling, kept short because every first send on such a dial waits for it: a close the read
+// side sees later (a loaded machine) lets the bytes go, and the connection is cut, not redialed.
 const fwdFirstSendHold = 3 * time.Millisecond
 
 func fwdStartPipe(tcp *net.TCPConn, ws *websocket.Conn, opts fwdPipeOpts) *fwdPipe {
 	if opts.pingEvery == 0 {
 		opts.pingEvery = fwdPingEvery
+	}
+	if opts.firstSendHold == 0 {
+		opts.firstSendHold = fwdFirstSendHold
 	}
 	p := &fwdPipe{tcp: tcp, ws: ws, opts: opts, upDone: make(chan struct{}), done: make(chan fwdPipeResult, 1), stopPing: make(chan struct{}), heard: make(chan struct{})}
 	go p.pinger()
@@ -288,6 +301,9 @@ func (p *fwdPipe) downWriter(q *fwdDownQueue, done chan struct{}) {
 
 func (p *fwdPipe) downstream() {
 	q := newFwdDownQueue()
+	p.mu.Lock()
+	p.downQ = q
+	p.mu.Unlock()
 	writerDone := make(chan struct{})
 	go p.downWriter(q, writerDone)
 	for {
@@ -379,7 +395,14 @@ func (p *fwdPipe) sendUp(chunk, rest []byte, frameNext *int, lastData *time.Time
 		if end > len(chunk) {
 			end = len(chunk)
 		}
-		if err := p.ws.Write(context.Background(), websocket.MessageBinary, chunk[i:end]); err != nil {
+		p.mu.Lock()
+		p.upInFlight = end - i
+		p.mu.Unlock()
+		err := p.ws.Write(context.Background(), websocket.MessageBinary, chunk[i:end])
+		p.mu.Lock()
+		p.upInFlight = 0
+		p.mu.Unlock()
+		if err != nil {
 			if i == 0 {
 				p.mu.Lock()
 				if p.up == 0 {
@@ -418,7 +441,7 @@ func (p *fwdPipe) upstream() {
 			held = false
 			select {
 			case <-p.heard:
-			case <-time.After(fwdFirstSendHold):
+			case <-time.After(p.opts.firstSendHold):
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,11 @@ import (
 
 const spaceTimeout = 60 * time.Second
 const transferRetries = 3
+
+// maxRetryAfterWait: the longest Retry-After a transfer waits out before trying again. A longer one
+// ends the retries at once, throttled (exit 8, with the server's wait in the guidance): a hook or a
+// refresh must not sit for minutes, and trying sooner than the server asked only earns another 429.
+const maxRetryAfterWait = 10 * time.Second
 
 // SpaceView is one space as GET /spaces lists it; Raw is the server's object, for --json.
 type SpaceView struct {
@@ -100,6 +108,48 @@ type treePage struct {
 	Dirs       []treeDir  `json:"dirs"`
 	Files      []TreeFile `json:"files"`
 	NextCursor *string    `json:"nextCursor"`
+}
+
+// segmentMatches is cli/src/space.ts segmentMatches: what in the parent of path has a name
+// starting with its last segment (`inter` → `internal/`).
+type segmentMatch struct {
+	segment string
+	parent  string
+	names   []string
+	paths   []string
+}
+
+func segmentMatches(api *Api, space, path string) (*segmentMatch, error) {
+	cut := strings.LastIndex(path, "/") + 1
+	// paths and names stay non-nil: Node's are `[]` from the start, and --json prints paths.
+	m := &segmentMatch{segment: path[cut:], parent: path[:cut], names: []string{}, paths: []string{}}
+	cursor := ""
+	for {
+		q := "prefix=" + enc(m.parent)
+		if cursor != "" {
+			q += "&cursor=" + enc(cursor)
+		}
+		var page treePage
+		if err := api.Request(context.Background(), "GET", "/spaces/"+enc(space)+"/tree?"+q, nil, &page); err != nil {
+			return nil, err
+		}
+		for _, d := range page.Dirs {
+			if strings.HasPrefix(d.Name, m.segment) {
+				m.paths = append(m.paths, d.Path)
+				m.names = append(m.names, d.Name+"/")
+			}
+		}
+		for _, f := range page.Files {
+			if strings.HasPrefix(f.Name, m.segment) {
+				m.paths = append(m.paths, f.Path)
+				m.names = append(m.names, f.Name)
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" {
+			return m, nil
+		}
+		cursor = *page.NextCursor
+	}
 }
 
 // RemoteRef is `space:path`, or a bare path with the space left out.
@@ -279,15 +329,105 @@ func listSpaces(api *Api) ([]SpaceView, error) {
 	return res.Spaces, nil
 }
 
-// spaceOf is the space a remote ref names, or the only one the caller reaches.
-func spaceOf(api *Api, ref RemoteRef) (string, error) {
+// spaceDefaults is where a path with no `space:` goes (cli/src/space.ts SpaceDefaults):
+// the session's Project files and the owner's My
+// files, as the chat runner sets them on a box with project-files-v1, and whether --mine was given.
+// A value that isn't a space name counts as unset.
+type spaceDefaults struct {
+	project, mine string
+	wantMine      bool
+}
+
+func spaceDefaultsOf(c *Ctx, a *ParsedArgs) spaceDefaults {
+	env := func(k string) string {
+		if v := c.Env[k]; spaceNameRE.MatchString(v) {
+			return v
+		}
+		return ""
+	}
+	return spaceDefaults{project: env("TERMAG_SPACE"), mine: env("TERMAG_MY_FILES"), wantMine: a.Bool("mine")}
+}
+
+const noMyFiles = "My files isn't on this box (Settings → My files)"
+
+// resolveSpaceChoice is cli/src/space.ts resolveSpace: the space a remote ref names; else with
+// --mine My files; else the session's Project files while this caller reaches it; else the only
+// space it reaches. A named space always wins, --mine or not. chosen is what `space put` tells the
+// orchestrator for files.saved: "explicit" for a named space or --mine, else "default".
+func resolveSpaceChoice(api *Api, ref RemoteRef, d spaceDefaults) (space, chosen string, err error) {
 	if ref.Space != "" {
-		return ref.Space, nil
+		return ref.Space, "explicit", nil
+	}
+	if d.wantMine {
+		if d.mine == "" {
+			return "", "", newErr("not_found", noMyFiles)
+		}
+		return d.mine, "explicit", nil
 	}
 	spaces, err := listSpaces(api)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	if d.project != "" {
+		for _, s := range spaces {
+			if s.Name == d.project {
+				return d.project, "default", nil
+			}
+		}
+	}
+	space, err = onlySpace(spaces)
+	return space, "default", err
+}
+
+// spaceOfDefaults is cli/src/space.ts spaceOf: the space a remote ref names, or, when the ref
+// names none, the session's Project files, or --mine's My files, or the only space reached
+// (resolveSpaceChoice).
+func spaceOfDefaults(api *Api, ref RemoteRef, d spaceDefaults) (string, error) {
+	space, _, err := resolveSpaceChoice(api, ref, d)
+	return space, err
+}
+
+// labelledSpaces is cli/src/space.ts labelledSpaces: the spaces `space ls` prints with no
+// argument, with this session's Project files and the owner's My files marked (the `files` field,
+// last, as Node's spread adds it) and sorted first, Project files then My files.
+func labelledSpaces(spaces []SpaceView, d spaceDefaults) []SpaceView {
+	rank := func(name string) int {
+		switch name {
+		case d.project:
+			return 0
+		case d.mine:
+			return 1
+		}
+		return 2
+	}
+	for i := range spaces {
+		files := ""
+		switch spaces[i].Name {
+		case d.project:
+			files = "project"
+		case d.mine:
+			files = "mine"
+		default:
+			continue
+		}
+		o := newObject()
+		if err := o.UnmarshalJSON(spaces[i].Raw); err != nil {
+			continue
+		}
+		o.Set("files", files)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false) // json.Marshal would escape &, < and >; the server's bytes, and Node's, don't
+		if err := enc.Encode(o); err == nil {
+			spaces[i].Raw = json.RawMessage(strings.TrimSuffix(buf.String(), "\n"))
+		}
+	}
+	sort.SliceStable(spaces, func(i, j int) bool { return rank(spaces[i].Name) < rank(spaces[j].Name) })
+	return spaces
+}
+
+// onlySpace is the one space in spaces, or why there isn't one.
+func onlySpace(spaces []SpaceView) (string, error) {
 	switch len(spaces) {
 	case 1:
 		return spaces[0].Name, nil
@@ -301,7 +441,44 @@ func spaceOf(api *Api, ref RemoteRef) (string, error) {
 	return "", usageError("Name the space as space:path; you reach " + strings.Join(names, ", "))
 }
 
-// withRetry retries a transfer that failed plainly (a CliError of another code is final).
+// retryAfterWait is a Retry-After header's wait from now: delta-seconds or an HTTP date. ok is false
+// for none, or one that doesn't parse.
+func retryAfterWait(raw string, now time.Time) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if allDigits(raw) {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, false
+		}
+		return time.Duration(n) * time.Second, true
+	}
+	t, err := http.ParseTime(raw)
+	if err != nil {
+		return 0, false
+	}
+	if d := t.Sub(now); d > 0 {
+		return d, true
+	}
+	return 0, true
+}
+
+// isFileGone: the orchestrator answered that the file isn't in the space (404 file_not_found), as
+// opposed to the space itself being out of reach.
+func isFileGone(err error) bool {
+	var ce *CliError
+	if !errors.As(err, &ce) || ce.Status != 404 {
+		return false
+	}
+	code, _ := ce.Body["code"].(string)
+	return code == "file_not_found"
+}
+
+// withRetry retries a transfer that failed plainly (a CliError of another code is final). A
+// throttled answer waits at least its Retry-After, or ends the retries when that is past
+// maxRetryAfterWait.
 func withRetry[T any](c *Ctx, what string, fn func() (T, error)) (T, error) {
 	var last error
 	var zero T
@@ -312,12 +489,30 @@ func withRetry[T any](c *Ctx, what string, fn func() (T, error)) (T, error) {
 		}
 		last = err
 		var ce *CliError
-		if errors.As(err, &ce) && ce.Code != "failed" {
+		// A throttled answer is retried too, after the backoff or its Retry-After; any other CliError is final.
+		if errors.As(err, &ce) && ce.Code != "failed" && ce.Code != "throttled" {
 			return zero, err
 		}
 		if attempt < transferRetries {
-			c.sleep(time.Duration(250*(1<<attempt)) * time.Millisecond)
+			wait := time.Duration(250*(1<<attempt)) * time.Millisecond
+			if ce != nil && ce.Code == "throttled" {
+				after, ok := retryAfterWait(ce.RetryAfter, c.now())
+				if ok && after > maxRetryAfterWait {
+					break
+				}
+				if after > wait {
+					wait = after
+				}
+			}
+			c.sleep(wait)
 		}
+	}
+	var ce *CliError
+	if errors.As(last, &ce) && ce.Code == "throttled" {
+		// Still throttled: exit 8 with its guidance, not a plain failure.
+		t := *ce
+		t.Message = what + ": " + ce.Message
+		return zero, &t
 	}
 	return zero, newErr("failed", what+": "+last.Error())
 }
@@ -439,7 +634,18 @@ func download(c *Ctx, api *Api, space, path, dest string, keep *string) (downloa
 		} else if err := os.Rename(tmp, dest); err != nil {
 			return downloaded{}, err
 		}
-		return downloaded{Size: r.Size, Etag: strOr(r.Etag, ""), VersionID: strOr(r.VersionID, "")}, nil
+		// The ETag of the bytes that came, not the one the orchestrator saw when it signed: a write in between would
+		// otherwise be recorded under the old version's ETag (space memory's provenance relies on it; as cli/src/space.ts).
+		signed := strOr(r.Etag, "")
+		got := res.Header.Get("ETag")
+		etag, versionID := signed, strOr(r.VersionID, "")
+		if got != "" {
+			etag = got
+			if signed != "" && got != signed {
+				versionID = ""
+			}
+		}
+		return downloaded{Size: r.Size, Etag: etag, VersionID: versionID}, nil
 	})
 }
 

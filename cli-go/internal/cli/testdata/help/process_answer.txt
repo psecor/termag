@@ -1,0 +1,22 @@
+Answer a question or an agent step's ask from Needs-you.
+
+Usage: termag process answer <item> [<choice>] [--text <your words>] [--note <text>]
+
+Needs-you: what agent processes wait on you for, across the projects where you are an
+  editor or owner: questions (BPMN user tasks), agent steps asking a person, failed steps, and processes to look at.
+An item is named as `termag process needs-you` prints it: task:<id> or incident:<id>. Only a person acts on one: from `termag`
+  signed in on a laptop, not a box's own credential or a sign-in made on a box. Your role in the project now is what counts.
+A question takes one of its answers; --note is kept as a record, never as the answer. An agent step takes one of its
+  choices or --text in your words (or both), and resumes with it. An answer that comes after the item ended (its deadline
+  took the default) is kept as a late-answer record on its instance, which later steps see; nothing else runs. Only
+  someone the question was for when it opened, who still has that role, can answer it late.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,7 +7,8 @@ import type { Ctx } from './context.js';
 import { credentialsPath, saveLogin } from './credentials.js';
 import { run } from './main.js';
 import type { BackgroundRequest } from './backgroundPost.js';
-import { AWAITED_AT_START, REPORTED_AT_START, RUNTIME, countRequests, usageBearer, usageOptedOut, usageReport, usageReporter, type UsageReport } from './usage.js';
+import { CliError } from './errors.js';
+import { AWAITED_AT_START, REPORTED_AT_START, RUNTIME, countRequests, usageBearer, usageErrorFields, usageOptedOut, usageReport, usageReporter, type UsageReport } from './usage.js';
 
 const HOST = 'https://termag.example.com/termag';
 let home: string;
@@ -220,5 +221,55 @@ describe('countRequests', () => {
     await c.fetch(`${HOST}/api/cli/v1/boxes`, { method: 'GET', body: '{}' });
     expect(count()).toBe(2);
     expect(requests.map(r => r.url)).toEqual([`${HOST}/api/cli/v1/whoami`, `${HOST}/api/cli/v1/boxes`]);
+  });
+});
+
+describe('a finished run reports which error it ended on', () => {
+  const collect = () => {
+    const reports: UsageReport[] = [];
+    return { reports, report: async (_a: ParsedArgs, r: UsageReport) => { reports.push(r); } };
+  };
+
+  it('a space put the orchestrator refuses over quota: quota_exceeded and 413, never the message', async () => {
+    signIn();
+    const file = join(home, 'notes.txt');
+    writeFileSync(file, 'hello');
+    const { reports, report } = collect();
+    const refusing = (async () => new Response(
+      JSON.stringify({ error: `team is over its quota (2048 of 1024 bytes, history included) at ${file}`, code: 'quota_exceeded' }),
+      { status: 413, headers: { 'content-type': 'application/json' } },
+    )) as unknown as typeof fetch;
+    const code = await run(['space', 'put', file, 'team:notes.txt'], ctx({ fetch: refusing }), { report });
+    // Exit 7 (refused, #2286) and the API's own code in the report, together.
+    expect(code).toBe(7);
+    expect(reports).toEqual([expect.objectContaining({ command: 'space put', phase: 'finished', exitCode: code, errorCode: 'quota_exceeded', httpStatus: 413 })]);
+    expect(JSON.stringify(reports)).not.toContain('notes.txt');
+  });
+
+  it('a success carries neither', async () => {
+    signIn();
+    const { reports, report } = collect();
+    const answering = (async () => new Response(
+      JSON.stringify({ user: { email: 'a@example.com', unixUsername: 'a', displayName: 'A' }, credential: { kind: 'box', boxId: null } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )) as unknown as typeof fetch;
+    expect(await run(['whoami'], ctx({ fetch: answering }), { report })).toBe(0);
+    expect(reports[0]).not.toHaveProperty('errorCode');
+    expect(reports[0]).not.toHaveProperty('httpStatus');
+  });
+
+  it('a local usage error: errorCode usage and no status', () => {
+    expect(usageReport({ env: {}, interactive: false }, 'space put', { exitCode: 2, durationMs: 1, error: new CliError('usage', 'Give a file: /home/a/secret.txt') }))
+      .toEqual(expect.objectContaining({ exitCode: 2, errorCode: 'usage' }));
+    const r = usageReport({ env: {}, interactive: false }, 'space put', { exitCode: 2, durationMs: 1, error: new CliError('usage', 'x') });
+    expect(r).not.toHaveProperty('httpStatus');
+  });
+
+  it('takes the CLI\'s own code when the answer named none, or one that is not a token', () => {
+    expect(usageErrorFields(new CliError('not_found', 'No such space', 404, { error: 'No such space' }))).toEqual({ errorCode: 'not_found', httpStatus: 404 });
+    expect(usageErrorFields(new CliError('failed', 'x', 500, { code: 'Bad Code /tmp/x' }))).toEqual({ errorCode: 'failed', httpStatus: 500 });
+    expect(usageErrorFields(new CliError('not_found', 'x', 404, { code: 'file_not_found' }))).toEqual({ errorCode: 'file_not_found', httpStatus: 404 });
+    expect(usageErrorFields(new CliError('failed', 'x', 429, { code: 'rate_limited' }))).toEqual({ errorCode: 'rate_limited', httpStatus: 429 });
+    expect(usageErrorFields(new CliError('timeout', 'Timed out'))).toEqual({ errorCode: 'timeout' });
   });
 });

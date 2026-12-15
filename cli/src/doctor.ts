@@ -12,7 +12,11 @@ import {
   sshKeyFingerprint, ssoAuthorizeUrl,
 } from './doctorProbes.js';
 import { installAwsProfile, MIN_AWS_CLI, parseAwsCliVersion, supportsSsoSession } from './connect/awsConfig.js';
-import { CliError, EXIT, type ExitCode } from './errors.js';
+import { awsSettings, preflight } from './connect/aws.js';
+import { findTool } from './connect/process.js';
+import { buildSshArgv, shQuote } from './connect/sshArgs.js';
+import { aliasFor, ssmTarget, type ConnectBox } from './connect/target.js';
+import { CliError, EXIT, type ExitCode, usage } from './errors.js';
 import { formatDate, json } from './output.js';
 
 export type CheckStatus = 'ok' | 'warn' | 'fail';
@@ -83,12 +87,16 @@ interface State {
   credentialKind: 'device' | 'box' | null;
   credentials?: CredentialsView | 'unsupported';
   gh?: LocalGh;
+  /** `--connect`: run the live connection probe after the config checks. */
+  connect: boolean;
+  /** `--connect <box>`: the box to test; null picks the only running one. */
+  connectTo: string | null;
 }
 
 const notInstalled = async (): Promise<ExecResult> => ({ code: 127, stdout: '', stderr: '' });
 
-function exec(s: State, cmd: string, args: string[]): Promise<ExecResult> {
-  return (s.ctx.exec ?? notInstalled)(cmd, args);
+function exec(s: State, cmd: string, args: string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  return (s.ctx.exec ?? notInstalled)(cmd, args, opts);
 }
 
 function tilde(s: State, path: string): string {
@@ -177,8 +185,56 @@ function localKeys(s: State): LocalKey[] {
 }
 
 // Adding a key is web-only: the CLI API has no route for it (routes/cliCredentials.ts).
+// The fix is a plain link plus, when a clipboard tool is installed, a repair that
+// copies the key to paste there. The key never travels in the URL: a crafted link
+// can only open an empty form, the same page a person reaches by hand, so nothing
+// here adds to what an attacker can already talk someone into pasting.
 function addKeyInWebUi(s: State, path: string): string {
   return `add ${tilde(s, path)} in the web UI: ${s.host}/settings (SSH keys)`;
+}
+
+/** The clipboard tools doctor can put a public key on, in the order they are preferred. */
+const CLIPBOARD_TOOLS = [
+  { name: 'pbcopy', args: [] as string[] },             // macOS
+  { name: 'wl-copy', args: [] as string[] },            // Wayland
+  { name: 'xclip', args: ['-selection', 'clipboard'] }, // X11
+  { name: 'xsel', args: ['--clipboard', '--input'] },   // X11, the other spelling
+];
+
+/** A clipboard tool plus a shell to feed it the key file through stdin, or null without one. */
+function clipboard(s: State): { toolPath: string; argv: string[]; shellPath: string } | null {
+  if (s.ctx.platform !== 'darwin' && s.ctx.platform !== 'linux') return null;
+  const tool = CLIPBOARD_TOOLS.map(t => ({ ...t, path: findTool(t.name, s.ctx.env) })).find(t => t.path);
+  const shellPath = tool ? (findTool('sh', s.ctx.env) ?? '/bin/sh') : null;
+  return tool?.path && shellPath ? { toolPath: tool.path, argv: tool.args, shellPath } : null;
+}
+
+/** Puts the key file on the clipboard; throws with the by-hand fallback when the tool fails. */
+async function copyToClipboard(s: State, path: string): Promise<void> {
+  const cb = clipboard(s)!;
+  // Every clipboard tool reads stdin, so the key file goes through a shell's <.
+  // xclip and wl-copy fork a background process that keeps serving the
+  // selection, and it holds on to inherited stdout and stderr: with captured
+  // pipes doctor would wait for it until the exec timeout. So the tool's
+  // output goes to /dev/null and a temp file — only a failure's stderr is
+  // copied back to the pipe, after the foreground tool has exited.
+  const tool = [cb.toolPath, ...cb.argv].map(w => shQuote(w)).join(' ');
+  const script = `e=$(mktemp); ${tool} < ${shQuote(path)} > /dev/null 2> "$e"; c=$?; [ $c -ne 0 ] && cat "$e" >&2; rm -f "$e"; exit $c`;
+  const r = await exec(s, cb.shellPath, ['-c', script]);
+  if (r.code !== 0) {
+    throw new CliError('failed', `the clipboard exited ${r.code}${firstLine(r.stderr) ? `: ${firstLine(r.stderr)}` : ''}; copy the key from ${tilde(s, path)} by hand`);
+  }
+}
+
+/** The repair sshKeyCheck offers when a clipboard tool is installed: the key, ready to paste. */
+function copyKeyToClipboard(s: State, path: string): Repair {
+  return {
+    question: `Copy ${tilde(s, path)} to the clipboard, to paste into the page the link opens?`,
+    apply: async () => {
+      await copyToClipboard(s, path);
+      return `copied; paste it into the form at ${s.host}/settings (SSH keys)`;
+    },
+  };
 }
 
 const sshKeyCheck: Check = {
@@ -194,6 +250,17 @@ const sshKeyCheck: Check = {
         mkdirSync(dirname(defaultPath), { recursive: true, mode: 0o700 });
         const code = await s.ctx.execInteractive!('ssh-keygen', ['-t', 'ed25519', '-f', defaultPath]);
         if (code !== 0) throw new CliError('failed', code === 127 ? 'ssh-keygen is not installed' : `ssh-keygen exited ${code}`);
+        // First-time setup: the new key still needs registering, and the runner
+        // asks only one repair per check — so put it on the clipboard here too
+        // when a tool is installed. A clipboard failure doesn't undo the
+        // generate; it just leaves the by-hand route.
+        if (!s.api || !clipboard(s)) return;
+        try {
+          await copyToClipboard(s, `${defaultPath}.pub`);
+          return `generated, and copied; paste it into the form at ${s.host}/settings (SSH keys)`;
+        } catch (err) {
+          return `generated; ${(err as Error).message}`;
+        }
       },
     };
     if (!s.api) {
@@ -204,11 +271,16 @@ const sshKeyCheck: Check = {
     const registered = new Set(creds.sshKeys.map(k => k.fingerprint));
     const match = keys.find(k => registered.has(k.fingerprint));
     if (match) return ok(`${tilde(s, match.path)} (${match.fingerprint}) is registered`);
+    // The fix always names where the key's one line lives: the clipboard copy
+    // is an offer (interactive doctor, a tool installed, a yes), not a certainty.
+    const byHand = ' — copy its one line from the .pub file first';
     if (keys.length === 0) {
-      return fail('no SSH key in ~/.ssh to register', `ssh-keygen -t ed25519, then ${addKeyInWebUi(s, `${defaultPath}.pub`)}`, generate);
+      return fail('no SSH key in ~/.ssh to register', `ssh-keygen -t ed25519, then ${addKeyInWebUi(s, `${defaultPath}.pub`)}${byHand}`, generate);
     }
     const key = keys[0];
-    return fail(`${tilde(s, key.path)} (${key.fingerprint}) is not registered, so boxes won't accept it`, addKeyInWebUi(s, key.path));
+    const copy = clipboard(s);
+    return fail(`${tilde(s, key.path)} (${key.fingerprint}) is not registered, so boxes won't accept it`,
+      addKeyInWebUi(s, key.path) + byHand, copy ? copyKeyToClipboard(s, key.path) : undefined);
   },
 };
 
@@ -408,8 +480,85 @@ const claudeCheck: Check = {
   },
 };
 
+// ── the live connection probe ───────────────────────────────────────────────
+
+/** One no-op over the real path gets this long before doctor gives up on it. */
+const CONNECT_TIMEOUT_MS = 30_000;
+
+/**
+ * `termag doctor --connect [<box>]`: one no-op command over the exact path
+ * `termag ssh` takes — the SSM proxy, the AWS profile and its session, the
+ * registered key — so an ok here means a connection works, not that the
+ * config looks right. The config checks above cannot tell: a laptop whose
+ * registered key differs from the one ssh offers passes every one of them
+ * and still fails to auth (feedback cmwou9x3l, 2026-11-19: "the doctor would
+ * tell me my ssh was correct… I had configured the wrong public key").
+ */
+const connectionCheck: Check = {
+  id: 'connection',
+  title: 'Connection',
+  async run(s) {
+    if (!s.connect) return { status: 'ok', detail: 'skipped: `termag doctor --connect` tests a real one', skipped: true };
+    if (s.credentialKind === 'box') return ON_BOX;
+    if (!s.api) return NEEDS_LOGIN;
+    const { boxes } = await s.api.request<{ boxes: ConnectBox[] }>('GET', '/boxes');
+    const running = boxes.filter(b => b.state === 'running' || b.state === 'unknown');
+    let box: ConnectBox;
+    if (s.connectTo) {
+      const found = boxes.find(b => b.name === s.connectTo || b.id === s.connectTo);
+      if (!found) return fail(`no box named \`${s.connectTo}\``, '`termag box list` says what there is');
+      box = found;
+    } else if (running.length === 1) {
+      box = running[0];
+    } else if (running.length > 1) {
+      return fail('more than one running box; name the one to test', `termag doctor --connect <box> — running: ${running.map(b => b.name).join(', ')}`);
+    } else {
+      return fail('no running box to test the connection against', 'start one (`termag box start <name>`) and run `termag doctor --connect` again');
+    }
+    const settings = awsSettings(s.ctx.env);
+    let target: { instanceId: string; region: string };
+    try {
+      target = ssmTarget(box, settings.defaultRegion);
+    } catch (err) {
+      return fail(err instanceof CliError ? err.message : String(err));
+    }
+    // The probe never writes: doctor asks before it changes ~/.aws/config (the
+    // AWS profile check's repair), so preflight runs with noWrite — a missing
+    // profile is that check's to fix, and its error says so (Bugbot, Devin).
+    // preflight, not a gate here, decides what a usable profile is: listed
+    // profiles work too, and TERMAG_AWS_PROFILE is read the way a real
+    // connection reads it.
+    let awsPath: string;
+    try {
+      ({ awsPath } = await preflight(s.ctx, settings, { interactive: false, loginStdio: 'ignore', noWrite: true }));
+    } catch (err) {
+      return fail('cannot reach a box over SSM yet',
+        `${err instanceof Error ? err.message : String(err)} — fix the AWS and SSM plugin checks above, then run \`termag doctor --connect\` again`);
+    }
+    const sshPath = findTool('ssh', s.ctx.env);
+    if (!sshPath) return fail('ssh (OpenSSH) is not installed', 'macOS has it; on Windows it is an optional feature, on Linux install openssh-client');
+    const user = box.hostUnixUser || (await s.api.request<WhoamiResponse>('GET', '/whoami')).user.unixUsername;
+    const argv = buildSshArgv({
+      route: { awsPath, instanceId: target.instanceId, region: target.region, profile: settings.profile, document: settings.document },
+      alias: aliasFor(box), user, userOptions: [], remote: 'true', tty: false, batch: true,
+    });
+    const r = await exec(s, sshPath, argv, { timeoutMs: CONNECT_TIMEOUT_MS });
+    if (r.code === 0) return ok(`${box.name} accepted the connection over SSM: ssh, scp and port forwards reach it`);
+    if (/Permission denied/i.test(r.stderr)) {
+      return fail(`${box.name} refused the key ssh offered (Permission denied)`,
+        'the registered key and the key ssh offers differ: the SSH key line above says which one it found; add that one in Settings (SSH keys)');
+    }
+    if (r.code === 1 && !r.stderr.trim() && !r.stdout.trim()) {
+      return fail(`${box.name} did not answer within ${CONNECT_TIMEOUT_MS / 1000} s`,
+        `the SSM session or the network is slow or blocked; try \`termag ssh ${box.name} -- true\``);
+    }
+    return fail(`ssh to ${box.name} exited ${r.code}${firstLine(r.stderr) ? `: ${firstLine(r.stderr)}` : ''}`,
+      `run \`termag ssh ${box.name} -- true\` to see it in full`);
+  },
+};
+
 export const CHECKS: Check[] = [
-  loginCheck, sshKeyCheck, githubCheck, githubSsoCheck, awsProfileCheck, ssmPluginCheck, awsSsoCheck, sshConfigCheck, claudeCheck,
+  loginCheck, sshKeyCheck, githubCheck, githubSsoCheck, awsProfileCheck, ssmPluginCheck, awsSsoCheck, sshConfigCheck, claudeCheck, connectionCheck,
 ];
 
 // ── Runner ──────────────────────────────────────────────────────────────────
@@ -449,9 +598,12 @@ export interface DoctorOptions {
 export async function runDoctor(ctx: Ctx, args: ParsedArgs, opts: DoctorOptions): Promise<DoctorReport> {
   const target = resolveTarget(args.host, ctx.env, ctx.home, ctx.readFile);
   const credsPath = credentialsPath(ctx.env, ctx.home);
+  const connect = args.options.connect === true;
+  if (args.args[0] && !connect) throw usage('the box argument goes with --connect: termag doctor --connect <box>');
   const s: State = {
     ctx, host: target.host, credsPath, login: loadLogin(credsPath, target.host), boxToken: target.box?.token ?? null,
     api: null, credentialKind: null,
+    connect, connectTo: connect ? (args.args[0] ?? null) : null,
   };
   const canFix = opts.fix && ctx.interactive && !!ctx.prompt && !!ctx.execInteractive;
   if (opts.print) { ctx.out(`Checking termag setup for ${s.host}`); ctx.out(''); }

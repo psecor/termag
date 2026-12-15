@@ -1,4 +1,4 @@
-// The version a build of a termag package (cli/, and tui/) reports, worked out
+// The version a build of a termag package (cli/) reports, worked out
 // from git so that every build says which code it is, with nothing to bump:
 //
 //   <major>.<minor>.<commits touching the package>+<the latest one's sha>

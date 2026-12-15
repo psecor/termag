@@ -248,6 +248,36 @@ export function labelledSpaces(spaces: SpaceView[], d: SpaceDefaults): SpaceView
     .sort((x, y) => rank(x) - rank(y));
 }
 
+/**
+ * A throttled confirm of a single upload: the bytes are in storage already, so its guidance says to
+ * check before putting again (cli-go's landedErr). Other errors pass through.
+ */
+function landedError(err: unknown, space: string, path: string): unknown {
+  if (!(err instanceof CliError) || err.code !== 'throttled') return err;
+  return new CliError('throttled', `${space}:${path} reached storage, but confirming it was rate-limited: ${err.message}`, err.status, err.body, err.retryAfter, true);
+}
+
+/**
+ * The longest Retry-After a transfer waits out before trying again. A longer one ends the retries at
+ * once, throttled (exit 8, with the server's wait in the guidance): a hook or a refresh must not sit
+ * for minutes, and trying sooner than the server asked only earns another 429.
+ */
+const MAX_RETRY_AFTER_MS = 10_000;
+
+/** A Retry-After header's wait from now in ms (delta-seconds or an HTTP date); null for none, or one that doesn't parse. */
+export function retryAfterMs(raw: string | undefined, now = Date.now()): number | null {
+  const v = (raw ?? '').trim();
+  if (!v) return null;
+  if (/^\d+$/.test(v)) return Number(v) * 1000;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : Math.max(0, t - now);
+}
+
+/** The orchestrator answered that the file isn't in the space (404 file_not_found), not that the space is out of reach. */
+export function isFileGone(err: unknown): boolean {
+  return err instanceof CliError && err.status === 404 && err.body?.code === 'file_not_found';
+}
+
 async function withRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
   let last: unknown;
   for (let attempt = 1; attempt <= TRANSFER_RETRIES; attempt++) {
@@ -255,9 +285,22 @@ async function withRetry<T>(what: string, fn: () => Promise<T>): Promise<T> {
       return await fn();
     } catch (err) {
       last = err;
-      if (err instanceof CliError && err.code !== 'failed') throw err;
-      if (attempt < TRANSFER_RETRIES) await new Promise(r => setTimeout(r, 250 * 2 ** attempt));
+      // A throttled answer is retried too, after the backoff or its Retry-After; any other CliError is final.
+      if (err instanceof CliError && err.code !== 'failed' && err.code !== 'throttled') throw err;
+      if (attempt < TRANSFER_RETRIES) {
+        let wait = 250 * 2 ** attempt;
+        if (err instanceof CliError && err.code === 'throttled') {
+          const after = retryAfterMs(err.retryAfter);
+          if (after !== null && after > MAX_RETRY_AFTER_MS) break;
+          if (after !== null && after > wait) wait = after;
+        }
+        await new Promise(r => setTimeout(r, wait));
+      }
     }
+  }
+  // Still throttled: exit 8 with its guidance, not a plain failure.
+  if (last instanceof CliError && last.code === 'throttled') {
+    throw new CliError('throttled', `${what}: ${last.message}`, last.status, last.body, last.retryAfter);
   }
   throw new CliError('failed', `${what}: ${(last as Error).message}`);
 }
@@ -386,7 +429,10 @@ export async function download(ctx: Ctx, a: Api, space: string, path: string, de
     } finally {
       rmSync(tmp, { force: true });
     }
-    return { size, etag: etag ?? null, versionId: versionId ?? null };
+    // The ETag of the bytes that came, not the one the orchestrator saw when it signed: a write in between would
+    // otherwise be recorded under the old version's ETag (space memory's provenance relies on it).
+    const got = res.headers.get('etag');
+    return { size, etag: got ?? etag ?? null, versionId: got && etag && got !== etag ? null : versionId ?? null };
   });
 }
 
@@ -572,7 +618,11 @@ async function upload(ctx: Ctx, a: Api, space: string, local: string, path: stri
     });
     // The ETag the PUT answered lets the orchestrator find this write among the versions when it checks again.
     const etag = put.headers.get('etag');
-    return done(await a.request<Written>('POST', `${base}/files/uploaded`, { path, ...(cond ?? {}), ...(cond && etag ? { etag } : {}) }));
+    try {
+      return done(await a.request<Written>('POST', `${base}/files/uploaded`, { path, ...(cond ?? {}), ...(cond && etag ? { etag } : {}) }));
+    } catch (err) {
+      throw landedError(err, space, path);
+    }
   }
 
   const fd = openSync(local, 'r');
@@ -789,7 +839,17 @@ export async function cmdSpaceBoxes(ctx: Ctx, args: ParsedArgs): Promise<ExitCod
   if (!action) {
     const { boxes } = await a.request<{ boxes: BoxGrantView[] }>('GET', base);
     if (args.json) { ctx.out(json({ boxes })); return EXIT.OK; }
-    if (boxes.length === 0) { ctx.out(`No boxes reach ${space}. Add yours with \`termag space boxes ${space} add <box>\`.`); return EXIT.OK; }
+    // api uses a fixed bearer for the box and a refreshable source for a device login.
+    const boxAuth = a.usesFixedBearer;
+    if (boxAuth) {
+      ctx.err("Box credentials list only directly added boxes. To see inherited boxes you own, choose Share space from the space's menu or sign in with `termag login --device <name>`.");
+    }
+    if (boxes.length === 0) {
+      ctx.out(boxAuth
+        ? `No directly added boxes to list for ${space}.`
+        : `No boxes reach ${space}. Add yours with \`termag space boxes ${space} add <box>\`.`);
+      return EXIT.OK;
+    }
     ctx.out(table(['BOX', 'OWNER', 'STATUS'], boxes.flatMap(b => [
       [b.name, b.ownerEmail ?? '-', b.status],
       ...b.children.map(c => [`  ${c.name} (via ${b.name})`, b.ownerEmail ?? '-', '-']),

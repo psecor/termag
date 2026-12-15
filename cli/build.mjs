@@ -10,7 +10,7 @@
 // load them, and every other command still starts when node_modules has lost
 // `ws` (lazyWs.ts). Packages stay external and resolve from node_modules as
 // before. Every output file sits directly in the output directory, one level
-// below cli/, as tsc's did: tui.ts and update.ts find the CLI and the checkout
+// below cli/, as tsc's did: update.ts finds the CLI and the checkout
 // from import.meta.url.
 //
 // The version (`termag --version`, the User-Agent, usage and bug reports) is
@@ -34,6 +34,21 @@ await build({
   outdir,
   bundle: true,
   splitting: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  packages: 'external',
+  define: { __TERMAG_CLI_VERSION__: JSON.stringify(buildVersion(cliDir)) },
+  logLevel: 'warning',
+});
+
+// install.sh's Go CLI step for a laptop (cliGoLaptopMain.ts): not a command, so the Go CLI's command
+// table (generated from args.ts) is unchanged. Its own single file, so main.js loads no extra chunk.
+await build({
+  absWorkingDir: cliDir,
+  entryPoints: ['src/cliGoLaptopMain.ts'],
+  outfile: resolve(outdir, 'cliGoLaptop.js'),
+  bundle: true,
   format: 'esm',
   platform: 'node',
   target: 'node20',

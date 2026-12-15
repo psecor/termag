@@ -6,7 +6,7 @@ import type { CommandSpec, ParsedArgs } from './args.js';
 import type { Ctx } from './context.js';
 import { CliError, EXIT, type ExitCode } from './errors.js';
 import { json } from './output.js';
-import { SPACE_NAME_RE, api, download, formatBytes, listAll, listSpaces, localTarget, type SpaceView, type TreeFile } from './space.js';
+import { SPACE_NAME_RE, api, download, formatBytes, isFileGone, listAll, listSpaces, localTarget, type SpaceView, type TreeFile } from './space.js';
 import { defaultSpace } from './spaceMemory.js';
 import { checkInSpaces, spacesDir } from './spacesPath.js';
 import { rememberVersions, versionOf } from './spaceVersions.js';
@@ -218,6 +218,7 @@ export async function mirrorSpace(ctx: Ctx, a: Api, space: string): Promise<Mirr
     const files: MirrorState['files'] = {};
     const seen: Array<{ path: string; etag: string; versionId: string | null }> = [];
     let downloaded = 0;
+    let missing = 0;
     for (const f of copy) {
       const target = localTarget(dir, f.path);
       clearWay(dir, target);
@@ -227,7 +228,17 @@ export async function mirrorSpace(ctx: Ctx, a: Api, space: string): Promise<Mirr
       if (!have || have.etag !== etag || !existsSync(target) || statSync(target).size !== f.size) {
         // Downloaded in the staging folder, then renamed over the copy: a rename replaces a link, never follows it.
         const staged = join(stage, String(downloaded));
-        const got = await download(ctx, a, space, f.path, staged);
+        let got: Awaited<ReturnType<typeof download>>;
+        try {
+          got = await download(ctx, a, space, f.path, staged);
+        } catch (err) {
+          // Listed, but not there when asked for: not present, and not a failed sync (which a watch
+          // would only run again). Not copied, so prune removes an old local copy.
+          if (!isFileGone(err)) throw err;
+          skipped.push({ path: f.path, reason: 'not in the space when downloaded' });
+          missing++;
+          continue;
+        }
         chmodSync(staged, 0o444);
         mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
         renameSync(staged, target);
@@ -245,7 +256,7 @@ export async function mirrorSpace(ctx: Ctx, a: Api, space: string): Promise<Mirr
     // What this box can read now: the version a later `space put` of the same path says it replaces.
     try { rememberVersions(home, space, seen, 'sync'); } catch (err) { ctx.err(`termag: not remembering file versions: ${(err as Error).message}`); }
     const bytes = Object.values(files).reduce((n, f) => n + f.size, 0);
-    return { kind: 'synced', space, dir, files: copy.length, bytes, downloaded, removed, skipped };
+    return { kind: 'synced', space, dir, files: copy.length - missing, bytes, downloaded, removed, skipped };
   } finally {
     if (stage) removeEntry(stage);
     release();

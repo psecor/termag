@@ -602,7 +602,18 @@ describe('termag ask', () => {
     ]);
     out = [];
     expect(await run(['ask', '--inbox'], ctx())).toBe(0);
-    expect(stdout()).toContain('https://github.com/example-org/webapp/pull/7 (+1)');
+    // Every PR as a whole URL, the others each on a row of their own under the message's.
+    const rows = stdout().split('\n');
+    const at = rows.findIndex(r => r.startsWith('message0002'));
+    expect(rows[at]).toContain('https://github.com/example-org/webapp/pull/7 ');
+    expect(rows[at + 1].trim()).toBe('https://github.com/example-org/webapp/pull/8');
+    expect(rows[at + 1].indexOf('https://')).toBe(rows[at].indexOf('https://'));
+    expect(stdout()).not.toContain('(+');
+    out = [];
+    expect(await run(['ask', '--inbox', '--json'], ctx())).toBe(0);
+    const task = JSON.parse(stdout()).tasks.find((t: { id: string }) => t.id === 'message0002');
+    expect(task.metadata.termag.prs.map((p: { url: string }) => p.url)).toEqual([own.url, docs.url]);
+    expect(task.artifacts.filter((a: { name: string }) => a.name === 'pull-request').map((a: { parts: Array<{ url: string }> }) => a.parts[0].url)).toEqual([own.url, docs.url]);
   });
 
   it('--json puts a failed run\'s error in the status message', async () => {
@@ -621,13 +632,31 @@ describe('termag ask', () => {
 
   it('--cancel cancels a working ask, and a waiting --reply then exits 1', async () => {
     orch.ask.pollsUntilDone = Infinity;
+    orch.ask.remainingQueued = [];
     expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--no-wait'], ctx())).toBe(0);
     out = [];
     expect(await run(['ask', '--cancel', 'message0001'], ctx())).toBe(0);
     expect(stdout()).toContain('Canceled message0001 on devbox/webapp-fix: the run was stopped.');
+    expect(stdout()).toBe('Canceled message0001 on devbox/webapp-fix: the run was stopped.\nthread: thread00001');
+    out = [];
+    orch.ask.remainingQueued = [
+      { message: 'message0003', preview: 'Check the rollout before lunch' },
+      { message: 'message0002', preview: 'Summarize the latest results…' },
+      { message: 'message0004', preview: 'unsafe\n\u001b[2J' },
+    ];
+    expect(await run(['ask', '--cancel', 'message0001'], ctx())).toBe(0);
+    expect(stdout()).toBe([
+      'message0001 on devbox/webapp-fix was already canceled.',
+      'thread: thread00001',
+      'Queued follow-ups on this thread may still run:',
+      '  message0003  Check the rollout before lunch',
+      '  message0002  Summarize the latest results…',
+    ].join('\n'));
     out = [];
     expect(await run(['ask', '--cancel', 'message0001', '--json'], ctx())).toBe(0);
-    expect(lastJson()).toMatchObject({ id: 'message0001', status: { state: 'TASK_STATE_CANCELED' }, artifacts: [] });
+    expect(JSON.parse(stdout())).toMatchObject({ id: 'message0001', status: { state: 'TASK_STATE_CANCELED' }, artifacts: [] });
+    expect(JSON.parse(stdout())).not.toHaveProperty('remainingQueued');
+    expect(stdout()).not.toContain('message0003');
     out = [];
     expect(await run(['ask', '--reply', 'message0001'], ctx())).toBe(1);
     expect(stdout()).toContain('The ask message0001 was canceled (canceled by alice); nothing came back.');
@@ -1028,6 +1057,30 @@ describe('termag ask --new-box', () => {
   });
 });
 
+describe('termag ask --effort', () => {
+  it('sends the level, case-folded, or default; refuses anything else before asking', async () => {
+    expect(await run(['ask', 'devbox/webapp-fix', 'think hard', '--effort', 'XHigh', '--title', 'E'], ctx())).toBe(0);
+    expect(orch.ask.asks.at(-1)).toMatchObject({ effort: 'xhigh' });
+    expect(await run(['ask', 'devbox/webapp-fix', 'back to normal', '--thread', 'thread00001', '--effort', 'default'], ctx())).toBe(0);
+    expect(orch.ask.asks.at(-1)).toMatchObject({ effort: 'default' });
+    const before = orch.ask.asks.length;
+    expect(await run(['ask', 'devbox/webapp-fix', 'x', '--effort', 'ultra'], ctx())).toBe(2);
+    expect(stderr()).toContain('--effort takes low, medium, high, xhigh, max, or default');
+    expect(await run(['ask', '--inbox', '--effort', 'high'], ctx())).toBe(2);
+    expect(orch.ask.asks.length).toBe(before);
+  });
+
+  it('warns when the orchestrator ignored it, or predates it', async () => {
+    orch.ask.effort = { ignored: 'choosing the effort is not on for you yet (flag effort-choice-enabled); the turn runs at the default effort' };
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--effort', 'high', '--title', 'E', '--no-wait'], ctx())).toBe(0);
+    expect(stderr()).toContain('termag: warning: --effort high was ignored: choosing the effort is not on for you yet');
+    err = [];
+    orch.ask.effort = 'unknown';
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--effort', 'high', '--title', 'E', '--no-wait'], ctx())).toBe(0);
+    expect(stderr()).toContain('--effort high was ignored: the orchestrator predates it');
+  });
+});
+
 describe('termag ask --model', () => {
   it('sends the tier with the ask, and the inbox shows what each ask ran on', async () => {
     expect(await run(['ask', 'devbox/webapp-fix', 'where is the flag read?', '--model', 'opus', '--title', 'Flag'], ctx())).toBe(0);
@@ -1061,6 +1114,18 @@ describe('termag ask --model', () => {
     expect(lastJson().metadata.termag).toMatchObject({ modelIgnored: "devbox's agent predates --model" });
     // Ran on the box's default, as the message view says: no model.
     expect(lastJson().metadata.termag).not.toHaveProperty('model');
+  });
+
+  it('says what a new thread took without --model: the asking chat\'s model, or termag\'s default for asks, and why one was not used', async () => {
+    orch.ask.taken = { model: 'fireworks:accounts/fireworks/models/glm-5p3-flash', from: 'default' };
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--title', 'T', '--no-wait'], ctx())).toBe(0);
+    expect(stderr()).toContain("termag: this new thread runs on fireworks:accounts/fireworks/models/glm-5p3-flash, termag's default for your asks (--model chooses another)");
+    err = [];
+    // The default the box couldn't run, so the thread took the asking chat's model: both lines.
+    orch.ask.taken = { model: 'sonnet', from: 'chat', note: "this new thread does not start on termag's default for your asks (fireworks, flag ask-default-model): devbox's agent lacks fireworks-v1; it starts as it would without one" };
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--title', 'T', '--no-wait'], ctx())).toBe(0);
+    expect(stderr()).toContain('termag: this new thread runs on sonnet, the model of the chat that asked (--model chooses another)');
+    expect(stderr()).toContain("termag: note: this new thread does not start on termag's default for your asks");
   });
 
   it('goes with --update-pr', async () => {
@@ -1113,9 +1178,42 @@ describe('termag ask --model', () => {
     for (const bad of ['fireworks:', 'fireworks:kimi k3', 'fireworksx', 'openai:gpt-5']) {
       err = [];
       expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--model', bad], ctx())).toBe(2);
-      expect(stderr()).toContain('or fireworks:<model> for a Fireworks model');
+      expect(stderr()).toContain('fireworks:<model> for a Fireworks model (e.g. fireworks:kimi-k3)');
     }
     expect(orch.ask.asks).toEqual([]);
+  });
+
+  it('codex:<model> with --effort high sends both as given; case folds; the other models still parse', async () => {
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--model', 'codex:gpt-6.2-sol', '--effort', 'high', '--title', 'X', '--no-wait'], ctx())).toBe(0);
+    expect(orch.ask.asks.at(-1)).toMatchObject({ target: 'devbox/webapp-fix', prompt: 'hi', model: 'codex:gpt-6.2-sol', effort: 'high' });
+    expect(stderr()).not.toContain('ignored');
+    expect(await run(['ask', 'devbox/webapp-fix', 'again', '--model', 'CODEX:GPT-6.2-SOL', '--thread', 'thread00001', '--no-wait'], ctx())).toBe(0);
+    expect(await run(['ask', 'devbox/webapp-fix', 'back', '--model', 'Opus', '--thread', 'thread00001', '--no-wait'], ctx())).toBe(0);
+    expect(await run(['ask', 'devbox/webapp-fix', 'fw', '--model', 'fireworks:kimi-k3', '--thread', 'thread00001', '--no-wait'], ctx())).toBe(0);
+    expect(await run(['ask', 'devbox/webapp-fix', 'default gpt', '--model', 'Codex', '--thread', 'thread00001', '--no-wait'], ctx())).toBe(0);
+    expect(orch.ask.asks.map(a => a.model ?? null)).toEqual(['codex:gpt-6.2-sol', 'codex:gpt-6.2-sol', 'opus', 'fireworks:kimi-k3', 'codex']);
+  });
+
+  it('refuses a malformed Codex model before asking', async () => {
+    for (const bad of ['codex:', 'codexx', 'codex:gpt 6', 'codex:-gpt', 'codex:gpt_6']) {
+      err = [];
+      expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--model', bad], ctx())).toBe(2);
+      expect(stderr()).toContain('or codex:<model> for a GPT model on Codex (e.g. codex:gpt-6.2-sol, or codex for its default)');
+    }
+    expect(orch.ask.asks).toEqual([]);
+  });
+
+  it('bare codex (Codex\'s default GPT model, as the API takes it) on an orchestrator from before --model is canceled too', async () => {
+    orch.ask.model = 'unknown';
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--model', 'codex', '--title', 'Old'], ctx())).not.toBe(0);
+    expect(stderr()).toContain('termag: rejected: this orchestrator predates --model, so codex would run on Claude');
+  });
+
+  it('an orchestrator from before --model: a Codex ask is canceled and refused, never run on Claude', async () => {
+    orch.ask.model = 'unknown';
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--model', 'codex:gpt-6.2-sol', '--effort', 'high', '--title', 'Old'], ctx())).not.toBe(0);
+    expect(orch.ask.messages.get('message0001')?.status).toBe('canceled');
+    expect(stderr()).toContain('termag: rejected: this orchestrator predates --model, so codex:gpt-6.2-sol would run on Claude; message0001 was canceled');
   });
 
   it('an orchestrator from before --model runs the ask anyway, and the CLI says --model was ignored', async () => {
@@ -1163,6 +1261,27 @@ describe('termag ask --model', () => {
     err = [];
     expect(await run(['ask', '--reply', 'message0001'], ctx())).toBe(0);
     expect(stderr()).toContain("termag: warning: its --model was ignored: devbox's agent predates --model");
+  });
+
+  it('a reply about an inherited model that was not used does not blame a --model flag', async () => {
+    orch.ask.stored = true;
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--title', 'T', '--no-wait'], ctx())).toBe(0);
+    orch.ask.model = { inherited: true, ignored: "this thread did not start on the asking chat's model (opus): opus is off; it ran on the box's default model" };
+    err = [];
+    expect(await run(['ask', '--reply', 'message0001'], ctx())).toBe(0);
+    expect(stderr()).toContain("termag: warning: the inherited model was not used: this thread did not start on the asking chat's model (opus)");
+    expect(stderr()).not.toContain('its --model was ignored');
+  });
+
+  it('--no-wait says an inherited model was not used when the 202 carries the reason, keeping JSON unchanged', async () => {
+    orch.ask.model = { inherited: true, ignored: "this thread did not start on the asking chat's model (opus): opus is off; it ran on the box's default model" };
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--title', 'T', '--no-wait'], ctx())).toBe(0);
+    expect(stderr()).toContain("termag: warning: the inherited model was not used: this thread did not start on the asking chat's model (opus)");
+    expect(stderr()).not.toContain('--model was ignored');
+    // The warning is stderr only: the started task's JSON is what it was, reason included.
+    out = [];
+    expect(await run(['ask', 'devbox/webapp-fix', 'hi', '--title', 'T', '--no-wait', '--json'], ctx())).toBe(0);
+    expect(lastJson().metadata.termag.modelIgnored).toContain("did not start on the asking chat's model");
   });
 
   it('a message answered together warns about its own --model only, never the follow-up\'s', async () => {

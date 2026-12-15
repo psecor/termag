@@ -2,14 +2,14 @@
   {
     "argv": [],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -17,14 +17,14 @@
       "--help"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -32,14 +32,14 @@
       "-h"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -47,14 +47,14 @@
       "--version"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": true,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": true,
+      "yes": false
     }
   },
   {
@@ -63,14 +63,14 @@
       "--json"
     ],
     "result": {
-      "json": true,
-      "yes": false,
-      "help": false,
-      "version": true,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": false,
+      "json": true,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": true,
+      "yes": false
     }
   },
   {
@@ -78,14 +78,14 @@
       "help"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -103,14 +103,14 @@
       "ls"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": "box list",
       "args": [],
+      "command": "box list",
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -120,14 +120,14 @@
       "memory"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": "space memory",
       "args": [],
+      "command": "space memory",
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -142,7 +142,7 @@
     "argv": [
       "box"
     ],
-    "error": "`termag box` needs a subcommand: list, create, start, stop, keep, set, rename, resize, rm",
+    "error": "`termag box` needs a subcommand: list, create, start, update, stop, keep, set, rename, resize, rm",
     "code": "usage"
   },
   {
@@ -151,14 +151,14 @@
       "--help"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": null,
       "args": [],
+      "command": null,
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -212,7 +212,7 @@
       "whoami",
       "--host"
     ],
-    "error": "Option '--host <value>' argument missing",
+    "error": "Option '--host \u003cvalue\u003e' argument missing",
     "code": "usage"
   },
   {
@@ -230,15 +230,15 @@
       "--host=x"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "host": "x",
-      "help": false,
-      "version": false,
-      "command": "whoami",
       "args": [],
+      "command": "whoami",
+      "help": false,
+      "host": "x",
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -258,16 +258,16 @@
       "b"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "login",
       "args": [],
+      "command": "login",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "device": "b"
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -281,24 +281,24 @@
       "y"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "ask",
       "args": [
         "a/b",
         "hi"
       ],
-      "options": {
-        "from": "y"
-      },
+      "command": "ask",
+      "help": false,
+      "json": false,
       "lists": {
         "from": [
           "x",
           "y"
         ]
-      }
+      },
+      "options": {
+        "from": "y"
+      },
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -309,18 +309,18 @@
       "a:b"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "space get",
       "args": [
         "a:b"
       ],
+      "command": "space get",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "recursive": true
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -330,16 +330,16 @@
       "-rh"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": "space get",
       "args": [],
+      "command": "space get",
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {
         "recursive": true
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -350,16 +350,16 @@
       "--json"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "space ls",
       "args": [
         "--json"
       ],
+      "command": "space ls",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -368,14 +368,14 @@
       "ls"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "box list",
       "args": [],
+      "command": "box list",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -385,14 +385,14 @@
       "--json"
     ],
     "result": {
-      "json": true,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "project list",
       "args": [],
+      "command": "project list",
+      "help": false,
+      "json": true,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -404,21 +404,21 @@
       "--json"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "ssh",
       "args": [
         "b"
       ],
-      "options": {},
+      "command": "ssh",
+      "help": false,
+      "json": false,
       "lists": {},
+      "options": {},
       "passthrough": [
         "-L",
         "1:localhost:1",
         "--json"
-      ]
+      ],
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -432,22 +432,22 @@
       "-la"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "host": "h",
-      "help": false,
-      "version": false,
-      "command": "ssh",
       "args": [
         "b"
       ],
-      "options": {},
+      "command": "ssh",
+      "help": false,
+      "host": "h",
+      "json": false,
       "lists": {},
+      "options": {},
       "passthrough": [
         "--",
         "ls",
         "-la"
-      ]
+      ],
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -461,19 +461,19 @@
       "60s"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "space memory",
       "args": [
         "context"
       ],
+      "command": "space memory",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "hook": "SessionStart",
         "refresh": "60s"
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -484,17 +484,17 @@
       "x:y"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "space put",
       "args": [
         "-",
         "x:y"
       ],
+      "command": "space put",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -520,16 +520,16 @@
       "--no-pull"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "update",
       "args": [],
+      "command": "update",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "no-pull": true
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -539,16 +539,16 @@
       "--json"
     ],
     "result": {
-      "json": true,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "ask",
       "args": [],
+      "command": "ask",
+      "help": false,
+      "json": true,
+      "lists": {},
       "options": {
         "inbox": true
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -560,18 +560,18 @@
       "-"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "bug report",
       "args": [
         "-"
       ],
+      "command": "bug report",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "title": "x"
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -591,31 +591,47 @@
       "--yes"
     ],
     "result": {
-      "json": true,
-      "yes": true,
-      "help": false,
-      "version": false,
-      "command": "events",
       "args": [],
+      "command": "events",
+      "help": false,
+      "json": true,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": true
     }
   },
   {
     "argv": [
       "help",
-      "webapp-up"
+      "forward"
     ],
-    "error": "No help for `webapp-up`. Run `termag --help`.",
-    "code": "usage"
+    "result": {
+      "args": [],
+      "command": "forward",
+      "help": true,
+      "json": false,
+      "lists": {},
+      "options": {},
+      "version": false,
+      "yes": false
+    }
   },
   {
     "argv": [
-      "webapp-up",
+      "forward",
       "--help"
     ],
-    "error": "Unknown command `webapp-up`. Run `termag --help`.",
-    "code": "usage"
+    "result": {
+      "args": [],
+      "command": "forward",
+      "help": true,
+      "json": false,
+      "lists": {},
+      "options": {},
+      "version": false,
+      "yes": false
+    }
   },
   {
     "argv": [
@@ -623,14 +639,14 @@
       "--help"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": "doctor",
       "args": [],
+      "command": "doctor",
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -641,17 +657,17 @@
       "extra2"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": true,
-      "version": false,
-      "command": "whoami",
       "args": [
         "extra",
         "extra2"
       ],
+      "command": "whoami",
+      "help": true,
+      "json": false,
+      "lists": {},
       "options": {},
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {
@@ -663,18 +679,18 @@
       "- the sidebar is confusing"
     ],
     "result": {
-      "json": false,
-      "yes": false,
-      "help": false,
-      "version": false,
-      "command": "feedback",
       "args": [
         "- the sidebar is confusing"
       ],
+      "command": "feedback",
+      "help": false,
+      "json": false,
+      "lists": {},
       "options": {
         "kind": "idea"
       },
-      "lists": {}
+      "version": false,
+      "yes": false
     }
   },
   {

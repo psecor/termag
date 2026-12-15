@@ -1,0 +1,22 @@
+Confirm a version you proposed: preview its diff, or approve and deploy it with --approve.
+
+Usage: termag process approve <process> <version> [--approve]
+
+Agent processes: BPMN processes the engine runs, behind agent-processes-enabled.
+A process is named as <space>:<slug> (its project files space and slug) or by its id. Every command first asks the orchestrator
+  whether agent processes are on for you (the flag, and a process engine configured there).
+Viewers of the space read; creating, proposing, approving, starting, suspending and resuming need an editor or owner, as a person:
+  from `termag` signed in on a laptop (`termag login`), not a box's own credential or a sign-in made on a box.
+Without --approve: the checker result and the diff, and nothing changes. With it: approves the version (your confirming the diff
+  is the approval), deploys it, and writes the laid-out copy to versions/<n>/process.bpmn. New instances start on it;
+  running instances stay on their version. Only the person who proposed a version can approve it this way.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

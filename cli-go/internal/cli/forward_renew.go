@@ -19,7 +19,21 @@ const (
 	fwdRenewEvery    = 5 * time.Minute
 	fwdRenewValidFor = 15 * time.Minute
 	fwdRenewRetry    = 30 * time.Second
+	// fwdRenewAuthRetry: an auth_required renewal means the sign-in itself is dead; only
+	// `termag login` revives it, which the next ask picks up from the saved file. Re-asking
+	// at the fast retry is a POST /token 401 loop for as long as nobody does — one ran for
+	// days from a lapsed session (2026-11-23) — so this one waits it out slowly.
+	fwdRenewAuthRetry = 15 * time.Minute
 )
+
+// renewDelay: how long to wait after a failed renewal. An auth failure waits out the slow
+// rate above; anything else might clear on its own and retries at the fast one.
+func renewDelay(err error, retry time.Duration) time.Duration {
+	if ce, ok := err.(*CliError); ok && ce.Code == "auth_required" {
+		return fwdRenewAuthRetry
+	}
+	return retry
+}
 
 func fwdTokenFrame(token string) string {
 	return CompactJSON(newObject().Set("t", "token").Set("token", token))
@@ -63,8 +77,11 @@ type fwdRenewer struct {
 	held     map[*websocket.Conn]*fwdHeldConn
 	stranded map[*websocket.Conn]bool
 	timer    *time.Timer
-	asking   bool
-	stopped  bool
+	// pending is the delay the timer was scheduled with, read by the tests to pin
+	// which rate a failure waits (renewDelay).
+	pending time.Duration
+	asking  bool
+	stopped bool
 }
 
 func fwdNewRenewer(source BearerSource, every, retry time.Duration, onError func(error), onRenewed func()) *fwdRenewer {
@@ -82,6 +99,7 @@ func (r *fwdRenewer) wanted(h *fwdHeldConn) bool { return h.open() && (h.skip ==
 
 // schedule must be called with mu held.
 func (r *fwdRenewer) schedule(d time.Duration) {
+	r.pending = d
 	if r.timer != nil {
 		r.timer.Stop()
 		r.timer = nil
@@ -125,7 +143,7 @@ func (r *fwdRenewer) ask() {
 			r.onError(err)
 		}
 		r.mu.Lock()
-		r.schedule(r.retry)
+		r.schedule(renewDelay(err, r.retry))
 		r.mu.Unlock()
 		return
 	}

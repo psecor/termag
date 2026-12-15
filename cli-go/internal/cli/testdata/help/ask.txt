@@ -1,7 +1,7 @@
 Ask another project's agent; prints its answer and a draft PR for any commits (a --thread follow-up while it works joins the running turn).
 
-Usage: termag ask <box>/<project>[@<workstream>][:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>] [--thread <id>] [--update-pr <n>] [--no-wait] [--no-notify] [--timeout <seconds>]
-       termag ask --new-box [--size small|medium|large] [--disk <GB>] [--from <box/project|template|github-url>... | --environment <name>] <box>/<project>[:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>] [--no-wait] [--no-notify]
+Usage: termag ask <box>/<project>[@<workstream>][:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>] [--effort <level>] [--thread <id>] [--update-pr <n>] [--no-wait] [--no-notify] [--timeout <seconds>]
+       termag ask --new-box [--size small|medium|large] [--disk <GB>] [--from <box/project|template|github-url>... | --environment <name>] <box>/<project>[:<repo>] <prompt|-> [--title <text>] [--model opus|sonnet|haiku|fireworks:<model>|vercel:<provider/model>|codex:<model>] [--effort <level>] [--no-wait] [--no-notify]
        termag ask --reply <message> [--no-wait] [--timeout <seconds>]
        termag ask --cancel <message>
        termag ask --inbox
@@ -18,14 +18,28 @@ starts in that repository's checkout, or the workstream's worktree of it. --targ
 --model <model>  The model the turn runs on: opus, sonnet or haiku (the gateway's pinned Opus, Sonnet or
                  Haiku), or fireworks:<model> for an open-weight model on Fireworks, by its id or its last part
                  (fireworks:kimi-k3, or fireworks alone for your default; the simple UI's model picker lists
-                 yours). Claude stays the default, and the one to use for code and PRs. The thread keeps it:
-                 follow-ups without --model run on it too, and one with --model switches it from that turn on
-                 (--model sonnet takes a Fireworks thread back to Claude). Without it, the thread's model, else
-                 the box's default. With --new-box the new project starts on a Claude tier too. An orchestrator
-                 or box agent too old for a Claude tier runs the ask anyway, on its default, and says --model
-                 was ignored. A Fireworks ask is never run on Claude instead: one that can't run as asked is
-                 refused with the reason (fireworks_unavailable; on an orchestrator too old for --model the
-                 CLI cancels it and exits 1).
+                 yours). The thread keeps it: follow-ups without --model run on it too, and one with --model
+                 switches it from that turn on (--model sonnet takes a Fireworks thread back to Claude).
+                 Vercel AI Gateway takes vercel:<provider/model> and uses your connected key.
+                 codex:<model> (e.g. codex:gpt-6.2-sol, or codex alone for Codex's default; termag models <box>
+                 lists them) runs the turn on Codex on that GPT model (needs Codex on for you, and a box agent
+                 that runs asks on Codex); like Fireworks, one that can't run is refused (codex_unavailable),
+                 never run on Claude. Without it, the thread's model; a new thread starts on termag's default
+                 for your asks when one is set for you (it may be a Fireworks or Vercel model), unless the chat
+                 that asked runs on Fireworks, Codex or Vercel, or the project on Fireworks or Vercel, which it
+                 then starts on; else (asked from a chat) that chat's model, else the project's, else the box's
+                 default; pass --model opus for a task that needs Claude. A model taken this way that the box
+                 can't run is not used, and termag says why. With --new-box the new project starts on a Claude
+                 tier too. An orchestrator or box agent too old for a Claude tier runs the ask anyway, on its
+                 default, and says --model was ignored. A Fireworks ask is never run on Claude instead: one
+                 that can't run as asked is refused with the reason (fireworks_unavailable; on an orchestrator
+                 too old for --model the CLI cancels it and exits 1).
+--effort <level>  The effort the turn runs at: low, medium, high, xhigh or max (Claude Code's --effort), or
+                 default to clear the thread's. The thread keeps it, as it keeps --model, and a follow-up at
+                 another effort waits for a turn of its own. A Fireworks model takes none (refused, exit 1);
+                 termag models lists what each model takes. Without it, the thread's, else the model's
+                 default. Behind effort-choice-enabled: off, or on an older box agent, the ask runs at the
+                 default and says --effort was ignored.
 --update-pr <n>  The pull request to publish to: <n>, <owner>/<name>#<n> or its github.com URL. Without it, a run
                  whose branch builds on exactly one open pull request you opened publishes there anyway; name one
                  when it builds on a stack of yours, or to override. It must be open, in the project's repository
@@ -34,8 +48,8 @@ starts in that repository's checkout, or the workstream's worktree of it. --targ
 --new-box        Ask on a box of its own: makes <box> and <project> for this ask when they are not there yet
                  (an existing one is used as it is), waits for the box, then asks. The box is sized like any
                  (--size, else the repositories' .termag/environment.json, the largest of them, else your default)
-                 with a disk of --disk GB (50 to 300, else the repositories' diskGiB, else 120), is
-                 always with termag setup on (a repository's "setupEnabled": false is overridden, and said: the run needs it),
+                 with a disk of --disk GB (50 to 300, else the repositories' diskGiB, else the configured default),
+                 is always with termag setup on (a repository's "setupEnabled": false is overridden, and said: the run needs it),
                  stopped when idle and never hibernated, and is recorded as made for the thread; the simple UI
                  shows only its asks. --timeout covers the wait for a new box too.
 --from <src>     What the project starts from: another project (<box>/<project>), a template or a GitHub URL.

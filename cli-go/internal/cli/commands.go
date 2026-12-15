@@ -153,7 +153,15 @@ type boxRow struct {
 	Size         *string  `json:"size"`
 	InstanceType *string  `json:"instanceType"`
 	DiskGiB      *float64 `json:"diskGiB"`
-	Resize       *struct {
+	DiskGrow     *struct {
+		State string `json:"state"`
+	} `json:"diskGrow"`
+	DiskFull *struct {
+		UsedPct *float64 `json:"usedPct"`
+		Summary string   `json:"summary"`
+		Steps   []string `json:"steps"`
+	} `json:"diskFull"`
+	Resize *struct {
 		To      *string `json:"to"`
 		Phase   *string `json:"phase"`
 		Running bool    `json:"running"`
@@ -218,6 +226,7 @@ func cmdBoxList(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 	var rows [][]string
 	var unaddressable []string
+	var fullLines []string
 	for _, raw := range res.Boxes {
 		var b boxRow
 		_ = json.Unmarshal(raw, &b)
@@ -235,6 +244,30 @@ func cmdBoxList(c *Ctx, a *ParsedArgs) (int, error) {
 		disk := "-"
 		if b.DiskGiB != nil && *b.DiskGiB != 0 {
 			disk = fmt.Sprintf("%s GB", jsNumber(*b.DiskGiB))
+		}
+		// A grow still running, or one whose file system step didn't finish, and a full disk (as the Node CLI's boxDiskCell).
+		var notes []string
+		if b.DiskGrow != nil {
+			if b.DiskGrow.State == "running" {
+				notes = append(notes, "grow running")
+			} else {
+				notes = append(notes, "grow unfinished")
+			}
+		}
+		if b.DiskFull != nil {
+			pct := "100"
+			if b.DiskFull.UsedPct != nil {
+				pct = jsNumber(*b.DiskFull.UsedPct)
+			}
+			notes = append(notes, pct+"% full")
+			// Under the table, as the Node CLI's diskFullLines: the summary, then the numbered commands.
+			fullLines = append(fullLines, "termag: "+b.DiskFull.Summary+":")
+			for i, step := range b.DiskFull.Steps {
+				fullLines = append(fullLines, fmt.Sprintf("  %d. %s", i+1, step))
+			}
+		}
+		if len(notes) > 0 {
+			disk += " (" + strings.Join(notes, ", ") + ")"
 		}
 		agent := "-"
 		if b.AgentConnected {
@@ -258,6 +291,9 @@ func cmdBoxList(c *Ctx, a *ParsedArgs) (int, error) {
 		}
 	}
 	c.Out(Table([]string{"BOX", "STATE", "SIZE", "DISK", "AGENT", "PROJECTS"}, rows))
+	for _, line := range fullLines {
+		c.Err(line)
+	}
 	if len(unaddressable) > 0 {
 		c.Err(fmt.Sprintf("termag: %s can't be used as a box name on the command line (letters, digits, - and _ only); rename in the web UI.", strings.Join(unaddressable, ", ")))
 	}

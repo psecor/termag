@@ -412,28 +412,5 @@ func TestSpaceGetReplacesASymlinkedFileWithoutWritingThroughIt(t *testing.T) {
 	}
 }
 
-// Project files and My files aren't ported yet: a run that could use them is Node's (projectFilesInPlay).
-func TestSpaceProjectFilesGoToNode(t *testing.T) {
-	cases := []struct {
-		env  map[string]string
-		argv []string
-	}{
-		{map[string]string{"TERMAG_SPACE": "ana-termag"}, []string{"space", "put", "a", "b/"}},
-		{map[string]string{"TERMAG_MY_FILES": "ana-my-files"}, []string{"space", "ls"}},
-		{map[string]string{}, []string{"space", "get", "--mine", "a"}},
-		{map[string]string{}, []string{"space", "rm", "--mine", "a"}},
-		{map[string]string{}, []string{"space", "mv", "--mine", "a", "b"}},
-		{map[string]string{}, []string{"space", "url", "--mine", "a"}},
-	}
-	for _, tc := range cases {
-		a, err := ParseCommandLine(tc.argv)
-		if err != nil {
-			t.Fatalf("%v: %v", tc.argv, err)
-		}
-		c := &Ctx{Env: tc.env, Home: t.TempDir()}
-		handler := handlers[a.Command]
-		if _, err := handler(c, a); err != errFallback {
-			t.Errorf("%v with %v: %v, want the Node fallback", tc.argv, tc.env, err)
-		}
-	}
-}
+// Project files and My files are Go's own now, for these commands as for put: their parity with
+// Node is TestSpaceFilesMatchNode's (spacefiles_parity_test.go).

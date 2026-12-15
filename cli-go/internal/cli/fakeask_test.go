@@ -50,10 +50,13 @@ type fakeAsk struct {
 	steer          any // nil, true, "behind:<reason>"
 	notify         string
 	model          any // nil, "unknown", "ignored:<why>"
+	effort         any // --effort, as model: nil, "unknown", "ignored:<why>"
 	cancelStop     map[string]any
 	boxes          []map[string]any // GET /boxes; a start moves the box to starting, the next list to running
 	bugAnswer      map[string]any
 	pollDelay      time.Duration
+
+	remainingQueued []map[string]string
 }
 
 func newFakeAsk() *fakeAsk {
@@ -131,6 +134,11 @@ func (s *fakeAsk) view(m *fakeAskMsg, consume bool) *Object {
 		}
 		if strings.HasPrefix(ign, "ignored:") && m.model != "" {
 			o.Set("modelIgnored", strings.TrimPrefix(ign, "ignored:"))
+		}
+		// fallback:<model>:<why>: an inherited model the start could not apply, so the turn ran on <model>.
+		if from, _ := s.model.(string); strings.HasPrefix(from, "fallback:") {
+			model, why, _ := strings.Cut(strings.TrimPrefix(from, "fallback:"), ":")
+			o.Set("model", model).Set("modelIgnored", why).Set("modelFallback", true)
 		}
 	}
 	if done {
@@ -248,11 +256,32 @@ func (s *fakeAsk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if replayed {
 			o.Set("replayed", true)
 		}
+		if e, ok := body["effort"].(string); ok && s.effort != "unknown" {
+			o.Set("effort", e)
+			if ign, _ := s.effort.(string); strings.HasPrefix(ign, "ignored:") {
+				o.Set("effortIgnored", strings.TrimPrefix(ign, "ignored:"))
+			}
+		}
 		if mm, ok := body["model"].(string); ok && s.model != "unknown" {
 			o.Set("model", mm)
 			if ign, _ := s.model.(string); strings.HasPrefix(ign, "ignored:") {
 				o.Set("modelIgnored", strings.TrimPrefix(ign, "ignored:"))
 			}
+		} else if from, _ := s.model.(string); strings.HasPrefix(from, "fallback:") {
+			// A replayed queued ask that fell back: no --model body, but the 202 carries why.
+			_, why, _ := strings.Cut(strings.TrimPrefix(from, "fallback:"), ":")
+			o.Set("modelIgnored", why)
+		}
+		// A new thread with no --model on the asking chat's model ("chat:<model>"), on termag's default for asks
+		// ("default:<model>"), or why not ("note:<why>").
+		if from, _ := s.model.(string); strings.HasPrefix(from, "chat:") && body["model"] == nil {
+			o.Set("model", strings.TrimPrefix(from, "chat:"))
+			o.Set("modelFrom", "chat")
+		} else if strings.HasPrefix(from, "default:") && body["model"] == nil {
+			o.Set("model", strings.TrimPrefix(from, "default:"))
+			o.Set("modelFrom", "default")
+		} else if strings.HasPrefix(from, "note:") {
+			o.Set("modelNote", strings.TrimPrefix(from, "note:"))
 		}
 		if s.stored != nil {
 			o.Set("replyKept", s.stored != "no-key")
@@ -293,7 +322,7 @@ func (s *fakeAsk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if m.Status == "canceled" {
-			fakeSend(w, 200, s.view(m, false).Set("stop", nil))
+			fakeSend(w, 200, s.view(m, false).Set("stop", nil).Set("remainingQueued", s.remainingQueued))
 			return
 		}
 		if m.Status != "working" {
@@ -305,7 +334,11 @@ func (s *fakeAsk) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if stop == nil {
 			stop = map[string]any{"stopped": true, "detail": "the run was stopped"}
 		}
-		fakeSend(w, 200, s.view(m, false).Set("stop", newObject().Set("stopped", stop["stopped"]).Set("detail", stop["detail"])))
+		result := s.view(m, false).Set("stop", newObject().Set("stopped", stop["stopped"]).Set("detail", stop["detail"]))
+		if s.remainingQueued != nil {
+			result.Set("remainingQueued", s.remainingQueued)
+		}
+		fakeSend(w, 200, result)
 	case fakeMsgRE.MatchString(route):
 		m := s.find(fakeMsgRE.FindStringSubmatch(route)[1])
 		asked := m

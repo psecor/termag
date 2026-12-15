@@ -1,9 +1,18 @@
 Change an automation's schedule, prompt, name, space or settings; any change clears a pause.
 
 Usage: termag automation edit <automation> [(--every <15m|30m|1h|6h|1d|1w> [--at <HH:MM>] | --at <HH:MM> [--weekdays] | --cron "<m h dom mon dow>") [--tz <zone>]] [--prompt <text|->] [--name <new-name>]
-       [--tier full|read] [--max-minutes <n>] [--pr|--no-pr] [--wake-box|--no-wake-box]
+       [--model <model>|default] [--effort <level>|default] [--tier full|read] [--max-minutes <n>] [--pr|--no-pr] [--wake-box|--no-wake-box]
        [--space <name>|--no-space]
        [--alert-prefix <text>] [--alert-regex <re>] [--alert-to dm|project|<channel-id>] [--no-health-alerts] [--webhook <https-url>] [--no-alert] [--health-alerts] [--no-webhook]
+
+--model <model> is what its runs start on: opus, sonnet or haiku, or fireworks:<model> for an open-weight
+model on Fireworks (fireworks:kimi-k3, a full model ID, or fireworks alone for your default).
+Use vercel:<provider/model> to run on Vercel AI Gateway with your connected key.
+Without it, Sonnet. An edit changes the next run. A run already going keeps
+its own. default on an edit goes back to Sonnet.
+--effort <level> is what its chat turns run at: low, medium, high, xhigh or max, or default for
+  the model's own; one its model takes (a Fireworks model takes none; termag models lists them).
+  Behind effort-choice-enabled: off, it is not kept and termag says so.
 
 --space <name> attaches the automation to a space you can write to (editor or owner). Its files
 live in <space>:.termag/automations/<automation id>/, a folder fixed by its id: a rename never

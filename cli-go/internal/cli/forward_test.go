@@ -93,6 +93,59 @@ func fwdEcho(t *testing.T, port int, host string, payload []byte) []byte {
 	return got
 }
 
+// fwdEchoOpen is fwdEcho for a connection that may wait for a slot under the caps (forward_cap.go):
+// it writes payload and reads as many bytes back without half-closing first, since a FIN while it
+// waits is taken as its client gone.
+func fwdEchoOpen(t *testing.T, port int, payload []byte) []byte {
+	t.Helper()
+	conn, err := net.Dial("tcp", fwdHostPort("127.0.0.1", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write(payload)
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got := make([]byte, len(payload))
+	n, _ := io.ReadFull(conn, got)
+	return got[:n]
+}
+
+// fwdEchoAfterOpenClose is fwdEcho for a forward whose first socket the fake closes with the upgrade
+// (closeAfterOpen): it connects, waits until that close handshake is done, and only then sends.
+// Sending at once raced the close (Node, or Go past its first-send hold, could get a byte out
+// first under load), so whether a byte went before the close depended on the scheduler.
+//
+// A close other than a 1012 (which is redialed) drops the connection, and both CLIs reset its local
+// socket (Go's SetLinger(0), Node's resetAndDestroy). That reset can beat the dial: under load the
+// forward accepts, opens, gets the close and resets before this goroutine reads its connect's
+// result, and net.Dial says "connection reset by peer". That is the drop the scenario asks for,
+// seen one step early, so it reads as nothing echoed; a reset with a 1012 is still a failure.
+func fwdEchoAfterOpenClose(t *testing.T, f *fwdFake, port int, payload []byte) []byte {
+	t.Helper()
+	closed := func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.closedAtOpen >= 1 }
+	conn, err := net.Dial("tcp", fwdHostPort("127.0.0.1", port))
+	if err != nil {
+		if errors.Is(err, syscall.ECONNRESET) {
+			fwdUntil(t, closed)
+			f.mu.Lock()
+			code := f.openCloseCode
+			f.mu.Unlock()
+			if code != fwdCloseDraining {
+				return nil
+			}
+		}
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fwdUntil(t, closed)
+	go func() {
+		conn.Write(payload)
+		conn.(*net.TCPConn).CloseWrite()
+	}()
+	got, _ := io.ReadAll(conn)
+	return got
+}
+
 func fwdUntil(t *testing.T, cond func() bool) {
 	t.Helper()
 	end := time.Now().Add(5 * time.Second)
@@ -152,6 +205,17 @@ func TestForwardEchoBothFamiliesAndTotals(t *testing.T) {
 	if tot.Connections != int(n) || tot.Failed != 0 || tot.BytesUp != n*int64(len(payload)) || tot.BytesDown != tot.BytesUp {
 		t.Errorf("totals %+v", tot)
 	}
+	// stop returns once our side of each close is done; the fake records its close code when its
+	// read returns, a moment later (on macOS CI that moment was once after the snapshot: closeCode 0).
+	fwdUntil(t, func() bool {
+		cs := f.snapshot()
+		for _, c := range cs {
+			if c.closeCode == 0 {
+				return false
+			}
+		}
+		return int64(len(cs)) == n
+	})
 	for _, c := range f.snapshot() {
 		if c.protocol != fwdSubprotocolV2 || c.closeCode != 1000 || !c.gotFin {
 			t.Errorf("conn %+v", c)
@@ -267,11 +331,17 @@ func TestForwardDoesNotRedialAConnectionAFrameLeftOn(t *testing.T) {
 
 // A 1012 before any frame of the request went out: the connection is redialed and the retry
 // carries every byte, the chunk already read from TCP included.
+//
+// The fake's 1012 comes with the upgrade, and the client sends at once. What keeps the first
+// frame back until the close is seen is the pipe's first-send hold (fwdFirstSendHold, 3 ms); a
+// close seen after it lets the frame go, and the connection is then cut, not redialed, by design.
+// On a loaded runner the reader can take longer than 3 ms to see the close (0 bytes echoed, and no
+// redial), so this test sets the hold to 1 s: what it pins is the redial, not the scheduler.
 func TestForwardRedialCarriesEveryByteOfAnUntouchedRequest(t *testing.T) {
 	f := fwdNewFake(t)
 	f.queue[3000] = []string{"closeAfterOpen:1012"}
 	a := fwdFreePort(t)
-	fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, nil)
+	fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, func(o *fwdOptions) { o.firstSendHold = time.Second })
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 12*1024/16)
 	if got := fwdEcho(t, a, "127.0.0.1", payload); !bytes.Equal(got, payload) {
 		t.Errorf("after the redial: %d of %d bytes", len(got), len(payload))
@@ -461,7 +531,7 @@ func TestForwardNodeAndGoAgree(t *testing.T) {
 	payload := make([]byte, 2<<20)
 	rand.Read(payload)
 	sum := sha256.Sum256(payload)
-	echo := func(t *testing.T) func(int) {
+	echo := func(t *testing.T, _ *fwdFake) func(int) {
 		return func(local int) {
 			got := fwdEcho(t, local, "127.0.0.1", payload)
 			if sha256.Sum256(got) != sum {
@@ -469,27 +539,79 @@ func TestForwardNodeAndGoAgree(t *testing.T) {
 			}
 		}
 	}
+	// The scenarios whose first socket is closed with the upgrade send only once that close is
+	// done (fwdEchoAfterOpenClose): sent at once, whether the byte beat the close was the
+	// scheduler's call, and under load Node's and Go's totals differed ("1 B to devbox").
 	scenarios := []struct {
 		name  string
 		json  bool
 		setup func(f *fwdFake)
-		run   func(t *testing.T) func(int)
+		run   func(t *testing.T, f *fwdFake) func(int)
 	}{
 		{"echo", false, nil, echo},
 		{"echo --json", true, nil, echo},
 		{"v1-only orchestrator", true, func(f *fwdFake) { f.v1Only = true }, echo},
-		{"retry once on 1012", false, func(f *fwdFake) { f.queue[3000] = []string{"closeAfterOpen:1012"} }, echo},
+		{"retry once on 1012", false, func(f *fwdFake) { f.queue[3000] = []string{"closeAfterOpen:1012"} }, func(t *testing.T, f *fwdFake) func(int) {
+			return func(local int) {
+				if got := fwdEchoAfterOpenClose(t, f, local, payload); sha256.Sum256(got) != sum {
+					t.Errorf("echo through the redial: %d bytes, sha differs", len(got))
+				}
+			}
+		}},
 		{"port_refused notice", false, func(f *fwdFake) {
 			f.queue[3000] = []string{"refuse:403:port_refused:the box says no", "refuse:403:port_refused:the box says no"}
-		}, func(t *testing.T) func(int) {
+		}, func(t *testing.T, _ *fwdFake) func(int) {
 			return func(local int) {
 				fwdEcho(t, local, "127.0.0.1", []byte("x"))
 				fwdEcho(t, local, "127.0.0.1", []byte("x"))
 			}
 		}},
-		{"a dropped connection", false, func(f *fwdFake) { f.queue[3000] = []string{"closeAfterOpen:1011"} }, func(t *testing.T) func(int) {
-			return func(local int) { fwdEcho(t, local, "127.0.0.1", []byte("x")) }
+		{"a dropped connection", false, func(f *fwdFake) { f.queue[3000] = []string{"closeAfterOpen:1011"} }, func(t *testing.T, f *fwdFake) func(int) {
+			return func(local int) { fwdEchoAfterOpenClose(t, f, local, []byte("x")) }
+		}}, // The orchestrator's caps (forward_cap.go, admission.ts): a 429 too_many_tunnels is waited
+		// out and said once, and a connection past the probe's per-port share waits for a slot.
+		{"a 429 too_many_tunnels waited out", false, func(f *fwdFake) {
+			f.queue[3000] = []string{"refuse:429:too_many_tunnels:At most 128 forwarded connections to one box"}
+		}, func(t *testing.T, _ *fwdFake) func(int) {
+			return func(local int) {
+				if got := fwdEchoOpen(t, local, []byte("x")); string(got) != "x" {
+					t.Errorf("echo after the wait: %q", got)
+				}
+			}
 		}},
+		{"a port's share", false, func(f *fwdFake) {
+			f.probe.body = `{"ok":true,"capability":"port-forward-v1","maxConnections":128,"maxConnectionsPerPort":1}`
+		}, func(t *testing.T, _ *fwdFake) func(int) {
+			return func(local int) {
+				first, err := net.Dial("tcp", fwdHostPort("127.0.0.1", local))
+				if err != nil {
+					t.Fatal(err)
+				}
+				first.Write([]byte("a"))
+				buf := make([]byte, 1)
+				if _, err := io.ReadFull(first, buf); err != nil {
+					t.Fatal(err)
+				}
+				waiting := make(chan []byte)
+				go func() { waiting <- fwdEchoOpen(t, local, []byte("b")) }()
+				time.Sleep(300 * time.Millisecond)
+				first.(*net.TCPConn).CloseWrite()
+				io.ReadAll(first)
+				first.Close()
+				if got := <-waiting; string(got) != "b" {
+					t.Errorf("the waiting connection's echo: %q", got)
+				}
+			}
+		}},
+	}
+	// goSays: a line Go words on purpose apart from Node ({Node's, Go's}), by scenario: Go owns
+	// the forward's output now (the cli-go-generated-and-ported gotcha), and the rest must agree.
+	goSays := map[string][2]string{
+		// A reset is the box's port going quiet (forward_quiet.go), said as such.
+		"a dropped connection": {
+			"a connection to devbox:3000 dropped: the connection to devbox was reset; listeners stay up and new connections dial again",
+			"devbox:3000 (localhost:LOCAL): devbox reset a connection to port 3000, as a dev server does when it rebuilds or restarts; new connections dial again, and a line says when it's back",
+		},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
@@ -500,7 +622,7 @@ func TestForwardNodeAndGoAgree(t *testing.T) {
 					sc.setup(f)
 				}
 				local := fwdFreePort(t)
-				r := fwdRunCLI(t, argv, f, local, sc.json, sc.run(t))
+				r := fwdRunCLI(t, argv, f, local, sc.json, sc.run(t, f))
 				r.stdout, r.stderr = fwdNormalize(r.stdout, local), fwdNormalize(r.stderr, local)
 				runs[i] = r
 				if strings.Contains(sc.name, "v1") {
@@ -513,6 +635,12 @@ func TestForwardNodeAndGoAgree(t *testing.T) {
 			}
 			if os.Getenv("FWD_SHOW") != "" {
 				t.Logf("node:\n%s%s(exit %d)", runs[0].stdout, runs[0].stderr, runs[0].code)
+			}
+			if says, ok := goSays[sc.name]; ok {
+				if !strings.Contains(runs[0].stderr, says[0]) {
+					t.Errorf("node no longer says %q:\n%s", says[0], runs[0].stderr)
+				}
+				runs[0].stderr = strings.Replace(runs[0].stderr, says[0], says[1], 1)
 			}
 			if runs[0] != runs[1] {
 				t.Errorf("Node and Go differ:\n--- node (exit %d)\n%s%s\n--- go (exit %d)\n%s%s", runs[0].code, runs[0].stdout, runs[0].stderr, runs[1].code, runs[1].stdout, runs[1].stderr)
@@ -588,6 +716,59 @@ func TestForwardRenewerForgetsStrandedConnectionsOnClose(t *testing.T) {
 	defer r.mu.Unlock()
 	if len(r.stranded) != 0 || len(r.held) != 0 {
 		t.Errorf("after the closes: %d stranded, %d held", len(r.stranded), len(r.held))
+	}
+}
+
+// A renewal the orchestrator refuses as auth_required means the sign-in is dead: the next
+// ask waits the slow rate (a re-login revives it), not the 30 s retry, which is a 401 loop
+// for as long as nobody logs in again.
+func TestForwardRenewerWaitsOutAnAuthFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want time.Duration
+	}{
+		{"auth_required waits the slow rate", &CliError{Code: "auth_required", Status: 401, Message: "Sign-in expired; run `termag login`"}, fwdRenewAuthRetry},
+		{"any other failure keeps the fast retry", errors.New("connection refused"), 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			r := fwdNewRenewer(func(context.Context, string, time.Duration) (string, error) {
+				calls++
+				return "", tc.err
+			}, time.Hour, 30*time.Second, nil, nil)
+			defer r.stop()
+			ws := new(websocket.Conn)
+			r.add(ws, fwdJWT("sign-in", 1), func() bool { return true }, nil)
+			r.ask()
+			if calls != 1 {
+				t.Fatalf("the source answered %d times, want 1", calls)
+			}
+			r.mu.Lock()
+			pending, timer := r.pending, r.timer
+			r.mu.Unlock()
+			if timer == nil {
+				t.Fatal("no renewal scheduled after the failure")
+			}
+			if pending != tc.want {
+				t.Errorf("the next renewal waits %s, want %s", pending, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenewDelay(t *testing.T) {
+	auth := &CliError{Code: "auth_required", Status: 401}
+	if got := renewDelay(auth, 30*time.Second); got != fwdRenewAuthRetry {
+		t.Errorf("an auth_required renewal waits %s, want the slow %s", got, fwdRenewAuthRetry)
+	}
+	for _, err := range []error{
+		errors.New("connection refused"),
+		&CliError{Code: "port_closed", Status: 403},
+	} {
+		if got := renewDelay(err, 30*time.Second); got != 30*time.Second {
+			t.Errorf("renewal %v waits %s, want the fast retry", err, got)
+		}
 	}
 }
 
@@ -1004,6 +1185,9 @@ func TestForwardStopAsADialOpensClosesTheSocket(t *testing.T) {
 // the 3 ms hold): over many connections, every one is handed back untouched with the whole request
 // pending for the redial, and the box never gets a byte. Before the read side marked the close
 // ahead of releasing the hold this held too, because of the invariant the next test pins.
+// The hold here is a second, not the 3 ms the forward uses: it ends as soon as the read side sees
+// the close, so it costs nothing, and with 3 ms the test also timed goroutine scheduling, which
+// under -race on a busy runner took longer about once in a hundred runs (#1903, #1909).
 func TestForwardA1012WithTheUpgradeLeavesAnEagerClientUntouched(t *testing.T) {
 	var frames atomic.Int64
 	srv := httptestNewWSServer(t, func(ws *websocket.Conn) {
@@ -1024,7 +1208,7 @@ func TestForwardA1012WithTheUpgradeLeavesAnEagerClientUntouched(t *testing.T) {
 		if _, err := client.Write(request); err != nil {
 			t.Fatal(err)
 		}
-		p := fwdStartPipe(local, fwdDialTest(t, srv), fwdPipeOpts{pingEvery: time.Second,
+		p := fwdStartPipe(local, fwdDialTest(t, srv), fwdPipeOpts{pingEvery: time.Second, firstSendHold: time.Second,
 			keepIfUntouched: func(code int) bool { return code == fwdCloseDraining }})
 		select {
 		case res := <-p.Done():
@@ -1076,5 +1260,259 @@ func TestForwardNoWriteGoesOutAfterAReadClose(t *testing.T) {
 	}
 	if n := <-got; n != 0 {
 		t.Errorf("the server got %d frames after its close", n)
+	}
+}
+
+func TestForwardBoundsRepeatedRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   string
+		status int
+		dials  int
+	}{
+		{"box_outdated", "box_outdated", 501, 1},
+		{"tunnel_failed", "tunnel_failed", 502, 2},
+		{"uncoded_502", "", 502, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fwdNewFake(t)
+			for range tc.dials + 1 {
+				f.queue[3000] = append(f.queue[3000], fmt.Sprintf("refuse:%d:%s:fixture", tc.status, tc.code))
+			}
+			a, b := fwdFreePort(t), fwdFreePort(t)
+			fw, notes := fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a), fmt.Sprintf("3001:%d", b)}, nil)
+			checkDials := func(want int) {
+				t.Helper()
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if got := len(f.dials); got != want {
+					t.Fatalf("orchestrator dials = %d, want %d", got, want)
+				}
+			}
+			for range 12 {
+				if got := fwdEchoOpen(t, a, []byte("blocked")); len(got) != 0 {
+					t.Fatalf("unexpected echo %q", got)
+				}
+			}
+			checkDials(tc.dials)
+			if tc.code == "box_outdated" {
+				fwdEchoOpen(t, b, []byte("blocked on every port"))
+				checkDials(1)
+				if got := notes(); len(got) != 1 || !strings.Contains(got[0], "restart this forward") {
+					t.Fatalf("expected one restart notice, got %q", got)
+				}
+				fw.stop()
+				f.mu.Lock()
+				delete(f.queue, 3000)
+				f.mu.Unlock()
+				fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, nil)
+				if got := fwdEchoOpen(t, a, []byte("updated")); string(got) != "updated" {
+					t.Fatalf("restarted forward echoed %q", got)
+				}
+				return
+			}
+			if got := fwdEchoOpen(t, b, []byte("healthy")); string(got) != "healthy" {
+				t.Fatalf("healthy port echoed %q", got)
+			}
+			expire := func() {
+				fw.mu.Lock()
+				defer fw.mu.Unlock()
+				fw.tunnelOutages[3000].retryAt = time.Now()
+			}
+			expire()
+			for range 12 {
+				fwdEchoOpen(t, a, []byte("still waiting"))
+			}
+			checkDials(tc.dials + 2)
+			expire()
+			for range 2 {
+				if got := fwdEchoOpen(t, a, []byte("recovered")); string(got) != "recovered" {
+					t.Fatalf("recovered port echoed %q", got)
+				}
+			}
+			checkDials(tc.dials + 4)
+		})
+	}
+}
+
+// fwdDialAndDrain connects, writes payload, reads once, and closes done when the connection ends.
+// The test doesn't block on it: under a held handshake it stays open until the test releases it.
+func fwdDialAndDrain(port int, payload string) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := net.Dial("tcp", fwdHostPort("127.0.0.1", port))
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Write([]byte(payload))
+		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		buf := make([]byte, 32)
+		conn.Read(buf)
+	}()
+	return done
+}
+
+// fwdWaitForDials waits until the orchestrator has seen at least want forward requests.
+func fwdWaitForDials(t *testing.T, f *fwdFake, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.mu.Lock()
+		n := len(f.dials)
+		f.mu.Unlock()
+		if n >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orchestrator dials = %d, want %d", n, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// fwdWaitForNote waits until a notice containing text was printed (the forward prints a port's
+// first capacity-wait line synchronously, before it pauses).
+func fwdWaitForNote(t *testing.T, notes func() []string, text string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		for _, n := range notes() {
+			if strings.Contains(n, text) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no notice containing %q: %q", text, notes())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestForwardKeepsTunnelOutageGateThroughCapacityRefusal: Bugbot/Devin on #2414. A 429 too_many_tunnels
+// answers before the orchestrator tries a tunnel, so it is not a recovery. The gate must survive it and
+// keep admitting one probe at a time: a newer client arriving while the refused probe waits is closed.
+func TestForwardKeepsTunnelOutageGateThroughCapacityRefusal(t *testing.T) {
+	f := fwdNewFake(t)
+	f.queue[3000] = []string{
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:429:too_many_tunnels:At most 128 forwarded connections to one box",
+	}
+	a := fwdFreePort(t)
+	fw, notes := fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, func(o *fwdOptions) { o.capRetry = time.Minute })
+	// One request dials twice, sees the tunnel down, and leaves the port's gate.
+	if got := fwdEchoOpen(t, a, []byte("first")); len(got) != 0 {
+		t.Fatalf("outage connection echoed %q", got)
+	}
+	fw.mu.Lock()
+	if fw.tunnelOutages[3000] == nil {
+		fw.mu.Unlock()
+		t.Fatal("no tunnel outage gate after two tunnel_failed dials")
+	}
+	fw.tunnelOutages[3000].retryAt = time.Time{}
+	fw.mu.Unlock()
+	// Past the cooldown, one connection probes and is refused for capacity; it holds the probe slot
+	// while it waits (a minute: long past this test).
+	fwdDialAndDrain(a, "probe")
+	fwdWaitForNote(t, notes, "too_many_tunnels")
+	// A gate cleared by the refusal would let these dial and echo. Kept, it closes them at once.
+	for _, payload := range []string{"second", "third"} {
+		if got := fwdEchoOpen(t, a, []byte(payload)); len(got) != 0 {
+			t.Fatalf("a newer client dialled the gated port and echoed %q", got)
+		}
+	}
+	f.mu.Lock()
+	dials := len(f.dials)
+	f.mu.Unlock()
+	if dials != 3 {
+		t.Fatalf("orchestrator dials = %d, want 3: the capacity refusal let newer clients dial", dials)
+	}
+}
+
+// TestForwardKeepsCapacityRefusedProbePlace: Bugbot/Devin on #2414. The probe slot a capacity-refused
+// waiter holds must survive its pause. Released, a newer client takes it and dials, and the gate then
+// closes the waiter when it wakes: the reset waiting out a capacity refusal is meant to prevent.
+func TestForwardKeepsCapacityRefusedProbePlace(t *testing.T) {
+	f := fwdNewFake(t)
+	gate := make(chan struct{})
+	defer close(gate) // release any handshake still held when the test ends, on any path
+	f.gates[3000] = gate
+	f.queue[3000] = []string{
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:429:too_many_tunnels:At most 128 forwarded connections to one box",
+		"gate", // the retry that follows the pause, held until the test is done
+	}
+	a := fwdFreePort(t)
+	fw, notes := fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, func(o *fwdOptions) { o.capRetry = 300 * time.Millisecond })
+	if got := fwdEchoOpen(t, a, []byte("first")); len(got) != 0 {
+		t.Fatalf("outage connection echoed %q", got)
+	}
+	fw.mu.Lock()
+	fw.tunnelOutages[3000].retryAt = time.Time{}
+	fw.mu.Unlock()
+	waiter := fwdDialAndDrain(a, "waiter")
+	fwdWaitForNote(t, notes, "too_many_tunnels") // the waiter now pauses, holding the probe slot
+	newer := fwdDialAndDrain(a, "newer")
+	select {
+	case <-newer:
+		// The newer client was closed at the gate: the waiter kept its place.
+	case <-waiter:
+		t.Fatal("the capacity waiter was closed after its pause: a newer client took its probe slot")
+	case <-time.After(5 * time.Second):
+		t.Fatal("neither the newer client nor the waiter ended")
+	}
+	// The waiter wakes and keeps probing: its retry reaches the fake and is held at the gate.
+	fwdWaitForDials(t, f, 4)
+	select {
+	case <-waiter:
+		t.Fatal("the capacity waiter ended instead of continuing its wait")
+	default:
+	}
+}
+
+// TestForwardReleasesProbeSlotWhenWaiterHangsUp: Devin on #2414. A waiter that hangs up mid-wait must
+// give its probe slot back, or the port stays closed to new connections for good.
+func TestForwardReleasesProbeSlotWhenWaiterHangsUp(t *testing.T) {
+	f := fwdNewFake(t)
+	f.queue[3000] = []string{
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:502:tunnel_failed:tunnel down",
+		"refuse:429:too_many_tunnels:At most 128 forwarded connections to one box",
+	}
+	a := fwdFreePort(t)
+	fw, notes := fwdStartIn(t, f, []string{fmt.Sprintf("3000:%d", a)}, func(o *fwdOptions) { o.capRetry = time.Minute })
+	if got := fwdEchoOpen(t, a, []byte("first")); len(got) != 0 {
+		t.Fatalf("outage connection echoed %q", got)
+	}
+	fw.mu.Lock()
+	fw.tunnelOutages[3000].retryAt = time.Time{}
+	fw.mu.Unlock()
+	// The waiter holds the probe slot while it waits out the capacity refusal, then hangs up.
+	conn, err := net.Dial("tcp", fwdHostPort("127.0.0.1", a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("waiter"))
+	fwdWaitForNote(t, notes, "too_many_tunnels")
+	conn.Close()
+	// The relay must give the slot back; otherwise the gate stays probing and closes every client.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fw.mu.Lock()
+		probing := fw.tunnelOutages[3000] != nil && fw.tunnelOutages[3000].probing
+		fw.mu.Unlock()
+		if !probing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the gate stayed probing after the capacity waiter hung up")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := fwdEchoOpen(t, a, []byte("after the waiter")); string(got) != "after the waiter" {
+		t.Fatalf("a connection after the waiter hung up echoed %q", got)
 	}
 }

@@ -1,0 +1,102 @@
+# Commands the Go CLI (cli-go/) runs itself; every other command runs in the Node CLI (cli/).
+# A cli/ change to one of these needs the same change in cli-go/internal/cli. Checked by
+# TestPortedListIsCurrent; `make -C cli-go generate` rewrites it.
+ask
+attach
+automation create
+automation edit
+automation list
+automation pause
+automation resume
+automation rm
+automation run
+automation show
+automation stop
+box create
+box keep
+box list
+box rename
+box resize
+box rm
+box set
+box start
+box stop
+box update
+bug list
+bug report
+bug show
+bug triage
+chat read
+comment add
+comment list
+comment outline
+comment reopen
+comment reply
+comment resolve
+demo-voice eligibility
+demo-voice narrate
+doctor
+environment create
+environment delete
+environment edit
+environment history
+environment list
+environment share
+environment show
+environment unshare
+events
+feedback
+forward
+handoff
+launch
+login
+logout
+models
+pr attach
+preview list
+preview publish
+preview request
+preview revoke
+preview run
+process answer
+process approve
+process ask
+process create
+process delegate
+process forward
+process input
+process instances
+process link
+process list
+process needs-you
+process propose
+process result
+process resume
+process set
+process show
+process start
+process suspend
+project archive
+project create
+project list
+project rename
+send
+space boxes
+space create
+space get
+space ls
+space members
+space memory
+space mv
+space put
+space rm
+space share
+space slack
+space sync
+space unshare
+space url
+ssh
+ssh-config
+ssh-proxy
+update
+whoami

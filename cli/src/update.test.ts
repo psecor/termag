@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { parseCommandLine } from './args.js';
 import type { Ctx } from './context.js';
 import { CliError } from './errors.js';
-import { tuiNodeHint } from './tui.js';
-import { nodeOnPath, runUpdate, updatePlan, type UpdateDeps } from './update.js';
+import { runtimeOnPath, runUpdate, updatePlan, type UpdateDeps } from './update.js';
 
 const CHECKOUT = '/home/alice/src/termag';
 
@@ -21,7 +20,6 @@ function deps(overrides: Partial<UpdateDeps> = {}, ran: Array<[string, string[]]
     execPath: '/opt/node/bin/node',
     run: async (cmd, args) => { ran.push([cmd, args]); return 0; },
     currentBranch: async () => 'main',
-    nodeVersion: async () => '22.14.0',
     exists: (p) => p.endsWith('/cli/install.sh') || p === '/usr/bin/node',
     writable: () => true,
     ...overrides,
@@ -51,9 +49,17 @@ describe('termag update', () => {
   });
 
   it('keeps the running Node when PATH has none', () => {
-    expect(nodeOnPath({ PATH: '/usr/bin' }, deps().exists)).toBe(true);
+    expect(runtimeOnPath({ PATH: '/usr/bin' }, deps().exists)).toBe('node');
     const plan = updatePlan({ TERMAG_CLI_CHECKOUT: CHECKOUT, PATH: '/bin' }, deps(), false);
     expect(plan.steps.at(-1)!.args).toEqual([`${CHECKOUT}/cli/install.sh`, '--node', '/opt/node/bin/node']);
+  });
+
+  it('leaves a bun on PATH for install.sh to find, rather than pinning bun\'s resolved path', () => {
+    const exists = (p: string) => p.endsWith('/cli/install.sh') || p === '/opt/homebrew/bin/bun';
+    expect(runtimeOnPath({ PATH: '/opt/homebrew/bin' }, exists)).toBe('bun');
+    const plan = updatePlan({ TERMAG_CLI_CHECKOUT: CHECKOUT, PATH: '/opt/homebrew/bin' },
+      deps({ exists, execPath: '/opt/homebrew/Cellar/bun/1.3.13/bin/bun' }), false);
+    expect(plan.steps.at(-1)!.args).toEqual([`${CHECKOUT}/cli/install.sh`]);
   });
 
   it('runs the steps in order and reports JSON', async () => {
@@ -63,7 +69,7 @@ describe('termag update', () => {
       parseCommandLine(['update', '--json']), deps({}, ran));
     expect(code).toBe(0);
     expect(ran.map(([cmd]) => cmd)).toEqual(['git', 'sh']);
-    expect(JSON.parse(out[0])).toEqual({ updated: true, checkout: CHECKOUT, pulled: true, branch: 'main', tui: 'not-built' });
+    expect(JSON.parse(out[0])).toEqual({ updated: true, checkout: CHECKOUT, pulled: true, branch: 'main' });
   });
 
   it('stops at a failed pull', async () => {
@@ -121,52 +127,12 @@ describe('termag update', () => {
     const built = (p: string) => p.endsWith('/cli/install.sh') || p.endsWith('/tui/install.sh')
       || p === `${CHECKOUT}/tui/dist/index.js` || p === '/usr/bin/node';
 
-    it('is left alone when it was never built', async () => {
+    it('is gone: the update runs the CLI install and nothing else', async () => {
       const ran: Array<[string, string[]]> = [];
       const err: string[] = [];
-      await runUpdate(ctx(env, [], err), parseCommandLine(['update', '--no-pull']), deps({}, ran));
+      await runUpdate(ctx(env, [], err), parseCommandLine(['update', '--no-pull']), deps({ exists: built }, ran));
       expect(ran.map(([, a]) => a[0])).toEqual([`${CHECKOUT}/cli/install.sh`]);
       expect(err).toEqual([]);
-    });
-
-    it('is rebuilt after the CLI when it was built', async () => {
-      const ran: Array<[string, string[]]> = [];
-      const out: string[] = [];
-      await runUpdate(ctx(env, out), parseCommandLine(['update', '--json']), deps({ exists: built }, ran));
-      expect(ran).toEqual([
-        ['git', ['-C', CHECKOUT, 'pull', '--ff-only']],
-        ['sh', [`${CHECKOUT}/cli/install.sh`]],
-        ['sh', [`${CHECKOUT}/tui/install.sh`, '--quiet']],
-      ]);
-      expect(JSON.parse(out[0])).toMatchObject({ tui: 'rebuilt' });
-    });
-
-    it('is rebuilt with the running Node when PATH has none', async () => {
-      const ran: Array<[string, string[]]> = [];
-      const asked: string[] = [];
-      const exists = (p: string) => built(p) && p !== '/usr/bin/node';
-      await runUpdate(ctx(env), parseCommandLine(['update', '--no-pull']),
-        deps({ exists, nodeVersion: async (n) => { asked.push(n); return '22.1.0'; } }, ran));
-      expect(asked).toEqual(['/opt/node/bin/node']);
-      expect(ran.at(-1)).toEqual(['sh', [`${CHECKOUT}/tui/install.sh`, '--quiet', '--node', '/opt/node/bin/node']]);
-    });
-
-    it('with a Node older than 22, prints the hint and the update still succeeds', async () => {
-      const ran: Array<[string, string[]]> = [];
-      const out: string[] = [];
-      const err: string[] = [];
-      const code = await runUpdate(ctx(env, out, err), parseCommandLine(['update', '--no-pull', '--json']),
-        deps({ exists: built, nodeVersion: async () => '20.11.1' }, ran));
-      expect(code).toBe(0);
-      expect(ran.map(([, a]) => a[0])).toEqual([`${CHECKOUT}/cli/install.sh`]);
-      expect(err).toEqual([`termag update: the TUI was not rebuilt. ${tuiNodeHint('20.11.1', CHECKOUT)}`]);
-      expect(err[0]).toContain(`make -C ${CHECKOUT} install-cli`);
-      expect(JSON.parse(out[0])).toMatchObject({ updated: true, tui: 'node-too-old' });
-    });
-
-    it('fails the update when its build fails', async () => {
-      const d = deps({ exists: built, run: async (_c, a) => (a[0].endsWith('/tui/install.sh') ? 1 : 0) });
-      await expect(runUpdate(ctx(env), parseCommandLine(['update', '--no-pull']), d)).rejects.toThrow(/tui\/install\.sh .*exited 1/);
     });
   });
 });

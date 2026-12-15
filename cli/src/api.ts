@@ -44,32 +44,65 @@ export class Api {
     return this.opts.host;
   }
 
+  get usesFixedBearer(): boolean {
+    return typeof this.opts.token === 'string' && this.opts.token.length > 0;
+  }
+
   /**
    * `opts.signal` (a Ctrl-C) ends the request at once, with REQUEST_CANCELLED, on top of the
    * client's own timeout: the bearer's refresh, the response's headers and its body alike.
    */
   async request<T>(method: string, path: string, body?: unknown, opts: { signal?: AbortSignal } = {}): Promise<T> {
-    const { signal } = opts;
+    return this.authed<T>(method, path, body, opts.signal);
+  }
+
+  /** A request whose body is a file's bytes (application/octet-stream), e.g. `termag pr attach`'s upload. */
+  async requestBytes<T>(method: string, path: string, bytes: Uint8Array, opts: { signal?: AbortSignal } = {}): Promise<T> {
+    return this.authed<T>(method, path, undefined, opts.signal, bytes);
+  }
+
+  /** An accepted job is still pending. A successful result is bounded binary data. */
+  async collectAudio(path: string, body: unknown, maxBytes: number, signal?: AbortSignal, pending?: (headers: Headers) => void): Promise<Uint8Array | null> {
+    const result = await this.response('POST', path, body, signal, undefined, maxBytes);
+    if (result.res.status === 202) {
+      pending?.(result.res.headers);
+      return null;
+    }
+    if (result.audio) return result.audio;
+    await this.decode(result.res, result.text);
+    throw new CliError('failed', 'Termag returned an unexpected demo voice response');
+  }
+
+  private async authed<T>(method: string, path: string, body: unknown, signal?: AbortSignal, bytes?: Uint8Array): Promise<T> {
+    const result = await this.response(method, path, body, signal, bytes);
+    return this.decode<T>(result.res, result.text);
+  }
+
+  private async response(method: string, path: string, body: unknown, signal?: AbortSignal, bytes?: Uint8Array, audioLimit?: number) {
     const given = this.opts.token;
     const source = typeof given === 'function' ? given : null;
     const token = typeof given === 'function' ? await given({ signal }) : given;
-    let res = await this.send(method, path, body, token, signal);
+    let res = await this.send(method, path, body, token, signal, bytes, audioLimit);
     // A 401 to an access token whose clock says it's good (its key was retired): one refresh and one retry.
     // A refresh that fails throws its own auth_required, which says to run `termag login`.
     if (res.res.status === 401 && source && token) {
       const again = await source({ rejected: token, signal });
-      if (again && again !== token) res = await this.send(method, path, body, again, signal);
+      if (again && again !== token) res = await this.send(method, path, body, again, signal, bytes, audioLimit);
     }
-    return this.decode<T>(res.res, res.text);
+    return res;
   }
 
   /**
    * The response and its whole body, read under one timeout and the caller's signal: a server or
    * network that stalls after the headers is cut there too.
    */
-  private async send(method: string, path: string, body: unknown, token: string | null, signal?: AbortSignal): Promise<{ res: Response; text: string }> {
+  private async send(method: string, path: string, body: unknown, token: string | null, signal?: AbortSignal, bytes?: Uint8Array, audioLimit?: number): Promise<{ res: Response; text: string; audio?: Buffer }> {
     if (signal?.aborted) throw new CliError('failed', REQUEST_CANCELLED);
-    const req = cliRequest(this.opts.host, method, path, body, token);
+    const req: { url: string; headers: Record<string, string>; body?: string | Blob } = cliRequest(this.opts.host, method, path, body, token);
+    if (bytes) {
+      req.headers['Content-Type'] = 'application/octet-stream';
+      req.body = new Blob([new Uint8Array(bytes)]);
+    }
 
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), this.opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
@@ -84,14 +117,24 @@ export class Api {
         redirect: 'manual',
         signal: ctl.signal,
       });
+      if (audioLimit !== undefined) {
+        if (res.status === 202) {
+          void res.body?.cancel().catch(() => {});
+          return { res, text: '' };
+        }
+        const audio = res.status === 200 && res.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'audio/wav';
+        const result = await boundedBody(res, audio ? audioLimit : 16384);
+        return audio ? { res, text: '', audio: result } : { res, text: result.toString('utf8') };
+      }
       // A 204's body, and a redirect's, is never read.
       const text = res.status === 204 || (res.status >= 300 && res.status < 400) ? '' : await res.text();
       return { res, text };
     } catch (err) {
+      if (err instanceof CliError) throw err;
       if (signal?.aborted) throw new CliError('failed', REQUEST_CANCELLED);
       if (ctl.signal.aborted) throw new CliError('timeout', `Timed out waiting for the orchestrator at ${this.opts.host}`);
       const cause = (err as { cause?: { code?: string; message?: string } }).cause;
-      throw new CliError('unreachable', `Can't reach the orchestrator at ${this.opts.host} (${cause?.code ?? cause?.message ?? (err as Error).message})`);
+      throw new CliError('unreachable', `Can't reach the orchestrator at ${this.opts.host} (${cause?.code ?? cause?.message ?? (err as Error).message})`, undefined, undefined, undefined, false, { cause: err });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -136,8 +179,31 @@ export class Api {
     if (res.status === 409) throw new CliError('conflict', message, res.status, body);
     // A write refused because the file changed since it was read: exit 6.
     if (res.status === 412) throw new CliError('changed', message, res.status, body);
+    // Permanent until a person acts (the space is full, history included, or the file is over 5 GiB): exit 7, retry: never.
+    if (res.status === 413 && (data.code === 'quota_exceeded' || data.code === 'file_too_large')) throw new CliError('refused', message, res.status, body);
+    // Transient, but only with backoff: exit 8, retry: backoff.
+    if (res.status === 429 && data.code === 'rate_limited') {
+      const after = (res.headers.get('retry-after') ?? '').trim();
+      throw new CliError('throttled', message, res.status, body, after || undefined);
+    }
     throw new CliError('failed', message, res.status, body);
   }
+}
+
+async function boundedBody(res: Response, limit: number): Promise<Buffer> {
+  const reader = res.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return Buffer.concat(chunks, length);
+      length += chunk.value.byteLength;
+      if (length > limit) throw new CliError('failed', 'Orchestrator response exceeded the size limit');
+      chunks.push(chunk.value);
+    }
+  } finally { void reader.cancel().catch(() => {}); }
 }
 
 export interface UserView {
@@ -208,8 +274,12 @@ export interface Box {
     byAdmin: boolean;
     reason: string | null;
   } | null;
-  /** The root disk in GB it was made with (50 to 300, else 120); null for older and external boxes. Absent from older orchestrators. */
+  /** The root disk in GB it was made with (50 to 300, else the configured default); null for older and external boxes. Absent from older orchestrators. */
   diskGiB?: number | null;
+  /** Present while a disk grow runs, or when the volume grew but its file system step didn't finish. Absent from older orchestrators. */
+  diskGrow?: { state: 'running' | 'unfinished'; toGb: number; error: string | null };
+  /** Present when the box's disk is full (backend boxDiskFull.ts): one line, then the commands that unstick it, in order. */
+  diskFull?: { usedPct: number | null; selfHeals: boolean | null; summary: string; steps: string[] };
 }
 
 export interface Project {

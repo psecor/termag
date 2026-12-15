@@ -122,6 +122,16 @@ func ensureProfile(c *Ctx, s awsSettingsT, awsPath string) (wrote, legacy bool, 
 // preflight: the AWS CLI, the Session Manager plugin, the profile and a live SSO session. It
 // returns the AWS CLI's path; `aws sso login` runs only when interactive.
 func preflight(c *Ctx, s awsSettingsT, interactive bool, loginStdio attachedStdio) (string, error) {
+	return preflightWith(c, s, interactive, loginStdio, false)
+}
+
+// preflightNoWrite is preflight for a caller that only reports (doctor --connect): a missing
+// profile is an error instead of being written, and `aws sso login` never runs.
+func preflightNoWrite(c *Ctx, s awsSettingsT) (string, error) {
+	return preflightWith(c, s, false, attachedStdio{}, true)
+}
+
+func preflightWith(c *Ctx, s awsSettingsT, interactive bool, loginStdio attachedStdio, noWrite bool) (string, error) {
 	awsPath := findTool("aws", c.Env, false)
 	if awsPath == "" {
 		return "", newErr("failed", "The AWS CLI (v2) is needed to reach boxes over SSM; install it: "+awsCLIInstall)
@@ -129,7 +139,11 @@ func preflight(c *Ctx, s awsSettingsT, interactive bool, loginStdio attachedStdi
 	if findTool("session-manager-plugin", c.Env, false) == "" {
 		return "", newErr("failed", "The AWS Session Manager plugin is needed to reach boxes; install session-manager-plugin: "+pluginInstall)
 	}
-	wrote, legacy, err := ensureProfile(c, s, awsPath)
+	profileSettings := s
+	if noWrite {
+		profileSettings.WritesProfile = false
+	}
+	wrote, legacy, err := ensureProfile(c, profileSettings, awsPath)
 	if err != nil {
 		return "", err
 	}

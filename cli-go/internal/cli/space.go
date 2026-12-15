@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
 )
 
 // space.ts: ls, get, url, put, rm, mv. share/unshare/create/members/boxes/slack run in Node.
+// put resolves Project files and My files itself (resolveSpaceChoice); the others still hand those runs to Node.
 // TODO(cli-go phase 2): space share, unshare, create, members, boxes, slack.
 
 const partURLBatch = 16
@@ -30,13 +32,6 @@ func init() {
 }
 
 func spaceUsage(command string) *CliError { return usageError("Usage: " + specByName[command].Usage) }
-
-// TODO(cli-go phase 2): Project files and My files: a bare
-// path defaults to $TERMAG_SPACE, --mine to $TERMAG_MY_FILES, and ls labels both. Until it's ported, a run
-// that could use them goes to Node, which has them (cli/src/space.ts resolveSpace).
-func projectFilesInPlay(c *Ctx, a *ParsedArgs) bool {
-	return a.Bool("mine") || c.Env["TERMAG_SPACE"] != "" || c.Env["TERMAG_MY_FILES"] != ""
-}
 
 // spreadInto is `{ ...o, ...raw }` for a server object: its keys replace o's in place, new ones go last.
 func spreadInto(o *Object, raw json.RawMessage) *Object {
@@ -53,18 +48,17 @@ func spreadInto(o *Object, raw json.RawMessage) *Object {
 // ---- ls ----
 
 func cmdSpaceLs(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
-	}
 	api, err := spaceApi(c, a)
 	if err != nil {
 		return 0, err
 	}
-	if len(a.Args) == 0 {
+	d := spaceDefaultsOf(c, a)
+	if len(a.Args) == 0 && !d.wantMine {
 		spaces, err := listSpaces(api)
 		if err != nil {
 			return 0, err
 		}
+		spaces = labelledSpaces(spaces, d)
 		if a.JSON {
 			c.Out(JSONText(newObject().Set("spaces", spaces)))
 			return ExitOK, nil
@@ -75,6 +69,13 @@ func cmdSpaceLs(c *Ctx, a *ParsedArgs) (int, error) {
 		}
 		rows := make([][]string, len(spaces))
 		for i, s := range spaces {
+			name := s.Name
+			switch s.Name {
+			case d.project:
+				name = s.Name + " (Project files)"
+			case d.mine:
+				name = s.Name + " (My files)"
+			}
 			role := s.Role
 			if s.ReadOnly {
 				role += " (read-only)"
@@ -87,19 +88,25 @@ func cmdSpaceLs(c *Ctx, a *ParsedArgs) (int, error) {
 					access = "via " + s.Access.Via
 				}
 			}
-			rows[i] = []string{s.Name, role, access, formatBytes(s.UsedBytes) + " of " + formatBytes(s.QuotaBytes)}
+			rows[i] = []string{name, role, access, formatBytes(s.UsedBytes) + " of " + formatBytes(s.QuotaBytes)}
 		}
 		c.Out(Table([]string{"SPACE", "ROLE", "ACCESS", "USED"}, rows))
 		return ExitOK, nil
 	}
-	raw := a.Args[0]
+	raw := ""
+	if len(a.Args) > 0 {
+		raw = a.Args[0]
+	}
+	// With --mine a bare argument is a folder of My files, never a space's name.
 	var ref RemoteRef
-	if !strings.Contains(raw, ":") && spaceNameRE.MatchString(raw) {
+	if strings.Contains(raw, ":") || d.wantMine {
+		ref = parseRemote(raw)
+	} else if spaceNameRE.MatchString(raw) {
 		ref = RemoteRef{Space: raw}
 	} else {
 		ref = parseRemote(raw)
 	}
-	space, err := spaceOf(api, ref)
+	space, err := spaceOfDefaults(api, ref, d)
 	if err != nil {
 		return 0, err
 	}
@@ -124,12 +131,42 @@ func cmdSpaceLs(c *Ctx, a *ParsedArgs) (int, error) {
 		}
 		cursor = *page.NextCursor
 	}
+	// Nothing under a path that doesn't end in `/`: the caller may have meant a string prefix
+	// (`inter` for `internal/`), which never matches since a listing goes by whole segments.
+	// Name what in the parent starts with it, so an empty answer isn't mistaken for an empty
+	// space. Node asks before it prints, so an error here is the command's error.
+	var partial *segmentMatch
+	if len(dirs) == 0 && len(files) == 0 && ref.Path != "" && !strings.HasSuffix(ref.Path, "/") {
+		var err error
+		if partial, err = segmentMatches(api, space, ref.Path); err != nil {
+			return 0, err
+		}
+	}
 	if a.JSON {
-		c.Out(JSONText(newObject().Set("space", space).Set("prefix", prefix).Set("dirs", dirs).Set("files", files)))
+		o := newObject().Set("space", space).Set("prefix", prefix).Set("dirs", dirs).Set("files", files)
+		if partial != nil {
+			o.Set("segmentMatches", partial.paths)
+		}
+		c.Out(JSONText(o))
 		return ExitOK, nil
 	}
 	if len(dirs) == 0 && len(files) == 0 {
 		c.Out(fmt.Sprintf("%s:%s is empty.", space, prefix))
+		if partial != nil {
+			if slices.Contains(partial.names, partial.segment) {
+				c.Err(fmt.Sprintf("termag: %s:%s is a file, not a directory; read it with `termag space get`.", space, ref.Path))
+			} else {
+				c.Err(fmt.Sprintf("termag: space ls lists whole path segments, not string prefixes: `%s` matches only a directory named exactly that.", partial.segment))
+				if len(partial.names) > 0 {
+					shown := partial.names
+					extra := ""
+					if len(shown) > 10 {
+						shown, extra = shown[:10], fmt.Sprintf(", and %d more", len(shown)-10)
+					}
+					c.Err(fmt.Sprintf("  In %s:%s these start with `%s`: %s%s", space, partial.parent, partial.segment, strings.Join(shown, ", "), extra))
+				}
+			}
+		}
 		return ExitOK, nil
 	}
 	var rows [][]string
@@ -176,9 +213,6 @@ func jsBasename(p string) string {
 }
 
 func cmdSpaceGet(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
-	}
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return 0, spaceUsage("space get")
 	}
@@ -193,7 +227,7 @@ func cmdSpaceGet(c *Ctx, a *ParsedArgs) (int, error) {
 		return 0, err
 	}
 	ref := parseRemote(rawRemote)
-	space, err := spaceOf(api, ref)
+	space, err := spaceOfDefaults(api, ref, spaceDefaultsOf(c, a))
 	if err != nil {
 		return 0, err
 	}
@@ -297,9 +331,6 @@ func cmdSpaceGet(c *Ctx, a *ParsedArgs) (int, error) {
 // ---- url ----
 
 func cmdSpaceUrl(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
-	}
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return 0, spaceUsage("space url")
 	}
@@ -311,7 +342,7 @@ func cmdSpaceUrl(c *Ctx, a *ParsedArgs) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	space, err := spaceOf(api, ref)
+	space, err := spaceOfDefaults(api, ref, spaceDefaultsOf(c, a))
 	if err != nil {
 		return 0, err
 	}
@@ -381,17 +412,36 @@ func readPart(f *os.File, offset, length int64) ([]byte, error) {
 // upload is space.ts's upload: one file, saying which version it replaces (exit 6 when refused).
 // implicit marks a condition from the version cache: an orchestrator too old to check it then
 // writes unconditionally, with a warning, where an explicit one refuses.
-func upload(c *Ctx, api *Api, space, local, path string, quiet bool, condition *writeCondition, implicit bool) (written, error) {
+// chosen ("default" or "explicit", or "" for none) says whether the space was named or defaulted, for
+// the orchestrator's files.saved (an older one ignores it).
+func upload(c *Ctx, api *Api, space, local, path string, quiet bool, condition *writeCondition, implicit bool, chosen string) (written, error) {
 	st, err := os.Stat(local)
 	if err != nil {
 		return written{}, err
 	}
 	size := st.Size()
+	// Permanent refusals answered here, without a request (spacerefusal.go): a file over the
+	// orchestrator's limit, and a space that refused this size for quota a moment ago.
+	if size > maxSpaceFileBytes {
+		return written{}, &CliError{Code: "refused", Status: 413, Message: "Files are limited to 5 GiB; nothing sent",
+			Body: map[string]any{"error": "Files are limited to 5 GiB", "code": "file_too_large"}}
+	}
+	if held := heldRefusal(c.Home, api.Host, space, size, c.now()); held != nil {
+		return written{}, held
+	}
 	base := "/spaces/" + enc(space)
 	bg := context.Background()
 	var start uploadStart
 	body := newObject().Set("path", path).Set("size", size).Set("contentType", contentTypeFor(local))
-	if err := api.Request(bg, "POST", base+"/files/upload", condition.addTo(body), &start); err != nil {
+	condition.addTo(body)
+	if chosen != "" {
+		body.Set("chosen", chosen)
+	}
+	if err := api.Request(bg, "POST", base+"/files/upload", body, &start); err != nil {
+		var ce *CliError
+		if errors.As(err, &ce) && ce.Code == "refused" && ce.BodyString("code") == "quota_exceeded" {
+			rememberRefusal(c.Home, api.Host, space, size, ce, c.now())
+		}
 		return written{}, err
 	}
 	abort := func() {
@@ -409,6 +459,7 @@ func upload(c *Ctx, api *Api, space, local, path string, quiet bool, condition *
 		cond = nil
 	}
 	done := func(w writtenResp) written {
+		forgetRefusal(c.Home, space)
 		return written{Size: float64(size), Etag: strOr(w.Etag, ""), VersionID: strOr(w.VersionID, "")}
 	}
 	what := fmt.Sprintf("upload %s:%s", space, path)
@@ -450,7 +501,7 @@ func upload(c *Ctx, api *Api, space, local, path string, quiet bool, condition *
 		}
 		var w writtenResp
 		if err := api.Request(bg, "POST", base+"/files/uploaded", b, &w); err != nil {
-			return written{}, err
+			return written{}, landedErr(err, space, path)
 		}
 		return done(w), nil
 	}
@@ -661,10 +712,45 @@ type putConflict struct {
 	Message string `json:"message"`
 }
 
-func cmdSpacePut(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
+// firstPutSize is the size of the first file a put sends, for the disk hold checked before the space
+// is resolved: the only file's (when it is a regular file), or the folder's first in walk's order.
+// ok is false when there is nothing to size.
+func firstPutSize(isDir, regular bool, size int64, files []string) (int64, bool) {
+	if !isDir {
+		return size, regular
 	}
+	if len(files) == 0 {
+		return 0, false
+	}
+	st, err := os.Stat(files[0])
+	if err != nil {
+		return 0, false
+	}
+	return st.Size(), true
+}
+
+// heldPutRefusal is a quota refusal held on disk for a space the flags name outright: an explicit
+// `space:path`, or --mine. Their destination is known without asking, so a loop that is refused
+// locally makes no request at all, not even resolveSpaceChoice's GET /spaces. A bare destination
+// ($TERMAG_SPACE's Project files, or the only space reached) is resolved first and its hold checked
+// after: resolveSpaceChoice may fall back past a space this caller cannot reach, and a hold on an
+// unchosen space must not refuse a put that would go elsewhere. It only ever answers with a
+// refusal, never with a space to write to.
+func heldPutRefusal(c *Ctx, api *Api, ref RemoteRef, d spaceDefaults, size int64) *CliError {
+	var space string
+	switch {
+	case ref.Space != "":
+		space = ref.Space
+	case d.wantMine:
+		space = d.mine
+	}
+	if space == "" {
+		return nil
+	}
+	return heldRefusal(c.Home, api.Host, space, size, c.now())
+}
+
+func cmdSpacePut(c *Ctx, a *ParsedArgs) (int, error) {
 	if len(a.Args) < 2 || a.Args[0] == "" {
 		return 0, spaceUsage("space put")
 	}
@@ -689,16 +775,51 @@ func cmdSpacePut(c *Ctx, a *ParsedArgs) (int, error) {
 		return 0, err
 	}
 	ref := parseRemote(rawRemote)
-	space, err := spaceOf(api, ref)
+	defaults := spaceDefaultsOf(c, a)
+	// What the put sends is known before the space is. A held refusal for a destination the flags
+	// name outright (space:path, --mine) is answered here, before resolveSpaceChoice's GET /spaces:
+	// a loop that is refused locally then makes no request at all, not even the space access query
+	// (spacerefusal.go). A bare destination is resolved first and its hold checked after, since
+	// $TERMAG_SPACE is only a preference the resolution may fall back past.
+	var files, paths []string
+	if isDir {
+		prefix := ref.Path
+		if prefix != "" && !strings.HasSuffix(prefix, "/") {
+			prefix += "/"
+		}
+		if files, err = walk(local); err != nil {
+			return 0, err
+		}
+		paths = make([]string, len(files))
+		for i, f := range files {
+			rel, _ := filepath.Rel(local, f)
+			paths[i] = prefix + filepath.ToSlash(rel)
+		}
+	}
+	// A file over the limit is left to upload's file_too_large, which says to shrink it, rather
+	// than being refused here for quota, which would say to free space.
+	if size, ok := firstPutSize(isDir, lst.Mode().IsRegular(), lst.Size(), files); ok && size <= maxSpaceFileBytes {
+		if held := heldPutRefusal(c, api, ref, defaults, size); held != nil {
+			return 0, held
+		}
+	}
+	space, chosen, err := resolveSpaceChoice(api, ref, defaults)
 	if err != nil {
 		return 0, err
+	}
+	// The bare destination is resolved: only the space actually chosen may be held, so a hold on
+	// an inaccessible $TERMAG_SPACE cannot refuse a fallback put.
+	if size, ok := firstPutSize(isDir, lst.Mode().IsRegular(), lst.Size(), files); ok && size <= maxSpaceFileBytes {
+		if held := heldRefusal(c.Home, api.Host, space, size, c.now()); held != nil {
+			return 0, held
+		}
 	}
 	put := []putFile{}
 	var conflicts []putConflict
 
 	one := func(file, path string, many bool) error {
 		condition, implicit := writeConditionFor(c, a, space, path)
-		w, err := upload(c, api, space, file, path, a.JSON, condition, implicit)
+		w, err := upload(c, api, space, file, path, a.JSON, condition, implicit, chosen)
 		if err != nil {
 			var ce *CliError
 			if !errors.As(err, &ce) || ce.Code != "changed" || !many {
@@ -720,19 +841,6 @@ func cmdSpacePut(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 
 	if isDir {
-		prefix := ref.Path
-		if prefix != "" && !strings.HasSuffix(prefix, "/") {
-			prefix += "/"
-		}
-		files, err := walk(local)
-		if err != nil {
-			return 0, err
-		}
-		paths := make([]string, len(files))
-		for i, f := range files {
-			rel, _ := filepath.Rel(local, f)
-			paths[i] = prefix + filepath.ToSlash(rel)
-		}
 		for i := range files {
 			if err := refuseSecretMemory(files[i], paths[i]); err != nil {
 				return 0, err
@@ -784,6 +892,19 @@ func cmdSpacePut(c *Ctx, a *ParsedArgs) (int, error) {
 	return ExitOK, nil
 }
 
+// landedErr marks a throttled confirm of a single upload: the bytes are in storage already, so its
+// guidance says to check before putting again (cli/src/space.ts landedError). Other errors pass through.
+func landedErr(err error, space, path string) error {
+	var ce *CliError
+	if !errors.As(err, &ce) || ce.Code != "throttled" {
+		return err
+	}
+	l := *ce
+	l.Message = fmt.Sprintf("%s:%s reached storage, but confirming it was rate-limited: %s", space, path, ce.Message)
+	l.Landed = true
+	return &l
+}
+
 // ---- rm, mv ----
 
 type changedFiles struct {
@@ -801,9 +922,6 @@ func plural(n float64) string {
 }
 
 func cmdSpaceRm(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
-	}
 	if len(a.Args) == 0 || a.Args[0] == "" {
 		return 0, spaceUsage("space rm")
 	}
@@ -812,7 +930,7 @@ func cmdSpaceRm(c *Ctx, a *ParsedArgs) (int, error) {
 		return 0, err
 	}
 	ref := parseRemote(a.Args[0])
-	space, err := spaceOf(api, ref)
+	space, err := spaceOfDefaults(api, ref, spaceDefaultsOf(c, a))
 	if err != nil {
 		return 0, err
 	}
@@ -862,9 +980,6 @@ func cmdSpaceRm(c *Ctx, a *ParsedArgs) (int, error) {
 }
 
 func cmdSpaceMv(c *Ctx, a *ParsedArgs) (int, error) {
-	if projectFilesInPlay(c, a) {
-		return 0, errFallback
-	}
 	if len(a.Args) < 2 || a.Args[0] == "" || a.Args[1] == "" {
 		return 0, spaceUsage("space mv")
 	}
@@ -874,7 +989,7 @@ func cmdSpaceMv(c *Ctx, a *ParsedArgs) (int, error) {
 	}
 	from := parseRemote(a.Args[0])
 	to := parseRemote(a.Args[1])
-	space, err := spaceOf(api, from)
+	space, err := spaceOfDefaults(api, from, spaceDefaultsOf(c, a))
 	if err != nil {
 		return 0, err
 	}

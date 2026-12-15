@@ -1,12 +1,20 @@
 Create a project on a box, or on a new box with --new-box (at --size, else the repository's or environment's or your default size).
 
-Usage: termag project create <box>/<name> --agent <agent> [--model opus|sonnet|haiku] [--from <template|github-url|box/project> | --environment <name>] [--new-box [--size small|medium|large] [--disk <GB>] [--setup|--no-setup] [--timeout <seconds>]] [--if-not-exists] [--for-ask]
+Usage: termag project create <box>/<name> --agent <agent> [--model opus|sonnet|haiku|fireworks:<model>|codex:<model>] [--effort <level>] [--from <template|github-url|box/project> | --environment <name>] [--new-box [--size small|medium|large] [--disk <GB>] [--setup|--no-setup] [--timeout <seconds>]] [--if-not-exists] [--for-ask]
 
 --environment <name>  Start from an environment: the project holds its repositories, a
                       multi-repo project for two or more, and with --new-box the box is sized by its definition
                       (--size and --disk still win). Instead of --from.
---model <tier>        The Claude model its main workstream starts on, in its agent pane and its chat: opus,
-                      sonnet or haiku. Claude Code (--agent claude) only; without it, the default.
+--model <model>       What its main workstream starts on, in its agent pane and its chat: opus, sonnet or haiku
+                      (Claude Code: --agent claude or claude-chat), or fireworks:<model> for an open-weight model on
+                      Fireworks, by its id or its last part (fireworks:kimi-k3, or fireworks alone for your default;
+                      --agent claude, claude-chat or selfhost). termag models lists yours. A Fireworks model
+                      that is not on for you is refused, never swapped for Claude. codex:<model> (e.g.
+                      codex:gpt-6.2-sol) starts the chat on Codex on that GPT model (--agent claude-chat; needs
+                      Codex on for you in the chat). Without it, the default.
+--effort <level> is what its chat turns run at: low, medium, high, xhigh or max, or default for
+  the model's own; one its model takes (a Fireworks model takes none; termag models lists them).
+  Behind effort-choice-enabled: off, it is not kept and termag says so.
 
 Global flags:
   --json          Machine-readable output

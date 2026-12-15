@@ -1,0 +1,19 @@
+Point a member at a Needs-you item, with a note.
+
+Usage: termag process forward <item> <email> [--note <text>]
+
+Needs-you: what agent processes wait on you for, across the projects where you are an
+  editor or owner: questions (BPMN user tasks), agent steps asking a person, failed steps, and processes to look at.
+An item is named as `termag process needs-you` prints it: task:<id> or incident:<id>. Only a person acts on one: from `termag`
+  signed in on a laptop, not a box's own credential or a sign-in made on a box. Your role in the project now is what counts.
+It heads their Needs-you; anyone who could answer it still can.
+
+Global flags:
+  --json          Machine-readable output
+  --yes           Skip confirmations
+  --host <url>    Orchestrator to use (or TERMAG_URL). Default: the production orchestrator,
+                  or this box's own orchestrator when run on a box
+  -h, --help      Show help
+  --version       Show the version
+
+Exit codes: 0 ok, 1 failed, 2 usage error, 3 not found, 4 auth needed, 5 timeout.

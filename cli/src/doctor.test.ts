@@ -2,14 +2,23 @@ import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Ctx } from './context.js';
 import type { ExecResult } from './system.js';
 import { saveLogin } from './credentials.js';
+import { CliError } from './errors.js';
 import { run } from './main.js';
 import { startFakeOrchestrator, type FakeOrchestrator } from './test/fakeOrchestrator.js';
 
 const GH_TOKEN = 'gho_' + 'S3cr3t'.repeat(6);
+
+// The connection probe's preflight would spawn a real `aws`; the doctor tests
+// say what it answers instead. Everything else in connect/aws.js stays actual.
+const aws = vi.hoisted(() => ({ preflight: vi.fn() }));
+vi.mock('./connect/aws.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('./connect/aws.js')>()),
+  preflight: aws.preflight,
+}));
 
 function ed25519Line(comment: string): string {
   const raw = generateKeyPairSync('ed25519').publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
@@ -26,6 +35,10 @@ interface Machine {
   awsSession: boolean;
   calls: string[];
   interactive: string[];
+  /** What the probe's ssh answers; null is a working connection. */
+  sshProbe: { code: number; stdout?: string; stderr?: string } | null;
+  /** What the clipboard tool answers; null is a working copy. */
+  clipboard: { code: number; stdout?: string; stderr?: string } | null;
 }
 
 let home: string;
@@ -40,6 +53,14 @@ function exec(cmd: string, args: string[]): Promise<ExecResult> {
   const line = [cmd, ...args].join(' ');
   m.calls.push(line);
   const r = (code: number, stdout = '', stderr = ''): Promise<ExecResult> => Promise.resolve({ code, stdout, stderr });
+  // The connection probe's ssh (doctor --connect), whatever path found it.
+  if (line.includes('ProxyCommand=') && line.endsWith(' true')) {
+    return m.sshProbe ? r(m.sshProbe.code, m.sshProbe.stdout ?? '', m.sshProbe.stderr ?? '') : r(0);
+  }
+  // The SSH key fix's clipboard copy: sh -c '<tool> ... < <key file>'.
+  if (args[0] === '-c' && /(pbcopy|wl-copy|xclip|xsel)/.test(args[1] ?? '')) {
+    return m.clipboard ? r(m.clipboard.code, m.clipboard.stdout ?? '', m.clipboard.stderr ?? '') : r(0);
+  }
   if (!m.installed.has(cmd)) return r(127);
   if (line === 'gh auth token') return m.ghToken ? r(0, m.ghToken + '\n') : r(1, '', 'no oauth token found for github.com');
   if (line === 'gh api user --jq .login') return r(0, m.ghLogin + '\n');
@@ -72,7 +93,10 @@ async function execInteractive(cmd: string, args: string[]): Promise<number> {
 
 function ctx(overrides: Partial<Ctx> = {}): Ctx {
   return {
-    env: { TERMAG_URL: orch.host },
+    // No PATH, and the fallback dirs pinned to one fixture dir holding only
+    // `ssh`: --connect's ssh lookup is deterministic, and so is the clipboard
+    // offer — no tool exists there until a test puts one in.
+    env: { TERMAG_URL: orch.host, TERMAG_TOOL_FALLBACK_DIRS: join(home, 'bin') },
     home,
     hostname: 'zane-mbp.local',
     interactive: false,
@@ -128,12 +152,16 @@ async function doctorJson(c: Ctx = ctx()) {
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), 'termag-doctor-'));
   mkdirSync(join(home, '.ssh'), { mode: 0o700 });
+  // The one tool findTool can find by default: --connect's probe needs an ssh.
+  mkdirSync(join(home, 'bin'));
+  writeFileSync(join(home, 'bin', 'ssh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   orch = await startFakeOrchestrator();
   m = {
     installed: new Set(['gh', 'aws', 'session-manager-plugin', 'ssh-keygen']),
     ghToken: GH_TOKEN, ghLogin: 'alice-gh', orgs: { 'example-org': 'member', 'example-team': 'member' },
-    awsSession: false, calls: [], interactive: [],
+    awsSession: false, calls: [], interactive: [], sshProbe: null, clipboard: null,
   };
+  aws.preflight.mockReset().mockResolvedValue({ awsPath: 'aws' });
   out = []; err = []; questions = []; answers = [];
 });
 
@@ -147,9 +175,9 @@ describe('termag doctor', () => {
     healthy();
     const { code, report, byId } = await doctorJson();
     expect(code).toBe(0);
-    expect(report).toMatchObject({ host: orch.host, ok: true, summary: { ok: 9, warn: 0, fail: 0 } });
+    expect(report).toMatchObject({ host: orch.host, ok: true, summary: { ok: 10, warn: 0, fail: 0 } });
     expect(Object.keys(byId)).toEqual([
-      'login', 'ssh-key', 'github', 'github-sso', 'aws-profile', 'session-manager-plugin', 'aws-sso', 'ssh-config', 'claude',
+      'login', 'ssh-key', 'github', 'github-sso', 'aws-profile', 'session-manager-plugin', 'aws-sso', 'ssh-config', 'claude', 'connection',
     ]);
     expect(byId.login.detail).toContain('alice@example.com');
     expect(byId['ssh-key'].detail).toMatch(/~\/\.ssh\/id_ed25519\.pub \(SHA256:.+\) is registered/);
@@ -197,7 +225,7 @@ describe('termag doctor', () => {
     expect(orch.doctor.githubTokens).toEqual([]);
     expect(existsSync(awsConfig())).toBe(false);
     const text = out.join('\n');
-    expect(text).toContain(`fix: add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys)`);
+    expect(text).toContain(`fix: add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys) — copy its one line from the .pub file first`);
     expect(text).toContain('fix: run `termag doctor` in a terminal to store your gh token');
     expect(text).toContain('fix: run `termag doctor` in a terminal to add it');
     expect(text).not.toContain(GH_TOKEN);
@@ -233,7 +261,7 @@ describe('termag doctor', () => {
     expect(awsText).not.toContain('sso_start_url = https://your-org.awsapps.com/start/\nsso_region = us-east-1\nsso_account_id');
     const text = out.join('\n');
     expect(text).toMatch(/^fail +SSH key +~\/\.ssh\/id_ed25519\.pub .+ is not registered/m);
-    expect(text).toContain(`add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys)`);
+    expect(text).toContain(`add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys) — copy its one line from the .pub file first`);
     expect(text).toMatch(/^ok +GitHub +connected as @alice-gh .+ \(fixed\)$/m);
     expect(all()).not.toContain(GH_TOKEN);
 
@@ -280,7 +308,7 @@ describe('termag doctor', () => {
     expect(questions[0]).toContain('Generate ~/.ssh/id_ed25519 with ssh-keygen?');
     expect(m.interactive[0]).toBe(`ssh-keygen -t ed25519 -f ${join(sshDir(), 'id_ed25519')}`);
     expect(orch.doctor.sshKeys).toHaveLength(0);
-    expect(out.join('\n')).toContain(`add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys)`);
+    expect(out.join('\n')).toContain(`add ~/.ssh/id_ed25519.pub in the web UI: ${orch.host}/settings (SSH keys) — copy its one line from the .pub file first`);
   });
 
   it('accepts another registered key in ~/.ssh', async () => {
@@ -410,5 +438,164 @@ describe('termag login runs doctor', () => {
     expect(body.doctor).toMatchObject({ host: orch.host, ok: false });
     expect(body.doctor.checks[0]).toMatchObject({ id: 'login', status: 'ok' });
     expect(questions).toEqual([]);
+  });
+});
+
+describe('termag doctor --connect', () => {
+  const stdout = () => out.join('\n');
+  const withSsmBox = () => {
+    healthy();
+    orch.lifecycle.boxes[0].ec2InstanceId = 'i-ec2-1';
+    orch.lifecycle.boxes[0].region = 'us-west-2';
+  };
+
+  it('without --connect the check is skipped and says what would run', async () => {
+    healthy();
+    expect(await run(['doctor'], ctx())).toBe(0);
+    expect(stdout()).toMatch(/^ok +Connection +skipped: `termag doctor --connect` tests a real one$/m);
+    expect(m.calls.some(c => c.includes('ProxyCommand='))).toBe(false);
+  });
+
+  it('runs one no-op over the real path to the only running box, and says ok', async () => {
+    withSsmBox();
+    expect(await run(['doctor', '--connect'], ctx())).toBe(0);
+    expect(stdout()).toMatch(/^ok +Connection +devbox accepted the connection over SSM: ssh, scp and port forwards reach it$/m);
+    const probe = m.calls.find(c => c.includes('ProxyCommand='));
+    expect(probe).toBeTruthy();
+    expect(probe).toMatch(/BatchMode=yes/);
+    expect(probe).toMatch(/termag-devbox true$/);
+  });
+
+  it('names the box to test when more than one is running', async () => {
+    withSsmBox();
+    orch.lifecycle.boxes.push({ ...orch.lifecycle.boxes[0], id: 'i3', name: 'second', projects: [] });
+    expect(await run(['doctor', '--connect'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/more than one running box; name the one to test/m);
+    expect(stdout()).toMatch(/termag doctor --connect <box> — running: devbox, second/m);
+    expect(m.calls.some(c => c.includes('ProxyCommand='))).toBe(false);
+    out.length = 0;
+    expect(await run(['doctor', '--connect', 'second'], ctx())).toBe(0);
+    expect(stdout()).toMatch(/^ok +Connection +second accepted the connection over SSM/m);
+    expect(m.calls.find(c => c.includes('ProxyCommand='))).toMatch(/termag-second true$/);
+  });
+
+  it('a box that is not running says to start it, and a missing name is named', async () => {
+    withSsmBox();
+    orch.lifecycle.boxes[1].ec2InstanceId = 'i-ec2-2';
+    expect(await run(['doctor', '--connect', 'old box'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/old box is stopped; start it/m);
+    out.length = 0;
+    expect(await run(['doctor', '--connect', 'nope'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/no box named `nope`/m);
+  });
+
+  it('an auth refusal fails the check with the wrong-key diagnosis, not a pass', async () => {
+    withSsmBox();
+    m.sshProbe = { code: 255, stderr: 'Permission denied (publickey).\r\n' };
+    expect(await run(['doctor', '--connect'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/^fail +Connection +devbox refused the key ssh offered \(Permission denied\)$/m);
+    expect(stdout()).toMatch(/the registered key and the key ssh offers differ/m);
+  });
+
+  it('a silent kill reads as no answer within the timeout', async () => {
+    withSsmBox();
+    m.sshProbe = { code: 1 };
+    expect(await run(['doctor', '--connect'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/devbox did not answer within 30 s/m);
+  });
+
+  it('an AWS session that cannot be renewed fails the probe with the login to run', async () => {
+    withSsmBox();
+    aws.preflight.mockRejectedValueOnce(new CliError('auth_required', '`termag-boxes` has an expired AWS SSO session; run `aws sso login --profile termag-boxes`'));
+    expect(await run(['doctor', '--connect'], ctx())).toBe(1);
+    expect(stdout()).toMatch(/^fail +Connection +cannot reach a box over SSM yet$/m);
+    expect(stdout()).toMatch(/expired AWS SSO session; run `aws sso login --profile termag-boxes`/m);
+    expect(m.calls.some(c => c.includes('ProxyCommand='))).toBe(false);
+  });
+
+  it("never writes the AWS profile: preflight runs noWrite, and its refusal is the probe's failure", async () => {
+    withSsmBox();
+    rmSync(awsConfig());
+    aws.preflight.mockRejectedValueOnce(new CliError('failed', "No `termag-boxes` profile in ~/.aws/config; add it as termag's USAGE.md shows (\"SSH from your laptop\")"));
+    expect(await run(['doctor', '--connect'], ctx())).toBe(1);
+    expect(aws.preflight).toHaveBeenCalledWith(expect.anything(), expect.anything(), { interactive: false, loginStdio: 'ignore', noWrite: true });
+    expect(stdout()).toMatch(/^fail +Connection +cannot reach a box over SSM yet$/m);
+    expect(stdout()).toMatch(/add it as termag's USAGE.md shows/);
+    expect(m.calls.some(c => c.includes('ProxyCommand='))).toBe(false);
+  });
+
+  it('a box argument without --connect is a usage error', async () => {
+    healthy();
+    expect(await run(['doctor', 'devbox'], ctx())).toBe(2);
+    expect(err.join('\n')).toMatch(/the box argument goes with --connect/);
+  });
+});
+
+describe('the SSH key fix with a clipboard', () => {
+  const stdout = () => out.join('\n');
+
+  /** The fixture bin dir, with an xclip and an sh added for findTool to find. */
+  const withClipboardTool = () => {
+    healthy();
+    orch.doctor.sshKeys = [];
+    const bin = join(home, 'bin');
+    for (const name of ['xclip', 'sh']) writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    return ctx();
+  };
+
+  it('offers to copy the key, feeds the tool the file through sh, and keeps the by-hand hint', async () => {
+    const c = withClipboardTool();
+    expect(await run(['doctor'], { ...c, interactive: true })).toBe(1);
+    expect(questions[0]).toContain('Copy ~/.ssh/id_ed25519.pub to the clipboard');
+    // The tool's output goes to /dev/null and a temp file: xclip and wl-copy
+    // fork a background owner that would hold captured pipes open.
+    const copy = m.calls.find(l => l.includes('xclip -selection clipboard') && l.includes('id_ed25519.pub'));
+    expect(copy).toMatch(/sh -c .*xclip -selection clipboard < .*\/\.ssh\/id_ed25519\.pub > \/dev\/null 2> "\$e"/);
+    expect(stdout()).toContain('copied; paste it into the form at ');
+    expect(stdout()).toContain('copy its one line from the .pub file first');
+  });
+
+  it('a clipboard that fails says to copy by hand', async () => {
+    const c = withClipboardTool();
+    m.clipboard = { code: 1, stderr: "Error: Can't open display" };
+    expect(await run(['doctor'], { ...c, interactive: true })).toBe(1);
+    expect(stdout()).toContain("fix failed: the clipboard exited 1: Error: Can't open display; copy the key from ~/.ssh/id_ed25519.pub by hand");
+  });
+
+  it('non-interactive output keeps the by-hand hint even with a tool installed', async () => {
+    const c = withClipboardTool();
+    expect(await run(['doctor'], c)).toBe(1);
+    expect(questions).toEqual([]); // no prompt without a terminal
+    expect(m.calls.some(l => l.includes('xclip'))).toBe(false); // no copy either
+    expect(stdout()).toContain('add ~/.ssh/id_ed25519.pub in the web UI');
+    expect(stdout()).toContain('copy its one line from the .pub file first');
+  });
+
+  it('first-time setup generates the key and copies it in one repair', async () => {
+    const c = withClipboardTool();
+    rmSync(join(sshDir(), 'id_ed25519.pub')); // no key yet: the generate repair is the one offered
+    expect(await run(['doctor'], { ...c, interactive: true })).toBe(1);
+    expect(questions).toEqual([expect.stringContaining('Generate ~/.ssh/id_ed25519 with ssh-keygen?')]);
+    expect(m.interactive.some(l => l.startsWith('ssh-keygen'))).toBe(true);
+    const copy = m.calls.find(l => l.includes('xclip') && l.includes('id_ed25519.pub'));
+    expect(copy).toMatch(/> \/dev\/null 2> "\$e"/);
+    expect(stdout()).toContain('generated, and copied; paste it into the form at ');
+  });
+
+  it('a clipboard failure after generate leaves the by-hand route', async () => {
+    const c = withClipboardTool();
+    rmSync(join(sshDir(), 'id_ed25519.pub'));
+    m.clipboard = { code: 1, stderr: "Error: Can't open display" };
+    expect(await run(['doctor'], { ...c, interactive: true })).toBe(1);
+    expect(stdout()).toContain("generated; the clipboard exited 1: Error: Can't open display; copy the key from ~/.ssh/id_ed25519.pub by hand");
+  });
+
+  it('with no clipboard tool the fix says where the key lives and nothing is offered', async () => {
+    healthy();
+    orch.doctor.sshKeys = [];
+    expect(await run(['doctor'], ctx({ interactive: true }))).toBe(1);
+    expect(questions).toEqual([]); // nothing to ask: no clipboard, so no repair
+    expect(stdout()).toContain('add ~/.ssh/id_ed25519.pub in the web UI');
+    expect(stdout()).toContain('copy its one line from the .pub file first');
   });
 });
