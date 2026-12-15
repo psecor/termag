@@ -1,0 +1,134 @@
+# termag's Operaton Run configuration. Replaces the
+# image's configuration/production.yml, which `--production` loads; the
+# Dockerfile starts Run with `--rest --production`, so this is the only config.
+#
+# Everything that differs per environment comes from the environment, through
+# Spring's ${VAR:default} placeholders or relaxed binding (SPRING_DATASOURCE_URL
+# and the like). No secret has a default here.
+
+operaton.bpm:
+  # The one engine user: the orchestrator. Created (with the operaton-admin
+  # group and its authorizations) on first boot if it does not exist; the
+  # password is read only at that point, so rotating it later is a REST call
+  # (PUT /user/{id}/credentials), not a restart. ECS injects both from Secrets
+  # Manager.
+  admin-user:
+    id: ${OPERATON_ADMIN_USER:termag}
+    password: ${OPERATON_ADMIN_PASSWORD}
+
+  # Authorization checks on every API call, as the production guide says.
+  authorization.enabled: true
+
+  database:
+    type: postgres
+    # Creates the schema on an empty database and leaves an existing one
+    # alone. Version bumps apply configuration/sql/upgrade/postgres_engine_*
+    # first; `true` never upgrades.
+    schema-update: true
+
+  # History: full, so the dashboard has every activity, variable change and
+  # DMN rule hit. Removal-time cleanup in a nightly window. Every definition
+  # must carry a TTL (the engine enforces it, ENGINE-12018); termag's compiler
+  # writes one, and this default covers the rest.
+  history-level: full
+  generic-properties.properties:
+    history-time-to-live: ${OPERATON_HISTORY_TTL:P180D}
+    history-cleanup-strategy: removalTimeBased
+    history-removal-time-strategy: end
+    history-cleanup-batch-window-start-time: "${OPERATON_CLEANUP_WINDOW_START:02:00}"
+    history-cleanup-batch-window-end-time: "${OPERATON_CLEANUP_WINDOW_END:05:00}"
+    history-cleanup-degree-of-parallelism: 1
+    # Production guide: refuse Java-serialized variables from untrusted sources.
+    deserialization-type-validation-enabled: true
+    deserialization-allowed-packages:
+    deserialization-allowed-classes:
+    # Model-written definitions must not run code. termag's checker refuses
+    # scriptTask, class= and delegateExpression= at compile time; with Groovy
+    # gone from userlib and no JavaScript engine on JDK 17, the engine has no
+    # script language to run one in either.
+    enable-password-policy: true
+    # Login throttling would lock the one user out of its own engine: after
+    # 10 wrong passwords (a rotation half-applied) it stays locked until an
+    # admin, which is that same user, unlocks it. Keep only a short delay; the
+    # network (only the orchestrator reaches the ALB) is the real guard.
+    login-max-attempts: 2147483647
+    login-delay-max-time: 5
+
+  job-execution:
+    enabled: true
+    # The spike saw a timer due at T fire at T+51s: an idle executor backs off
+    # to 60s between acquisitions. 5s is one cheap indexed query per node.
+    max-wait: 5000
+    # With N nodes on one database, each locks jobs for this long.
+    lock-time-in-millis: 300000
+
+  run:
+    # Basic auth on /engine-rest/*. The orchestrator is the only client.
+    auth:
+      enabled: true
+      authentication: basic
+    # The orchestrator calls server to server; no browser ever does.
+    cors:
+      enabled: false
+    rest.disable-wadl: true
+    deployment.deploy-changed-only: true
+    example.enabled: false
+
+  # Cockpit and the other web apps are not on the classpath (--rest only).
+  webapp:
+    enabled: false
+    neo.enabled: false
+
+server:
+  port: 8080
+  # The ALB terminates TLS; Tomcat sees plain HTTP from it.
+  forward-headers-strategy: native
+  shutdown: graceful
+
+spring.lifecycle.timeout-per-shutdown-phase: 30s
+
+# Aurora PostgreSQL through the AWS Advanced JDBC Wrapper. The iam plugin signs
+# a 15-minute RDS auth token with the task role for every new physical
+# connection; nothing holds a database password. SPRING_DATASOURCE_URL sets the
+# host, the database and the plugins.
+spring.datasource:
+  url: ${SPRING_DATASOURCE_URL}
+  driver-class-name: ${SPRING_DATASOURCE_DRIVER_CLASS_NAME:software.amazon.jdbc.Driver}
+  username: ${SPRING_DATASOURCE_USERNAME:operaton}
+  # Ignored by the iam plugin; set only for a plain-password local run.
+  password: ${SPRING_DATASOURCE_PASSWORD:}
+  hikari:
+    pool-name: operaton
+    maximum-pool-size: ${DB_POOL_MAX:10}
+    minimum-idle: 2
+    # Under the token's 15 minutes is not required (a token is only checked at
+    # connect), but recycling before Aurora scales or fails over is cheap.
+    max-lifetime: 600000
+    idle-timeout: 300000
+    connection-timeout: 10000
+    data-source-properties:
+      # Region for signing; parsed from an *.rds.amazonaws.com host otherwise.
+      iamRegion: ${AWS_REGION:us-east-2}
+
+spring.web.resources:
+  static-locations: NULL
+
+# /actuator/health is outside /engine-rest, so it needs no credentials. It is
+# what the ALB target group and the ECS container health check probe. Operaton
+# contributes processEngine and jobExecutor indicators (the latter goes DOWN
+# when the executor stops acquiring), and the db indicator checks the pool.
+management:
+  endpoints.web.exposure.include: health
+  endpoint.health:
+    show-details: never
+    show-components: always
+  health.defaults.enabled: true
+
+logging:
+  level:
+    root: INFO
+    # Token generation and plugin chain (TRACE shows each token being minted).
+    software.amazon.jdbc: ${JDBC_WRAPPER_LOG_LEVEL:INFO}
+  # One JSON object per line on stdout for CloudWatch Logs. No log file: the
+  # root filesystem is read-only.
+  structured.format.console: ${LOG_FORMAT:ecs}

@@ -76,6 +76,35 @@ Things that follow from sharing:
   HOME and `/etc`). As a second guard, `TERMAG_CLAUDE_SETTINGS` and
   `TERMAG_CLAUDE_MANAGED_SETTINGS` point under the root and
   `TERMAG_CREDENTIALS_SUDO` is empty.
+- Chats and asks do not. The mirror agent's config carries
+  `"state_dir": "<root>/state"`, so its turns, chat state, `chat-*` folders and
+  ask jobs and clones live there, not in `~/.termag` (`agent/state-dir.js`).
+  Before that key, a restart of the mirror recovered the real agent's turns from
+  `~/.termag/chats/turns`, asked staging about their chats, heard they were
+  gone, and stopped them. Each turn's `meta.json` also records which agent
+  started it (`agentConfig`, the config file it loaded), and recovery leaves another
+  agent's turns alone. A config file's path survives a `termag_url` migration;
+  the URL, kept as `server` for the log, does not.
+- A stack from before `state_dir` moves over on its next `up`, `restart agent`
+  or `sync`: each one sets the key in the existing config (the token is kept)
+  before it starts the mirror, and `restart` starts Postgres first if it is
+  down. That first move copies the chat files of staging's own workstreams
+  from `~/.termag/chats` to `<root>/state/chats`, and their stored images and
+  PDFs from `~/.termag/chat-images/<chat>` to `<root>/state/chat-images`, so
+  their sessions and queued sends come along with their attachments. A chat
+  moves whole or not at all, and a chat the mirror has already begun in
+  `<root>/state` (any file of its own, or a stored attachment) is left as it
+  is. The No prompts preference alone doesn't count, and is kept. A lookup or copy that fails leaves
+  `<root>/state/chats-carry-pending`, and the next `up` or `restart agent`
+  tries again. A `sync` back to a branch from before `state_dir` leaves the
+  config alone and restarts the mirror on `~/.termag`, with a warning. After a `refresh` the
+  database's ids are production's, so nothing is copied and staging's chats
+  start fresh; their transcripts stay in `~/.claude/projects`. Running turns
+  are not carried, and nothing in `~/.termag` is removed. The first `sync`
+  that merges this change still runs the previous `stage.sh`, so run
+  `stage.sh restart agent` after it. `STAGE_ROOT` must be inside `$HOME`, in
+  folders named with letters, digits, `_`, `.` and `-`, the same rule the
+  agent applies to `state_dir`.
 - Workstreams mirror too: the agent's `git-worktree-add` reuses a worktree
   that already sits at `.worktrees/<name>` on the requested branch, so
   **Branch off** in staging with the name and branch of an existing workstream

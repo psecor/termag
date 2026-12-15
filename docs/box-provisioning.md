@@ -205,7 +205,9 @@ Uses `@aws-sdk/client-ec2` + `@aws-sdk/client-iam`.
    AMI is arm64-only), a subnet, box SG, instance profile, IMDSv2
    required, `TagSpecifications` (`Name=<prefix>-<box>`, `ManagedBy`, `Owner`,
    `BoxName`), `UserData` = base64 of a TS port of `cloudinit.sh.tftpl` with the
-   token inlined and `termag_url=AGENT_WS_URL`. `BOX_SUBNET_ID` and
+   token inlined and `termag_url=AGENT_WS_URL`; a box launched with an older URL is moved to
+   the current one by its next box update (rollout step 4).
+   `BOX_SUBNET_ID` and
    `BOX_FALLBACK_SUBNET_IDS` are one pool with no primary: each launch starts
    in the next subnet of the pool, round robin, so boxes spread across AZs.
    On a capacity refusal (`InsufficientInstanceCapacity`,
@@ -399,15 +401,17 @@ included.
 - **The warm pool** launches every box at the default, so a box asked for at
   any other disk launches cold, without asking the pool (`box.pool.claim` miss
   reason `disk-not-pooled`). Cold is about 70–95 s against a hit's ~45 ms, so
-  only while a warm box is ready do the fields say so ("A 200 GB disk means
-  launching a new box, a few minutes; the ready ones have 120 GB."), and the
+  only while a warm box is ready do the fields say so (with a 120 GB default,
+  "A 200 GB disk means launching a new box, a few minutes; the ready ones have
+  120 GB."; the numbers are the asked disk and the configured default), and the
   full UI's "ready now" turns into "a few minutes".
 - **A failed box's Retry** relaunches with the failed box's disk.
 - **After creation** a disk only grows: the owner from the Resize box
   dialogs or `termag box resize --disk` (Growing a box's disk, under Resizing
   a box below), an admin from the Fleet tab's Grow disk (#791). Both go
-  through `services/boxDisk.ts` on the whole volume, and a finished grow
-  records the new size on `Instance.diskGiB`. EBS volumes never shrink.
+  through `services/boxDisk.ts` on the whole volume, and the new size is
+  recorded on `Instance.diskGiB` once EC2 accepts the modification (a failed file
+  system step leaves it, and `termag box list` says `grow unfinished`). EBS volumes never shrink.
 
 ### Root volume initialization (`backend/src/services/boxVolumeInitRate.ts`)
 
@@ -879,7 +883,7 @@ gates the New box pickers, not this. There is no flag of its own.
 #### Growing a box's disk (`backend/src/services/boxDisk.ts`)
 
 The same dialogs grow the box's root disk: beside "Now:" the current disk
-("Now: Small · 2 vCPU, 8 GB RAM · 120 GB disk"), and under the size a disk
+("Now: Small · 2 vCPU, 8 GB RAM · 200 GB disk", a box made at that disk), and under the size a disk
 field (the New box dialogs' own, `components/BoxDiskField.tsx`: LaunchPad's
 NumberField in the simple UI, the native number input in the full UI), from
 the current disk up to the cap. With a disk field the size opens on the
@@ -933,6 +937,26 @@ or both change in one go. The CLI is `termag box resize <box> [size] --disk
   open row counts as cut off, `boxEvents.eventOpen`), so the retry outlives a
   restart. A fresh open row with no grow in this process is a grow another
   process runs: no retry, and a new grow is refused (409 `disk_unavailable`).
+- **A full root.** An agent answer that ran out of space (`noSpace` from
+  `agent/disk-grow.js`, or "No space left on device" from an older agent's
+  growpart, which put its temp dir on the full `/tmp`) is tried again within
+  the same grow, like a kernel that hasn't seen the new size, and a grow still
+  full after the last try fails with "the box's disk is full … free a little
+  space on the box, then ask again for the same size". A current
+  agent rarely gets there: it grows with `TMPDIR` on a tmpfs and runs the box's
+  disk-cache trim before its own second try. The failure names the commands
+  (`sudo journalctl --vacuum-size=100M` on the box, then `termag box resize
+  <box> --disk <same GB>`).
+- **A full box, said to its owner** (`services/boxDiskFull.ts`). With the
+  agent's last host sample at 98% or more, `termag box list` marks the DISK
+  column `(N% full)` and prints the commands under the table (`diskFull` in
+  its JSON). A box whose agent's commit predates the disk-full fixes
+  (2026-11-20, by `agentCommitAt`) gets the manual recipe: free space by
+  hand, grow, then `termag box update`. A current one gets only the grow.
+  `termag box update` on such a box still asks, and adds that the run will
+  likely fail and why. A box-update report that failed at the fetch on a
+  full box is logged with `disk-full`. The user runbook is
+  `site/docs/full-disk.md`.
 - **The size it already has** is a no-op: 200 `{ grow: null, alreadyGb,
   message: "The disk is already 120 GB" }`, with no grow, no `box_events`
   row, no `ModifyVolume` and no write to the idle clock, however often it is
@@ -1136,6 +1160,14 @@ existing `prisma db push` in cloud-init.
 `BOX_FALLBACK_SUBNET_IDS` and `BOX_FALLBACK_INSTANCE_TYPES` (comma-separated),
 optional `BOX_SMALL_INSTANCE_TYPES`, `BOX_MEDIUM_INSTANCE_TYPES` and
 `BOX_LARGE_INSTANCE_TYPES` (Box sizes, above),
+optional `BOX_ROOT_VOLUME_KMS_KEY_ID` (the box key, shared with a security scanner so it scans
+box snapshots without copying them: a new root volume uses it only
+while `box-root-volume-cmk-enabled` is on for that launch, else `aws/ebs`, and
+keeps the key it launched with; the flag is read for the owner on a cold
+launch and for the fixed pool context, `box` `termag-warm-pool`, on a warm- or
+environment-pool launch, so a box claimed from a pool has the key the pool's
+rule gave it and an owner target reaches only cold launches, such as one with
+a non-default `--disk`),
 optional `BOX_GIT_TOKEN_SECRET_ARN`, optional `BOX_ECR_PULL_REPOSITORY_ARNS`. Most are already module outputs.
 
 ## Frontend changes (`termag/`)

@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Not a build of our own: the Dockerfile's `deps` stage runs
+  `mvn dependency:copy-dependencies` on this file to fetch the jars Operaton Run
+  loads from configuration/userlib/ (loader.path). Only what Operaton's fat jar
+  lacks goes in: the AWS Advanced JDBC Wrapper and the slice of the AWS SDK its
+  `iam` plugin needs to sign RDS auth tokens with the ECS task role.
+
+  Jackson, SLF4J and HikariCP are excluded on purpose: the fat jar already has
+  them (BOOT-INF/lib), and a second copy on the loader path would shadow
+  Spring Boot's.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example.termag</groupId>
+  <artifactId>operaton-userlib</artifactId>
+  <version>1</version>
+  <packaging>pom</packaging>
+
+  <properties>
+    <aws.jdbc.wrapper.version>4.7.0</aws.jdbc.wrapper.version>
+    <!-- The SDK version the wrapper release is built against (its pom). -->
+    <aws.sdk.version>2.60.1</aws.sdk.version>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>software.amazon.awssdk</groupId>
+        <artifactId>bom</artifactId>
+        <version>${aws.sdk.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <dependencies>
+    <dependency>
+      <groupId>software.amazon.jdbc</groupId>
+      <artifactId>aws-advanced-jdbc-wrapper</artifactId>
+      <version>${aws.jdbc.wrapper.version}</version>
+    </dependency>
+    <!-- RdsUtilities.generateAuthenticationToken (the iam plugin). -->
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>rds</artifactId>
+      <exclusions>
+        <!-- Only the token signer is used, which makes no HTTP call; one
+             small client below satisfies the SDK's client lookup. -->
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId></exclusion>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>apache-client</artifactId></exclusion>
+        <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>apache5-client</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+    <!-- DefaultCredentialsProvider: ContainerCredentialsProvider is how the
+         ECS task role reaches the JVM (AWS_CONTAINER_CREDENTIALS_*). -->
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>auth</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk</groupId>
+      <artifactId>url-connection-client</artifactId>
+    </dependency>
+  </dependencies>
+</project>

@@ -21,7 +21,7 @@ the EC2 host.
 |---|---|
 | Listens on | `PORT` (image default `3040`), HTTP + WebSocket on one port |
 | App base path | `BASE_PATH` (default `/termag`; the frontend bundle is built for `/termag/`) |
-| Liveness / readiness | `GET /public/status` → `200 {"status":"ok"}` (root-level, unauthenticated; a common default probe path). `GET /termag/health` is the same. |
+| Liveness / readiness | `GET /public/status` → `200 {"status":"ok"}` (root-level, unauthenticated; a common default probe path). `GET /termag/health` is the same. The probe answers only once the process is listening, and start-up warms the Prisma pool and the KMS-backed stores first (`services/startupWarmup.ts`), so a deploy's burst of reconnecting tabs meets warm connections and keys. That warm-up is best-effort and bounded, so it can delay readiness by at most about ten seconds, never block it. |
 | Schema sync | `npm --prefix backend run db:push` — `prisma db push --accept-data-loss --skip-generate` with the same connection resolution as the server, including IAM tokens. Run before the new server version starts. |
 | TLS to Postgres | Amazon's RDS CA bundle is baked at `/app/certs/rds-global-bundle.pem` and used automatically (`PG_SSL_CA_FILE` overrides). |
 

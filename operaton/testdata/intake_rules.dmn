@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" xmlns:operaton="http://operaton.org/schema/1.0/dmn" id="intake" name="Intake rules" namespace="https://termag/workflows/security-patches-core">
+  <decision id="intake_rules" name="Intake rules (design §2.4)" operaton:historyTimeToLive="180">
+    <decisionTable id="t" hitPolicy="FIRST">
+      <input id="i1" label="Task exists for GHSA+repo"><inputExpression id="e1" typeRef="boolean"><text>existingTaskId != null</text></inputExpression></input>
+      <input id="i2" label="Patched version"><inputExpression id="e2" typeRef="string"><text>patched</text></inputExpression></input>
+      <input id="i3" label="Severity"><inputExpression id="e3" typeRef="string"><text>severity</text></inputExpression></input>
+      <input id="i4" label="On KEV"><inputExpression id="e4" typeRef="boolean"><text>kev</text></inputExpression></input>
+      <input id="i5" label="Exposed (scanner)"><inputExpression id="e5" typeRef="boolean"><text>exposed</text></inputExpression></input>
+      <output id="o1" name="rule" typeRef="string" />
+      <output id="o2" name="lane" typeRef="string" />
+      <rule id="R1"><inputEntry><text>true</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"R1"</text></outputEntry><outputEntry><text>"attach"</text></outputEntry></rule>
+      <rule id="R2"><inputEntry><text>-</text></inputEntry><inputEntry><text>null</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"R2"</text></outputEntry><outputEntry><text>"watch"</text></outputEntry></rule>
+      <rule id="R3a"><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>"critical"</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"R3"</text></outputEntry><outputEntry><text>"expedite"</text></outputEntry></rule>
+      <rule id="R3b"><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>true</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"R3"</text></outputEntry><outputEntry><text>"expedite"</text></outputEntry></rule>
+      <rule id="R3c"><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>"high"</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>true</text></inputEntry><outputEntry><text>"R3"</text></outputEntry><outputEntry><text>"expedite"</text></outputEntry></rule>
+      <rule id="R4"><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><inputEntry><text>-</text></inputEntry><outputEntry><text>"R4"</text></outputEntry><outputEntry><text>"batch"</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+</definitions>

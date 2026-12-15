@@ -6,6 +6,8 @@ A workspace manager for running multiple AI coding agents in parallel. Provides 
 
 Each project gets a paired set of tmux sessions: an **agent** pane (where Codex, Claude Code, or other agents run) and a **ctrl** pane (a regular terminal for commands the agent can't run, like sudo or interactive auth). The web UI renders both terminals side-by-side with xterm.js and shows real-time agent status.
 
+The web UI opens on the chat at `/termag/`, one conversation per session with the agent's tools beside it; the terminal workspace (Lab) is at `/termag/labs/`. Older `/termag/chat/…` links redirect.
+
 ### Key features
 
 - **Multi-project management**: create, rename, archive projects; each gets its own tmux sessions and working directory

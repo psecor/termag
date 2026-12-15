@@ -1,0 +1,317 @@
+{
+  "es": {
+    "passages": [
+      {
+        "title": "Una activación gradual",
+        "opening": "Hoy activamos la búsqueda para el equipo de soporte.",
+        "text": "Hoy activamos la búsqueda para el equipo de soporte. Les pedimos que buscaran un proyecto archivado y luego uno que acababan de abrir. ¿Qué pasó? El primero salió enseguida, pero el segundo solo apareció al recargar la página. Antes de ampliar el acceso, voy a comparar la hora de la búsqueda con la del último cambio en el índice. Si el desfase es normal, podemos explicarlo junto al cuadro de búsqueda. Si encontramos una actualización perdida, dejaremos la función limitada al grupo de prueba hasta resolver el problema. Mañana volveremos a probar con proyectos recién creados."
+      },
+      {
+        "title": "La misma cuenta, dos pestañas",
+        "opening": "Abre el mismo proyecto en dos pestañas.",
+        "text": "Abre el mismo proyecto en dos pestañas. En la primera, activa el resumen de actividad para tu cuenta de prueba. Ahora recarga la segunda y mira si aparece el panel. Si solo se ve en una, apunta cuál abriste primero y cuánto tardaste en volver a la otra. Esos detalles nos ayudarán a distinguir una respuesta guardada de un cambio que todavía no ha llegado. Haz una última comprobación con otra cuenta: debería seguir viendo la página de siempre. Así sabremos si la regla está limitada a la persona prevista antes de invitar a más gente."
+      },
+      {
+        "title": "Una rama para revisar",
+        "opening": "La revisión merece su propio espacio.",
+        "text": "La revisión merece su propio espacio. En Termag puedo abrir la rama que quiero revisar en otro directorio de trabajo y dejar tal como está el borrador de mi sesión actual. Empiezo por reproducir el fallo: al cerrar el panel, el foco del teclado se pierde. ¿Adónde debería volver? Al botón que abrió el panel, incluso si la lista de proyectos se ha actualizado mientras tanto. Después del cambio, recorreré los controles con el teclado y repetiré la prueba con una lista vacía. En la revisión dejaré los pasos y el resultado que vi en cada caso."
+      },
+      {
+        "title": "El punto de partida",
+        "opening": "El gráfico empezó a subir al mediodía.",
+        "text": "El gráfico empezó a subir al mediodía. A esa hora también entraron muchos proyectos nuevos, así que conviene comparar cuentas con y sin la función activada. Primero miro cuántas solicitudes completas hubo en cada grupo. Después compruebo si el retraso afecta a todas las solicitudes o solo a las que abren listas largas. Vaya, las listas cortas responden como siempre. Voy a anotar ese detalle junto a la hora del cambio. Si mañana repetimos la prueba con el mismo volumen y vemos el mismo patrón, podremos acotar la búsqueda al modo en que se cargan esas listas."
+      },
+      {
+        "title": "Una pausa antes de ampliar",
+        "opening": "Dejemos el acceso como está por ahora.",
+        "text": "Dejemos el acceso como está por ahora. Al aumentar el porcentaje, algunas cuentas pasaron a ver el selector nuevo, tal como esperábamos. Lo raro es que una de ellas volvió al selector anterior sin que tocáramos la regla. ¿Cambió el identificador al cerrar la sesión? Voy a repetir los pasos despacio y guardar el resultado de cada evaluación. Mientras tanto, el grupo actual puede seguir probando. Si el comportamiento vuelve a aparecer, tendremos una secuencia concreta para investigar. Cuando sepamos qué valor se usa para asignar las cuentas, podremos decidir si es buen momento para ampliar el acceso."
+      },
+      {
+        "title": "Un reintento en pantalla",
+        "opening": "La grabación empieza con un guardado fallido.",
+        "text": "La grabación empieza con un guardado fallido. En un proyecto de prueba de Termag, cambiaré el nombre visible y dejaré que aparezca el aviso. Haré una pausa breve para que se pueda leer. Luego pulsaré de nuevo el botón de guardar y, cuando termine la solicitud, recargaré la página. ¿Sigue ahí el nombre nuevo? Ese es el momento que quiero narrar. Antes de adjuntar el vídeo a la revisión, comprobaré que los subtítulos dejen ver el aviso y que en la lista lateral solo aparezcan proyectos de prueba. Con una toma corta basta para mostrar toda la secuencia."
+      }
+    ],
+    "preview": "Así suena tu voz en una demostración de Termag."
+  },
+  "fr": {
+    "passages": [
+      {
+        "title": "Un premier groupe",
+        "opening": "Ce matin, l’équipe d’assistance teste la nouvelle recherche.",
+        "text": "Ce matin, l’équipe d’assistance teste la nouvelle recherche. J’ai limité l’accès à ce groupe pour observer quelques cas simples avant d’élargir le déploiement. Prenons un projet dont le nom vient de changer. Est-ce qu’on le retrouve avec son nouveau nom dès le premier essai ? Sur mon compte de test, le résultat apparaît au bout de quelques secondes. Je vais noter le délai, puis refaire la recherche après avoir rouvert la session. Si le délai varie beaucoup, on regardera à quel moment le nom arrive dans l’index. En attendant, l’équipe peut nous signaler les recherches qui lui posent problème."
+      },
+      {
+        "title": "Deux courbes à suivre",
+        "opening": "Le trafic a augmenté vers midi.",
+        "text": "Le trafic a augmenté vers midi. Au même moment, nous avons donné accès au nouveau panneau à une partie des comptes. Avant de modifier à nouveau la règle, je veux comparer les temps de chargement des deux groupes sur la même période. Tiens, les deux courbes montent, puis celle du groupe de test met plus de temps à redescendre. Est-ce que ces comptes ouvrent des projets plus volumineux ? Je vais répartir les mesures selon le nombre de documents affichés. On pourra alors refaire une comparaison à taille égale et décider s’il faut attendre avant de poursuivre le déploiement."
+      },
+      {
+        "title": "Une copie de travail à part",
+        "opening": "Je garde ma branche ouverte dans Termag.",
+        "text": "Je garde ma branche ouverte dans Termag. Pour relire la modification de Léa, j’ouvre sa branche dans un répertoire de travail distinct. Je peux ainsi essayer son correctif pendant que mes fichiers restent ouverts dans la première session. Sur sa branche, je vais ouvrir le sélecteur au clavier, choisir un projet, puis revenir à la liste. Quel élément est sélectionné à ce moment-là ? Le bouton du sélecteur devrait de nouveau être sélectionné. Je referai le parcours avec une liste vide et j’indiquerai dans la revue la touche utilisée à chaque étape. Léa pourra reproduire le même enchaînement chez elle."
+      },
+      {
+        "title": "Un résultat à recouper",
+        "opening": "Peux-tu refaire le test de ton côté ?",
+        "text": "Peux-tu refaire le test de ton côté ? Dans le projet de test Termag, ouvre les réglages et change le nom affiché. Attends la confirmation, puis recharge la page une seule fois. Si l’ancien nom revient, relève l’heure du clic et le code de réponse du serveur. J’ai déjà une trace qui montre l’écriture dans la base, mais il me manque la requête qui remplit le formulaire au rechargement. Avec ton relevé, je pourrai chercher les deux requêtes dans l’ordre. Dis-moi aussi si l’ancien nom reste à l’écran ou si le nouveau finit par apparaître tout seul."
+      },
+      {
+        "title": "Retour au réglage précédent",
+        "opening": "On revient au réglage précédent.",
+        "text": "On revient au réglage précédent. Depuis que le nouveau panneau est visible, plusieurs comptes de test perdent leur filtre en revenant à la liste des projets. Je vais désactiver le panneau pour ces comptes et leur demander de refaire le trajet. Si le filtre tient cette fois, nous aurons un cas simple à examiner : ouvrir un projet depuis une liste filtrée, puis revenir en arrière. J’aimerais aussi essayer avec deux filtres, car ils peuvent être enregistrés à des moments différents. On gardera la règle actuelle pendant les essais. Une fois le correctif prêt, les mêmes comptes pourront refaire exactement le parcours."
+      },
+      {
+        "title": "Une courte démonstration",
+        "opening": "La vidéo commence dans les réglages de Termag.",
+        "text": "La vidéo commence dans les réglages de Termag. On voit d’abord le nom du projet, puis le message qui s’affiche quand le premier enregistrement échoue. Je laisserai le message à l’écran le temps de le lire. Ensuite, je relancerai l’enregistrement et j’ouvrirai la liste des projets pour vérifier que le nouveau nom y figure. À quel moment placer la narration ? Juste après le retour à la liste, quand on peut comparer ce résultat au début de la vidéo. Je regarderai la prise une dernière fois pour m’assurer que les sous-titres laissent le nom et le message bien visibles."
+      }
+    ],
+    "preview": "Écoutez votre voix dans une démonstration de Termag."
+  },
+  "ru": {
+    "passages": [
+      {
+        "title": "Поиск для команды поддержки",
+        "opening": "Сегодня мы включили поиск для команды поддержки.",
+        "text": "Сегодня мы включили поиск для команды поддержки. Попросим коллег найти проект, который только что переименовали, а затем проверить, что поиск выдаёт по старому имени. Что получилось у меня? Новое имя появилось через несколько секунд, а старое ещё какое-то время оставалось в подсказках. Я запишу время обоих запросов и посмотрю, когда обновился поисковый индекс. Если задержка повторится, проверю, откуда приходят подсказки и где хранится список недавних проектов. Пока доступ есть только у команды поддержки, можно спокойно собрать несколько примеров. Потом решим, стоит ли сразу расширять доступ или сначала разобраться с обновлением подсказок. Для следующей проверки заведём отдельный проект."
+      },
+      {
+        "title": "Две линии на графике",
+        "opening": "К полудню запросов стало больше.",
+        "text": "К полудню запросов стало больше. Примерно тогда же мы открыли новую панель для части пользователей. Посмотрим, как менялось время загрузки у тех, кто получил доступ, и у тех, кто по-прежнему видит прежнюю страницу. Обе линии пошли вверх, но одна опустилась заметно позже. Почему? Возможно, в этой группе просто больше крупных проектов. Я возьму по несколько проектов с примерно одинаковым числом записей и повторю замеры. Заодно проверю, сколько времени проходит между ответом сервера и появлением списка на экране. Если разница останется, у нас будет конкретный участок, который стоит изучить перед следующим этапом запуска. Пока оставим долю пользователей прежней."
+      },
+      {
+        "title": "Отдельная копия для проверки",
+        "opening": "Эту ветку я открою отдельно.",
+        "text": "Эту ветку я открою отдельно. В Termag у меня уже есть рабочая сессия с правками, над которыми я ещё работаю. Для проверки чужого изменения удобнее открыть другую рабочую копию. В ней я вызову список проектов с клавиатуры, выберу строку и вернусь назад. Куда попадёт фокус? По задумке он должен вернуться к кнопке, которая открыла список. Затем я повторю те же действия с пустым списком и запишу, какая клавиша переводит фокус дальше. В комментарии к изменению оставлю порядок действий и результат каждой проверки. Тогда автор сможет быстро найти нужное место и повторить обе проверки у себя."
+      },
+      {
+        "title": "После сохранения",
+        "opening": "Проверь, пожалуйста, сохранение имени проекта.",
+        "text": "Проверь, пожалуйста, сохранение имени проекта. Открой настройки в тестовом проекте Termag, введи новое имя и дождись подтверждения. Потом обнови страницу. Если снова увидишь старое имя, отметь время нажатия и код ответа сервера. У меня уже есть запись о том, что новое значение попало в базу. Теперь хочется понять, какие данные пришли при повторном открытии формы. Когда получу время запроса, найду рядом с ним запись о загрузке настроек. И ещё одна деталь: посмотри, меняется ли имя само через пару секунд. От этого зависит, будем ли мы искать задержку на сервере или проверять, как форма обновляет данные после загрузки."
+      },
+      {
+        "title": "Возврат к прежней настройке",
+        "opening": "Вернём прежнюю настройку для пробной группы.",
+        "text": "Вернём прежнюю настройку для пробной группы. После обновления панели несколько человек заметили, что выбранный фильтр сбрасывается при возврате к списку. Проверим тот же путь со старой панелью: выберем фильтр, откроем проект и вернёмся назад. Если список сохранит фильтр, повторим всё с двумя условиями сразу. Возможно, они записываются в разное время и одно успевает затереть другое. Я занесу в задачу точные шаги и отмечу, что было видно после каждого перехода. Когда исправление будет готово, та же группа сможет повторить проверку на знакомых проектах. Если результат совпадёт с ожидаемым, вернёмся к вопросу о расширении доступа на следующей неделе."
+      },
+      {
+        "title": "Короткая запись для обсуждения",
+        "opening": "Начнём запись с настроек проекта.",
+        "text": "Начнём запись с настроек проекта. На экране видно исходное имя и кнопку сохранения. В тестовом проекте Termag я изменю имя и дождусь сообщения о том, что первая попытка завершилась ошибкой. Дам зрителю время прочитать сообщение, затем нажму кнопку ещё раз и вернусь к списку. Новое имя осталось на месте? В этот момент можно голосом пояснить, что именно мы проверили. Перед отправкой записи я просмотрю её целиком и проверю, что субтитры не закрывают кнопку и что в боковой панели видны только тестовые проекты. Если всё читается с первого раза, приложу запись к обсуждению изменения."
+      }
+    ],
+    "preview": "Так звучит ваш голос в демонстрации Termag."
+  },
+  "zh": {
+    "passages": [
+      {
+        "title": "先让同事试用",
+        "opening": "今天上午，我们给支持团队开通了新版搜索。",
+        "text": "今天上午，我们给支持团队开通了新版搜索。我请同事先找一个刚改过名字的项目，再用旧名字搜一遍。结果有点意外：新名字已经能搜到了，输入旧名字时却还会看到原来的提示。我把两次查询的时间记下来，准备和搜索索引的更新时间对照。接下来，我们会换一个从没打开过这个项目的测试账号，看看提示是不是和浏览记录有关。如果两个账号看到的结果一样，就去查提示所用的数据是什么时候更新的。这期间，支持团队可以照常试用。等我们把出现问题的条件写清楚，再决定要不要让更多同事用上新版搜索。"
+      },
+      {
+        "title": "两条曲线",
+        "opening": "先把两组数据放在一起看。",
+        "text": "先把两组数据放在一起看。中午访问量上来了，碰巧也是我们扩大试用范围的时候。从图上看，两组用户打开项目都变慢了，但只有试用组到了下午还没恢复。是新面板多做了一次请求，还是试用组里恰好有几个特别大的项目？我会从两组选出记录数接近的项目，用同一台测试机重复测量。页面开始加载、服务器返回结果、列表出现在屏幕上，这三个时间点都要记下来。这样，我们就能看出差距出在哪一段。如果只是某类项目受影响，就先用这类项目验证修复，再讨论下一轮开放的比例。"
+      },
+      {
+        "title": "留出一份工作副本",
+        "opening": "我会另外打开待审查的分支。",
+        "text": "我会另外打开待审查的分支。我手头的改动还没写完，就先把它们留在原来的工作目录里。在 Termag 的另一份工作副本里，我要试试只用键盘能不能走完项目选择的流程。先把焦点移到按钮上，按回车打开列表，选中一个项目，再返回原来的页面。现在焦点在哪儿？如果按钮还在，它就应该回到按钮上。我还会试一次空列表，看看关闭以后能不能继续按键盘操作。最后，我把每一步按了什么键、当时看到了什么都写进审查意见。作者改完后，可以照着同样的顺序再走一遍。"
+      },
+      {
+        "title": "保存之后再刷新",
+        "opening": "请帮我在测试项目里改个名字。",
+        "text": "请帮我在测试项目里改个名字。打开设置，输入一个容易认出来的新名字。保存成功的提示出来后，等它消失，再刷新一次页面。如果先出现旧名字，请留意它是一直留在屏幕上，还是过一会儿就被替换了。两种情况都把点击保存的时间和服务器返回的状态记下来。我这边已经看到数据库里的新名字，现在想找的是刷新时那条读取设置的请求。对上时间后，就可以把服务器返回的值和页面显示的值放在一起比较。做完这一步，我们再决定下一次该查数据来源，还是该看表单收到数据以后怎么更新。"
+      },
+      {
+        "title": "先把开关拨回去",
+        "opening": "这批账号先切回原来的面板。",
+        "text": "这批账号先切回原来的面板。新版面板上线后，有同事发现，从项目详情返回列表时，刚选好的筛选条件会消失。我们先在旧面板里走一次相同的步骤。选一个条件，打开一个项目，再按浏览器的返回按钮。筛选还在吗？如果在，就试着同时加上两个条件，再换个顺序选一遍。我怀疑两个条件分别保存时，后到的结果把先前的选择盖掉了。请把返回列表那一刻实际看到的条件记下来。等有人提交修复，同一批账号可以用熟悉的项目再试一次，然后我们再决定什么时候重新开放新版面板。"
+      },
+      {
+        "title": "录一遍重试过程",
+        "opening": "演示就从项目设置开始。",
+        "text": "演示就从项目设置开始。录制前，我会打开一个专门用来测试的项目，确认侧栏里也只有测试数据。第一遍保存会故意失败。提示弹出来时，我稍等片刻，让观众看清楚出了什么事。然后再按一次保存，等请求结束，回到项目列表。新名字出现的时候，正好可以配一句旁白，说明这次重试完成了什么。我会把片段从头看一遍，确认字幕没有挡住按钮，也没有遮住提示。最后再刷新一次，让观众看到新名字在重新载入之后依然保留。这样，一段短视频就能把重试前后的变化交代清楚。"
+      }
+    ],
+    "preview": "来听听你在 Termag 演示里的声音。"
+  },
+  "ja": {
+    "passages": [
+      {
+        "title": "検索機能を先行公開",
+        "opening": "今朝、サポートチームに新しい検索機能を公開しました。",
+        "text": "今朝、サポートチームに新しい検索機能を公開しました。まず、名前を変えたばかりのプロジェクトを探してもらいます。新しい名前ではすぐに見つかりました。ところが、古い名前を入力すると、候補にまだ出てきます。検索した時刻と、検索用の索引が更新された時刻を照らし合わせてみましょう。次は、そのプロジェクトを一度も開いたことのないアカウントで試します。候補が変われば、閲覧履歴も調べます。結果が同じなら、候補に使うデータの更新を追います。対象を広げるのは、どんなときに古い名前が残るかを確かめてからです。"
+      },
+      {
+        "title": "グラフの山を見比べる",
+        "opening": "お昼ごろ、読み込みが急に遅くなりました。",
+        "text": "お昼ごろ、読み込みが急に遅くなりました。ちょうどそのころ、新しいパネルを使えるアカウントを増やしました。まず、従来の画面を使うグループと、試用中のグループを同じ時間帯で比べます。あれ、どちらも遅くなっていますね。ただ、試用中のグループのほうが元に戻るまで時間がかかっています。扱っているデータの量に違いがあるのでしょうか。件数の近いプロジェクトを選んで、読み込み時間を測り直します。サーバーの応答と、一覧が画面に出る時刻も記録します。その差が残るようなら、次の公開に進む前に、描画の処理を見てみます。"
+      },
+      {
+        "title": "別の作業コピーで確認",
+        "opening": "確認したいブランチは別の場所で開きます。",
+        "text": "確認したいブランチは別の場所で開きます。Termagで進めている作業はそのままにして、新しい作業コピーで修正を試します。今回はマウスを置いて、キーボードだけでプロジェクトを選んでみましょう。ボタンに移動して一覧を開き、項目を選んだら元の画面へ戻ります。さて、次にキーを押すと、どこに移動するでしょう。まず、一覧を開いたボタンに選択位置が戻るか確認します。次は一覧が空の場合です。閉じたあとも操作を続けられるか試します。レビューには、押したキーと画面に起きた変化を順番に書いておきます。"
+      },
+      {
+        "title": "保存後に見える名前",
+        "opening": "設定を保存したあとの表示を見てください。",
+        "text": "設定を保存したあとの表示を見てください。テスト用のプロジェクトを開き、名前を変えて保存します。完了の知らせが出たら、ページを一度だけ読み込み直してください。古い名前が見えた場合は、そのまま残るのか、少し待つと新しい名前に変わるのかも教えてください。こちらでは、新しい名前がデータベースに入ったところまで確認できました。保存した時刻とサーバーの応答が分かれば、設定を読み直したときの記録も探せます。返された値と画面に出た値を比べれば、次にどこを調べるか決められそうです。"
+      },
+      {
+        "title": "公開範囲をいったん戻す",
+        "opening": "試用グループの設定を元に戻しましょう。",
+        "text": "試用グループの設定を元に戻しましょう。新しいパネルでは、プロジェクトの詳細から一覧へ戻ると、絞り込みの条件が消えることがあります。まずは以前の画面で同じ手順を試します。条件を一つ選んでプロジェクトを開き、ブラウザーの戻るボタンを押します。条件が残っていたら、今度は二つ選んでみます。選ぶ順番を逆にした場合も見ておきましょう。二つの条件を保存する処理が重なると、片方だけが残るのかもしれません。結果は手順と一緒に記録します。修正ができたら、同じグループで確かめてから公開範囲を広げます。"
+      },
+      {
+        "title": "再試行を映す",
+        "opening": "デモはプロジェクトの設定画面から始めます。",
+        "text": "デモはプロジェクトの設定画面から始めます。テスト用のプロジェクトで名前を変えて、最初の保存だけ失敗するようにしておきます。エラーが出たら、読めるように少し間を取ります。次に、もう一度保存して一覧へ戻ります。新しい名前が表示されたところで、再試行が成功したことを声で伝えましょう。続けてページを読み込み直し、名前がそのまま残るところまで映します。録画が終わったら、字幕が通知やボタンに重なっていないか見直します。サイドバーにテスト用の項目だけが映っていることも確認してから、レビューに動画を添えます。"
+      }
+    ],
+    "preview": "Termagのデモでは、あなたの声がこんなふうに聞こえます。"
+  },
+  "ko": {
+    "passages": [
+      {
+        "title": "검색 기능 먼저 써 보기",
+        "opening": "오늘 오전에 지원팀에서 새 검색 기능을 쓸 수 있게 했습니다.",
+        "text": "오늘 오전에 지원팀에서 새 검색 기능을 쓸 수 있게 했습니다. 팀원들에게 이름을 방금 바꾼 프로젝트부터 찾아 달라고 했어요. 새 이름으로는 곧바로 찾을 수 있었는데, 예전 이름을 입력하니 추천 목록에 여전히 뜨더군요. 우선 두 번 검색한 시각을 적어 두고 검색 색인이 언제 갱신됐는지 확인하겠습니다. 다음에는 그 프로젝트를 한 번도 열어 본 적이 없는 계정으로 같은 검색을 해 볼게요. 두 계정에서 같은 추천이 나온다면 추천 목록이 어디서 갱신되는지 살펴보겠습니다. 결과가 다르면 최근에 열어 본 프로젝트가 목록에 영향을 주는지도 확인해야겠죠. 그동안 지원팀은 계속 써 보면서 비슷한 사례가 있으면 알려 주세요. 그 사례까지 확인한 뒤에 공개 범위를 넓혀도 늦지 않습니다."
+      },
+      {
+        "title": "같은 시간대의 두 그래프",
+        "opening": "점심 무렵부터 화면을 여는 데 시간이 더 걸렸습니다.",
+        "text": "점심 무렵부터 화면을 여는 데 시간이 더 걸렸습니다. 마침 그때 새 패널을 볼 수 있는 계정을 늘렸는데요. 먼저 같은 시간대에 기존 화면을 쓰는 계정과 새 화면을 쓰는 계정의 기록을 비교해 봅시다. 두 그래프가 나란히 올라갔지만, 새 화면 쪽은 원래 수준으로 돌아오는 데 더 오래 걸렸네요. 혹시 그쪽에 기록이 많은 프로젝트가 몰려 있었을까요? 이번에는 항목 수가 비슷한 프로젝트를 양쪽에서 골라 다시 측정하겠습니다. 서버가 응답한 시각과 화면에 목록이 나타난 시각을 따로 적어 두죠. 어느 쪽에서 차이가 나는지 확인하면 다음 단계에서 살펴볼 범위가 줄어듭니다. 그때까지는 새 패널을 쓰는 계정의 비율을 그대로 유지하겠습니다."
+      },
+      {
+        "title": "다른 작업 폴더에서 검토하기",
+        "opening": "검토할 브랜치는 별도의 작업 폴더에서 열겠습니다.",
+        "text": "검토할 브랜치는 별도의 작업 폴더에서 열겠습니다. Termag에서 작성하던 코드는 원래 세션에 열어 둔 채로 수정 사항을 확인할 수 있습니다. 이번에는 마우스 없이 프로젝트 선택 화면을 이용해 볼게요. 키보드로 버튼에 이동한 다음 목록을 열고 프로젝트 하나를 골라 봅니다. 이전 화면으로 돌아오면 키보드 초점은 어디에 있어야 할까요? 목록을 열었던 버튼에서 바로 다음 조작을 이어갈 수 있어야 합니다. 이번에는 목록이 비어 있을 때도 열고 닫아 보겠습니다. 화면을 닫은 뒤에도 키가 제대로 동작하는지 확인하고, 어떤 키를 눌렀을 때 화면이 어떻게 바뀌었는지 검토 의견에 순서대로 적겠습니다. 수정한 사람이 같은 조건에서 쉽게 따라 해 볼 수 있도록요."
+      },
+      {
+        "title": "새로 고친 뒤의 이름",
+        "opening": "프로젝트 이름을 저장한 뒤 화면을 확인해 주세요.",
+        "text": "프로젝트 이름을 저장한 뒤 화면을 확인해 주세요. 테스트 프로젝트에서 설정을 열고 기존과 확실히 다른 이름을 입력합니다. 저장됐다는 안내가 뜨면 페이지를 한 번 새로 고쳐 주세요. 예전 이름이 보인다면 계속 그대로인지, 잠시 뒤에 새 이름으로 바뀌는지 알려 주시면 됩니다. 저장 버튼을 누른 시각과 서버의 응답 코드도 같이 적어 주세요. 새 이름이 데이터베이스에 들어간 것까지는 확인했습니다. 이제 새로 고칠 때 설정을 읽어 오는 요청을 찾으려고 합니다. 응답에 담긴 값과 화면에 표시된 값을 나란히 보면 어디에서 예전 이름이 돌아오는지 범위를 좁힐 수 있습니다. 확인이 끝나면 같은 프로젝트에서 이름을 한 번 더 바꿔 보겠습니다."
+      },
+      {
+        "title": "공개 범위 조정하기",
+        "opening": "먼저 시험 계정의 패널을 이전 버전으로 돌리겠습니다.",
+        "text": "먼저 시험 계정의 패널을 이전 버전으로 돌리겠습니다. 새 패널을 쓴 뒤로 프로젝트를 열었다가 목록으로 돌아오면 골라 둔 필터가 사라진다는 말이 있었습니다. 이전 패널에서도 같은 순서로 확인해 보죠. 필터 하나를 고르고 프로젝트를 연 다음 브라우저에서 뒤로 갑니다. 필터가 그대로 남아 있나요? 그렇다면 이번에는 두 개를 고르고, 고르는 순서도 바꿔 봅시다. 두 조건을 거의 동시에 저장하면 한쪽 결과가 다른 쪽을 덮어쓸 수도 있습니다. 목록에 돌아왔을 때 표시된 조건을 단계별로 기록해 주세요. 수정이 끝나면 처음 문제를 발견한 계정으로 같은 과정을 다시 해 보고, 그 결과를 확인한 다음 새 패널을 더 많은 계정에 공개하겠습니다."
+      },
+      {
+        "title": "재시도를 보여 주는 영상",
+        "opening": "데모는 프로젝트 설정 화면에서 시작하겠습니다.",
+        "text": "데모는 프로젝트 설정 화면에서 시작하겠습니다. 테스트 프로젝트의 이름을 바꾸고 첫 번째 저장은 일부러 실패하게 준비해 둡니다. 오류 안내가 뜨면 시청자가 읽을 수 있게 잠깐 기다리죠. 이어서 다시 저장하고 프로젝트 목록을 엽니다. 새 이름이 보이는 순간에 어떤 동작을 다시 시도했고 무엇이 달라졌는지 짧게 설명하겠습니다. 마지막으로 페이지를 새로 고쳐도 이름이 그대로 남는 모습까지 담아 볼게요. 녹화를 마치면 처음부터 재생하면서 자막이 안내 문구나 저장 버튼을 가리는지 살펴봅니다. 옆에 있는 목록에는 테스트용 프로젝트만 보이는지도 확인해야겠죠. 이 확인을 마친 영상은 변경 사항을 검토하는 동료가 볼 수 있게 첨부하겠습니다."
+      }
+    ],
+    "preview": "Termag 데모에서 내 목소리가 어떻게 들리는지 확인해 보세요."
+  },
+  "de": {
+    "passages": [
+      {
+        "title": "Die Suche im ersten Einsatz",
+        "opening": "Seit heute kann unser Supportteam die neue Suche ausprobieren.",
+        "text": "Seit heute kann unser Supportteam die neue Suche ausprobieren. Zum Einstieg habe ich die Kolleginnen und Kollegen gebeten, ein frisch umbenanntes Projekt zu finden. Mit dem neuen Namen klappt das sofort. Beim alten Namen taucht das Projekt allerdings noch in den Vorschlägen auf. Wie lange bleibt es dort? Ich notiere die Uhrzeit beider Suchanfragen und sehe nach, wann der Suchindex zuletzt aktualisiert wurde. Danach wiederhole ich die Suche mit einem Konto, das dieses Projekt noch nie geöffnet hat. So können wir prüfen, ob der bisherige Verlauf eine Rolle spielt. Bis wir das geklärt haben, bleibt die Funktion für das Supportteam freigeschaltet."
+      },
+      {
+        "title": "Zwei Kurven zur Mittagszeit",
+        "opening": "Gegen Mittag wurde die Projektliste plötzlich langsamer.",
+        "text": "Gegen Mittag wurde die Projektliste plötzlich langsamer. Ungefähr zur selben Zeit haben wir das neue Bedienfeld für weitere Konten freigeschaltet. Legen wir die Messwerte für beide Gruppen nebeneinander. Die Ladezeit steigt auf beiden Seiten, bleibt bei der Testgruppe aber länger erhöht. Sind dort zufällig mehr große Projekte dabei? Für die nächste Messung suche ich in beiden Gruppen Projekte mit ähnlich vielen Einträgen aus. Ich halte fest, wann die Antwort vom Server kommt und wann die Liste tatsächlich zu sehen ist. Wenn der Abstand erneut auffällt, schauen wir uns an, wie der Browser die Liste aufbaut. Bis dahin lassen wir den Anteil der Testkonten unverändert."
+      },
+      {
+        "title": "Eine eigene Arbeitskopie",
+        "opening": "Für die Prüfung öffne ich den Branch separat.",
+        "text": "Für die Prüfung öffne ich den Branch separat. Meine laufende Arbeit bleibt in der bisherigen Termag-Sitzung geöffnet. In der zweiten Arbeitskopie probiere ich die Projektauswahl nur mit der Tastatur aus. Ich gehe zur Schaltfläche, öffne die Liste und wähle einen Eintrag. Zurück auf der ursprünglichen Seite sollte der Fokus wieder auf der Schaltfläche liegen. Tut er das auch, wenn sich die Liste inzwischen geändert hat? Als Nächstes wiederhole ich die Prüfung mit einer leeren Liste. Ich schreibe auf, welche Tasten ich gedrückt habe und wo der Fokus jeweils landet. Mit diesen Angaben kann die Person, die den Fehler behebt, beide Fälle selbst nachvollziehen."
+      },
+      {
+        "title": "Ein Name nach dem Neuladen",
+        "opening": "Schau bitte nach, welcher Projektname nach dem Neuladen erscheint.",
+        "text": "Schau bitte nach, welcher Projektname nach dem Neuladen erscheint. Öffne die Einstellungen eines Testprojekts und trage einen Namen ein, den du leicht wiedererkennst. Warte auf die Bestätigung und lade die Seite einmal neu. Falls der alte Name erscheint, lass die Seite kurz offen. Bleibt er stehen, oder wechselt die Anzeige von selbst? Notiere auch die Uhrzeit, zu der du gespeichert hast, und den Statuscode der Antwort. In der Datenbank steht der neue Name bereits. Mit der Uhrzeit kann ich die Anfrage finden, die beim Neuladen die Einstellungen holt. Dann vergleichen wir, was der Server zurückgegeben hat und was das Formular tatsächlich anzeigt."
+      },
+      {
+        "title": "Den bisherigen Stand wiederherstellen",
+        "opening": "Wir schalten für die Testgruppe auf das bisherige Bedienfeld zurück.",
+        "text": "Wir schalten für die Testgruppe auf das bisherige Bedienfeld zurück. Seit der Freigabe melden einige Leute, dass ihr Filter beim Wechsel von einem Projekt zurück zur Liste verschwindet. Ich gehe denselben Weg mit dem bisherigen Bedienfeld durch. Einen Filter setzen, ein Projekt öffnen, im Browser zurückgehen. Ist der Filter noch da? Dann probiere ich es mit zwei Filtern und ändere beim zweiten Durchlauf die Reihenfolge. Vielleicht wird eine Auswahl beim Speichern durch die andere überschrieben. Ich halte nach jedem Schritt fest, welche Filter angezeigt werden. Sobald die Korrektur bereitsteht, kann dieselbe Gruppe die Prüfung auf ihren Testprojekten wiederholen. Danach entscheiden wir über die nächste Freigabe."
+      },
+      {
+        "title": "Ein zweiter Versuch im Video",
+        "opening": "Die Aufnahme beginnt in den Projekteinstellungen von Termag.",
+        "text": "Die Aufnahme beginnt in den Projekteinstellungen von Termag. Ich ändere den Namen eines Testprojekts und lasse das erste Speichern absichtlich fehlschlagen. Sobald die Meldung erscheint, warte ich kurz, damit sie sich in Ruhe lesen lässt. Dann speichere ich erneut und kehre zur Projektliste zurück. Wenn dort der neue Name erscheint, erkläre ich in einem Satz, was der zweite Versuch gezeigt hat. Danach lade ich die Seite noch einmal neu, damit man sieht, dass der Name gespeichert bleibt. Vor dem Hochladen schaue ich die Aufnahme ganz durch. Die Untertitel sollen weder die Meldung noch die Schaltfläche verdecken. In der Seitenleiste dürfen nur Testprojekte zu sehen sein."
+      }
+    ],
+    "preview": "So klingt deine Stimme in einer Termag-Demo."
+  },
+  "it": {
+    "passages": [
+      {
+        "title": "La ricerca in anteprima",
+        "opening": "Stamattina abbiamo attivato la nuova ricerca per il gruppo di assistenza.",
+        "text": "Stamattina abbiamo attivato la nuova ricerca per il gruppo di assistenza. Ho chiesto a due colleghi di cercare un progetto appena rinominato. Con il nome nuovo lo trovano subito. Con quello vecchio, invece, il progetto compare ancora tra i suggerimenti. Quanto dura questo effetto? Segno l’ora delle due ricerche e la confronto con quella dell’ultimo aggiornamento dell’indice. Poi ripeto la prova con un account che non ha mai aperto il progetto. Se i suggerimenti cambiano, guardiamo anche la cronologia dei progetti aperti. Nel frattempo, chi fa assistenza può continuare a usare la ricerca. Prima di estenderla, voglio capire in quali condizioni resta visibile il nome precedente."
+      },
+      {
+        "title": "Due gruppi, lo stesso orario",
+        "opening": "Verso mezzogiorno il caricamento è diventato più lento.",
+        "text": "Verso mezzogiorno il caricamento è diventato più lento. Proprio allora abbiamo reso disponibile il nuovo pannello a un altro gruppo di account. Mettiamo a confronto le misure prese alla stessa ora. I tempi salgono per entrambi i gruppi, ma in quello di prova scendono più tardi. Forse in quel gruppo ci sono più progetti grandi. Scelgo quindi alcuni progetti con un numero simile di elementi e rifaccio la misura. Segno sia il momento della risposta del server sia quello in cui compare l’elenco. Se la differenza si ripresenta, avremo un punto preciso da esaminare. Fino ad allora, manteniamo invariata la percentuale di account abilitati."
+      },
+      {
+        "title": "Una copia di lavoro separata",
+        "opening": "Per la revisione apro il ramo in una cartella separata.",
+        "text": "Per la revisione apro il ramo in una cartella separata. Lascio aperte le mie modifiche nella sessione di Termag e provo la correzione nell’altra copia di lavoro. Stavolta uso solo la tastiera. Raggiungo il pulsante, apro l’elenco e scelgo un progetto. Quando torno alla schermata di partenza, dove va il cursore della tastiera? Dovrebbe tornare sul pulsante che ha aperto l’elenco. Ripeto la prova con un elenco vuoto e verifico che, dopo averlo chiuso, si possa passare al controllo successivo. Nel commento di revisione segno i tasti premuti e quello che succede a ogni passaggio. Chi ha fatto la modifica potrà ripetere la stessa sequenza."
+      },
+      {
+        "title": "Il nome dopo il salvataggio",
+        "opening": "Controlla il nome del progetto dopo aver ricaricato la pagina.",
+        "text": "Controlla il nome del progetto dopo aver ricaricato la pagina. Apri le impostazioni di un progetto di prova e inserisci un nome facile da riconoscere. Quando compare la conferma del salvataggio, ricarica la pagina una volta sola. Se rivedi il nome di prima, aspetta qualche secondo. Resta lì o compare quello nuovo? Annota anche l’ora del salvataggio e il codice della risposta del server. Ho già visto che il nuovo valore è arrivato alla banca dati. Adesso mi serve la richiesta che rilegge le impostazioni dopo il ricaricamento. Con l’orario giusto posso ritrovarla e confrontare il valore ricevuto con quello che finisce nel modulo."
+      },
+      {
+        "title": "Un passo indietro prima del rilascio",
+        "opening": "Per il gruppo di prova ripristiniamo il pannello precedente.",
+        "text": "Per il gruppo di prova ripristiniamo il pannello precedente. Da quando è arrivato il pannello nuovo, il filtro a volte sparisce quando si torna all’elenco dei progetti. Rifacciamo il percorso con il pannello precedente. Impostiamo un filtro, apriamo un progetto e torniamo indietro dal browser. Il filtro è ancora attivo? Proviamo ora con due filtri e poi invertiamo l’ordine in cui li scegliamo. Può darsi che un salvataggio finisca per sovrascrivere l’altro. Segnerò quali condizioni restano visibili dopo ogni passaggio. Quando la correzione sarà pronta, il gruppo potrà ripetere la prova sugli stessi progetti. Solo a quel punto decideremo se ampliare l’accesso al nuovo pannello."
+      },
+      {
+        "title": "Riprovare davanti alla telecamera",
+        "opening": "Il video comincia nelle impostazioni del progetto di prova.",
+        "text": "Il video comincia nelle impostazioni del progetto di prova. Cambio il nome e faccio fallire di proposito il primo salvataggio. Quando appare l’avviso, lascio il tempo di leggerlo. Poi salvo di nuovo e torno all’elenco dei progetti. Appena compare il nome aggiornato, spiego a voce che cosa abbiamo verificato con il secondo tentativo. Faccio vedere anche che il nome rimane dopo aver ricaricato la pagina. Prima di allegare il video alla revisione, riguardo tutto dall’inizio. I sottotitoli devono lasciare visibili il pulsante e l’avviso. Controllo anche che nella barra laterale compaiano soltanto progetti di prova, così il video si può condividere con chi deve esaminare la modifica."
+      }
+    ],
+    "preview": "Ecco come suona la tua voce in una demo di Termag."
+  },
+  "pt": {
+    "passages": [
+      {
+        "title": "A busca começa pelo suporte",
+        "opening": "Hoje cedo, liberamos a busca nova para a equipe de suporte.",
+        "text": "Hoje cedo, liberamos a busca nova para a equipe de suporte. Pedi que procurassem um projeto que acabou de mudar de nome. Com o nome novo, ele aparece logo. Mas, quando alguém digita o nome antigo, o projeto ainda aparece entre as sugestões. Por quanto tempo isso acontece? Vou anotar o horário das duas buscas e conferir quando o índice foi atualizado. Depois, faço a mesma consulta com uma conta que nunca abriu esse projeto. Se as sugestões mudarem, vale investigar o histórico de navegação. Enquanto isso, o suporte pode continuar usando a busca. Assim que entendermos em que condições o nome antigo aparece, decidimos se já dá para liberar a função para mais gente."
+      },
+      {
+        "title": "O que mudou ao meio-dia",
+        "opening": "A lista de projetos ficou mais lenta perto do meio-dia.",
+        "text": "A lista de projetos ficou mais lenta perto do meio-dia. Foi mais ou menos nessa hora que liberamos o painel novo para outro grupo de contas. Vamos comparar os dois grupos no mesmo intervalo. As duas curvas sobem, mas a do grupo de teste demora mais a baixar. Será que esse grupo abriu projetos com mais registros? Vou escolher projetos de tamanho parecido e medir de novo. Quero saber tanto a hora da resposta do servidor quanto o momento em que a lista aparece na tela. Se a diferença continuar, vamos investigar o que acontece entre esses dois pontos. Até lá, a porcentagem de contas com acesso fica como está."
+      },
+      {
+        "title": "Revisão em outra pasta",
+        "opening": "Vou abrir a versão que quero revisar numa pasta separada.",
+        "text": "Vou abrir a versão que quero revisar numa pasta separada. Assim posso testar a correção sem mexer nos arquivos que já estão abertos na minha sessão do Termag. Desta vez, vou escolher um projeto usando só o teclado. Primeiro chego ao botão, abro a lista e escolho um item. Quando volto à tela anterior, onde fica o foco? Ele deve voltar para o botão que abriu a lista. Também vou fechar a lista quando estiver vazia para ver se consigo seguir para o próximo controle. No comentário da revisão, vou registrar as teclas que usei e o que apareceu na tela. Quem fez a alteração pode repetir a sequência com esses dados."
+      },
+      {
+        "title": "Depois de atualizar a página",
+        "opening": "Confira o nome do projeto depois de atualizar a página.",
+        "text": "Confira o nome do projeto depois de atualizar a página. Abra as configurações de um projeto de teste e digite um nome bem diferente do atual. Quando aparecer a confirmação, atualize a página uma vez. Se o nome antigo voltar, espere uns segundos e veja se ele fica ou se dá lugar ao novo. Anote também a hora em que clicou para salvar e o código da resposta do servidor. Já confirmei que o banco recebeu o nome novo. Agora quero localizar a consulta que carrega as configurações quando a página abre de novo. Assim posso comparar o valor que veio na resposta com o que apareceu no formulário."
+      },
+      {
+        "title": "Voltar ao painel anterior",
+        "opening": "Vamos devolver o painel anterior ao grupo de teste.",
+        "text": "Vamos devolver o painel anterior ao grupo de teste. Desde que o painel novo entrou no ar, algumas pessoas perderam o filtro ao voltar para a lista de projetos. Vamos repetir o caminho com o painel anterior. Escolha um filtro, abra um projeto e use o botão de voltar do navegador. O filtro continua lá? Se continuar, tente com dois filtros e depois mude a ordem da seleção. Pode ser que uma gravação esteja sobrescrevendo a outra. Vou anotar o que aparece na lista depois de cada tentativa. Quando a correção estiver pronta, o mesmo grupo pode refazer o teste nos mesmos projetos. Aí a gente decide quando ampliar o acesso."
+      },
+      {
+        "title": "Uma gravação do segundo salvamento",
+        "opening": "A demonstração começa nas configurações de um projeto de teste.",
+        "text": "A demonstração começa nas configurações de um projeto de teste. Vou trocar o nome e fazer o primeiro salvamento falhar de propósito. Quando aparecer o aviso, dou um tempo para quem assiste conseguir ler. Em seguida, tento salvar de novo e volto para a lista. Quando o nome novo aparecer, explico em voz alta o que deu certo dessa vez. Também vou atualizar a página para mostrar que o nome continua lá. Antes de anexar o vídeo à revisão, assisto à gravação inteira. Quero conferir se a legenda deixa o aviso e os botões visíveis. Na barra lateral, só devem aparecer projetos de teste."
+      }
+    ],
+    "preview": "É assim que sua voz soa numa demonstração do Termag."
+  }
+}

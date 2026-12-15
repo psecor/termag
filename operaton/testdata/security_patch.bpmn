@@ -1,0 +1,928 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" id="defs_security_patches" targetNamespace="https://termag/workflows/security-patches-core">
+  <bpmn:message id="msg_patched" name="patched_version" />
+  <bpmn:message id="msg_ci" name="ci_result" />
+  <bpmn:message id="msg_review" name="review_approved" />
+  <bpmn:message id="msg_deploy" name="deployed" />
+  <bpmn:process id="security_patch" name="Security patch (Dependabot)" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Dependabot alert">
+      <bpmn:outgoing>f_start</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="f_start" sourceRef="start" targetRef="join_intake_rules" />
+    <bpmn:exclusiveGateway id="join_intake_rules">
+      <bpmn:incoming>f_start</bpmn:incoming>
+      <bpmn:incoming>f_patched</bpmn:incoming>
+      <bpmn:outgoing>f_join_intake_rules</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:businessRuleTask id="intake_rules" name="Intake rules (DMN, first hit)" operaton:decisionRef="intake_rules" operaton:mapDecisionResult="singleResult" operaton:resultVariable="intake">
+      <bpmn:incoming>f_join_intake_rules</bpmn:incoming>
+      <bpmn:outgoing>f_rules</bpmn:outgoing>
+    </bpmn:businessRuleTask>
+    <bpmn:sequenceFlow id="f_rules" sourceRef="intake_rules" targetRef="gw_lane" />
+    <bpmn:exclusiveGateway id="gw_lane" name="Rule fired?">
+      <bpmn:incoming>f_rules</bpmn:incoming>
+      <bpmn:outgoing>f_r1</bpmn:outgoing>
+      <bpmn:outgoing>f_r2</bpmn:outgoing>
+      <bpmn:outgoing>f_r3</bpmn:outgoing>
+      <bpmn:outgoing>f_r4</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_r1" name="R1 task exists" sourceRef="gw_lane" targetRef="attach_alert">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'attach'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r2" name="R2 no patched version" sourceRef="gw_lane" targetRef="wait_patched">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'watch'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r3" name="R3 expedite" sourceRef="gw_lane" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'expedite'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r4" name="R4 weekly batch" sourceRef="gw_lane" targetRef="wait_monday">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'batch'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="attach_alert" name="Attach alert to task" operaton:type="external" operaton:topic="step.attach-alert">
+      <bpmn:incoming>f_r1</bpmn:incoming>
+      <bpmn:outgoing>f_attach</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_attach" sourceRef="attach_alert" targetRef="end_attached" />
+    <bpmn:endEvent id="end_attached" name="Attached">
+      <bpmn:incoming>f_attach</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:receiveTask id="wait_patched" name="Wait: patched version (ghsa)" messageRef="msg_patched">
+      <bpmn:incoming>f_r2</bpmn:incoming>
+      <bpmn:outgoing>f_patched</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:boundaryEvent id="t_patched" name="90d" attachedToRef="wait_patched">
+      <bpmn:outgoing>f_patched_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>P90D</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_patched" name="published" sourceRef="wait_patched" targetRef="join_intake_rules" />
+    <bpmn:sequenceFlow id="f_patched_to" sourceRef="t_patched" targetRef="end_expired" />
+    <bpmn:endEvent id="end_expired" name="Watch expired">
+      <bpmn:incoming>f_patched_to</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:intermediateCatchEvent id="wait_monday" name="Batch starts Monday">
+      <bpmn:incoming>f_r4</bpmn:incoming>
+      <bpmn:outgoing>f_monday</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDate>${batchStartsAt}</bpmn:timeDate>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f_monday" sourceRef="wait_monday" targetRef="gw_build_in" />
+    <bpmn:exclusiveGateway id="gw_build_in">
+      <bpmn:incoming>f_r3</bpmn:incoming>
+      <bpmn:incoming>f_monday</bpmn:incoming>
+      <bpmn:incoming>f_default_back</bpmn:incoming>
+      <bpmn:incoming>f_answered</bpmn:incoming>
+      <bpmn:incoming>f_block_retry</bpmn:incoming>
+      <bpmn:incoming>f_ci_red</bpmn:incoming>
+      <bpmn:incoming>f_still_open</bpmn:incoming>
+      <bpmn:outgoing>f_build_in</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_build_in" sourceRef="gw_build_in" targetRef="upgrader" />
+    <bpmn:serviceTask id="upgrader" name="Agent: upgrader@4" operaton:type="external" operaton:topic="agent.upgrader">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="role" value="upgrader@4" />
+          <operaton:property name="outcomes" value="pr_opened,needs_decision,cannot_fix" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_build_in</bpmn:incoming>
+      <bpmn:outgoing>f_upg</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_upg" sourceRef="upgrader" targetRef="gw_upgrader" />
+    <bpmn:exclusiveGateway id="gw_upgrader" name="outcome?">
+      <bpmn:incoming>f_upg</bpmn:incoming>
+      <bpmn:outgoing>f_pr_opened</bpmn:outgoing>
+      <bpmn:outgoing>f_needs_decision</bpmn:outgoing>
+      <bpmn:outgoing>f_cannot_fix</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_pr_opened" name="pr_opened" sourceRef="gw_upgrader" targetRef="join_wait_ci">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'pr_opened'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_needs_decision" name="needs_decision" sourceRef="gw_upgrader" targetRef="ask_decision">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'needs_decision'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_cannot_fix" name="cannot_fix" sourceRef="gw_upgrader" targetRef="lead">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'cannot_fix'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:userTask id="ask_decision" name="Question (tier 3): owner decides" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="tier" value="3" />
+        </operaton:properties>
+        <operaton:formData>
+          <operaton:formField id="answer" label="Answer" type="enum" defaultValue="yes">
+            <operaton:value id="yes" name="yes" />
+            <operaton:value id="no" name="no" />
+          </operaton:formField>
+        </operaton:formData>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_needs_decision</bpmn:incoming>
+      <bpmn:outgoing>f_answered</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="t_decision" name="4h" attachedToRef="ask_decision">
+      <bpmn:outgoing>f_decision_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT4H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_decision_to" sourceRef="t_decision" targetRef="default_decision" />
+    <bpmn:intermediateThrowEvent id="default_decision" name="Take default">
+      <bpmn:extensionElements>
+        <operaton:inputOutput>
+          <operaton:outputParameter name="answer">${questionDefault}</operaton:outputParameter>
+          <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+        </operaton:inputOutput>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_decision_to</bpmn:incoming>
+      <bpmn:outgoing>f_default_back</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_back" sourceRef="default_decision" targetRef="gw_build_in" />
+    <bpmn:sequenceFlow id="f_answered" name="answered" sourceRef="ask_decision" targetRef="gw_build_in" />
+    <bpmn:serviceTask id="lead" name="Agent: lead" operaton:type="external" operaton:topic="agent.lead">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="role" value="lead" />
+          <operaton:property name="outcomes" value="detach_item,escalate" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_cannot_fix</bpmn:incoming>
+      <bpmn:outgoing>f_lead</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_lead" sourceRef="lead" targetRef="gw_lead" />
+    <bpmn:exclusiveGateway id="gw_lead" name="outcome?">
+      <bpmn:incoming>f_lead</bpmn:incoming>
+      <bpmn:outgoing>f_detach</bpmn:outgoing>
+      <bpmn:outgoing>f_escalate</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_detach" name="detach_item" sourceRef="gw_lead" targetRef="open_followup">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'detach_item'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_escalate" name="escalate" sourceRef="gw_lead" targetRef="owner_blocks">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'escalate'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="open_followup" name="Open follow-up task" operaton:type="external" operaton:topic="step.open-followup">
+      <bpmn:incoming>f_detach</bpmn:incoming>
+      <bpmn:outgoing>f_followup</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_followup" sourceRef="open_followup" targetRef="end_detached" />
+    <bpmn:endEvent id="end_detached" name="Detached">
+      <bpmn:incoming>f_followup</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:userTask id="owner_blocks" name="Block (tier 4): owner decides" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="tier" value="4" />
+        </operaton:properties>
+        <operaton:formData>
+          <operaton:formField id="answer" label="Answer" type="enum">
+            <operaton:value id="retry" name="retry" />
+            <operaton:value id="abandon" name="abandon" />
+          </operaton:formField>
+        </operaton:formData>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_escalate</bpmn:incoming>
+      <bpmn:outgoing>f_block_ans</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="t_block" name="every 8h" cancelActivity="false" attachedToRef="owner_blocks">
+      <bpmn:outgoing>f_block_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeCycle>R/PT8H</bpmn:timeCycle>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_block_to" sourceRef="t_block" targetRef="escalate_block" />
+    <bpmn:serviceTask id="escalate_block" name="Escalate (lead picks who)" operaton:type="external" operaton:topic="step.escalate">
+      <bpmn:incoming>f_block_to</bpmn:incoming>
+      <bpmn:outgoing>f_esc_end</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_esc_end" sourceRef="escalate_block" targetRef="end_escalated" />
+    <bpmn:endEvent id="end_escalated" name="Escalation sent">
+      <bpmn:incoming>f_esc_end</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_block_ans" sourceRef="owner_blocks" targetRef="gw_block" />
+    <bpmn:exclusiveGateway id="gw_block" name="answer?">
+      <bpmn:incoming>f_block_ans</bpmn:incoming>
+      <bpmn:outgoing>f_block_retry</bpmn:outgoing>
+      <bpmn:outgoing>f_block_abandon</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_block_retry" name="retry" sourceRef="gw_block" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'retry'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_block_abandon" name="abandon" sourceRef="gw_block" targetRef="join_end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:exclusiveGateway id="join_wait_ci">
+      <bpmn:incoming>f_pr_opened</bpmn:incoming>
+      <bpmn:incoming>f_ci_again</bpmn:incoming>
+      <bpmn:outgoing>f_join_wait_ci</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:receiveTask id="wait_ci" name="Wait: CI on headSha" messageRef="msg_ci">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="matchKey" value="sha:${headSha}" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_join_wait_ci</bpmn:incoming>
+      <bpmn:outgoing>f_ci</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:boundaryEvent id="t_ci" name="30m" attachedToRef="wait_ci">
+      <bpmn:outgoing>f_ci_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT30M</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_ci" sourceRef="wait_ci" targetRef="gw_ci" />
+    <bpmn:exclusiveGateway id="gw_ci" name="conclusion?">
+      <bpmn:incoming>f_ci</bpmn:incoming>
+      <bpmn:outgoing>f_ci_green</bpmn:outgoing>
+      <bpmn:outgoing>f_ci_red</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_ci_green" name="green" sourceRef="gw_ci" targetRef="join_wait_review">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${ciConclusion == 'green'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_red" name="red" sourceRef="gw_ci" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${ciConclusion != 'green'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_to" sourceRef="t_ci" targetRef="gw_ci_retry" />
+    <bpmn:exclusiveGateway id="gw_ci_retry" name="tries left?">
+      <bpmn:incoming>f_ci_to</bpmn:incoming>
+      <bpmn:outgoing>f_ci_retry</bpmn:outgoing>
+      <bpmn:outgoing>f_ci_fail</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_ci_retry" name="ciTries &#60; 3" sourceRef="gw_ci_retry" targetRef="count_ci_try">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${(execution.getVariable('ciTries') == null ? 0 : ciTries) &lt; 3}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_fail" name="out of tries" sourceRef="gw_ci_retry" targetRef="end_failed">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${(execution.getVariable('ciTries') == null ? 0 : ciTries) &gt;= 3}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:intermediateThrowEvent id="count_ci_try" name="Retry the wait">
+      <bpmn:extensionElements>
+        <operaton:inputOutput>
+          <operaton:outputParameter name="ciTries">${(execution.getVariable('ciTries') == null ? 0 : ciTries) + 1}</operaton:outputParameter>
+        </operaton:inputOutput>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_ci_retry</bpmn:incoming>
+      <bpmn:outgoing>f_ci_again</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_ci_again" sourceRef="count_ci_try" targetRef="join_wait_ci" />
+    <bpmn:endEvent id="end_failed" name="Failed: CI never reported">
+      <bpmn:incoming>f_ci_fail</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="join_wait_review">
+      <bpmn:incoming>f_ci_green</bpmn:incoming>
+      <bpmn:incoming>f_keep_waiting</bpmn:incoming>
+      <bpmn:outgoing>f_join_wait_review</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:receiveTask id="wait_review" name="Wait: required approval (pr)" messageRef="msg_review">
+      <bpmn:incoming>f_join_wait_review</bpmn:incoming>
+      <bpmn:outgoing>f_review</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:boundaryEvent id="t_review" name="24h" attachedToRef="wait_review">
+      <bpmn:outgoing>f_review_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT24H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_review" name="approved" sourceRef="wait_review" targetRef="merge" />
+    <bpmn:sequenceFlow id="f_review_to" sourceRef="t_review" targetRef="ask_review_overdue" />
+    <bpmn:userTask id="ask_review_overdue" name="Question (tier 3): review overdue" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="tier" value="3" />
+        </operaton:properties>
+        <operaton:formData>
+          <operaton:formField id="answer" label="Answer" type="enum" defaultValue="keep_waiting">
+            <operaton:value id="keep_waiting" name="keep waiting" />
+            <operaton:value id="abandon" name="abandon" />
+          </operaton:formField>
+        </operaton:formData>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_review_to</bpmn:incoming>
+      <bpmn:outgoing>f_review_q</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="t_review_q" name="4h" attachedToRef="ask_review_overdue">
+      <bpmn:outgoing>f_review_q_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT4H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_review_q_to" sourceRef="t_review_q" targetRef="default_review" />
+    <bpmn:intermediateThrowEvent id="default_review" name="Take default: keep_waiting">
+      <bpmn:extensionElements>
+        <operaton:inputOutput>
+          <operaton:outputParameter name="answer">keep_waiting</operaton:outputParameter>
+          <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+        </operaton:inputOutput>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_review_q_to</bpmn:incoming>
+      <bpmn:outgoing>f_default_review</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_review" sourceRef="default_review" targetRef="join_gw_review_ans" />
+    <bpmn:sequenceFlow id="f_review_q" sourceRef="ask_review_overdue" targetRef="join_gw_review_ans" />
+    <bpmn:exclusiveGateway id="join_gw_review_ans">
+      <bpmn:incoming>f_default_review</bpmn:incoming>
+      <bpmn:incoming>f_review_q</bpmn:incoming>
+      <bpmn:outgoing>f_join_gw_review_ans</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:exclusiveGateway id="gw_review_ans" name="answer?">
+      <bpmn:incoming>f_join_gw_review_ans</bpmn:incoming>
+      <bpmn:outgoing>f_keep_waiting</bpmn:outgoing>
+      <bpmn:outgoing>f_review_abandon</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_keep_waiting" name="keep_waiting" sourceRef="gw_review_ans" targetRef="join_wait_review">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'keep_waiting'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_review_abandon" name="abandon" sourceRef="gw_review_ans" targetRef="join_end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:exclusiveGateway id="join_end_abandoned">
+      <bpmn:incoming>f_block_abandon</bpmn:incoming>
+      <bpmn:incoming>f_review_abandon</bpmn:incoming>
+      <bpmn:incoming>f_deploy_abandon</bpmn:incoming>
+      <bpmn:outgoing>f_join_end_abandoned</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="end_abandoned" name="Abandoned">
+      <bpmn:incoming>f_join_end_abandoned</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="merge" name="Merge when branch protection passes" operaton:type="external" operaton:topic="step.merge">
+      <bpmn:incoming>f_review</bpmn:incoming>
+      <bpmn:outgoing>f_merge</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_merge" sourceRef="merge" targetRef="join_wait_deploy" />
+    <bpmn:exclusiveGateway id="join_wait_deploy">
+      <bpmn:incoming>f_merge</bpmn:incoming>
+      <bpmn:incoming>f_deploy_keep</bpmn:incoming>
+      <bpmn:outgoing>f_join_wait_deploy</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:receiveTask id="wait_deploy" name="Wait: deployed to prod (mergeSha)" messageRef="msg_deploy">
+      <bpmn:incoming>f_join_wait_deploy</bpmn:incoming>
+      <bpmn:outgoing>f_deploy</bpmn:outgoing>
+    </bpmn:receiveTask>
+    <bpmn:boundaryEvent id="t_deploy" name="24h" attachedToRef="wait_deploy">
+      <bpmn:outgoing>f_deploy_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT24H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_deploy" name="deployed" sourceRef="wait_deploy" targetRef="check_fixed" />
+    <bpmn:sequenceFlow id="f_deploy_to" sourceRef="t_deploy" targetRef="ask_deploy_overdue" />
+    <bpmn:userTask id="ask_deploy_overdue" name="Question (tier 3): deploy overdue" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="tier" value="3" />
+        </operaton:properties>
+        <operaton:formData>
+          <operaton:formField id="answer" label="Answer" type="enum" defaultValue="keep_waiting">
+            <operaton:value id="keep_waiting" name="keep waiting" />
+            <operaton:value id="abandon" name="abandon" />
+          </operaton:formField>
+        </operaton:formData>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_deploy_to</bpmn:incoming>
+      <bpmn:outgoing>f_deploy_q</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="t_deploy_q" name="4h" attachedToRef="ask_deploy_overdue">
+      <bpmn:outgoing>f_deploy_q_to</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration>PT4H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_deploy_q_to" sourceRef="t_deploy_q" targetRef="default_deploy" />
+    <bpmn:intermediateThrowEvent id="default_deploy" name="Take default: keep_waiting">
+      <bpmn:extensionElements>
+        <operaton:inputOutput>
+          <operaton:outputParameter name="answer">keep_waiting</operaton:outputParameter>
+          <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+        </operaton:inputOutput>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_deploy_q_to</bpmn:incoming>
+      <bpmn:outgoing>f_default_deploy</bpmn:outgoing>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_deploy" sourceRef="default_deploy" targetRef="join_gw_deploy_ans" />
+    <bpmn:sequenceFlow id="f_deploy_q" sourceRef="ask_deploy_overdue" targetRef="join_gw_deploy_ans" />
+    <bpmn:exclusiveGateway id="join_gw_deploy_ans">
+      <bpmn:incoming>f_default_deploy</bpmn:incoming>
+      <bpmn:incoming>f_deploy_q</bpmn:incoming>
+      <bpmn:outgoing>f_join_gw_deploy_ans</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:exclusiveGateway id="gw_deploy_ans" name="answer?">
+      <bpmn:incoming>f_join_gw_deploy_ans</bpmn:incoming>
+      <bpmn:outgoing>f_deploy_keep</bpmn:outgoing>
+      <bpmn:outgoing>f_deploy_abandon</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_deploy_keep" name="keep_waiting" sourceRef="gw_deploy_ans" targetRef="join_wait_deploy">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'keep_waiting'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_deploy_abandon" name="abandon" sourceRef="gw_deploy_ans" targetRef="join_end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="check_fixed" name="Check: alert state = fixed" operaton:type="external" operaton:topic="check.alert-fixed">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="outsideCheck" value="true" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f_deploy</bpmn:incoming>
+      <bpmn:outgoing>f_check</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_check" sourceRef="check_fixed" targetRef="gw_fixed" />
+    <bpmn:exclusiveGateway id="gw_fixed" name="fixed?">
+      <bpmn:incoming>f_check</bpmn:incoming>
+      <bpmn:outgoing>f_fixed</bpmn:outgoing>
+      <bpmn:outgoing>f_still_open</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f_fixed" name="fixed" sourceRef="gw_fixed" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${alertState == 'fixed'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_still_open" name="still open" sourceRef="gw_fixed" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${alertState != 'fixed'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:endEvent id="end_done" name="Done (rescan clean)">
+      <bpmn:incoming>f_fixed</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="f_join_intake_rules" sourceRef="join_intake_rules" targetRef="intake_rules" />
+    <bpmn:sequenceFlow id="f_join_wait_ci" sourceRef="join_wait_ci" targetRef="wait_ci" />
+    <bpmn:sequenceFlow id="f_join_wait_review" sourceRef="join_wait_review" targetRef="wait_review" />
+    <bpmn:sequenceFlow id="f_join_gw_review_ans" sourceRef="join_gw_review_ans" targetRef="gw_review_ans" />
+    <bpmn:sequenceFlow id="f_join_end_abandoned" sourceRef="join_end_abandoned" targetRef="end_abandoned" />
+    <bpmn:sequenceFlow id="f_join_wait_deploy" sourceRef="join_wait_deploy" targetRef="wait_deploy" />
+    <bpmn:sequenceFlow id="f_join_gw_deploy_ans" sourceRef="join_gw_deploy_ans" targetRef="gw_deploy_ans" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="security_patch">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start">
+        <dc:Bounds x="12" y="67.33333333333334" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_intake_rules_di" bpmnElement="join_intake_rules" isMarkerVisible="true">
+        <dc:Bounds x="118" y="52" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="intake_rules_di" bpmnElement="intake_rules">
+        <dc:Bounds x="238" y="37" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_lane_di" bpmnElement="gw_lane" isMarkerVisible="true">
+        <dc:Bounds x="428" y="52" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="attach_alert_di" bpmnElement="attach_alert">
+        <dc:Bounds x="548" y="891.3333333333334" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_attached_di" bpmnElement="end_attached">
+        <dc:Bounds x="738" y="913.3333333333334" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_patched_di" bpmnElement="wait_patched">
+        <dc:Bounds x="548" y="22" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_expired_di" bpmnElement="end_expired">
+        <dc:Bounds x="738" y="95" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_monday_di" bpmnElement="wait_monday">
+        <dc:Bounds x="590" y="211.91666666666669" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_build_in_di" bpmnElement="gw_build_in" isMarkerVisible="true">
+        <dc:Bounds x="738" y="182.16666666666669" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="upgrader_di" bpmnElement="upgrader">
+        <dc:Bounds x="858" y="167.16666666666669" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_upgrader_di" bpmnElement="gw_upgrader" isMarkerVisible="true">
+        <dc:Bounds x="1048" y="182.16666666666669" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_decision_di" bpmnElement="ask_decision">
+        <dc:Bounds x="1168" y="422.33333333333337" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="default_decision_di" bpmnElement="default_decision">
+        <dc:Bounds x="1358" y="647" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="lead_di" bpmnElement="lead">
+        <dc:Bounds x="1168" y="532" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_lead_di" bpmnElement="gw_lead" isMarkerVisible="true">
+        <dc:Bounds x="1404.6666666666667" y="547" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="open_followup_di" bpmnElement="open_followup">
+        <dc:Bounds x="1548" y="802.3333333333334" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_detached_di" bpmnElement="end_detached">
+        <dc:Bounds x="1738" y="824.3333333333334" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="owner_blocks_di" bpmnElement="owner_blocks">
+        <dc:Bounds x="1548" y="523.6666666666667" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="escalate_block_di" bpmnElement="escalate_block">
+        <dc:Bounds x="1738" y="594.3333333333334" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_escalated_di" bpmnElement="end_escalated">
+        <dc:Bounds x="1928" y="616.3333333333334" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_block_di" bpmnElement="gw_block" isMarkerVisible="true">
+        <dc:Bounds x="1761.3333333333333" y="724.3333333333334" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_wait_ci_di" bpmnElement="join_wait_ci" isMarkerVisible="true">
+        <dc:Bounds x="1214.6666666666667" y="178" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_ci_di" bpmnElement="wait_ci">
+        <dc:Bounds x="1358" y="163" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_ci_di" bpmnElement="gw_ci" isMarkerVisible="true">
+        <dc:Bounds x="1571.3333333333333" y="178" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_ci_retry_di" bpmnElement="gw_ci_retry" isMarkerVisible="true">
+        <dc:Bounds x="1594.6666666666667" y="423.6666666666667" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="count_ci_try_di" bpmnElement="count_ci_try">
+        <dc:Bounds x="1738" y="422.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_failed_di" bpmnElement="end_failed">
+        <dc:Bounds x="1738" y="508.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_wait_review_di" bpmnElement="join_wait_review" isMarkerVisible="true">
+        <dc:Bounds x="1784.6666666666667" y="194.66666666666666" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_review_di" bpmnElement="wait_review">
+        <dc:Bounds x="1928" y="179.66666666666666" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_review_overdue_di" bpmnElement="ask_review_overdue">
+        <dc:Bounds x="2118" y="413.33333333333337" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="default_review_di" bpmnElement="default_review">
+        <dc:Bounds x="2315" y="486.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_gw_review_ans_di" bpmnElement="join_gw_review_ans" isMarkerVisible="true">
+        <dc:Bounds x="2451.3333333333335" y="436.6666666666667" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_review_ans_di" bpmnElement="gw_review_ans" isMarkerVisible="true">
+        <dc:Bounds x="2641.3333333333335" y="436.6666666666667" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_end_abandoned_di" bpmnElement="join_end_abandoned" isMarkerVisible="true">
+        <dc:Bounds x="2808" y="445.00000000000006" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_abandoned_di" bpmnElement="end_abandoned">
+        <dc:Bounds x="2928" y="452.00000000000006" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="merge_di" bpmnElement="merge">
+        <dc:Bounds x="2118" y="179.66666666666666" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_wait_deploy_di" bpmnElement="join_wait_deploy" isMarkerVisible="true">
+        <dc:Bounds x="2308" y="186.33333333333334" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_deploy_di" bpmnElement="wait_deploy">
+        <dc:Bounds x="2428" y="171.33333333333334" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_deploy_overdue_di" bpmnElement="ask_deploy_overdue">
+        <dc:Bounds x="2618" y="301.33333333333337" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="default_deploy_di" bpmnElement="default_deploy">
+        <dc:Bounds x="2815" y="374.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="join_gw_deploy_ans_di" bpmnElement="join_gw_deploy_ans" isMarkerVisible="true">
+        <dc:Bounds x="2928" y="324.6666666666667" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_deploy_ans_di" bpmnElement="gw_deploy_ans" isMarkerVisible="true">
+        <dc:Bounds x="3048" y="324.6666666666667" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="check_fixed_di" bpmnElement="check_fixed">
+        <dc:Bounds x="2618" y="171.33333333333334" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="gw_fixed_di" bpmnElement="gw_fixed" isMarkerVisible="true">
+        <dc:Bounds x="2808" y="186.33333333333334" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_done_di" bpmnElement="end_done">
+        <dc:Bounds x="2928" y="201.66666666666669" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_patched_di" bpmnElement="t_patched">
+        <dc:Bounds x="589.5" y="84" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_decision_di" bpmnElement="t_decision">
+        <dc:Bounds x="1209.5" y="484.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_block_di" bpmnElement="t_block">
+        <dc:Bounds x="1589.5" y="585.6666666666667" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_ci_di" bpmnElement="t_ci">
+        <dc:Bounds x="1399.5" y="225" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_review_di" bpmnElement="t_review">
+        <dc:Bounds x="1969.5" y="241.66666666666663" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_review_q_di" bpmnElement="t_review_q">
+        <dc:Bounds x="2159.5" y="475.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_deploy_di" bpmnElement="t_deploy">
+        <dc:Bounds x="2469.5" y="233.33333333333334" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t_deploy_q_di" bpmnElement="t_deploy_q">
+        <dc:Bounds x="2659.5" y="363.33333333333337" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_start_di" bpmnElement="f_start">
+        <di:waypoint x="48" y="85" />
+        <di:waypoint x="118" y="85" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_rules_di" bpmnElement="f_rules">
+        <di:waypoint x="358" y="77" />
+        <di:waypoint x="428" y="77" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_r1_di" bpmnElement="f_r1">
+        <di:waypoint x="478" y="92" />
+        <di:waypoint x="488" y="92" />
+        <di:waypoint x="488" y="931" />
+        <di:waypoint x="548" y="931" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_r2_di" bpmnElement="f_r2">
+        <di:waypoint x="478" y="62" />
+        <di:waypoint x="548" y="62" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_r3_di" bpmnElement="f_r3">
+        <di:waypoint x="478" y="72" />
+        <di:waypoint x="508" y="72" />
+        <di:waypoint x="508" y="201" />
+        <di:waypoint x="738" y="201" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_r4_di" bpmnElement="f_r4">
+        <di:waypoint x="478" y="82" />
+        <di:waypoint x="498" y="82" />
+        <di:waypoint x="498" y="230" />
+        <di:waypoint x="590" y="230" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_attach_di" bpmnElement="f_attach">
+        <di:waypoint x="668" y="931" />
+        <di:waypoint x="738" y="931" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_patched_di" bpmnElement="f_patched">
+        <di:waypoint x="668" y="62" />
+        <di:waypoint x="678" y="62" />
+        <di:waypoint x="678" y="12" />
+        <di:waypoint x="58" y="12" />
+        <di:waypoint x="58" y="69" />
+        <di:waypoint x="118" y="69" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_patched_to_di" bpmnElement="f_patched_to">
+        <di:waypoint x="608" y="120" />
+        <di:waypoint x="608" y="113" />
+        <di:waypoint x="738" y="113" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_monday_di" bpmnElement="f_monday">
+        <di:waypoint x="626" y="230" />
+        <di:waypoint x="678" y="230" />
+        <di:waypoint x="678" y="207" />
+        <di:waypoint x="738" y="207" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_build_in_di" bpmnElement="f_build_in">
+        <di:waypoint x="788" y="207" />
+        <di:waypoint x="858" y="207" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_upg_di" bpmnElement="f_upg">
+        <di:waypoint x="978" y="207" />
+        <di:waypoint x="1048" y="207" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_pr_opened_di" bpmnElement="f_pr_opened">
+        <di:waypoint x="1098" y="195" />
+        <di:waypoint x="1215" y="195" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_needs_decision_di" bpmnElement="f_needs_decision">
+        <di:waypoint x="1098" y="207" />
+        <di:waypoint x="1118" y="207" />
+        <di:waypoint x="1118" y="462" />
+        <di:waypoint x="1168" y="462" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_cannot_fix_di" bpmnElement="f_cannot_fix">
+        <di:waypoint x="1098" y="220" />
+        <di:waypoint x="1108" y="220" />
+        <di:waypoint x="1108" y="572" />
+        <di:waypoint x="1168" y="572" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_decision_to_di" bpmnElement="f_decision_to">
+        <di:waypoint x="1228" y="520" />
+        <di:waypoint x="1228" y="513" />
+        <di:waypoint x="1308" y="513" />
+        <di:waypoint x="1308" y="665" />
+        <di:waypoint x="1358" y="665" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_default_back_di" bpmnElement="f_default_back">
+        <di:waypoint x="1394" y="665" />
+        <di:waypoint x="1488" y="665" />
+        <di:waypoint x="1488" y="903" />
+        <di:waypoint x="688" y="903" />
+        <di:waypoint x="688" y="213" />
+        <di:waypoint x="738" y="213" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_answered_di" bpmnElement="f_answered">
+        <di:waypoint x="1288" y="462" />
+        <di:waypoint x="1298" y="462" />
+        <di:waypoint x="1298" y="622" />
+        <di:waypoint x="708" y="622" />
+        <di:waypoint x="708" y="226" />
+        <di:waypoint x="738" y="226" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_lead_di" bpmnElement="f_lead">
+        <di:waypoint x="1288" y="572" />
+        <di:waypoint x="1405" y="572" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_detach_di" bpmnElement="f_detach">
+        <di:waypoint x="1455" y="580" />
+        <di:waypoint x="1498" y="580" />
+        <di:waypoint x="1498" y="842" />
+        <di:waypoint x="1548" y="842" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_escalate_di" bpmnElement="f_escalate">
+        <di:waypoint x="1455" y="564" />
+        <di:waypoint x="1548" y="564" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_followup_di" bpmnElement="f_followup">
+        <di:waypoint x="1668" y="842" />
+        <di:waypoint x="1738" y="842" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_block_to_di" bpmnElement="f_block_to">
+        <di:waypoint x="1608" y="622" />
+        <di:waypoint x="1608" y="634" />
+        <di:waypoint x="1738" y="634" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_esc_end_di" bpmnElement="f_esc_end">
+        <di:waypoint x="1858" y="634" />
+        <di:waypoint x="1928" y="634" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_block_ans_di" bpmnElement="f_block_ans">
+        <di:waypoint x="1668" y="564" />
+        <di:waypoint x="1678" y="564" />
+        <di:waypoint x="1678" y="749" />
+        <di:waypoint x="1761" y="749" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_block_retry_di" bpmnElement="f_block_retry">
+        <di:waypoint x="1811" y="758" />
+        <di:waypoint x="1868" y="758" />
+        <di:waypoint x="1868" y="892" />
+        <di:waypoint x="698" y="892" />
+        <di:waypoint x="698" y="220" />
+        <di:waypoint x="738" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_block_abandon_di" bpmnElement="f_block_abandon">
+        <di:waypoint x="1811" y="741" />
+        <di:waypoint x="2748" y="741" />
+        <di:waypoint x="2748" y="483" />
+        <di:waypoint x="2808" y="483" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_di" bpmnElement="f_ci">
+        <di:waypoint x="1478" y="203" />
+        <di:waypoint x="1571" y="203" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_green_di" bpmnElement="f_ci_green">
+        <di:waypoint x="1621" y="211" />
+        <di:waypoint x="1785" y="211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_red_di" bpmnElement="f_ci_red">
+        <di:waypoint x="1621" y="195" />
+        <di:waypoint x="1678" y="195" />
+        <di:waypoint x="1678" y="152" />
+        <di:waypoint x="708" y="152" />
+        <di:waypoint x="708" y="188" />
+        <di:waypoint x="738" y="188" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_to_di" bpmnElement="f_ci_to">
+        <di:waypoint x="1418" y="261" />
+        <di:waypoint x="1418" y="449" />
+        <di:waypoint x="1595" y="449" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_retry_di" bpmnElement="f_ci_retry">
+        <di:waypoint x="1645" y="440" />
+        <di:waypoint x="1738" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_fail_di" bpmnElement="f_ci_fail">
+        <di:waypoint x="1645" y="457" />
+        <di:waypoint x="1678" y="457" />
+        <di:waypoint x="1678" y="526" />
+        <di:waypoint x="1738" y="526" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_ci_again_di" bpmnElement="f_ci_again">
+        <di:waypoint x="1774" y="440" />
+        <di:waypoint x="1868" y="440" />
+        <di:waypoint x="1868" y="412" />
+        <di:waypoint x="1128" y="412" />
+        <di:waypoint x="1128" y="211" />
+        <di:waypoint x="1215" y="211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_review_di" bpmnElement="f_review">
+        <di:waypoint x="2048" y="220" />
+        <di:waypoint x="2118" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_review_to_di" bpmnElement="f_review_to">
+        <di:waypoint x="1988" y="278" />
+        <di:waypoint x="1988" y="453" />
+        <di:waypoint x="2118" y="453" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_review_q_to_di" bpmnElement="f_review_q_to">
+        <di:waypoint x="2178" y="511" />
+        <di:waypoint x="2178" y="504" />
+        <di:waypoint x="2315" y="504" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_default_review_di" bpmnElement="f_default_review">
+        <di:waypoint x="2351" y="504" />
+        <di:waypoint x="2368" y="504" />
+        <di:waypoint x="2368" y="470" />
+        <di:waypoint x="2451" y="470" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_review_q_di" bpmnElement="f_review_q">
+        <di:waypoint x="2238" y="453" />
+        <di:waypoint x="2451" y="453" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_keep_waiting_di" bpmnElement="f_keep_waiting">
+        <di:waypoint x="2691" y="453" />
+        <di:waypoint x="2748" y="453" />
+        <di:waypoint x="2748" y="402" />
+        <di:waypoint x="1678" y="402" />
+        <di:waypoint x="1678" y="228" />
+        <di:waypoint x="1785" y="228" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_review_abandon_di" bpmnElement="f_review_abandon">
+        <di:waypoint x="2691" y="470" />
+        <di:waypoint x="2808" y="470" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_merge_di" bpmnElement="f_merge">
+        <di:waypoint x="2238" y="220" />
+        <di:waypoint x="2308" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_di" bpmnElement="f_deploy">
+        <di:waypoint x="2548" y="211" />
+        <di:waypoint x="2618" y="211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_to_di" bpmnElement="f_deploy_to">
+        <di:waypoint x="2488" y="269" />
+        <di:waypoint x="2488" y="341" />
+        <di:waypoint x="2618" y="341" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_q_to_di" bpmnElement="f_deploy_q_to">
+        <di:waypoint x="2678" y="399" />
+        <di:waypoint x="2678" y="392" />
+        <di:waypoint x="2815" y="392" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_default_deploy_di" bpmnElement="f_default_deploy">
+        <di:waypoint x="2851" y="392" />
+        <di:waypoint x="2868" y="392" />
+        <di:waypoint x="2868" y="358" />
+        <di:waypoint x="2928" y="358" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_q_di" bpmnElement="f_deploy_q">
+        <di:waypoint x="2738" y="341" />
+        <di:waypoint x="2928" y="341" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_keep_di" bpmnElement="f_deploy_keep">
+        <di:waypoint x="3098" y="341" />
+        <di:waypoint x="3108" y="341" />
+        <di:waypoint x="3108" y="160" />
+        <di:waypoint x="2248" y="160" />
+        <di:waypoint x="2248" y="203" />
+        <di:waypoint x="2308" y="203" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_deploy_abandon_di" bpmnElement="f_deploy_abandon">
+        <di:waypoint x="3098" y="358" />
+        <di:waypoint x="3108" y="358" />
+        <di:waypoint x="3108" y="420" />
+        <di:waypoint x="2758" y="420" />
+        <di:waypoint x="2758" y="458" />
+        <di:waypoint x="2808" y="458" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_check_di" bpmnElement="f_check">
+        <di:waypoint x="2738" y="211" />
+        <di:waypoint x="2808" y="211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_fixed_di" bpmnElement="f_fixed">
+        <di:waypoint x="2858" y="220" />
+        <di:waypoint x="2928" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_still_open_di" bpmnElement="f_still_open">
+        <di:waypoint x="2858" y="203" />
+        <di:waypoint x="2868" y="203" />
+        <di:waypoint x="2868" y="141" />
+        <di:waypoint x="678" y="141" />
+        <di:waypoint x="678" y="195" />
+        <di:waypoint x="738" y="195" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_intake_rules_di" bpmnElement="f_join_intake_rules">
+        <di:waypoint x="168" y="77" />
+        <di:waypoint x="238" y="77" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_wait_ci_di" bpmnElement="f_join_wait_ci">
+        <di:waypoint x="1265" y="203" />
+        <di:waypoint x="1358" y="203" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_wait_review_di" bpmnElement="f_join_wait_review">
+        <di:waypoint x="1835" y="220" />
+        <di:waypoint x="1928" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_gw_review_ans_di" bpmnElement="f_join_gw_review_ans">
+        <di:waypoint x="2501" y="462" />
+        <di:waypoint x="2641" y="462" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_end_abandoned_di" bpmnElement="f_join_end_abandoned">
+        <di:waypoint x="2858" y="470" />
+        <di:waypoint x="2928" y="470" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_wait_deploy_di" bpmnElement="f_join_wait_deploy">
+        <di:waypoint x="2358" y="211" />
+        <di:waypoint x="2428" y="211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f_join_gw_deploy_ans_di" bpmnElement="f_join_gw_deploy_ans">
+        <di:waypoint x="2978" y="350" />
+        <di:waypoint x="3048" y="350" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

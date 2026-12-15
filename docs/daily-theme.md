@@ -1,7 +1,7 @@
 # Theme of the day
 
 A dated reskin of both UIs (the full UI at `/termag/` and the simple UI at
-`/termag/chat`), one per day, inspired by the season, Oakland's weather and
+`/termag/`), one per day, inspired by the season, Oakland's weather and
 what happened on that date. People opt in from Settings → Appearance; the
 whole thing is behind `daily-theme-enabled`.
 

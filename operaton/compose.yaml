@@ -1,0 +1,64 @@
+# Local run of termag's Operaton image.
+#
+#   OPERATON_ADMIN_PASSWORD='<a local throwaway, 10+ chars, mixed case, digit, symbol>' \
+#     docker compose -f operaton/compose.yaml up -d --build
+#   curl -u "termag:$OPERATON_ADMIN_PASSWORD" localhost:18080/engine-rest/version
+#   docker compose -f operaton/compose.yaml down -v
+#
+# What is real and what is a stand-in for Aurora + ECS:
+#   * the image, its config and the JDBC URL shape are the production ones;
+#     the database and role come from operaton/bootstrap.sql, run unchanged;
+#   * the JDBC wrapper's iam plugin really mints an RDS auth token, signed with
+#     credentials the SDK fetches the way it does on Fargate (from a container
+#     credentials endpoint; here `ecs-credentials`, which hands out fake keys);
+#   * Postgres trusts the connection instead of checking the token (it cannot:
+#     only RDS can), and there is no TLS (Aurora: sslmode=verify-full).
+name: termag-operaton
+
+services:
+  pg:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: local-throwaway
+      # Stand-in for RDS's token check: any password is accepted.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "log_connections=on"]
+    volumes:
+      - ./local/init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+      - ./bootstrap.sql:/bootstrap.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "operaton"]
+      interval: 2s
+      retries: 30
+
+  # The Fargate task-role endpoint, on loopback in the network namespace that
+  # Operaton shares (network_mode below), as the SDK requires for a full URI.
+  ecs-credentials:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/ecs-credentials.py"]
+    volumes:
+      - ./local/ecs-credentials.py:/ecs-credentials.py:ro
+    ports:
+      - "127.0.0.1:18080:8080"
+
+  operaton:
+    build: .
+    image: termag-operaton:local
+    network_mode: service:ecs-credentials
+    depends_on:
+      pg: { condition: service_healthy }
+      ecs-credentials: { condition: service_started }
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      # Production shape: wrapper driver, iam plugin, the cluster's hostname as
+      # the token's host. Locally the socket goes to `pg` and TLS is off.
+      SPRING_DATASOURCE_URL: >-
+        jdbc:aws-wrapper:postgresql://pg:5432/operaton?wrapperPlugins=iam&iamHost=operaton.cluster-local.us-east-2.rds.amazonaws.com&iamDefaultPort=5432&sslmode=disable${JDBC_EXTRA_PARAMS:-}
+      SPRING_DATASOURCE_USERNAME: operaton
+      AWS_REGION: us-east-2
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: http://127.0.0.1:51679/v2/credentials/local
+      OPERATON_ADMIN_USER: termag
+      OPERATON_ADMIN_PASSWORD: ${OPERATON_ADMIN_PASSWORD:?set a local throwaway password}
+      JDBC_WRAPPER_LOG_LEVEL: ${JDBC_WRAPPER_LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-}

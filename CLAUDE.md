@@ -6,11 +6,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `AGENTS.md` in this directory is the entry point to the maintained reference for this repo: what it
 is, the layout, the architecture, build/run/test commands, and an index of everything else. The full
-text it indexes is in `docs/agents/`: the domain model, data and schema, configuration,
-observability, integration surfaces, and the gotchas (`AGENTS.md` lists each gotcha's one-line
+text it indexes is in `docs/agents/`: the domain model, repository layout, architecture, build and
+test, data and schema, configuration, observability, integration surfaces, and the gotchas (`AGENTS.md` lists each gotcha's one-line
 rule; `docs/agents/gotchas.md` says why it holds). Neither is loaded into context automatically. Read
-`AGENTS.md` before anything beyond a trivial edit, and the matching `docs/agents/` file (above all
-the gotchas) before touching:
+`AGENTS.md` before anything beyond a trivial edit, and follow its Pull requests section before
+committing or publishing. Read the matching `docs/agents/` file (above all the gotchas) before touching:
 
 - **status handling** (Claude hooks, Codex bridge, tmux poller, working-time attribution) — the
   densest concentration of gotchas in the repo
@@ -52,10 +52,3 @@ rewrite, backed by a test; nothing in `docs/agents/` steers it. Gotchas have no 
 must survive a sweep has to be written in `AGENTS.md` itself (`docs/agents/gotchas.md` says how;
 `backend/src/docsLists.test.ts` fails on a sweep that renumbers or reorders the index). Cite a gotcha
 by subject or slug.
-
-## Before your first commit here
-
-Work in a fresh worktree per PR, created from `origin/main` under `.worktrees/` — never switch
-branches inside a worktree another session may be using.
-
-Run `pre-commit install`. The gitleaks hook blocks secrets in staged content — code, comments and docs alike.
