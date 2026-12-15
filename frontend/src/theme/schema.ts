@@ -14,6 +14,11 @@ export type ThemeBackground =
 
 export type ThemePalette = 'dark' | 'light';
 
+// What the person chose: a palette, or 'system' (Match my computer), which
+// follows the device's light or dark setting (prefers-color-scheme) and is
+// resolved to a ThemePalette where it applies (frontend theme/apply.ts).
+export type ThemePaletteChoice = ThemePalette | 'system';
+
 // The face terminals are set in. Maple Mono (the default) is rounder than the
 // JetBrains Mono of --font-mono, with a cursive italic; JetBrains Mono's
 // italic is a plain slant. Code blocks and the file viewer keep --font-mono.
@@ -24,7 +29,8 @@ export interface ThemeSettings {
   background: ThemeBackground;
   // The colour palette. Absent means dark, and dark is stored that way, so
   // DEFAULT_THEME and every theme saved before the key existed read as dark.
-  palette?: ThemePalette;
+  // 'system' follows the device's setting.
+  palette?: ThemePaletteChoice;
   // The working-time thermometer and warp-speed readout in the sidebar footer. Opt-in.
   sidebarActivity: boolean;
   // The MetaTerm entry (and the pinned MetaTerm row) at the top of the project
@@ -139,8 +145,8 @@ export function validateTheme(input: unknown): ThemeValidation {
   for (const key of ['sidebarActivity', 'sidebarMetaTerm', 'sidebarShowStopped', 'sidebarHideAskBoxes', 'sidebarAskChats', 'starfieldTurkeys', 'dailyTheme'] as const) {
     if (key in input && typeof input[key] !== 'boolean') return { ok: false, error: `${key} must be a boolean` };
   }
-  if ('palette' in input && input.palette !== 'dark' && input.palette !== 'light') {
-    return { ok: false, error: 'palette must be "dark" or "light"' };
+  if ('palette' in input && input.palette !== 'dark' && input.palette !== 'light' && input.palette !== 'system') {
+    return { ok: false, error: 'palette must be "dark", "light" or "system"' };
   }
   if ('terminalFont' in input && input.terminalFont !== 'maple' && input.terminalFont !== 'jetbrains') {
     return { ok: false, error: 'terminalFont must be "maple" or "jetbrains"' };
@@ -150,7 +156,7 @@ export function validateTheme(input: unknown): ThemeValidation {
     theme: {
       version: THEME_VERSION,
       background: bg.background,
-      ...(input.palette === 'light' ? { palette: 'light' as const } : {}),
+      ...(input.palette === 'light' || input.palette === 'system' ? { palette: input.palette } : {}),
       sidebarActivity: input.sidebarActivity === true,
       sidebarMetaTerm: input.sidebarMetaTerm === true,
       sidebarShowStopped: input.sidebarShowStopped === true,
@@ -185,7 +191,7 @@ export function normalizeTheme(input: unknown): ThemeSettings {
   return {
     version: THEME_VERSION,
     background: bg.ok ? bg.background : DEFAULT_THEME.background,
-    ...(input.palette === 'light' ? { palette: 'light' as const } : {}),
+    ...(input.palette === 'light' || input.palette === 'system' ? { palette: input.palette } : {}),
     sidebarActivity: input.sidebarActivity === true,
     sidebarMetaTerm: input.sidebarMetaTerm === true,
     sidebarShowStopped: input.sidebarShowStopped === true,

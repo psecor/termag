@@ -1,0 +1,49 @@
+/* The process and instance pages (ProcessPage.tsx, ProcessInstancePage.tsx), on the automation pages' cards (automations.css). */
+.ap-page { font-family: var(--font-ui); }
+.ap-page code { font-family: var(--font-mono); font-size: 12px; }
+.ap-facts { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }
+.ap-chip {
+  flex-shrink: 0; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 999px; margin-left: 8px;
+  border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; font-family: var(--font-ui);
+}
+.ap-chip[data-tone="ok"] { color: var(--success); border-color: color-mix(in srgb, var(--success) 45%, transparent); }
+.ap-chip[data-tone="warn"] { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.ap-chip[data-tone="run"] { color: #2f7de1; border-color: rgba(47, 125, 225, 0.45); }
+.ap-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ap-table :is([role="columnheader"], [role="rowheader"], [role="gridcell"]) { padding: 7px 10px; text-align: start; vertical-align: top; }
+.ap-table [role="columnheader"] { color: var(--text-secondary); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.ap-table [role="row"] + [role="row"] :is([role="rowheader"], [role="gridcell"]) { border-top: 1px solid var(--border); }
+.ap-table a { color: var(--accent); }
+.ap-value { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ap-tabs [role="tabpanel"] { padding-top: 8px; overflow-x: auto; }
+/* What a step set: a short list, at least 14 characters wide, wrapping between words (never a character per line);
+   a word longer than the column breaks only where it must. LaunchPad's cells don't wrap, so the step's name and
+   this cell are let wrap on words, which keeps the steps table inside its card at 1440 px. */
+.ap-table [role="rowheader"], .ap-table [role="gridcell"]:has(> .ap-set) { white-space: normal; }
+.ap-set { list-style: none; margin: 0; padding: 0; min-width: 14ch; max-width: 42ch; }
+.ap-set li + li { margin-top: 3px; }
+.ap-set .ap-value { white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; }
+.ap-set .ap-set-more { margin-left: 4px; vertical-align: baseline; }
+.ap-why-start .ap-set { display: inline-flex; flex-wrap: wrap; gap: 4px 12px; max-width: none; vertical-align: top; }
+.ap-why-start .ap-set li + li { margin-top: 0; }
+.ap-why-decision strong { font-weight: 600; }
+.ap-why-raw { display: inline-block; margin-left: 6px; vertical-align: baseline; }
+.ap-why-raw code { display: block; margin-top: 4px; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-secondary); }
+.ap-list { margin: 0; padding-left: 18px; font-size: 13px; }
+.ap-list li + li { margin-top: 4px; }
+.ap-page .bpmnv-swatch { display: inline-block; vertical-align: -1px; }
+.ap-approval + .ap-approval { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.ap-approval h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+.ap-approval-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.ap-diff-line .ap-list { margin-top: 4px; }
+.ap-diff-line [role="button"], .ap-diff-line button { margin-left: 6px; vertical-align: middle; }
+/* What an agent said about its outcome (`result --why`): its words, set apart from the sentence termag wrote. */
+.ap-why-said { margin-top: 3px; color: var(--text-secondary); font-size: 13px; white-space: normal; overflow-wrap: anywhere; max-width: 72ch; }
+.ap-why-said-who { font-weight: 600; }
+.ap-why-said-text { font-style: italic; }
+.ap-session { white-space: nowrap; }
+.ap-why-said .ap-session { margin-left: 4px; }
+.ap-session a { color: var(--accent); }
+/* The Attempts tab's outcome cell wraps the reason on words, as the steps tab's Set column does. */
+.ap-table [role="gridcell"]:has(> .ap-outcome) { white-space: normal; }
+.ap-outcome { min-width: 26ch; max-width: 48ch; }

@@ -98,10 +98,12 @@ interface PhoneTerminalProps {
   projectId: string;
   workstream: string;
   instanceId?: string | null;
+  boxOwner?: string | null;
+  collaborator?: boolean;
 }
 
 /** The overlay's Terminal tab: the pane, and the key bar under it. */
-export function PhoneTerminal({ sessionName, projectId, workstream, instanceId }: PhoneTerminalProps) {
+export function PhoneTerminal({ sessionName, projectId, workstream, instanceId, boxOwner, collaborator }: PhoneTerminalProps) {
   const handle = useRef<TerminalHandle | null>(null);
   const [ctrl, setCtrlState] = useState(false);
   // The transform runs in xterm's onData, outside React: it reads the ref.
@@ -127,6 +129,8 @@ export function PhoneTerminal({ sessionName, projectId, workstream, instanceId }
           projectId={projectId}
           workstream={workstream}
           instanceId={instanceId}
+          boxOwner={boxOwner}
+          collaborator={collaborator}
           active={true}
           onReady={onReady}
           transformInput={transformInput}

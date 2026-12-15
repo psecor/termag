@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyEvent, emptyChat } from './sdkChat';
 import { subagentsOf } from './subagents';
-import { findSubagent, historySubagents, keptNested, keptSessionAgents, nestedSubagents, sentAsks, sessionAgentsGoing, sessionAgentsSource } from './sessionAgents';
+import { findSubagent, historySubagents, keptNested, keptSessionAgents, nestedSubagents, paneAnswerSubagents, sentAsks, sessionAgentsGoing, sessionAgentsSource } from './sessionAgents';
 import type { ChatAskThread } from './asks';
 
 const call = (id: string, description: string, background = false) => ({ type: 'tool_use', id, name: 'Agent', input: { description, prompt: 'go', subagent_type: 'general-purpose', run_in_background: background } });
@@ -44,7 +44,7 @@ describe('a subagent\'s own subagents', () => {
     { type: 'assistant', message: { id: 'm1', content: [call('outer', 'Outer')] } },
     { type: 'assistant', parent_tool_use_id: 'outer', message: { id: 's1', content: [{ type: 'tool_use', id: 'inner', name: 'Agent', input: { description: 'Inner', prompt: 'go' } }] } },
     { type: 'system', subtype: 'task_started', task_id: 'ainner', tool_use_id: 'inner', description: 'Inner', task_type: 'local_agent', is_backgrounded: false },
-  ].reduce(applyEvent, emptyChat);
+  ].reduce((s, e) => applyEvent(s, e), emptyChat);
 
   it('are under the one that started it, and its tab finds them there', () => {
     const list = subagentsOf(state);
@@ -66,5 +66,16 @@ describe('the asks a session sent', () => {
     expect(asks.map(a => [a.title, a.state])).toEqual([['Ask 1', 'done'], ['Ask 2', 'working']]);
     expect(sessionAgentsGoing(keptSessionAgents([], asks))).toBe(true);
     expect(sessionAgentsGoing(keptSessionAgents([], asks.slice(0, 1)))).toBe(false);
+  });
+});
+
+describe('paneAnswerSubagents', () => {
+  it('passes the live process\'s start through, so one an earlier process left has stopped', () => {
+    const old = {
+      agentId: 'a301', toolUseId: 'toolu_old', agentType: 'Explore', description: 'Map worktree plumbing', background: true, model: null,
+      finished: false, startedAt: '2026-10-14T19:55:31.000Z', updatedAt: '2026-10-14T19:57:49.000Z', prompt: null, report: null,
+    };
+    const views = paneAnswerSubagents({ available: true, running: true, session: { sessionId: 's1', startedAt: Date.parse('2026-11-16T09:50:19.000Z') }, subagents: [old], alongside: [] });
+    expect(views.map(v => [v.status, v.earlierProcess])).toEqual([['stopped', true]]);
   });
 });

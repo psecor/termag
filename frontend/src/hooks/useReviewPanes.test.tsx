@@ -42,7 +42,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('useReviewPanes (docs/parallel-reviews.md)', () => {
+describe('useReviewPanes', () => {
   it('shows a started pane at once, open, and keeps it when the push lands', () => {
     status = { reviews: [r(1, 646)] };
     rerender();

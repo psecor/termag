@@ -33,7 +33,8 @@ import type { InboxRow } from '../../mobile/inbox';
 import { spaceRecents } from '../../chat/recents';
 import { FILE_SHARE_EVENT, type FileShareChange } from '../../chat/fileShare';
 import { ChatHistoryButton, ChatMoreButton, SidePanelButton, useChatChrome } from './chatChrome';
-import { CloseAndBackButton } from './TabClose';
+import { ChatNavButtons } from './ChatNavButtons';
+import { CloseTabButton } from './TabClose';
 import { AgentIcon, FileIcon, FolderIcon, plainClick } from './OpenItems';
 import { usePanelFiles } from './panelFiles';
 import { useSpaceListingLive } from './SpaceFileLive';
@@ -43,6 +44,7 @@ import { Caret, Highlight, SearchIcon, sessionKey, useAgentTree, type AgentKey }
 import type { MenuAction } from './ContextMenu';
 import { useAutomations } from '../../chat/useAutomations';
 import { automationsIn, searchAutomations } from '../../chat/automationPlaces';
+import { PaneInboxBell } from './InboxBell';
 
 function apiError(err: unknown, fallback: string): string {
   return (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? fallback;
@@ -137,6 +139,8 @@ type PanelProps = {
   head?: React.ReactNode;
   /** In place of "No agents or files yet." when the space has neither. */
   empty?: React.ReactNode;
+  /** A line over the listing: Project files' pointer to the project's earlier files (FilesTool.tsx). */
+  banner?: React.ReactNode;
   /** Files only, no agents or automations: the Files tool's Project files and My files, whose sessions are the sidebar's. */
   filesOnly?: boolean;
   /** More of a file's ⋮ actions, after the opens: the Files tool's Move to My files or Move to Project files. */
@@ -148,7 +152,7 @@ export function ExplorerPanel(props: PanelProps) {
   return <WithSimpleData><Panel {...props} /></WithSimpleData>;
 }
 
-function Panel({ space, activePath, activeAgent, activeDir, onPicked, reveal, head, empty, filesOnly = false, fileActions }: PanelProps) {
+function Panel({ space, activePath, activeAgent, activeDir, onPicked, reveal, head, empty, banner, filesOnly = false, fileActions }: PanelProps) {
   const { items, rows, live, setupOf, spaces, links, activeTab } = useSimpleData();
   // In the side panel under project-files-enabled (panelFiles.ts): a file picked opens there, as a file tab.
   const panelFiles = usePanelFiles();
@@ -383,6 +387,7 @@ function Panel({ space, activePath, activeAgent, activeDir, onPicked, reveal, he
         <input type="search" disabled={reach !== 'yes'} placeholder={filesOnly ? 'Search files' : 'Search agents and files'} aria-label={filesOnly ? 'Search files' : `Search agents and files in ${space}`}
           value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') setQuery(''); }} />
       </label>
+      {banner}
       <div className="fx-panel-body" ref={bodyRef}>
         {reach === 'no' ? (
           <p className="fx-note">You don't have access to {space}.</p>
@@ -444,13 +449,15 @@ function NewTab({ space }: { space: string }) {
     <div className="chat-view">
       <section className="chat-conv">
         <header className="chat-header">
-          <CloseAndBackButton />
           <ChatHistoryButton />
+          <ChatNavButtons />
           <div className="chat-title"><span className="chat-title-name">New tab</span><span className="chat-title-repo">{space}</span></div>
           <div className="chat-header-actions">
+            <PaneInboxBell />
             {mode === 'drawer'
               ? sidePanel && <ChatMoreButton label="New tab: actions" actions={[{ label: sidePanel.open ? 'Hide tools' : 'Show tools', onSelect: sidePanel.toggle }]} />
               : <SidePanelButton />}
+            <CloseTabButton />
           </div>
         </header>
         <div className="chat-transcript">

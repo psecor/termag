@@ -23,7 +23,7 @@ describe('statusFromPush', () => {
   });
 });
 
-describe('statusFromPush: review panes (docs/parallel-reviews.md)', () => {
+describe('statusFromPush: review panes', () => {
   it('keeps the list of review panes, and an absent one is null', () => {
     const reviews = [{ state: 'done', pr: 2, slot: 2, session: 's-review-2' }];
     expect(statusFromPush({ type: 'status', session: 's', status: 'idle', updatedAt: 'x', reviews }).reviews).toEqual(reviews);

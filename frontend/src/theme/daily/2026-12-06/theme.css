@@ -1,0 +1,78 @@
+/* Accent on base, surface, elevated and refreshed chrome, respectively:
+   dark #f2a8c0 on #0d1117, #161b22, #21262d, #181a1f, #23252a:
+   10.04, 9.17, 8.07, 9.23, 8.13:1.
+   light #833653 on #ffffff, #f6f8fa, #eaeef2, #f7f9fb:
+   8.02, 7.54, 6.88, 7.60:1.
+   White on dark dim #ac5379: 4.92:1; on light dim #702343: 10.45:1.
+   #0d1117 on the dark accent (hot quote markers): 10.04:1. */
+
+html[data-daily-theme="2026-12-06"],
+html[data-daily-theme="2026-12-06"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-06"] .settings-shell,
+html[data-daily-theme="2026-12-06"] .lp-theme,
+html[data-daily-theme="2026-12-06"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-06"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #f2a8c0;
+  --accent-dim: #ac5379;
+  --accent-rgb: 242, 168, 192;
+  --accent-dim-rgb: 172, 83, 121;
+  --lp-color-bg-interactive-primary-hover: var(--accent-dim);
+  --lp-color-bg-interactive-primary-active: var(--accent-dim);
+  --lp-color-border-interactive-selected: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-06"][data-palette="light"],
+html[data-daily-theme="2026-12-06"][data-palette="light"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-06"][data-palette="light"] .settings-shell,
+html[data-daily-theme="2026-12-06"][data-palette="light"] .lp-theme,
+html[data-daily-theme="2026-12-06"][data-palette="light"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-06"][data-palette="light"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #833653;
+  --accent-dim: #702343;
+  --accent-rgb: 131, 54, 83;
+  --accent-dim-rgb: 112, 35, 67;
+}
+
+html[data-daily-theme="2026-12-06"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send),
+html[data-daily-theme="2026-12-06"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send):is(:hover, :active):not(:disabled) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-06"]:not([data-palette="light"]) .chat-quote-mark:is(:hover, [data-hot]),
+html[data-daily-theme="2026-12-06"]:not([data-palette="light"]) .chat-quote[data-hot] .chat-quote-n {
+  color: #0d1117;
+}
+
+html[data-daily-theme="2026-12-06"] .chat-repo-list {
+  --lp-color-bg-interactive-primary-base: var(--accent-dim);
+  --lp-color-border-interactive-primary-base: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-06"] .lp-theme.chat-project-popover .chat-project-option[data-selected]:not([data-failed]) [slot='description'] {
+  color: var(--text-secondary);
+}
+
+@media (min-width: 1200px) {
+  html[data-daily-theme="2026-12-06"]::after {
+    content: '';
+    position: fixed;
+    inset: 0 auto auto 50%;
+    translate: -50% 0;
+    width: 132px;
+    height: 8px;
+    background: radial-gradient(ellipse at top, rgba(var(--accent-rgb), 0.48), transparent 72%);
+    opacity: 0.36;
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 1200px) and (prefers-reduced-motion: no-preference) {
+  html[data-daily-theme="2026-12-06"]::after {
+    animation: dt-20261206-afterglow 8s ease-in-out infinite alternate;
+  }
+
+  @keyframes dt-20261206-afterglow {
+    from { opacity: 0.25; }
+    to { opacity: 0.5; }
+  }
+}

@@ -28,7 +28,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../services/api', async importOriginal => ({
   ...(await importOriginal<typeof import('../../services/api')>()),
-  chatApi: { history: mocks.history, send: mocks.send, takeHeld: mocks.take, putFile: mocks.putFile, reclaim: vi.fn(), interrupt: vi.fn(), openInTerminal: vi.fn(), trust: vi.fn() },
+  chatApi: { history: mocks.history, send: mocks.send, takeHeld: mocks.take, putFile: mocks.putFile, turnStatus: async () => ({ running: false }), reclaim: vi.fn(), interrupt: vi.fn(), openInTerminal: vi.fn(), trust: vi.fn() },
   instancesApi: { start: mocks.start },
   activityApi: { heartbeat: () => Promise.resolve() },
   visitsApi: { record: () => Promise.resolve() },
@@ -249,6 +249,30 @@ describe('images in a stored chat whose box is down', () => {
     expect(heldBubble()).toBeNull();
     expect(transcript()).toContain('look');
     expect(server.sent).toEqual([{ text: 'look', images: [{ mediaType: 'image/png' }] }]);
+  });
+
+  // a message held for an automation's live run (backend chatGate.ts) says it waits for the run.
+  it("a message held for an automation's working run says it goes once the run is done; one held after it doesn't", async () => {
+    const kind = (project as { kind?: string }).kind;
+    (project as { kind?: string }).kind = 'automation';
+    mocks.flags['automations-rework-enabled'] = true;
+    const held = [{ id: 'm1', text: 'also check the flaky test', error: null, mine: true }];
+    try {
+      mocks.history.mockImplementation(async (_p: string, ws: string) => ({ ...liveHistory, workstream: ws, running: true, continuation: { held } }));
+      await render('run-20261124-0900');
+      expect(heldBubble()?.textContent).toContain('also check the flaky test');
+      expect(transcript()).toContain('sent once this run is done');
+      root.unmount();
+      container.remove();
+      // The run is over and the message waits for something else (its box): it says what any chat's does.
+      mocks.history.mockImplementation(async (_p: string, ws: string) => ({ ...storedHistory, workstream: ws, continuation: { phase: 'starting', held } }));
+      await render('run-20261124-0900');
+      expect(transcript()).not.toContain('sent once this run is done');
+      expect(transcript()).toContain('sent once the chat is back');
+    } finally {
+      (project as { kind?: string }).kind = kind;
+      delete mocks.flags['automations-rework-enabled'];
+    }
   });
 
   it('a dropped image is taken too', async () => {
@@ -479,18 +503,22 @@ describe('images in a stored chat whose box is down', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     mocks.flags = { 'chat-file-attachments-enabled': true };
     server.files = { fileInput: true };
-    mocks.putFile
-      .mockRejectedValueOnce({ response: { status: 503, data: { error: "The box's agent is offline", code: 'offline' } } })
-      .mockResolvedValueOnce({ path: '.termag-attachments/0123456789abcdef/build.zip', name: 'build.zip', size: 6 });
+    mocks.putFile.mockResolvedValueOnce({ path: '.termag-attachments/0123456789abcdef/build.zip', name: 'build.zip', size: 6 });
     await render();
     await pick(new File([new Uint8Array([0x50, 0x4b, 3, 4, 0, 0])], 'build.zip'));
     const chip = () => container.querySelector('.chat-composer .chat-attachment[data-box-file]');
     expect(chip()?.getAttribute('data-box-file')).toBe('waking');
     expect(chip()?.textContent).toContain('waking the box…');
-    // It asked for the box to start (the composer's own wake, as a send's).
+    // It asked for the box to start (the composer's own wake, as a send's), and its bytes wait for the box:
+    // a known-down box is not sent the file on every poll (Cursor on #2837).
     await act(async () => { vi.advanceTimersByTime(3000); });
     await flush();
-    expect(mocks.putFile).toHaveBeenCalledTimes(2);
+    expect(mocks.putFile).not.toHaveBeenCalled();
+    expect(chip()?.getAttribute('data-box-file')).toBe('waking');
+    setBox('ready');
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    await flush();
+    expect(mocks.putFile).toHaveBeenCalledTimes(1);
     expect(chip()?.getAttribute('data-box-file')).toBe('kept');
     await send('unzip it');
     expect(mocks.send.mock.calls[0][2]).toBe('unzip it\n\nAttached file on the box: .termag-attachments/0123456789abcdef/build.zip (6 bytes)');
@@ -503,6 +531,8 @@ describe('images in a stored chat whose box is down', () => {
   it('a send waits for a file still on its way to the box', async () => {
     mocks.flags = { 'chat-file-attachments-enabled': true };
     server.files = { fileInput: true };
+    // A live box, so the file is mid-put rather than waiting for it to come up.
+    mocks.boxes = [box('ready')];
     mocks.putFile.mockImplementation(() => new Promise(() => {}));
     await render();
     await pick(new File([new Uint8Array([0, 1, 2])], 'blob.bin'));

@@ -46,13 +46,21 @@ export type Inline =
 
 export type Align = 'left' | 'center' | 'right' | null;
 
-export interface MdItem {
+/**
+ * Where a block is in its source: its first and last line, counting from 1 (blank lines around it left out). Only
+ * with `parseMarkdown`'s `lines` option, for a space file's comments.
+ */
+export interface MdLines {
+  lines?: [number, number];
+}
+
+export interface MdItem extends MdLines {
   /** A task list item's box: true ticked, false empty, null not a task. */
   task: boolean | null;
   blocks: MdBlock[];
 }
 
-export type MdBlock =
+export type MdBlock = MdLines & (
   | { type: 'p'; inline: Inline[] }
   | { type: 'h'; level: 1 | 2 | 3 | 4; inline: Inline[] }
   | { type: 'code'; lang: string | null; text: string; open: boolean }
@@ -61,7 +69,7 @@ export type MdBlock =
   | { type: 'quote'; blocks: MdBlock[] }
   | { type: 'table'; align: Align[]; head: Inline[][]; rows: Inline[][][] }
   | { type: 'hr' }
-  | { type: 'details'; open: boolean; summary: Inline[] | null; blocks: MdBlock[] };
+  | { type: 'details'; open: boolean; summary: Inline[] | null; blocks: MdBlock[] });
 
 const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
@@ -417,20 +425,35 @@ function listMarker(line: string): ListMarker | null {
   };
 }
 
-/** A reply as blocks. */
-export function parseMarkdown(src: string, opts: { streaming?: boolean } = {}): MdBlock[] {
+/** How the block parser was asked: mid-stream, and whether to say where each block is (`at` is lines[0]'s index in the source). */
+interface Pass { atEnd: boolean; track: boolean; at: number }
+
+/** A reply as blocks. `lines`: each block and list item says where it is in `src` (MdLines). */
+export function parseMarkdown(src: string, opts: { streaming?: boolean; lines?: boolean } = {}): MdBlock[] {
   const lines = src.replace(/\r\n?/g, '\n').split('\n').map(l => l.replace(/^\t+/, t => '    '.repeat(t.length)));
   // Mid-stream, one trailing newline only means the next line hasn't arrived;
   // treating it as a blank line would close a pending table header or open bold.
   if (opts.streaming && lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  return parseBlocks(lines, !!opts.streaming);
+  return parseBlocks(lines, { atEnd: !!opts.streaming, track: !!opts.lines, at: 0 });
 }
 
-function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
+/** The same pass for lines starting at `lines[from]`. */
+const from = (pass: Pass, first: number, atEnd = pass.atEnd): Pass => ({ atEnd, track: pass.track, at: pass.at + first });
+
+/** `b` placed at lines `first` to `last` of the pass's lines, when the pass says where blocks are. */
+function placed<T extends MdLines>(pass: Pass, b: T, first: number, last: number): T {
+  if (pass.track) b.lines = [pass.at + first + 1, pass.at + last + 1];
+  return b;
+}
+
+function parseBlocks(lines: string[], pass: Pass): MdBlock[] {
+  const { atEnd } = pass;
   const blocks: MdBlock[] = [];
   let para: string[] = [];
+  let paraAt = 0;
+  const push = (b: MdBlock, first: number, last: number) => { blocks.push(placed<MdBlock>(pass, b, first, last)); };
   const endPara = (open = false) => {
-    if (para.length) { blocks.push({ type: 'p', inline: parseInline(para.join('\n'), open) }); para = []; }
+    if (para.length) { push({ type: 'p', inline: parseInline(para.join('\n'), open) }, paraAt, paraAt + para.length - 1); para = []; }
   };
   const n = lines.length;
   let last = n - 1;
@@ -441,7 +464,7 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
     const line = lines[i];
     if (blank(line)) { endPara(); i++; continue; }
 
-    const details = DETAILS_OPEN.test(line.slice(indentOf(line))) && indentOf(line) <= 3 ? readDetails(lines, i, atEnd) : null;
+    const details = DETAILS_OPEN.test(line.slice(indentOf(line))) && indentOf(line) <= 3 ? readDetails(lines, i, pass) : null;
     if (details) {
       endPara();
       blocks.push(details.block, ...details.after);
@@ -452,6 +475,7 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
     const fence = FENCE.exec(line);
     if (fence) {
       endPara();
+      const start = i;
       const [, indent, marker, lang] = fence;
       const closer = fenceCloser(marker);
       const body: string[] = [];
@@ -461,7 +485,8 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
         body.push(l.slice(Math.min(indent.length, indentOf(l))));
       }
       const open = i >= n;
-      blocks.push({ type: 'code', lang: lang || null, text: body.join('\n'), open });
+      // An unclosed fence ends at the last line with anything on it: a saved file's final newline isn't a line.
+      push({ type: 'code', lang: lang || null, text: body.join('\n'), open }, start, open ? Math.max(start, last) : i);
       i++;
       continue;
     }
@@ -470,17 +495,17 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
 
     if (para.length && SETEXT.test(line)) {
       const level = line.trim()[0] === '=' ? 1 : 2;
-      blocks.push({ type: 'h', level, inline: parseInline(para.join('\n').trim()) });
+      push({ type: 'h', level, inline: parseInline(para.join('\n').trim()) }, paraAt, i);
       para = [];
       i++;
       continue;
     }
-    if (RULE.test(line)) { endPara(); blocks.push({ type: 'hr' }); i++; continue; }
+    if (RULE.test(line)) { endPara(); push({ type: 'hr' }, i, i); i++; continue; }
 
     const h = HEADING.exec(line);
     if (h) {
       endPara();
-      blocks.push({ type: 'h', level: Math.min(4, h[1].length) as 1 | 2 | 3 | 4, inline: parseInline((h[2] ?? '').trim()) });
+      push({ type: 'h', level: Math.min(4, h[1].length) as 1 | 2 | 3 | 4, inline: parseInline((h[2] ?? '').trim()) }, i, i);
       i++;
       continue;
     }
@@ -492,6 +517,7 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
       const pendingHead = line.trimStart().startsWith('|') && (next == null ? isLast(i) : isLast(i + 1) && partialDelimiter(next));
       if ((align && align.length === head.length) || pendingHead) {
         endPara();
+        const start = i;
         const cols = head.length;
         const fit = (cells: string[], open = false) => Array.from({ length: cols }, (_, c) => parseCell(cells[c] ?? '', open));
         const rows: Inline[][][] = [];
@@ -500,7 +526,7 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
           rows.push(fit(splitRow(lines[i]), isLast(i)));
           i++;
         }
-        blocks.push({ type: 'table', align: align && align.length === cols ? align : head.map(() => null), head: fit(head), rows });
+        push({ type: 'table', align: align && align.length === cols ? align : head.map(() => null), head: fit(head), rows }, start, i - 1);
         continue;
       }
     }
@@ -509,18 +535,20 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
     // An ordered list interrupts a paragraph only from 1, so "2024. was" in prose stays text.
     if (marker && !(para.length && ((marker.ordered && marker.num !== 1) || !marker.rest.trim()))) {
       endPara();
-      i = parseList(lines, i, marker, atEnd, blocks);
+      i = parseList(lines, i, marker, pass, blocks);
       continue;
     }
 
     if (QUOTE.test(line)) {
       endPara();
+      const start = i;
       const quoted: string[] = [];
       while (i < n && QUOTE.test(lines[i])) quoted.push(QUOTE.exec(lines[i++])![1]);
-      blocks.push({ type: 'quote', blocks: parseBlocks(quoted, atEnd && i >= n) });
+      push({ type: 'quote', blocks: parseBlocks(quoted, from(pass, start, atEnd && i >= n)) }, start, i - 1);
       continue;
     }
 
+    if (!para.length) paraAt = i;
     para.push(line);
     i++;
   }
@@ -533,7 +561,8 @@ function parseBlocks(lines: string[], atEnd: boolean): MdBlock[] {
  * `</details>` on the closing line, and the line after it. Null when it never
  * closes, unless the reply is still streaming (`atEnd`): then it runs to the end.
  */
-function readDetails(lines: string[], i: number, atEnd: boolean): { block: MdBlock; after: MdBlock[]; next: number } | null {
+function readDetails(lines: string[], i: number, pass: Pass): { block: MdBlock; after: MdBlock[]; next: number } | null {
+  const { atEnd } = pass;
   const n = lines.length;
   const first = lines[i].trimStart();
   const opener = detailTags(first)[0];
@@ -561,29 +590,35 @@ function readDetails(lines: string[], i: number, atEnd: boolean): { block: MdBlo
   body[0] = body[0].slice(opener.end);
   // The summary: right after the tag, or alone on the next line.
   let summary: Inline[] | null = null;
+  // The body's first line, as a line of `lines` (a summary alone on the next line takes two away).
+  let bodyAt = i;
   const still = end < 0;
   const onLine = readSummary(body[0], still && body.length === 1);
   if (onLine) { summary = onLine.summary; body[0] = onLine.rest; }
   else if (blank(body[0]) && body.length > 1) {
     const next = readSummary(body[1], still && body.length === 2);
-    if (next && blank(next.rest)) { summary = next.summary; body.splice(0, 2); }
+    if (next && blank(next.rest)) { summary = next.summary; body.splice(0, 2); bodyAt = i + 2; }
   }
   const tail = end < 0 ? '' : (end === i ? first : lines[end]).slice(closeEnd).trimStart();
-  const after = blank(tail) ? [] : parseBlocks([tail], atEnd && end === n - 1);
+  const after = blank(tail) ? [] : parseBlocks([tail], from(pass, end, atEnd && end === n - 1));
   return {
-    block: { type: 'details', open: opener.open, summary, blocks: parseBlocks(body, still) },
+    block: placed<MdBlock>(pass, { type: 'details', open: opener.open, summary, blocks: parseBlocks(body, from(pass, bodyAt, still)) }, i, last),
     after,
     next: last + 1,
   };
 }
 
-function parseList(lines: string[], i: number, first: ListMarker, atEnd: boolean, blocks: MdBlock[]): number {
+function parseList(lines: string[], i: number, first: ListMarker, pass: Pass, blocks: MdBlock[]): number {
+  const { atEnd } = pass;
   const n = lines.length;
+  const start = i;
   const items: MdItem[] = [];
+  let last = i;
   let tight = true;
   const child = first.indent + 2;
   for (;;) {
     const m = listMarker(lines[i])!;
+    const itemAt = i;
     const body = [m.rest];
     i++;
     while (i < n) {
@@ -604,9 +639,12 @@ function parseList(lines: string[], i: number, first: ListMarker, atEnd: boolean
     let task: boolean | null = null;
     const t = TASK.exec(body[0]);
     if (t) { task = t[1] !== ' '; body[0] = body[0].slice(t[0].length); }
-    const itemBlocks = parseBlocks(body, atEnd && lines.slice(i).every(blank));
+    const itemBlocks = parseBlocks(body, from(pass, itemAt, atEnd && lines.slice(i).every(blank)));
     if (body.some((l, k) => blank(l) && k > 0 && k < body.length - 1)) tight = false;
-    items.push({ task, blocks: itemBlocks });
+    let itemEnd = i - 1;
+    while (itemEnd > itemAt && blank(lines[itemEnd])) itemEnd--;
+    items.push(placed<MdItem>(pass, { task, blocks: itemBlocks }, itemAt, itemEnd));
+    last = itemEnd;
 
     let j = i;
     while (j < n && blank(lines[j])) j++;
@@ -615,6 +653,6 @@ function parseList(lines: string[], i: number, first: ListMarker, atEnd: boolean
     if (j > i) tight = false;
     i = j;
   }
-  blocks.push(first.ordered ? { type: 'ol', start: first.num, tight, items } : { type: 'ul', tight, items });
+  blocks.push(placed<MdBlock>(pass, first.ordered ? { type: 'ol', start: first.num, tight, items } : { type: 'ul', tight, items }, start, last));
   return i;
 }

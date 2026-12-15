@@ -59,6 +59,17 @@ describe('usePaneSubagents', () => {
     expect(seen[seen.length - 1].views?.[0].status).toBe('done');
   });
 
+  it('does not keep reading for an unfinished subagent an earlier Claude process left', async () => {
+    const later = { ...answer([sub(false)]), session: { sessionId: 's1', startedAt: Date.parse('2026-11-16T09:50:00.000Z') } };
+    api.paneSubagents.mockResolvedValue(later);
+    await act(async () => { root.render(<Probe working={false} />); });
+    await tick(PANE_SUBAGENT_POLL_MS * 4);
+    expect(api.paneSubagents).toHaveBeenCalledTimes(1);
+    expect(seen[seen.length - 1].views?.[0].status).toBe('stopped');
+    await tick(PANE_SUBAGENT_RETRY_MS);
+    expect(api.paneSubagents).toHaveBeenCalledTimes(2);
+  });
+
   it('degrades quietly: an agent to restart is none, read again now and then', async () => {
     api.paneSubagents.mockResolvedValue({ available: false, reason: 'outdated-agent' });
     await act(async () => { root.render(<Probe working={false} />); });

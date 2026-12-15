@@ -1,0 +1,55 @@
+/* The monogram avatar. Colours, ring and motion come in as custom
+   properties from data.ts; this file only lays them out. */
+.agent-avatar-monogram {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-ui);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.agent-avatar-monogram-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(var(--avatar-ring) 0 var(--avatar-arc), transparent var(--avatar-arc) 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--avatar-ring-w)), #000 calc(100% - var(--avatar-ring-w)));
+  mask: radial-gradient(farthest-side, transparent calc(100% - var(--avatar-ring-w)), #000 calc(100% - var(--avatar-ring-w)));
+}
+
+.agent-avatar-monogram-face {
+  position: absolute;
+  inset: var(--avatar-inset);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--avatar-fill);
+  color: var(--avatar-ink);
+  overflow: hidden;
+  user-select: none;
+}
+
+.agent-avatar-monogram[data-motion='spin'] .agent-avatar-monogram-ring {
+  animation: agent-avatar-spin 1.4s linear infinite;
+}
+
+.agent-avatar-monogram[data-motion='pulse'] .agent-avatar-monogram-ring {
+  animation: agent-avatar-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes agent-avatar-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes agent-avatar-pulse {
+  50% { opacity: 0.35; }
+}
+
+/* The component already drops data-motion under reduced motion; this holds
+   still even if a page forgets to pass it. */
+@media (prefers-reduced-motion: reduce) {
+  .agent-avatar-monogram-ring { animation: none !important; }
+}

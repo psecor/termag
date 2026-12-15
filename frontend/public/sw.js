@@ -118,7 +118,7 @@ async function showChatTurn(m, url) {
   });
 }
 
-// Must match chatHref() in chat/simpleChat.ts: /termag/chat/p/<id>[?ws=<workstream>].
+// Must match chatHref() in chat/simpleChat.ts: /termag/p/<id>[?ws=<workstream>].
 function sameChat(a, b) {
   return a.pathname === b.pathname && (a.searchParams.get('ws') || 'main') === (b.searchParams.get('ws') || 'main');
 }
@@ -163,8 +163,11 @@ self.addEventListener('notificationclick', (event) => {
     await safely(() => forget([event.notification.tag]));
     const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     // A window of the same client (the simple UI for a chat, else the phone's).
-    const area = new URL(url).pathname.startsWith('/termag/chat') ? '/termag/chat' : '/termag/m';
-    const win = wins.find(w => new URL(w.url).pathname.startsWith(area)) || wins[0];
+    const phone = path => path === '/termag/m' || path.startsWith('/termag/m/');
+    const standalone = new Set(['m', 'labs', 'login', 'dashboard', 'preview', 'welcome', 'settings', 'insights', 'signals', 'releases', 'spawns', 'admin', 'app']);
+    const chat = path => (path === '/termag' || path.startsWith('/termag/')) && !standalone.has(path.slice('/termag/'.length).split('/')[0]);
+    const matches = phone(new URL(url).pathname) ? phone : chat;
+    const win = wins.find(w => matches(new URL(w.url).pathname)) || wins[0];
     if (win) {
       win.postMessage({ type: 'termag:navigate', url });
       return win.focus();

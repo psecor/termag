@@ -82,7 +82,7 @@ describe('reviewRingTooltip with a reviewer', () => {
   });
 });
 
-describe('several review panes (docs/parallel-reviews.md)', () => {
+describe('several review panes', () => {
   const r = (state: SessionReview['state'], pr: number, over: Partial<SessionReview> = {}): SessionReview =>
     ({ state, pr, url: null, at: '2026-10-27T00:00:00Z', doneAt: state === 'done' ? '2026-10-27T00:00:00Z' : null, seenAt: null, ...over });
   it('reads the list, else an older backend\'s one review', () => {

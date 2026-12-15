@@ -12,8 +12,8 @@ describe('bug report page text', () => {
   });
 
   it("links the reporter's session, ask threads by workstream", () => {
-    expect(sessionHref({ projectId: 'p1', workstream: 'ask-abc' })).toBe('/chat/p/p1?ws=ask-abc');
-    expect(sessionHref({ projectId: 'p1', workstream: 'main' })).toBe('/chat/p/p1');
+    expect(sessionHref({ projectId: 'p1', workstream: 'ask-abc' })).toBe('/p/p1?ws=ask-abc');
+    expect(sessionHref({ projectId: 'p1', workstream: 'main' })).toBe('/p/p1');
     expect(sessionHref({ projectId: null, workstream: 'ask-abc' })).toBeNull();
   });
 

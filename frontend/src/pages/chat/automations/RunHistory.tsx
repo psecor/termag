@@ -16,15 +16,20 @@ import { RunStateChip } from './StateChip';
 export interface RunActions {
   stop: (run: AutomationRunView) => void;
   retire: (run: AutomationRunView) => void;
+  /** Keep it in the automation's project, or stop; absent without the rework. */
+  keep?: (run: AutomationRunView, kept: boolean) => void;
+  /** Whether Keep in project is offered: the automation has a project. Stop keeping is offered regardless. */
+  canKeep?: boolean;
 }
 
-export function RunHistory({ runs, error, onRetry, projectId, timezone, owner, busy, actions, open }: {
+export function RunHistory({ runs, error, onRetry, projectId, timezone, owner, busy, actions, open, boxNames }: {
   /** Null while the first load is out (or failed). */
   runs: AutomationRunView[] | null;
   error: string | null;
   onRetry: () => void;
   projectId: string;
-  timezone: string;
+  boxNames?: ReadonlyMap<string, string>;
+  timezone: string | null;
   owner: boolean;
   busy: boolean;
   actions: RunActions;
@@ -42,12 +47,20 @@ export function RunHistory({ runs, error, onRetry, projectId, timezone, owner, b
             <ul className="chat-auto-runs">
               {runs.map(r => {
                 const t = runRowText(r, timezone);
-                const href = r.workstream ? chatHref(projectId, r.workstream) : null;
+                const href = r.workstream ? chatHref(r.executionProjectId ?? projectId, r.workstream) : null;
                 const live = isLiveRun(r);
+                const boxName = r.instanceId ? boxNames?.get(r.instanceId) : null;
                 const items: MenuAction[] = [];
                 if (href) items.push({ label: 'Open conversation', onSelect: () => open(href) });
                 if (owner && live) items.push({ label: 'Stop', onSelect: () => actions.stop(r), disabled: busy });
-                if (owner && r.workstream && !live) items.push({ label: 'Retire', hint: "Remove the run's worktree and branch; the row stays", onSelect: () => actions.retire(r), disabled: busy });
+                const keep = actions.keep;
+                if (owner && keep && r.workstream) {
+                  // Stop keeping whenever it's kept, even once the automation's project is cleared (Bugbot, #2354).
+                  if (r.keptAt) items.push({ label: 'Stop keeping it in the project', hint: 'Back under Automations; keepRuns may retire it', onSelect: () => keep(r, false), disabled: busy });
+                  else if (actions.canKeep) items.push({ label: 'Keep in project', hint: "Lists it with the project's sessions; keepRuns never retires it", onSelect: () => keep(r, true), disabled: busy });
+                }
+                // A kept run isn't retired under the rework (stop keeping it first); without it, a keep means nothing.
+                if (owner && r.workstream && !live && !(keep && r.keptAt)) items.push({ label: 'Retire', hint: "Remove the run's worktree and branch; the row stays", onSelect: () => actions.retire(r), disabled: busy });
                 const body = (
                   <>
                     <span className="chat-auto-line">
@@ -55,9 +68,11 @@ export function RunHistory({ runs, error, onRetry, projectId, timezone, owner, b
                       <span className="chat-auto-name">{t.when}</span>
                       <span className="chat-auto-dim">{t.trigger}</span>
                       {t.took && <span className="chat-auto-dim chat-auto-took">{t.took}</span>}
+                      {/* Only under the rework, where the menu can stop keeping it. */}
+                      {actions.keep && r.keptAt && r.workstream && <span className="chat-auto-dim">kept in the project</span>}
                     </span>
-                    {(r.summary || t.changes) && (
-                      <span className="chat-auto-sub" title={r.summary ?? undefined}>{[t.changes, r.summary].filter(Boolean).join(' · ')}</span>
+                    {(boxName || r.summary || t.changes) && (
+                      <span className="chat-auto-sub" title={r.summary ?? undefined}>{[boxName, t.changes, r.summary].filter(Boolean).join(' · ')}</span>
                     )}
                   </>
                 );

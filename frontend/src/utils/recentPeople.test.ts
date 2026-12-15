@@ -7,15 +7,22 @@ function memory(initial: Record<string, string> = {}) {
 }
 
 describe('recent people', () => {
-  it('remembers newest first, one entry per email in any casing, keeping a known name', () => {
+  it('remembers newest first, one entry per email in any casing, keeping a known name for exactly that address', () => {
     const s = memory();
     rememberPerson(s, { email: 'gus@x.test', displayName: 'Gus' }, 1);
     rememberPerson(s, { email: 'ada@x.test' }, 2);
-    rememberPerson(s, { email: 'GUS@x.test' }, 3);
+    rememberPerson(s, { email: 'gus@x.test' }, 3);
     expect(readRecentPeople(s)).toEqual([
-      { email: 'GUS@x.test', displayName: 'Gus', at: 3 },
+      { email: 'gus@x.test', displayName: 'Gus', at: 3 },
       { email: 'ada@x.test', displayName: '', at: 2 },
     ]);
+  });
+
+  it("never gives an address another casing's name: that may be another account (Devin, #2705)", () => {
+    const s = memory();
+    rememberPerson(s, { email: 'riley@x.test', displayName: 'Riley Chen' }, 1);
+    rememberPerson(s, { email: 'Riley@x.test' }, 2);
+    expect(readRecentPeople(s)).toEqual([{ email: 'Riley@x.test', displayName: '', at: 2 }]);
   });
 
   it(`keeps at most ${RECENT_PEOPLE_MAX}`, () => {

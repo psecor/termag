@@ -3,6 +3,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { InboxRow } from '../mobile/inbox';
 import { readRecentSearches } from '../mobile/recentSearches';
 import { OPEN_PALETTE_EVENT, type PaletteAction } from '../utils/searchPalette';
 import { SearchPalette } from './SearchPalette';
@@ -10,14 +11,19 @@ import { SearchPalette } from './SearchPalette';
 const mocks = vi.hoisted(() => ({
   trackEvent: vi.fn(),
   openTarget: vi.fn(),
+  listPrs: vi.fn(),
   prs: null as unknown,
+  rows: [] as InboxRow[],
 }));
 vi.mock('../contexts/ConnectionContext', () => ({ useConnection: () => ({ state: 'online' }) }));
 vi.mock('../observability', () => ({ trackEvent: mocks.trackEvent }));
 vi.mock('../hooks/useRecents', () => ({ useRecents: () => ({ rows: [], loading: false, refresh: () => {} }) }));
-vi.mock('../mobile/useHome', () => ({ useHome: () => ({ rows: [], now: 0 }) }));
-vi.mock('../services/api', () => ({ sessionsApi: { search: vi.fn() }, prsApi: { list: () => Promise.resolve(mocks.prs) } }));
-vi.mock('./SessionList', () => ({ useOpenTarget: () => mocks.openTarget, SessionItem: () => null }));
+vi.mock('../mobile/useHome', () => ({ useHome: () => ({ rows: mocks.rows, now: 0 }) }));
+vi.mock('../services/api', () => ({ sessionsApi: { search: vi.fn() }, prsApi: { list: mocks.listPrs } }));
+vi.mock('./SessionList', async importOriginal => ({
+  ...await importOriginal<typeof import('./SessionList')>(),
+  useOpenTarget: () => mocks.openTarget,
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -34,6 +40,9 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn(); // jsdom has no layout
   localStorage.clear();
   mocks.prs = { connected: false };
+  mocks.rows = [];
+  mocks.listPrs.mockReset().mockImplementation(() => Promise.resolve(mocks.prs));
+  mocks.openTarget.mockClear();
   mocks.trackEvent.mockClear();
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -46,10 +55,11 @@ afterEach(() => {
 });
 
 function render(actions: PaletteAction[]) {
-  act(() => root.render(<MemoryRouter initialEntries={['/?project=p1']}><SearchPalette actions={actions} /><Probe /></MemoryRouter>));
+  act(() => root.render(<MemoryRouter initialEntries={['/labs?project=p1']}><SearchPalette actions={actions} /><Probe /></MemoryRouter>));
 }
 
 const input = () => document.querySelector<HTMLInputElement>('.palette-input');
+const selected = () => document.querySelector('.palette [role="option"][aria-selected="true"]');
 
 // A React-controlled input only sees a value set through the native setter.
 function type(text: string) {
@@ -124,6 +134,38 @@ describe('SearchPalette pull requests', () => {
     expect(mocks.trackEvent).toHaveBeenCalledWith('palette-select', { kind: 'pr', queryLength: 5 });
   });
 
+  it.each([
+    { linked: true, label: 'the linked session' },
+    { linked: false, label: 'the pull request' },
+  ])('highlights $label when the PR list arrives after the query', async ({ linked }) => {
+    const workstream = { projectId: 'p1', projectName: 'Infra', workstream: 'envoy' };
+    mocks.rows = [{
+      ...workstream,
+      key: 'p1|envoy', owner: 'me', shared: false, provider: 'claude', instanceId: 'box-a', kind: 'normal',
+      pinned: false, status: 'idle', waitingReason: null, updatedAt: null, message: null, contextTokens: null,
+      rateLimited: null, review: null, ring: null, band: 'other',
+    }];
+    const pr = { ...tf, workstream: linked ? workstream : null, linkedBy: linked ? 'created' : null };
+    let arrive!: () => void;
+    mocks.listPrs.mockReturnValueOnce(new Promise(resolve => {
+      arrive = () => resolve({ connected: true, viewer: 'me', lanes: [{ id: tf.lane, rows: [pr] }] });
+    }));
+
+    await open();
+    type('https://github.com/example-org/terraform/pull/28280');
+    expect(selected()?.querySelector('.palette-cta')).toBeTruthy();
+
+    await act(async () => { arrive(); });
+    expect(selected()?.textContent).toContain(linked ? 'Opened example-org/terraform#28280' : 'terraform#28280');
+    press('Enter');
+    expect(input()).toBeNull();
+    if (linked) {
+      expect(mocks.openTarget).toHaveBeenCalledWith({ kind: 'pane', projectId: 'p1', workstream: 'envoy', pane: 'agent' });
+    } else {
+      expect(new URLSearchParams(search).get('pr')).toBe('example-org/terraform#28280');
+    }
+  });
+
   it('without GitHub there is no Pull requests section', async () => {
     await open();
     type('28280');
@@ -169,7 +211,7 @@ describe('SearchPalette over the PR overlay', () => {
 
   it('a PR from another repository drops a repo filter that would hide it', async () => {
     mocks.prs = { connected: true, viewer: 'me', lanes: [{ id: 'needs_my_review', label: 'Needs my review', rows: [tf] }] };
-    await renderAt('/?project=p1&prs=checks&prs_repo=example-org%2Ftermag');
+    await renderAt('/labs?project=p1&prs=checks&prs_repo=example-org%2Ftermag');
     type('terraform#28280');
     press('Enter');
     const q = new URLSearchParams(search);
@@ -180,7 +222,7 @@ describe('SearchPalette over the PR overlay', () => {
 
   it('a PR in the filtered repository keeps the filter', async () => {
     mocks.prs = { connected: true, viewer: 'me', lanes: [{ id: 'needs_my_review', label: 'Needs my review', rows: [tf] }] };
-    await renderAt('/?prs=checks&prs_repo=example-org%2Fterraform');
+    await renderAt('/labs?prs=checks&prs_repo=example-org%2Fterraform');
     type('28280');
     press('Enter');
     expect(new URLSearchParams(search).get('prs_repo')).toBe('example-org/terraform');
@@ -189,7 +231,7 @@ describe('SearchPalette over the PR overlay', () => {
   it('a pane hit closes the PR overlay, so the workstream it opens is not hidden under it', async () => {
     const { sessionsApi } = await import('../services/api');
     vi.mocked(sessionsApi.search).mockResolvedValue({ hits: [{ projectId: 'p2', projectName: 'webapp', owner: 'me', access: 'owner', workstream: 'main', role: 'agent', status: 'idle', matchCount: 1, matches: [{ line: 1, text: 'needle', before: [], after: [] }] }], searched: 1, unreachable: 0, skipped: 0 } as never);
-    await renderAt('/?project=p1&prs=needs_you&pr=example-org%2Ftermag%231');
+    await renderAt('/labs?project=p1&prs=needs_you&pr=example-org%2Ftermag%231');
     type('needle');
     press('Enter'); // the "Search pane text" item
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });

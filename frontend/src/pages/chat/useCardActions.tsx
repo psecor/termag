@@ -10,7 +10,7 @@
 // Archive button and the `e` key call the same `archive`. The toast is
 // LaunchPad's snackbar and the confirm its alert dialog, both in termag's
 // colours (LP_THEME).
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Button, ButtonGroup, Dialog, Heading, Modal, ModalOverlay, SnackbarRegion, Text, Toast, snackbarQueue, toastRegionStyles,
@@ -21,17 +21,86 @@ import { boxFeed } from '../../services/boxFeed';
 import {
   announceChatsChanged, archiveBoxNotice, clearRunningBox, reopenCatchUp, reopenOpensChat, runningBoxFromNotice, saveRunningBox,
 } from '../../chat/archive';
-import { archiveConfirm, archivedBox, archiveToast, reopenSettling, toastTitle, type ArchiveWay } from '../../chat/cardActions';
+import { archiveConfirm, archivedBox, archiveToast, reopenSettling, toastTitle, type ArchiveWay, type ToastTitleContent } from '../../chat/cardActions';
+import { toastNode } from './ToastTitle';
 import { LP_THEME } from '../../launchpad/theme';
 import { ensureLaunchPadSprite } from '../../launchpad/sprite';
+import { SIDEBAR_MIN } from '../../chat/sidebarWidth';
 
 // SnackbarRegion spreads its props after its own className, so a className passed to it replaces the region's styles:
 // build the full class with LaunchPad's own toastRegionStyles (as ChatNudge.tsx does). sessionCard.css puts it over
 // the sidebar's bottom left, above the bottom row.
 const REGION_CLASS = toastRegionStyles({ placement: 'bottom', className: `${LP_THEME} sb-toast-region` });
+/** LaunchPad's snackbar width (--lp-size-400), and the toast's inset from either side of the sidebar (sessionCard.css). */
+const TOAST_WIDTH = 320;
+const TOAST_INSET = 12;
+
+/**
+ * The sidebar's width, for its toasts: sessionCard.css keeps a toast inside it (--sb-toast-room), never over the chat.
+ * The region is portalled to the body, outside the sidebar, so a hidden mark in the sidebar finds it and its width is
+ * watched here, in its own component, so a drag of the sidebar's edge re-renders only the region. A toast narrower than
+ * LaunchPad's own (TOAST_WIDTH) is marked data-narrow, for tighter spacing. A sidebar narrower than its narrowest width
+ * (collapsed to its rail, or hidden) leaves the toast at LaunchPad's width.
+ */
+export function SidebarSnackbarRegion({ children, fallback }: { children: ComponentProps<typeof SnackbarRegion>['children']; fallback?: boolean }) {
+  const mark = useRef<HTMLSpanElement>(null);
+  const [room, setRoom] = useState<number | null>(null);
+  useEffect(() => (fallback ? undefined : countRegion()), [fallback]);
+  useEffect(() => {
+    const sidebar = mark.current?.closest<HTMLElement>('.chat-sidebar');
+    if (!sidebar) return undefined;
+    const read = () => {
+      const w = Math.round(sidebar.getBoundingClientRect().width);
+      setRoom(w >= SIDEBAR_MIN ? w : null);
+    };
+    read();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const sized = new ResizeObserver(read);
+    sized.observe(sidebar);
+    return () => sized.disconnect();
+  }, []);
+  const style = room === null ? undefined : ({ '--sb-toast-room': `${room}px` } as CSSProperties);
+  return (
+    <>
+      <span ref={mark} hidden />
+      <SnackbarRegion className={REGION_CLASS} aria-label="Sidebar notices" style={style}
+        data-narrow={room !== null && room - 2 * TOAST_INSET < TOAST_WIDTH ? '' : undefined}>
+        {children}
+      </SnackbarRegion>
+    </>
+  );
+}
+// The Projects card view's region (useCardActions' `ui`) is the only one, so a sidebar showing the tabs had none, and
+// the global queue's toasts that aren't an archive's (sidebarToastActions.ts: "Jo removed you")
+// went unseen there. SidebarToastsFallback draws one only while no other region is up: two would show each toast twice.
+let regions = 0;
+const regionListeners = new Set<() => void>();
+function countRegion(): () => void {
+  regions += 1;
+  regionListeners.forEach(l => l());
+  return () => { regions -= 1; regionListeners.forEach(l => l()); };
+}
+function onRegions(l: () => void): () => void {
+  regionListeners.add(l);
+  return () => { regionListeners.delete(l); };
+}
+
+/** The sidebar's toast region when the Projects card view's isn't mounted (the tabs view). */
+export function SidebarToastsFallback() {
+  const others = useSyncExternalStore(onRegions, () => regions);
+  if (others > 0) return null;
+  return (
+    <SidebarSnackbarRegion fallback>
+      {({ toast }) => (
+        <Toast toast={toast} variant="snackbar" className="sb-toast" />
+      )}
+    </SidebarSnackbarRegion>
+  );
+}
+
 const UNDO_MS = 8000;
 /** Where archiving the session on screen leaves the person: the sidebar's home. */
-const LEFT_TO = '/chat';
+const LEFT_TO = '/';
 const REOPEN_POLL_MS = 5000;
 const REOPEN_TRIES = 36;
 
@@ -45,6 +114,8 @@ export interface ArchiveTarget {
   /** The session is the one on screen: archiving it leaves for the home, and Undo comes back. */
   open: boolean;
   href: string;
+  /** The name of a session under this one that is working or open, which keeps it in the list after the archive. */
+  stays?: string | null;
 }
 
 const errorText = (err: unknown, fallback: string): string =>
@@ -55,7 +126,7 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
   /** The session an archive (or its confirm) is under way for. */
   busy: ReadonlySet<string>;
   /** A toast of the sidebar's own (the card menu's Copy link). */
-  notify: (content: { title: string; description?: string; status: 'info' | 'error' }) => void;
+  notify: (content: { title: ToastTitleContent; description?: string; status: 'info' | 'error' }) => void;
   /** The toast region and the confirm, drawn once with the list. */
   ui: React.ReactNode;
 } {
@@ -93,8 +164,8 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
     if (on) busyRef.current.add(key); else busyRef.current.delete(key);
     setBusy(new Set(busyRef.current));
   };
-  const say = (content: { title: string; description?: string; status: 'info' | 'error' }, undo?: () => void) => {
-    const key = snackbarQueue.add(content, { timeout: UNDO_MS, onClose: () => { undos.current.delete(key); } });
+  const say = (content: { title: ToastTitleContent; description?: string; status: 'info' | 'error' }, undo?: () => void) => {
+    const key = snackbarQueue.add({ ...content, title: toastNode(content.title) }, { timeout: UNDO_MS, onClose: () => { undos.current.delete(key); } });
     if (undo) undos.current.set(key, undo);
   };
 
@@ -103,11 +174,11 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
   // its way down. Once reopened it goes as Archived's Reopen does (ArchivedChats.tsx openReopened): back in the live
   // list before its recovery goes or it's opened, opened with the box's catch-up state, and the box shown starting.
   const reopen = async (t: ArchiveTarget, tries = 0): Promise<void> => {
-    const name = toastTitle(t.title);
+    const name = toastTitle(t.title, t.row.workstream);
     const again = () => {
-      if (tries === 0) say({ title: `Bringing “${name}” back`, description: 'Its box is on its way; it reappears once the box is up.', status: 'info' });
+      if (tries === 0) say({ title: { lead: 'Bringing', name, tail: 'back' }, description: 'Its box is on its way; it reappears once the box is up.', status: 'info' });
       if (tries < REOPEN_TRIES) { later(() => { void reopen(t, tries + 1); }, REOPEN_POLL_MS); return; }
-      say({ title: `Couldn't bring “${name}” back yet`, description: 'Its box is taking a while. Reopen it from Archived once it is up.', status: 'error' });
+      say({ title: { lead: "Couldn't bring", name, tail: 'back yet' }, description: 'Its box is taking a while. Reopen it from Archived once it is up.', status: 'error' });
     };
     let res: Awaited<ReturnType<typeof chatsApi.reopen>>;
     try {
@@ -115,7 +186,7 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
     } catch (err) {
       // Undo straight after a stop: the box is still stopping, and the reopen waits for it to settle.
       if (reopenSettling(err)) { again(); return; }
-      say({ title: `Couldn't bring “${name}” back`, description: `${errorText(err, 'The reopen failed')}. Reopen it from Archived.`, status: 'error' });
+      say({ title: { lead: "Couldn't bring", name, tail: 'back' }, description: `${errorText(err, 'The reopen failed')}. Reopen it from Archived.`, status: 'error' });
       return;
     }
     if (!reopenOpensChat(res)) { again(); return; }
@@ -126,7 +197,7 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
       // all the same, so its running-box recovery goes (or the chat would read as archived on its next visit).
       clearRunningBox(t.project.id);
       announceChatsChanged();
-      say({ title: `“${name}” is back`, description: "The list didn't refresh; reload the page to see it.", status: 'info' });
+      say({ title: { lead: 'Back:', name }, description: "The list didn't refresh; reload the page to see it.", status: 'info' });
       return;
     }
     clearRunningBox(t.project.id);
@@ -147,7 +218,7 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
       await reload();
       backTo(t);
     } catch (err) {
-      say({ title: `Couldn't bring “${toastTitle(t.title)}” back`, description: `${errorText(err, 'The unarchive failed')}. Unarchive it from Archived.`, status: 'error' });
+      say({ title: { lead: "Couldn't bring", name: toastTitle(t.title, t.row.workstream), tail: 'back' }, description: `${errorText(err, 'The unarchive failed')}. Unarchive it from Archived.`, status: 'error' });
     }
   };
 
@@ -156,9 +227,9 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
     try {
       if (t.way === 'session') {
         await workstreamsApi.explorerArchive(t.row.projectId, t.row.workstreamId!, true);
-        await reload();
         if (t.open) navigate(LEFT_TO);
-        say(archiveToast(t.title), () => { void unmark(t); });
+        await reload();
+        say(archiveToast(t.title, null, t.row.workstream, t.stays), () => { void unmark(t); });
         return;
       }
       const res = await chatsApi.archive(t.project.id);
@@ -169,11 +240,13 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
       // running", as the chat's own archive does.
       const notice = archiveBoxNotice(res.box);
       if (!notice.leave) saveRunningBox(runningBoxFromNotice(t.project, notice));
-      await reload();
+      // Off the session before the list reloads: the reload drops the archived checkout, and the route would show
+      // "This session is not in your project list" until the navigation (a flicker).
       if (t.open) navigate(LEFT_TO);
-      say(archiveToast(t.title, box), () => { void reopen(t); });
+      await reload();
+      say(archiveToast(t.title, box, t.row.workstream), () => { void reopen(t); });
     } catch (err) {
-      say({ title: `Couldn't archive “${toastTitle(t.title)}”`, description: errorText(err, 'The archive failed'), status: 'error' });
+      say({ title: { lead: "Couldn't archive", name: toastTitle(t.title, t.row.workstream) }, description: errorText(err, 'The archive failed'), status: 'error' });
     } finally {
       mark(t.row.key, false);
     }
@@ -205,12 +278,12 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
   const words = confirm ? archiveConfirm(confirm.target.title, confirm.box) : null;
   const ui = (
     <>
-      <SnackbarRegion className={REGION_CLASS} aria-label="Sidebar notices">
+      <SidebarSnackbarRegion>
         {({ toast }) => (
           <Toast toast={toast} variant="snackbar" className="sb-toast">
             {undos.current.has(toast.key) && (
               <ButtonGroup className="sb-toast-actions">
-                <Button variant="minimal" size="small" onPress={() => {
+                <Button variant="default" size="small" onPress={() => {
                   const undo = undos.current.get(toast.key);
                   snackbarQueue.close(toast.key);
                   undo?.();
@@ -219,7 +292,7 @@ export function useCardActions({ reloadProjects }: { reloadProjects: () => Promi
             )}
           </Toast>
         )}
-      </SnackbarRegion>
+      </SidebarSnackbarRegion>
       {confirm && words && (
         <ModalOverlay isOpen isDismissable onOpenChange={o => { if (!o) cancel(); }} className={LP_THEME}>
           <Modal size="small" className="chat-archived-confirm">

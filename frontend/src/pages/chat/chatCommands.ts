@@ -17,14 +17,15 @@ import type { PaletteAction } from '../../utils/searchPalette';
 import { useChatChrome } from './chatChrome';
 import { TOOL_LABEL } from './PanelTabs';
 import { useSimpleDataIfAny } from './simpleData';
+import { useNewProject } from './NewProjectHost';
 
 /** The side panel's shortcut, as its own button's tooltip names it (chatChrome.tsx). */
 const PANEL_KEYS = '⌃⌥B';
 const SETTINGS_HREF = '/settings?from=chat';
 
-const TOOL_ICON: Record<SidePanelTab, string> = { files: 'folders', terminal: 'terminal', browser: 'globe', share: 'globe', pr: 'arrow-merge', review: 'preview' };
+const TOOL_ICON: Record<SidePanelTab, string> = { files: 'folders', terminal: 'terminal', browser: 'globe', share: 'globe', pr: 'arrow-merge', agents: 'robot', review: 'preview' };
 const TOOL_WORDS: Record<SidePanelTab, string[]> = {
-  files: ['explorer', 'space'], terminal: ['shell', 'ctrl', 'console'], browser: ['preview', 'web'], share: ['share'], pr: ['pull request', 'checks', 'review'], review: ['review', 'devin', 'reviewer'],
+  files: ['explorer', 'space'], terminal: ['shell', 'ctrl', 'console'], browser: ['preview', 'web'], share: ['share'], pr: ['pull request', 'checks', 'review'], agents: ['agents', 'asks', 'spawned', 'sessions'], review: ['review', 'devin', 'reviewer'],
 };
 
 export interface ChatCommandInput {
@@ -47,6 +48,8 @@ export interface ChatCommandInput {
   redesign?: boolean;
   /** project-files-enabled: no Group by space. */
   projectFiles?: boolean;
+  /** New project…, opening New project's dialog (NewProjectHost.tsx), under user-projects-enabled. */
+  newProject?: () => void;
 }
 
 
@@ -56,9 +59,12 @@ const GROUP_BY_COMMANDS: ReadonlyArray<{ groupBy: SidebarGroupBy; label: string 
   { groupBy: 'status', label: 'Group by status' },
 ];
 
-export function chatCommands({ navigate, openLab, newSessionKeys, panel, tools, view, setView, screen, reviews = false, redesign = false, projectFiles = false }: ChatCommandInput): PaletteAction[] {
+export function chatCommands({ navigate, openLab, newSessionKeys, panel, tools, view, setView, screen, reviews = false, redesign = false, projectFiles = false, newProject }: ChatCommandInput): PaletteAction[] {
   const out: PaletteAction[] = [
-    { id: 'new-session', label: 'New session', icon: 'edit', keys: newSessionKeys, keywords: ['new chat', 'start', 'create'], suggested: true, run: () => navigate('/chat/new') },
+    { id: 'new-session', label: 'New session', icon: 'edit', keys: newSessionKeys, keywords: ['new chat', 'start', 'create'], suggested: true, run: () => navigate('/new') },
+    ...(newProject ? [{
+      id: 'new-project', label: 'New project…', icon: 'add' as const, keywords: ['create project', 'project', 'repository', 'repo', 'make'], suggested: true, run: newProject,
+    }] : []),
     ...screen,
   ];
   // The open chat's Open in Lab takes this one's place: it knows the chat's box.
@@ -68,7 +74,7 @@ export function chatCommands({ navigate, openLab, newSessionKeys, panel, tools, 
   if (reviews) {
     out.push({
       id: 'review-pr', label: 'Review a pull request…', icon: 'preview', keywords: ['review', 'pull request', 'code review', 'devin', 'reviewer'],
-      suggested: true, run: () => navigate('/chat/reviews'),
+      suggested: true, run: () => navigate('/reviews'),
     });
   }
   if (panel) {
@@ -118,6 +124,16 @@ export function chatCommands({ navigate, openLab, newSessionKeys, panel, tools, 
 }
 
 /**
+ * The tools ⌘K offers beside the open session, as the panel does (SidePanel.tsx's offer, under the refresh): Files
+ * for a chat in a space, Terminal and Browser, the Pull request tab on a desktop width, and Agents beside a session
+ * of the person's own (chat-agents-panel-enabled, AgentsTab.tsx).
+ */
+export function paletteTools({ session, inSpace, narrow, agents }: { session: boolean; inSpace: boolean; narrow: boolean; agents: boolean }): SidePanelTab[] {
+  if (!session) return [];
+  return [...(inSpace ? ['files' as const] : []), 'terminal', 'browser', ...(narrow ? [] : ['pr' as const]), ...(agents ? ['agents' as const] : [])];
+}
+
+/**
  * The commands for the sidebar's palette, under the refresh only (none
  * otherwise). `activeKey` is the open session's row key, if one is open.
  */
@@ -132,17 +148,17 @@ export function useChatCommands({ refresh, openLab, newSessionKeys, activeKey }:
   const reviews = useFlag(FLAGS.simpleUiReviews, false);
   const redesign = useFlag(FLAGS.userProjects, false);
   const projectFiles = useFlag(FLAGS.projectFiles, false);
+  const agentsOn = useFlag(FLAGS.chatAgentsPanel, false);
+  const openNewProject = useNewProject();
   const activeRow = activeKey ? data?.rows.find(r => r.key === activeKey) : undefined;
-  // Each tool as the panel offers it (SidePanel.tsx's offer): Files for a chat in a space,
-  // Terminal and Browser beside a session, the Pull request tab on a desktop width.
+  // Each tool as the panel offers it (paletteTools).
   const inSpace = activeRow && data ? chatHomeSpace(activeRow, data.spaces.spaces, data.spaces.index) != null : false;
   const narrow = typeof window !== 'undefined' && window.matchMedia?.(CHAT_NARROW_QUERY).matches;
-  const tools: SidePanelTab[] = activeRow
-    ? [...(inSpace ? ['files' as const] : []), 'terminal', 'browser', ...(narrow ? [] : ['pr' as const])]
-    : [];
+  const tools = paletteTools({ session: activeRow != null, inSpace, narrow: narrow === true, agents: agentsOn && activeRow?.shared === false });
   // Built on each render, so every command runs the latest render's callbacks (the panel's close over ChatApp's state).
   if (!refresh) return [];
   return chatCommands({
     navigate, openLab, newSessionKeys, panel: sidePanel ?? null, tools, view, setView: setSidebarView, screen, reviews, redesign, projectFiles,
+    newProject: openNewProject ? () => openNewProject() : undefined,
   });
 }

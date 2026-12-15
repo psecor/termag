@@ -33,15 +33,16 @@ import {
 import { repoSlug } from '../../chat/simpleChat';
 import { useSidebarView } from '../../chat/sidebarView';
 import { modelMarkFor } from '../../chat/modelMark';
-import { archivedCardTip, shortAge } from '../../chat/sessionCard';
+import { archivedCardTip, modelPlace, shortAge } from '../../chat/sessionCard';
 import { sessionTitle } from '../../chat/sessionTitle';
 import type { Project } from '../../types';
 import { fmtAge } from '../../utils/format';
 import { StandardRowBody } from './StandardRow';
 import { StatusMark } from './StatusMark';
 import { CardLines } from './SessionCard';
+import { SessionGlyph, hasOwnIcon } from './SessionGlyph';
 import { ProjectGlyph } from './ProjectGlyph';
-import { ModelMark } from './ModelMark';
+import { modelWords } from './ModelMark';
 
 const LIST_ID = 'chat-archived-rows';
 
@@ -316,12 +317,12 @@ function ArchivedChatCard({ chat, standard, now, activeId, busy, pendingId, reco
     <li className="sc-li chat-archived-li" data-archived="chat">
       <div className="sc-wrap">
         <MenuTrigger>
-          <Button variant="minimal" className="sc sc-button" aria-label={`${title}, archived, ${box}`}
+          <Button variant="minimal" className="sc sc-button" aria-label={`${title}, archived${modelWords(mark.label)}, ${box}`}
             aria-current={chat.id === activeId ? 'page' : undefined} data-state="off" data-density={standard ? 'standard' : 'compact'}
-            data-tip={archivedCardTip({ title, project: chat.name, repo, age, box: sentence(box) })}>
+            data-tip={archivedCardTip({ title, project: chat.name, repo, age, box: sentence(box), model: hasOwnIcon(chat.icon) ? mark.label : null })}>
             <CardLines title={title} state={state} age={age} standard={standard} branch={null} pr={null}
-              box={chat.box?.name ?? null} boxTip={chat.box ? `${chat.box.name}\n${sentence(box)}` : null} sr={`archived, ${box}`}
-              glyph={<ProjectGlyph repos={repo ? [repo] : []} size={15} badge={<ModelMark {...mark} />} />} />
+              box={chat.box?.name ?? null} boxTip={chat.box ? `${chat.box.name}\n${sentence(box)}` : null} sr={`archived${modelWords(mark.label)}, ${box}`}
+              glyph={<SessionGlyph icon={chat.icon} fallback={<ProjectGlyph repos={repo ? [repo] : []} size={15} tip={`Model: ${mark.label}`} />} />} model={modelPlace(false, standard) === 'line' ? mark : null} />
           </Button>
           {menu}
         </MenuTrigger>

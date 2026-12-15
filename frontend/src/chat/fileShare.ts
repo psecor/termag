@@ -24,6 +24,12 @@ export function skipShareConfirm(storage: WriteStorage, space: string): void {
   try { storage?.setItem(SHARE_CONFIRM_SKIP_KEY, JSON.stringify(next)); } catch { /* private mode: asked again next time */ }
 }
 
+/** Ask again before sharing in one space (Settings › My files), keeping the others. */
+export function askAgainInSpace(storage: WriteStorage, space: string): void {
+  const next = shareConfirmSkips(storage).filter(s => s !== space);
+  try { storage?.setItem(SHARE_CONFIRM_SKIP_KEY, JSON.stringify(next)); } catch { /* private mode */ }
+}
+
 export function clearShareConfirmSkips(storage: Pick<Storage, 'removeItem'> | null | undefined): void {
   try { storage?.removeItem(SHARE_CONFIRM_SKIP_KEY); } catch { /* nothing stored */ }
 }

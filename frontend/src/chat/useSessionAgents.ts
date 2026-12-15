@@ -53,7 +53,9 @@ export function useSessionAgents(projectId: string, workstream: string, provider
     const read = () => {
       const failed = Symbol('failed');
       const subagents: Promise<SubagentView[] | typeof failed> = source === 'chat'
-        ? chatApi.history(projectId, workstream).then(h => historySubagents(h)).catch(() => failed)
+        // No ETag goes out here, so this is the whole reply; a `notModified` (were one ever
+        // answered) says nothing new, which keeps the rows this view already has.
+        ? chatApi.history(projectId, workstream).then(h => ('notModified' in h ? failed : historySubagents(h))).catch(() => failed)
         : source === 'pane'
           // A box that can't say (`available: false`) is a miss too, not a list of none.
           ? chatApi.paneSubagents(projectId, workstream).then(r => (r.available ? paneAnswerSubagents(r) : failed)).catch(() => failed)

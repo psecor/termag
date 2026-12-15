@@ -19,6 +19,7 @@ const repoName = (key: string) => key.slice(key.lastIndexOf('/') + 1) || key;
 
 /** The images a project's glyph draws: its chosen one, or each repository's detected one (by repoKey). */
 export interface GlyphIcons {
+  emoji?: string;
   image?: string | null;
   repos?: Readonly<Record<string, string>>;
 }
@@ -29,6 +30,7 @@ export interface GlyphIcons {
  */
 export function glyphIconsOf(project: Pick<UserProjectView, 'icon' | 'repos'> | undefined | null): GlyphIcons | undefined {
   if (!project?.icon || project.icon.choice === 'letter') return undefined;
+  if (project.icon.choice === 'emoji') return { emoji: project.icon.emoji };
   if (project.icon.choice === 'image') return project.icon.src ? { image: project.icon.src } : undefined;
   const repos: Record<string, string> = {};
   for (const r of project.repos) if (r.iconSrc) repos[r.repoKey] = r.iconSrc;
@@ -61,12 +63,10 @@ function Half({ repo, half, icons }: { repo: string; half?: 'a' | 'b'; icons?: G
   return src ? <Img src={src} half={half} fallback={letter} /> : letter;
 }
 
-export function ProjectGlyph({ repos, size = 15, badge = null, tip, icons }: {
+export function ProjectGlyph({ repos, size = 15, tip, icons }: {
   /** The project's repositories, `owner/name`, in checkout order. */
   repos: readonly string[];
   size?: number;
-  /** Drawn on the bottom-right corner: a session's model mark. */
-  badge?: React.ReactNode;
   /** Its tooltip (chat/sessionCard.ts projectTip): the simple UI's own, from data-tip (Tooltips.tsx). */
   tip?: string;
   /** Its images (glyphIconsOf); none draws the letters. */
@@ -83,9 +83,8 @@ export function ProjectGlyph({ repos, size = 15, badge = null, tip, icons }: {
     </>
   );
   return (
-    <span className="pg" style={style} data-tip={tip} data-badged={badge ? '' : undefined} aria-hidden="true">
-      {icons?.image ? <Img src={icons.image} fallback={letters} /> : letters}
-      {badge && <span className="pg-badge">{badge}</span>}
+    <span className="pg" style={style} data-tip={tip} aria-hidden="true">
+      {icons?.emoji ? <span className="pg-emoji">{icons.emoji}</span> : icons?.image ? <Img src={icons.image} fallback={letters} /> : letters}
     </span>
   );
 }

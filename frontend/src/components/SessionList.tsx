@@ -34,10 +34,12 @@ export function useOpenTarget(): (t: WorkspaceTarget) => void {
 }
 
 /** One row, exported for the palette's mixed lists; data-index drives keyboard highlighting. */
-export function SessionItem({ row, now, index, active, onSelect, box }: {
+export function SessionItem({ row, now, index, active, onSelect, box, note }: {
   row: InboxRow; now: number; index: number; active: boolean; onSelect: (row: InboxRow) => void;
   /** The box's name, shown as its pill (the simple UI's ⌘K). */
   box?: string | null;
+  /** Why ⌘K found it, under its state: how it is linked to the PR the query names. */
+  note?: string;
 }) {
   const since = stateSince(row);
   const age = since ? now - Date.parse(since) : NaN;
@@ -58,6 +60,7 @@ export function SessionItem({ row, now, index, active, onSelect, box }: {
             {box && <BoxPill instanceId={row.instanceId} label={box} className="recents-box" />}
           </span>
           <span className="recents-detail session-list-detail">{detail}</span>
+          {note && <span className="recents-detail session-list-pr-link">{note}</span>}
         </span>
         <span className="recents-when">{Number.isFinite(age) ? fmtAge(Math.max(0, age)) : ''}</span>
       </button>

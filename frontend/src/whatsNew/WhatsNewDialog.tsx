@@ -2,15 +2,18 @@
 // termag and one for lab, each listing its entries by week, newest first.
 // It opens on the tab for the UI it was opened from, and showing a tab marks
 // its entries seen. LaunchPad's modal, dialog and tabs, in termag's colours.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Dialog, Heading, IconButton, Modal, ModalOverlay, Tab, TabList, TabPanel, Tabs as LpTabs } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
 import { Markdown } from '../chat/Markdown';
 import { ensureLaunchPadSprite } from '../launchpad/sprite';
 import { LP_THEME } from '../launchpad/theme';
-import { markSeen, type Tabs } from './useWhatsNew';
+import { markSeen, type DialogTab, type Tabs, type TryEarlyView } from './useWhatsNew';
+import { markTryEarlySeen } from './useTryEarly';
+import { TryEarlyPanel } from './TryEarlyPanel';
+import { unseenTryEarly } from './tryEarly';
 import { groupByWeek, localDay, unseenIds, WINDOW_DAYS } from './view';
-import { SURFACES, type Category, type Surface, type WhatsNewEntry } from './whatsNew';
+import { SURFACES, WHATS_NEW_ENTRIES, type Category, type Surface, type WhatsNewEntry } from './whatsNew';
 
 
 const CATEGORY_LABEL: Record<Category, string> = { new: 'New', changed: 'Changed', fixed: 'Fixed', removed: 'Removed' };
@@ -56,20 +59,34 @@ function TabBody({ surface, entries, fresh, today }: { surface: Surface; entries
   );
 }
 
-export default function WhatsNewDialog({ surface, tabs, seen, onClose }: {
-  surface: Surface;
+export default function WhatsNewDialog({ surface, tabs, seen, tryEarly, onRetryTryEarly, onClose }: {
+  /** The tab it opens on. */
+  surface: DialogTab;
   tabs: Tabs;
   seen: ReadonlySet<string>;
+  tryEarly: TryEarlyView;
+  onRetryTryEarly: () => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<Surface>(surface);
-  // What was unseen when the dialog opened. Its dots and the tabs' counts hold
-  // still while it stays open, though showing a tab marks its entries seen.
-  const [fresh] = useState(() => new Set(SURFACES.flatMap(s => unseenIds(tabs[s], seen))));
+  const [tab, setTab] = useState<DialogTab>(surface === 'try-early' && !tryEarly.enabled ? 'termag' : surface);
+  // Unseen as of the dialog's opening: its dots and the tabs' counts hold still
+  // while it stays open, though showing a tab marks its entries seen. An entry
+  // that appears while it's open (a Try early switch turned its flag on) wasn't
+  // seen then either, so it gets its dot too (Bugbot on #1896).
+  const [seenAtOpen] = useState(seen);
+  const fresh = useMemo(() => new Set(SURFACES.flatMap(s => unseenIds(tabs[s], seenAtOpen))), [tabs, seenAtOpen]);
+  // The same for Try early's rows, once they have loaded.
+  const [freshEarly, setFreshEarly] = useState<ReadonlySet<string> | null>(null);
+  const rows = tryEarly.rows;
+  useEffect(() => { if (rows && !freshEarly) setFreshEarly(new Set(unseenTryEarly(rows, tryEarly.seen))); }, [rows, freshEarly, tryEarly.seen]);
   const today = localDay();
 
   useEffect(() => { void ensureLaunchPadSprite(); }, []);
-  useEffect(() => { markSeen(tabs[tab].map(e => e.id)); }, [tab, tabs]);
+  useEffect(() => {
+    if (tab === 'try-early') { if (rows) markTryEarlySeen(rows.map(r => r.flag)); }
+    else markSeen(tabs[tab].map(e => e.id));
+  }, [tab, tabs, rows]);
+  const earlyCount = rows && freshEarly ? rows.filter(r => freshEarly.has(r.flag)).length : 0;
 
   return (
     <ModalOverlay isOpen isDismissable onOpenChange={open => { if (!open) onClose(); }} className={`whats-new-layer ${LP_THEME}`}>
@@ -79,8 +96,8 @@ export default function WhatsNewDialog({ surface, tabs, seen, onClose }: {
             <Heading slot="title" level={2} size="medium">What's new</Heading>
             <IconButton icon="cancel" aria-label="Close" variant="minimal" size="small" onPress={onClose} />
           </div>
-          <LpTabs className="whats-new-tabs" selectedKey={tab} onSelectionChange={key => setTab(key as Surface)}>
-            <TabList aria-label="termag or lab" className="whats-new-tablist">
+          <LpTabs className="whats-new-tabs" selectedKey={tab} onSelectionChange={key => setTab(key as DialogTab)}>
+            <TabList aria-label={tryEarly.enabled ? 'termag, lab or Try early' : 'termag or lab'} className="whats-new-tablist">
               {SURFACES.map(s => {
                 const count = tabs[s].filter(e => fresh.has(e.id)).length;
                 return (
@@ -91,12 +108,23 @@ export default function WhatsNewDialog({ surface, tabs, seen, onClose }: {
                   </Tab>
                 );
               })}
+              {tryEarly.enabled && (
+                <Tab id="try-early" className="whats-new-tab" data-surface="try-early">
+                  Try early
+                  {earlyCount > 0 && <span className="whats-new-count" aria-label={`${earlyCount} new to try`}>{earlyCount}</span>}
+                </Tab>
+              )}
             </TabList>
             {SURFACES.map(s => (
               <TabPanel key={s} id={s} className="whats-new-panel">
                 <TabBody surface={s} entries={tabs[s]} fresh={fresh} today={today} />
               </TabPanel>
             ))}
+            {tryEarly.enabled && (
+              <TabPanel id="try-early" className="whats-new-panel">
+                <TryEarlyPanel rows={rows} entries={WHATS_NEW_ENTRIES} fresh={freshEarly ?? new Set()} failed={tryEarly.failed} onRetry={onRetryTryEarly} />
+              </TabPanel>
+            )}
           </LpTabs>
         </Dialog>
       </Modal>

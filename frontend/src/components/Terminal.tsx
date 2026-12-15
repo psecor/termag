@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { Terminal as XTerm, IBufferCell, ILink } from 'xterm';
+import type { IBufferCell, ILink, Terminal as XTerm } from '@xterm/xterm';
 import { openTerminal } from './terminalEngine';
 import { useConnection } from '../contexts/ConnectionContext';
 import { shouldKickTerminalOnGlobalRecovery, TerminalPaneState } from '../utils/connection';
 import { connectionTracker } from '../utils/connectionTracker';
 import { edgeDialGate } from '../utils/edgeSession';
 import { noteFirstTerminalData } from '../services/claimTiming';
-import { recordProductEventOnce } from '../observability';
+import { recordProductEventOnce, recordSocketClosed, recordSocketOpened } from '../observability';
 import { isAgentPaneSession } from '../utils/sessionName';
 import { boxStatusBus } from '../utils/boxStatusBus';
 import { COARSE_POINTER_QUERY, customKeySequence, touchTypingAttributes } from '../utils/terminalKeys';
@@ -17,7 +17,10 @@ import { ImagePreviewAnchor, TerminalImagePreview } from './TerminalImagePreview
 import { documentPalette, terminalTheme, TERMINAL_ISLAND_CLASS } from './terminalTheme';
 import { terminalFontFamily } from './terminalFont';
 import { useTheme } from '../theme/ThemeProvider';
+import { FLAGS, useFlag } from '../flags';
+import { StartBoxNotice } from './StartBoxNotice';
 import {
+  ATTACH_STABLE_MS,
   BoxParkedNotice,
   FAILED_AFTER_ATTEMPTS,
   initialPaneLoop,
@@ -39,6 +42,10 @@ interface TerminalProps {
   workstream?: string;
   /** The box the project lives on, so the pane can react to the box list's status changes. */
   instanceId?: string | null;
+  /** Whose box it is, for a parked pane's "Only <owner> can start this box." (StartBoxNotice). */
+  boxOwner?: string | null;
+  /** The viewer is a collaborator on the project, so its box is someone else's. */
+  collaborator?: boolean;
   active: boolean;
   autoFocus?: boolean;
   onActivity?: () => void;
@@ -210,7 +217,9 @@ function imageFromClipboardData(dt: DataTransfer | null): File | null {
   return null;
 }
 
-export function Terminal({ sessionName, projectId, workstream, instanceId, active, autoFocus, onActivity, onFocus, onReady, transformInput }: TerminalProps) {
+export function Terminal({ sessionName, projectId, workstream, instanceId, boxOwner, collaborator, active, autoFocus, onActivity, onFocus, onReady, transformInput }: TerminalProps) {
+  // A parked pane offers its own Start box, instead of sending the person to the Boxes list.
+  const startHere = useFlag(FLAGS.boxWakeOnAction, false);
   const instanceIdRef = useRef(instanceId);
   instanceIdRef.current = instanceId;
   // Latest onFocus without re-running the effect that registers the listener
@@ -303,13 +312,15 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
       token('--font-mono', 'JetBrains Mono Variable, JetBrains Mono, monospace'),
       terminalFontRef.current,
     );
-    const { term, fit: fitTerminal } = openTerminal(container, {
+    const { term, fit: fitTerminal, encodeKey } = openTerminal(container, {
       allowTransparency: true,
       theme: terminalTheme(css, documentPalette()),
       fontSize: 13,
       fontFamily,
       cursorBlink: true,
       scrollback: 10000,
+    }, {
+      onCellSizeChange: () => { if (!disposed) refit(); },
     });
 
     // Image paths an agent printed (screenshots) preview on hover and open on
@@ -372,6 +383,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
     let disposed = false;
     let textarea: HTMLElement | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attachedTimer: ReturnType<typeof setTimeout> | null = null;
     let loop: PaneLoop = initialPaneLoop;
     let connect: () => void = () => {};
     // Signed out at the edge, a dial only resets a login's nonce: wait for the
@@ -379,6 +391,13 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
     const edge = edgeDialGate();
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const fit = () => { if (hasLayoutSize(container)) fitTerminal(); };
+    const refit = () => {
+      fit();
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      }
+    };
 
     // xterm sizes its cells from the font it measures when it opens. On a first
     // visit the bundled JetBrains Mono may still be downloading, and cells sized
@@ -390,15 +409,15 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
         if (disposed) return;
         term.options.fontFamily = 'monospace';
         term.options.fontFamily = fontFamily;
-        fit();
-        const ws = wsRef.current;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-        }
+        refit();
       }, () => {});
     }
 
     const dispatch = (e: PaneEvent): PaneEffects => {
+      if (e.type === 'dial' || e.type === 'exit' || e.type === 'close') {
+        if (attachedTimer) clearTimeout(attachedTimer);
+        attachedTimer = null;
+      }
       const { loop: next, fx } = step(loop, e);
       loop = next;
       if (disposed) return fx;
@@ -406,6 +425,14 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
       setParked(loop.parked);
       if (fx.paneState) setConnectionState(fx.paneState);
       if (fx.announceReconnected) term.write('\r\n[reconnected]\r\n');
+      // Missing-session output is immediately followed by exit. Only an
+      // attach that survives its initial output is a stable session.
+      if (e.type === 'output' && fx.write && !loop.stable && !attachedTimer) {
+        attachedTimer = setTimeout(() => {
+          attachedTimer = null;
+          dispatch({ type: 'attached' });
+        }, ATTACH_STABLE_MS);
+      }
       if (fx.retryInMs !== undefined) {
         if (retryTimer) clearTimeout(retryTimer);
         retryTimer = setTimeout(() => {
@@ -479,9 +506,12 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
         // Belt and braces for the detach above: a socket that is no longer
         // the current one must never drive state or write to the terminal.
         const isCurrent = () => wsRef.current === ws;
+        let openedAt: number | null = null;
 
         ws.onopen = () => {
           if (disposed || !isCurrent()) { try { ws.close(); } catch { /* ignore */ } return; }
+          openedAt = Date.now();
+          recordSocketOpened('terminal');
           // A successful (re)open resets the retry budget so a fresh
           // disconnect later gets the full backoff schedule again.
           dispatch({ type: 'open' });
@@ -511,6 +541,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
               }
             } else if (msg.type === 'exit') {
               term.write('\r\n[session ended]\r\n');
+              dispatch({ type: 'exit' });
             }
           } catch { /* ignore */ }
         };
@@ -520,6 +551,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
           if (!isCurrent()) return;
           wsRef.current = null;
           if (disposed) return;
+          recordSocketClosed('terminal', event, openedAt);
           // Past the quick-retry budget, surface the overlay so the user can
           // force a retry — but keep the automatic loop going at the capped
           // delay so recovery doesn't depend on them noticing.
@@ -641,12 +673,18 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
       // paste event; xterm just sends \x16, which would reach Claude Code
       // before the image reached the box. Claim the key so the byte is sent
       // by the agent after the image lands, or here when the clipboard holds
-      // no image.
+      // no image. encodeKey sends Alt+arrow and Ctrl+Backspace as xterm 5
+      // encoded them (terminalEngine.ts).
       term.attachCustomKeyEventHandler((ev) => {
         const sequence = customKeySequence(ev);
         if (sequence !== null) {
           ev.preventDefault();
           sendInput(sequence);
+          return false;
+        }
+        if (encodeKey(ev)) {
+          ev.preventDefault();
+          ev.stopPropagation();
           return false;
         }
         if (ev.type !== 'keydown' || ev.key.toLowerCase() !== 'v') return true;
@@ -663,11 +701,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
         resizeTimer = setTimeout(() => {
           resizeTimer = null;
           if (disposed) return;
-          fit();
-          const ws = wsRef.current;
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-          }
+          refit();
         }, 150);
       });
       observer.observe(container);
@@ -678,11 +712,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
       if (vv) {
         vvHandler = () => {
           if (disposed) return;
-          fit();
-          const ws = wsRef.current;
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-          }
+          refit();
         };
         vv.addEventListener('resize', vvHandler);
       }
@@ -700,6 +730,7 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
       clearPreview();
       cancelAnimationFrame(initTimer);
       if (retryTimer) clearTimeout(retryTimer);
+      if (attachedTimer) clearTimeout(attachedTimer);
       if (resizeTimer) clearTimeout(resizeTimer);
       retryRef.current = null;
       onReadyRef.current?.(null);
@@ -768,7 +799,10 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
             </>
           ) : parked.status === 'starting' ? (
             <>
-              <div>This box is starting. The terminal connects on its own once it is ready.</div>
+              {startHere ? (
+                <StartBoxNotice instanceId={parked.instanceId} status={parked.status} ownerName={boxOwner} collaborator={collaborator}
+                  fallback={<div>This box is starting. The terminal connects on its own once it is ready.</div>} />
+              ) : <div>This box is starting. The terminal connects on its own once it is ready.</div>}
               <div className="terminal-parked-detail">
                 Checking every {STARTING_POLL_MS / 1000}s
                 {lastCheckedAt ? ` · last checked ${new Date(lastCheckedAt).toLocaleTimeString()}` : ''}
@@ -776,7 +810,9 @@ export function Terminal({ sessionName, projectId, workstream, instanceId, activ
             </>
           ) : (
             <>
-              <div>{parked.message}</div>
+              {startHere
+                ? <StartBoxNotice instanceId={parked.instanceId} status={parked.status} ownerName={boxOwner} collaborator={collaborator} fallback={<div>{parked.message}</div>} />
+                : <div>{parked.message}</div>}
               <div className="terminal-parked-detail">
                 The terminal reconnects when the box starts.{' '}
                 <button className="terminal-parked-retry" onClick={() => retryRef.current?.()}>Check now</button>

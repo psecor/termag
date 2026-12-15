@@ -91,6 +91,14 @@ describe('the subagents kept in view', () => {
     expect(host.querySelector('.agent-drawer-now')?.textContent).toBe('· 13s for the longest');
   });
 
+  it('say one an earlier Claude process left ended with it, not that it stopped before it finished', () => {
+    const stopped = { ...list[0], status: 'stopped' as const, report: null };
+    act(() => root.render(<AgentsDrawer list={[stopped, { ...stopped, id: '3', description: 'Old one', earlierProcess: true }]} ui={ui()} />));
+    act(() => host.querySelector<HTMLButtonElement>('.agent-drawer-head')!.click());
+    expect(host.textContent).toContain('Stopped before it finished');
+    expect(host.textContent).toContain('Ended with an earlier session');
+  });
+
   it('are nothing with none to keep in view', () => {
     act(() => root.render(<><AgentsCardSection list={[]} ui={ui()} /><AgentsDrawer list={[]} ui={ui()} /></>));
     expect(host.innerHTML).toBe('');

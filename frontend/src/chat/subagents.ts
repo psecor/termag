@@ -191,6 +191,8 @@ export interface SubagentView {
   nested: Pick<ChatState, 'items' | 'subagents' | 'running'>;
   /** A pane chat's (chat/paneSubagents.ts): read from beside its Claude's session, with no row in the transcript; its tab reads it through GET …/chat/pane-subagents/:agentId. */
   pane?: boolean;
+  /** A pane subagent an earlier Claude process of a resumed session left unfinished (`stopped`): whether it finished first is unknown, since Claude Code before `finished` in the meta never said, so it reads as ended with an earlier session rather than stopped before it finished. */
+  earlierProcess?: boolean;
   /** A session running alongside a pane chat's Claude (chat/paneSubagents.ts paneAlongsideViews): its tab reads that session's transcript, GET …/chat/pane-sessions/:sessionId. */
   paneSession?: string;
 }
@@ -201,6 +203,7 @@ export interface SubagentView {
  * turn is over has stopped with it.
  */
 function statusOf(call: ToolItem, info: SubagentInfo | undefined, running: boolean): SubagentStatus {
+  if (inputOf(call).codexThreadId && call.isError && call.result === 'Subagent interrupted') return 'stopped';
   if (info?.status && info.status !== 'running') return info.status;
   if (call.background && call.background !== 'running') return call.background;
   if (!call.done) return running ? 'running' : 'stopped';
@@ -242,9 +245,9 @@ export function subagentsOf(state: Pick<ChatState, 'items' | 'subagents' | 'runn
       tokens: info?.tokens ?? null,
       toolUses: info?.toolUses ?? null,
       durationMs: info?.durationMs ?? null,
-      model: info?.model ?? null,
+      model: info?.model ?? (input.subagent_type === 'Codex' ? text(input.model) : null) ?? null,
       report: info?.report ?? null,
-      agentId: info?.agentId ?? null,
+      agentId: info?.agentId ?? (input.subagent_type === 'Codex' ? id(input.codexThreadId) : null) ?? null,
       items: status === 'running' ? items : settled(items),
       nested: { items, subagents: rec?.chat.subagents, running: status === 'running' },
     });

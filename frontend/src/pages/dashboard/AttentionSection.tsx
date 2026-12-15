@@ -11,7 +11,7 @@ const CHIP: Record<Severity, { glyph: string; label: string }> = {
 const SHOW = 8;
 
 export function projectHref(projectId: string, workstream?: string): string {
-  return `/?project=${encodeURIComponent(projectId)}${workstream && workstream !== 'main' ? `&ws=${encodeURIComponent(workstream)}` : ''}`;
+  return `/labs?project=${encodeURIComponent(projectId)}${workstream && workstream !== 'main' ? `&ws=${encodeURIComponent(workstream)}` : ''}`;
 }
 
 function Item({ it }: { it: AttentionItem }) {

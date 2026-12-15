@@ -17,6 +17,7 @@ describe('terminalTheme', () => {
       foreground: '#c9d1d9',
       cursor: '#58a6ff',
       selectionBackground: '#264f7880',
+      overviewRulerBorder: 'transparent',
     });
   });
 
@@ -26,6 +27,7 @@ describe('terminalTheme', () => {
       foreground: '#c9d1d9',
       cursor: '#58a6ff',
       selectionBackground: '#264f7880',
+      overviewRulerBorder: 'transparent',
     });
   });
 

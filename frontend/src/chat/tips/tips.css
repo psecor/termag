@@ -1,0 +1,56 @@
+/* Composer tips: the card above the composer, in .chat-handoff-ready's column. Flat, with no
+   border and no shadow in any state (12-8): it stands apart from the composer by its tinted surface and the
+   space between them, with the composer's corners. Every class here is composer-tip*: .chat-tip is the tooltips'
+   (pages/chat/tooltips.css), whose pointer-events: none and shadow it used to pick up. */
+.composer-tip {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px 12px;
+  margin: 0 auto 14px; max-width: 760px; width: 100%; box-sizing: border-box;
+  border: 0; box-shadow: none; border-radius: var(--chat-composer-radius); padding: 12px 12px 12px 14px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+  font-family: var(--font-ui); font-size: 13px; color: var(--text-primary);
+  position: relative; overflow: hidden;
+  animation: composer-tip-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes composer-tip-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.composer-tip[data-done] { animation: composer-tip-swap 160ms ease-out; }
+@keyframes composer-tip-swap { from { opacity: 0.4; } to { opacity: 1; } }
+.composer-tip-mark {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; align-self: start;
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent);
+}
+.composer-tip-mark[data-ok] { background: color-mix(in srgb, var(--success, #1ecb6a) 16%, transparent); color: var(--success, #1ecb6a); }
+.composer-tip-text { min-width: 0; }
+.composer-tip-title { font-weight: 600; line-height: 1.35; }
+.composer-tip-body { color: var(--text-secondary, var(--text-muted)); line-height: 1.45; margin-top: 2px; }
+.composer-tip-body b { color: var(--text-primary); font-weight: 600; }
+.composer-tip-error { color: var(--error, #ff6b6b); margin-top: 2px; }
+.composer-tip-actions { align-self: center; flex-wrap: nowrap; }
+.composer-tip-snooze svg { margin-left: 2px; margin-right: -4px; }
+.composer-tip-link { color: var(--accent); text-decoration: none; }
+.composer-tip-link:hover { text-decoration: underline; }
+/* The confirm's time left: a hairline that drains along the bottom edge. */
+.composer-tip-timer {
+  position: absolute; left: 0; bottom: 0; height: 2px; width: 100%; background: var(--accent); opacity: 0.5;
+  transform-origin: left; animation: composer-tip-drain linear forwards;
+}
+@keyframes composer-tip-drain { to { transform: scaleX(0); } }
+.composer-tip-gone {
+  display: flex; align-items: center; gap: 6px; margin: 0 auto 8px; max-width: 760px; width: 100%; box-sizing: border-box;
+  padding: 4px 12px; font-family: var(--font-ui); font-size: 12.5px; color: var(--text-muted);
+  animation: composer-tip-in 180ms ease-out;
+}
+.composer-tip-gone svg { color: var(--success, #1ecb6a); flex: none; }
+.composer-tip-menu { min-width: 220px; }
+.composer-tip-date .react-aria-Dialog, .composer-tip-date [role='dialog'] { padding: 8px; outline: none; }
+.composer-tip-date-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+.composer-tip-date-note { margin: 8px 4px 2px; max-width: 240px; font: 12px/1.4 var(--font-ui); color: var(--text-muted); }
+
+/* The phone: one column, the actions under the text, the primary button full width. */
+.composer-tip[data-phone] { grid-template-columns: auto 1fr; padding: 12px; gap: 8px 10px; }
+.composer-tip[data-phone] .composer-tip-actions { grid-column: 1 / -1; justify-content: flex-end; }
+.composer-tip[data-phone] .composer-tip-actions > :first-child { flex: 1; justify-content: center; }
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-tip, .composer-tip[data-done], .composer-tip-gone { animation: none; }
+  .composer-tip-timer { display: none; }
+}

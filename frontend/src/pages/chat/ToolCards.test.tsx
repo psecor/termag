@@ -4,7 +4,7 @@ import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolItem } from '../../chat/toolRuns';
 import { createHeadingStore, HeadingStoreContext, type HeadingStore } from '../../chat/toolGroupHeadings';
-import { ToolCard, ToolRun } from './ToolCards';
+import { ToolCard, ToolResultContext, ToolRun, type ToolResultLoader } from './ToolCards';
 
 function bash(id: string, command: string, over: Partial<ToolItem> = {}, description?: string): ToolItem {
   const input = description ? { command, description } : { command };
@@ -341,6 +341,80 @@ describe('ToolCard', () => {
     expect(intents()).toEqual([]);
     expect(cards()).toEqual(['make test']);
     expect(host.querySelector('.sdk-tool')!.hasAttribute('data-intent')).toBe(false);
+  });
+});
+
+describe('ToolCard: a result a history page cut short', () => {
+  const ref = { sessionId: 'sess-1', uuid: 'u9', toolUseId: 't1', chars: 30_000 };
+  const cut: ToolItem = { ...bash('1', 'grep -rn TODO .', { result: 'first lines\n\n… (30000 more characters)' }), resultRef: ref };
+  const inChat = (load: ToolResultLoader | null) => <ToolResultContext.Provider value={load}><ToolCard item={cut} /></ToolResultContext.Provider>;
+  const open = (load: ToolResultLoader | null) => {
+    act(() => root.render(inChat(load)));
+    act(() => host.querySelector<HTMLButtonElement>('.sdk-tool-head')!.click());
+  };
+  const loadButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => /Load full output|Loading full output/.test(b.textContent ?? '')) ?? null;
+
+  it('shows the head, and asks the box for the rest when the chat offers the loader', async () => {
+    // Longer than the transcript's own display cap, so this also says the
+    // loaded body is shown whole rather than cut again.
+    const body = 'the whole body '.repeat(3_000);
+    const load = vi.fn(async () => ({ found: true as const, text: body, chars: body.length, truncated: false }));
+    open(load);
+    expect(host.querySelector('.sdk-tool-result')!.textContent).toContain('first lines');
+    const button = loadButton()!;
+    expect(button.textContent).toBe(`Load full output · ${Math.round(ref.chars / 1024)} KB`);
+    // Its own lp-theme: the chat root carries one only under the chrome refresh.
+    expect(button.classList.contains('lp-theme')).toBe(true);
+    await act(async () => { button.click(); });
+    expect(load).toHaveBeenCalledWith(ref);
+    expect(host.querySelector('.sdk-tool-result')!.textContent).toBe(body);
+    expect(loadButton()).toBeNull();
+  });
+
+  it('draws a big loaded body a step at a time, and never cuts it', async () => {
+    // The box can hand back 4 MiB; drawing it as one text node relaid out on
+    // every render is what this avoids.
+    const body = 'x'.repeat(500_000);
+    open(async () => ({ found: true as const, text: body, chars: body.length, truncated: false }));
+    await act(async () => { loadButton()!.click(); });
+    const more = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find(b => /Show .* more characters/.test(b.textContent ?? '')) ?? null;
+    const drawn = () => host.querySelector('.sdk-tool-result')!.textContent ?? '';
+    expect(drawn()).toHaveLength(200_000);
+    expect(host.textContent).toContain(`Showing the first ${(200_000).toLocaleString()} of ${(500_000).toLocaleString()} characters.`);
+    // Its own lp-theme here too: an ask tab is not under the chat root.
+    expect(more()!.classList.contains('lp-theme')).toBe(true);
+    await act(async () => { more()!.click(); });
+    expect(drawn()).toHaveLength(400_000);
+    await act(async () => { more()!.click(); });
+    expect(drawn()).toHaveLength(500_000);
+    expect(more()).toBeNull();
+    expect(host.textContent).not.toContain('Showing the first');
+  });
+
+  it('says the body is gone, or why the load failed, and offers a retry', async () => {
+    open(async () => ({ found: false as const }));
+    await act(async () => { loadButton()!.click(); });
+    expect(host.querySelector('.sdk-tool-result')!.textContent).toContain('first lines');
+    expect(host.textContent).toContain('no longer in the transcript');
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    let attempts = 0;
+    open(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('the box is away');
+      return { found: true as const, text: 'the whole body', chars: 30_000, truncated: false };
+    });
+    await act(async () => { loadButton()!.click(); });
+    expect(host.textContent).toContain('the box is away');
+    await act(async () => { loadButton()!.click(); });
+    expect(host.querySelector('.sdk-tool-result')!.textContent).toBe('the whole body');
+  });
+
+  it('offers no button where the chat provides no loader (a stored transcript)', () => {
+    open(null);
+    expect(loadButton()).toBeNull();
+    expect(host.querySelector('.sdk-tool-result')!.textContent).toContain('first lines');
   });
 });
 

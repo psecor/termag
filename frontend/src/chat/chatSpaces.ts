@@ -136,6 +136,15 @@ export function boxSpaceIndex(entries: ReadonlyArray<{ space: string; boxes: rea
   return out;
 }
 
+/**
+ * Whether `boxId` is reached by a live grant of `space`: granted to it, or a child of a box granted to it. The
+ * box list's `listed` boxes (terminated ones, and live children of a terminated parent) keep their projects listed
+ * but have no grant, so a box that is only listed does not reach the space's files.
+ */
+export function boxHasLiveGrant(space: string, list: { boxes: readonly SpaceBoxGrant[] }, boxId: string): boolean {
+  return boxSpaceIndex([{ space, boxes: list.boxes }]).get(boxId)?.includes(space) ?? false;
+}
+
 /** Where a chat lives: its box, and the space the server fixed for it (Workstream.spaceId). */
 export interface ChatPlace { instanceId: string | null; spaceId?: string | null; spaceFixed?: boolean }
 

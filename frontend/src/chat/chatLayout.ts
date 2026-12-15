@@ -10,13 +10,13 @@ export type ChatHistoryMode = 'docked' | 'page' | 'drawer';
 
 /**
  * `docked` — sidebar beside the chat (desktop).
- * `page` — the list is the whole screen (`/chat` on a phone).
+ * `page` — the list is the whole screen (`/` on a phone).
  * `drawer` — the list overlays the chat; the conversation keeps the width.
  */
 export function chatHistoryMode(pathname: string, narrow: boolean): ChatHistoryMode {
   if (!narrow) return 'docked';
   const path = pathname.replace(/^\/termag(?=\/|$)/, '').replace(/\/+$/, '') || '/';
-  return path === '/chat' ? 'page' : 'drawer';
+  return path === '/' ? 'page' : 'drawer';
 }
 
 /** A closed phone drawer is off-screen but still in the tree. Hide it from

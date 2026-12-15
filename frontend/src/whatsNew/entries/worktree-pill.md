@@ -1,8 +1,8 @@
 ---
-title: Worktree or new checkout, in New session's bar
+title: Worktree or new checkout, in New session
 surface: termag
 category: changed
-date: 2026-11-14
-flag: chat-session-permissions-enabled, chat-worktree-sessions-enabled
+date: 2026-11-17
+flag: chat-worktree-sessions-enabled
 ---
-New session's bar says whether the session is a worktree of a checkout already on your box or a new checkout, and a click switches between them. Its permissions pill names the setting and the checkout it comes from.
+The strip under New session's message box says whether the session is a worktree of a checkout on your box or a new checkout, and a click switches. A worktree session picks its own Read only or Full access and Orchestrator, and one kept read only gets full access from its chat.

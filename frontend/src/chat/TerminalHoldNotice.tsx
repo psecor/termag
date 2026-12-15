@@ -2,18 +2,19 @@
 // No terminal is shown, and nothing here tells the person to type into one.
 import React from 'react';
 import { Button } from '@launchpad-ui/components';
-import { TERMINAL_HOLD_VIEW } from './terminalHold';
+import { TERMINAL_HOLD_VIEW, terminalHoldText } from './terminalHold';
 
-export function TerminalHoldNotice({ busy, onReturn, onFullUi, refresh = false }: {
+export function TerminalHoldNotice({ busy, onReturn, onFullUi, refresh = false, agentName }: {
   busy: boolean;
   onReturn: () => void;
   onFullUi: () => void;
   /** The chrome refresh's: LaunchPad's buttons, with the way back to this chat the primary one. */
   refresh?: boolean;
+  agentName?: string;
 }) {
   return (
     <div className="chat-hold" role="note">
-      <span>{TERMINAL_HOLD_VIEW.text}</span>
+      <span>{terminalHoldText(agentName)}</span>
       {refresh ? (
         <span className="chat-hold-actions">
           <Button variant="primary" size="small" isDisabled={busy} onPress={onReturn}>{TERMINAL_HOLD_VIEW.returnLabel}</Button>

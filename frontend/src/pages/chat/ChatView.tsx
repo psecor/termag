@@ -25,21 +25,27 @@ import { useFollowBottom } from '../../chat/useFollowBottom';
 import { useAutoGrow } from '../../chat/useAutoGrow';
 import { useTranscriptFocus } from '../../chat/transcriptFocus';
 import { quickKeys, QuickKey } from '../../chat/quickKeys';
-import { useCapture } from '../../chat/useCapture';
+import { paneKey, useCapture } from '../../chat/useCapture';
 import { conversationBlocks, fullUiHref, repoSlug, showAnswerKeys, statusLine } from '../../chat/simpleChat';
 import { recordLabOpened } from '../../chat/labOpened';
-import { desktopSessionHref, openDesktopLink } from '../../chat/desktopLinks';
-import { agentUp, bootEstimateMinutes, preLaunchTail, setupSteps, showSetup } from '../../chat/newChat';
+import { useIsPhoneDevice } from '../../chat/useIsPhoneDevice';
+import { desktopSessionHref, expectDesktopOpen, openDesktopLink } from '../../chat/desktopLinks';
+import { agentUp, bootEstimateMinutes, preLaunchTail, setupSteps, showSetup, statusSinceConnect, STUCK_AFTER_MS, stuckPaneTail } from '../../chat/newChat';
+import { startParkedBoxForSend } from '../../hooks/useStartParkedBoxOnOpen';
 import { SetupSteps } from '../../chat/SetupSteps';
 import { useQueuedMessage } from '../../chat/useQueuedMessage';
 import { useComposerText } from '../../chat/useHandedDraft';
 import { ClaudeLoginCard } from '../../chat/ClaudeLoginCard';
+import { StartBoxNotice } from '../../components/StartBoxNotice';
+import { paneChatShowsStartBox } from '../../chat/startBox';
 import { claudeSignInApplies } from '../../chat/claudeLogin';
 import { REPLAY_BLOCK_CLASS } from '../../observability';
 import { providerFor, STATUS_GLYPH } from '../../mobile/inbox';
 import { FLAGS, useFlag } from '../../flags';
 import { ChatHistoryButton, ChatMoreButton, SidePanelButton, useChatChrome } from './chatChrome';
+import { ChatNavButtons } from './ChatNavButtons';
 import { ProjectCrumb, useOwnProject } from './SessionHeader';
+import { SessionSpend, spendMenuAction, useSessionSpendView } from './SessionSpend';
 import { useProvideScreenCommands } from '../../chat/screenCommands';
 import { Button } from '@launchpad-ui/components';
 import { LP_THEME } from '../../launchpad/theme';
@@ -60,9 +66,21 @@ import { askAgentName, type AskView } from '../../chat/asks';
 import { AgentsDrawer, type SubagentsUi } from './Subagents';
 import { subagentStore } from '../../chat/subagentStore';
 import { usePaneKeptSubagents, usePaneSubagents } from '../../chat/usePaneSubagents';
+import { PaneEarlier } from './PaneEarlier';
 import type { SubagentView } from '../../chat/subagents';
 import { branchChip, workstreamTitle } from '../../chat/sessionTitle';
 import { useDocumentTitle } from '../../chat/useDocumentTitle';
+import { PaneInboxBell } from './InboxBell';
+
+// A box on its way back whose pane the chat reads every few seconds while it comes up.
+const WAKING_BOX = new Set(['starting', 'awaiting-agent', 'ready']);
+// A parked box, which a held message starts.
+const PARKED_BOX = new Set(['stopped', 'hibernated']);
+// A box on its way up, for an offline pane's "Waking <box>…".
+const STARTING_BOX = new Set(['starting', 'awaiting-agent']);
+const HELD_START_RETRY_MS = 30_000;
+// A box the list says isn't up, whatever the pane's last capture shows.
+const DOWN_BOX = new Set(['stopped', 'hibernated', 'stopping', 'hibernating', 'starting', 'awaiting-agent']);
 
 // Remembered across conversations in this tab so visits carry a previous id.
 let lastVisitedProjectId: string | null = null;
@@ -80,6 +98,8 @@ export function ChatView() {
   const navigate = useNavigate();
   const { mode: chromeMode, sidePanel, refresh } = useChatChrome();
   const phone = chromeMode === 'drawer';
+  // A phone has no termag desktop (its link would only fail); a narrow desktop window does.
+  const isPhoneDevice = useIsPhoneDevice();
   const { user } = useAuth();
   const { projects, statusMap, settleProjectClone } = useProjects();
 
@@ -94,6 +114,9 @@ export function ChatView() {
   // Under user-projects-enabled, the checkout's project leads the header: project ▸ title (SessionHeader.tsx).
   const ownProject = useOwnProject(project?.id ?? '');
   useDocumentTitle(title);
+  // The ledger's month to date for the session, under session-spend-enabled (SessionSpend.tsx): a pane chat has no
+  // per-turn cost of its own, so this is its only figure.
+  const ledgerSpend = useSessionSpendView(workstream);
   const agentSession = project ? sessionName(owner, project.name, 'agent', ws) : '';
   const status = project ? statusMap[statusKey(project.instanceId, agentSession)] : undefined;
   const provider = project ? providerFor(project, workstream?.id, status?.source) : null;
@@ -105,6 +128,9 @@ export function ChatView() {
   const setup = cloneTile(project?.setupStatus, setupCtx);
   const held = Boolean(project) && setup.holdTerminal;
 
+  // The pane is coming up (its box waking, the agent not at its prompt yet): read it every few
+  // seconds, so the composer's held message goes in moments after the agent is there. Set below.
+  const [comingUp, setComingUp] = useState(false);
   const capture = useCapture({
     projectId: project?.id ?? null,
     role: 'agent',
@@ -112,6 +138,7 @@ export function ChatView() {
     status: status?.status,
     statusUpdatedAt: status?.updatedAt,
     enabled: Boolean(project && hasAgent && !held),
+    comingUp,
   });
   const parsed = useMemo(
     () => (capture.content != null ? parsePane(capture.content, { provider, role: 'agent' }) : null),
@@ -123,19 +150,56 @@ export function ChatView() {
   const notices = useChatNotices(project && hasAgent ? project.id : null, ws, status?.status);
   const restart = useMemo(() => chatNoticePlacement(notices), [notices]);
   const offline = capture.error === 'offline';
+  // A parked box offers its owner Start box here, behind box-wake-on-action-enabled.
+  const startHere = useFlag(FLAGS.boxWakeOnAction, false);
 
   // The setup narration: the box from the box feed, the clone from the
   // project row, Claude from its status or its input box on screen.
   const boxes = useSyncExternalStore(boxFeed.subscribe, boxFeed.getSnapshot);
   const box = project?.instanceId ? boxes.find(b => b.id === project.instanceId) ?? null : null;
   const eta = useMemo(() => bootEstimateMinutes(boxes), [boxes]);
-  const up = Boolean(project) && !held && agentUp(status?.status, parsed?.draft);
+  // is a Claude pane's: its composer is always open and holds what's typed until Claude is up, and "up" is
+  // Claude's own input box on screen, whatever a status says. Every send is typed with Enter, so a pane that is
+  // still the restart's shell never gets one (Cursor's reviews on #2172). Claude shows that box whenever it runs,
+  // working included. Other agents keep their status-driven composer as it was.
+  const claudePane = provider === 'claude';
+  // Down: its capture answers offline, or the box list already says it is parked or on its way down or up, which
+  // the last capture (still showing Claude's prompt) can't (Bugbot on #2172).
+  const paneDown = offline || (box != null && DOWN_BOX.has(box.status));
+  // Offline on a box that is starting (opening the chat starts a parked one, useStartParkedBoxOnOpen): said as waking.
+  // Only while the box list says it is on its way up: one that parked while the chat stayed open isn't being started.
+  const boxStarting = offline && box != null && STARTING_BOX.has(box.status);
+  // And after the pane was down, only a capture newer than the last one read while it was down counts: the last one
+  // from before the park stays on screen through failed reads and a hidden tab (Bugbot on #2172). The read that
+  // brings the pane back is newer, so it counts at once.
+  const [downCaptureAt, setDownCaptureAt] = useState<number | null>(null);
+  useEffect(() => { setDownCaptureAt(null); }, [projectId, ws]);
+  useEffect(() => { if (paneDown) setDownCaptureAt(capture.at ?? 0); }, [paneDown, capture.at]);
+  // And only this pane's capture: for the render that switches session, the hook still holds the last one's (Cursor's
+  // security review on #2172). The pane read now, this session's, since it was last down: what the chat may act on.
+  const paneCurrent = !paneDown && project != null && capture.pane === paneKey(project.id, 'agent', ws)
+    && (downCaptureAt == null || (capture.at ?? 0) > downCaptureAt);
+  const promptOnScreen = paneCurrent && parsed?.draft != null;
+  // What a Claude pane's status says is shown (the status line, the answer keys), and statuses outlive a disconnect:
+  // once this chat saw the box offline, none counts until Claude's prompt has been on screen again, and none written
+  // before its box's agent last connected counts either, which holds across a reload (statusSinceConnect).
+  const [distrusted, setDistrusted] = useState(false);
+  useEffect(() => { setDistrusted(false); }, [projectId, ws]);
+  useEffect(() => { if (paneDown) setDistrusted(true); }, [paneDown]);
+  useEffect(() => { if (promptOnScreen) setDistrusted(false); }, [promptOnScreen]);
+  const agentStatus = !claudePane ? status : distrusted && !promptOnScreen ? undefined : statusSinceConnect(status, box?.lastConnectedAt);
+  // Never up while its box is offline: the capture on screen is the last one from before it went down.
+  const up = Boolean(project) && !held && (claudePane ? promptOnScreen : !offline && agentUp(status?.status, parsed?.draft));
+  // The agent says, in a status of its own, that it is working or waiting (on a question that hides its prompt).
+  // Idle isn't one: idle with no prompt on screen is the stuck case.
+  const liveStatus = agentStatus?.status === 'working' || agentStatus?.status === 'waiting';
   const repo = repoSlug(project?.repoUrl);
   // Runs on: Auto: a session opened on a parked box narrates its wake.
   const wakes = useFlag(FLAGS.boxPlacement, false) && project?.setupStatus === 'pending';
   const steps = useMemo(() => (project ? setupSteps({
     box, setupStatus: project.setupStatus, setupError: project.setupError, repo, agentUp: up, etaMinutes: eta, wakes,
   }) : []), [project, box, repo, up, eta, wakes]);
+
 
   useEffect(() => {
     if (!project) return;
@@ -163,9 +227,9 @@ export function ChatView() {
   useEffect(() => () => askStore.publish(chatId, null), [chatId]);
   // Subagents: the Agent-tool subagents of the pane's
   // Claude, read from beside its session by the box, in the drawer too; a row opens its agent tab, which reads
-  // them from here (chat/subagentStore.ts). Behind chat-pane-subagents-enabled as well; for the session's sharees
+  // them from here (chat/subagentStore.ts). For the session's sharees
   // too, who can open its pane anyway.
-  const paneSubagentsOn = useFlag(FLAGS.chatPaneSubagents, false) && subagentsOn && showAgent != null && hasAgent && Boolean(project);
+  const paneSubagentsOn = subagentsOn && showAgent != null && hasAgent && Boolean(project);
   const subagents = usePaneSubagents(project?.id ?? '', ws, status?.status === 'working', paneSubagentsOn);
   // Its subagents and the sessions running alongside it, for their tabs.
   const published = useMemo(() => (subagents.views ? [...subagents.views, ...subagents.alongside] : null), [subagents.views, subagents.alongside]);
@@ -208,8 +272,45 @@ export function ChatView() {
     setTimeout(capture.refresh, 500);
   }, [projects, capture.refresh, noteSent]);
   const { queued, echo, error: queueError, enqueue, retry: retryQueued } = useQueuedMessage({
-    projectId: project?.id ?? null, workstream: ws, up, offline, send: sendQueued,
+    // The same "down" as `up` reads, so a held message never trails a live send: the box list's too for Claude.
+    projectId: project?.id ?? null, workstream: ws, up, offline: claudePane ? paneDown : offline, send: sendQueued,
   });
+
+  // The box is back (its agent answers the capture) but the agent isn't at its prompt: a question, a
+  // trust prompt or a picker in the pane. After STUCK_AFTER_MS the chat says so, shows the pane's last
+  // lines and offers the answer keys, rather than waiting on the pane in silence.
+  // Only with no live status of the agent's own: one waiting on a question in its pane (its input box hidden) is
+  // that, said by its status line and keys, not stuck. A message typed then waits for the prompt (up).
+  const notAtPrompt = claudePane && hasAgent && !held && paneCurrent && !up && !liveStatus;
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    setStuck(false);
+    if (!notAtPrompt) return undefined;
+    const t = setTimeout(() => setStuck(true), STUCK_AFTER_MS);
+    return () => clearTimeout(t);
+  }, [notAtPrompt, projectId, ws]);
+  // Offline on a box that is on its way back: read the pane often, to see it the moment it answers.
+  const boxWaking = paneDown && box != null && WAKING_BOX.has(box.status);
+  // Still every few seconds once it's stuck: the prompt may come any moment, and a held message waits for it.
+  useEffect(() => { setComingUp(claudePane && (notAtPrompt || boxWaking)); }, [claudePane, notAtPrompt, boxWaking]);
+
+  // A held message starts its parked box, whenever the box list shows it parked: one that parked while this chat
+  // stayed open, or a send made while it was still stopping, or before the list caught up with the park (a box
+  // listed ready while its agent is gone has the list read again). The open's starter, so a box is asked once.
+  // Asked again for each message held, and every HELD_START_RETRY_MS while one waits on a box that's down: a start
+  // that failed, or a list that still missed the park, is retried (Bugbot on #2172).
+  const holding = queued != null;
+  const [startTick, setStartTick] = useState(0);
+  useEffect(() => {
+    if (!holding || !paneDown) return undefined;
+    const t = setInterval(() => setStartTick(n => n + 1), HELD_START_RETRY_MS);
+    return () => clearInterval(t);
+  }, [holding, paneDown]);
+  useEffect(() => {
+    if (!holding || !paneDown || !box) return;
+    if (PARKED_BOX.has(box.status)) startParkedBoxForSend(box);
+    else if (box.status === 'ready') void boxFeed.reload();
+  }, [queued, paneDown, box?.id, box?.status, startTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const send = useCallback(async (body: { keys: string; enter: boolean; literal: boolean }, sent: string | null) => {
     if (!project || sending) return;
@@ -235,6 +336,7 @@ export function ChatView() {
     const keys = flattenForSend(text);
     if (!keys || !project) return;
     recordTypedChatCommand(keys, 'pane');
+    // Not up, or its box is down: held in this browser and sent once the agent is up (useQueuedMessage).
     if (!up) {
       if (enqueue(keys)) setText('');
       else setSendError(`This browser would not hold the message until ${agentLabel} is up. Send it again once it is.`);
@@ -247,21 +349,29 @@ export function ChatView() {
   // Only the last block can be a live question; an answered one stays in scrollback.
   const lastBlock = blocks?.[blocks.length - 1];
   const dialogOptions = lastBlock?.kind === 'dialog' ? lastBlock.options ?? 0 : 0;
-  const answerKeys = showAnswerKeys(status?.status, dialogOptions)
-    ? quickKeys(provider, status?.status, status?.waitingReason, dialogOptions)
+  // From the agent's status (agentStatus): one left from before the box went down never offers live keys.
+  const answerKeys = stuck || showAnswerKeys(agentStatus?.status, dialogOptions)
+    ? quickKeys(provider, agentStatus?.status, agentStatus?.waitingReason, dialogOptions)
     : [];
 
-  const showSteps = showSetup({ held, queued: queued != null, up, captured: parsed != null, turns: blocks?.length ?? 0 });
+  // A message held while the agent waits on a question (a live status) doesn't turn the chat back to setting up.
+  // Nor one Claude is about to take (up: its send is in flight).
+  const showSteps = showSetup({ held, queued: queued != null && !up && !liveStatus, up: up || liveStatus, captured: parsed != null, turns: blocks?.length ?? 0 });
   // While the chat is still coming up, the status line says which step it is on.
   const activeStep = steps.find(s => s.state === 'active' || s.state === 'failed');
-  const settingUpLabel = !up && showSteps ? (activeStep?.text.toLowerCase() ?? 'starting claude') : null;
+  const settingUpLabel = !up && !liveStatus && showSteps ? (activeStep?.text.toLowerCase() ?? `starting ${agentLabel}`) : null;
   const line = statusLine({
-    status: status?.status,
-    waitingReason: status?.waitingReason,
-    message: status?.message,
+    status: agentStatus?.status,
+    waitingReason: agentStatus?.waitingReason,
+    message: agentStatus?.message,
     spinner: parsed?.spinner,
     setupLabel: held ? setup.label ?? 'waiting' : settingUpLabel,
     offline,
+    waitingFor: claudePane && paneDown && !held ? { box: box?.name ?? 'the box', agent: agentLabel } : null,
+    // Another agent's pane (Codex, Devin, …) on a box on its way up says it's waking, not just offline.
+    waking: !claudePane && boxStarting ? box?.name ?? 'the box' : null,
+    startingAgent: notAtPrompt ? { agent: agentLabel, stuck } : null,
+    promptShown: claudePane && up,
   });
 
   // Opening the chat (and Claude coming up) puts the cursor in the composer.
@@ -275,25 +385,30 @@ export function ChatView() {
   };
 
   const setupFailed = steps.some(s => s.state === 'failed');
-  // Before Claude is up a message is queued, so the composer is open then too
-  // (on the main workstream, where the queue lives).
-  const canSend = Boolean(project) && hasAgent && !offline && !setupFailed && (up || ws === 'main');
+  // A Claude pane's composer is always open: before Claude is up, or while its box is down or
+  // waking, a message is held in this browser (useQueuedMessage, on every workstream) and sent once
+  // Claude's prompt is on screen. Only a session with no agent, or whose setup failed, takes none.
+  // Other agents' composers are as before: shut while the box is offline, and off main until they're up.
+  const canSend = Boolean(project) && hasAgent && !setupFailed && (claudePane || (!offline && (up || ws === 'main')));
   // A click in the transcript puts the cursor in the composer (chat/transcriptFocus.ts).
   // Above the not-found return below, like every hook here.
   const transcriptFocus = useTranscriptFocus(composer, canSend);
 
   if (projects.length > 0 && !project) {
-    return <div className="chat-home"><p>This session is not in your project list.</p><Link to="/chat">Back</Link></div>;
+    return <div className="chat-home"><p>This session is not in your project list.</p><Link to="/">Back</Link></div>;
   }
   // While Claude is not up, the box's last words: a credential prompt or a
   // failed checkout in the pane would otherwise go unseen.
-  const boxSays = showSteps && !held && !up && parsed ? preLaunchTail(parsed.blocks) : [];
+  const boxSays = showSteps && !held && !up && !stuck && parsed ? preLaunchTail(parsed.blocks) : [];
+  // Stuck short of its prompt: the pane's last lines, whatever it holds (stuckPaneTail).
+  const stuckTail = stuck ? stuckPaneTail(capture.content) : [];
 
   return (
     <div className="chat-view">
       <section className="chat-conv">
         <header className={phone ? 'chat-header chat-header-agent' : 'chat-header'}>
           <ChatHistoryButton />
+          <ChatNavButtons />
           <div className="chat-title">
             {phone ? <AgentIcon status={status?.status ?? 'not_running'} /> : (
               <span className="chat-glyph" data-status={status?.status ?? 'not_running'} aria-hidden="true">
@@ -317,24 +432,27 @@ export function ChatView() {
           <div className="chat-header-actions">
             {phone ? (
               <ChatMoreButton label={`${project?.name ?? 'Session'}: actions`} actions={[
+                ...(ledgerSpend ? [spendMenuAction(ledgerSpend)] : []),
                 { label: 'Open in Lab', onSelect: () => { recordLabOpened('session-menu'); navigate(fullUiHref(project?.id, ws)); } },
-                ...(desktopHref ? [{ label: 'Open in termag desktop', onSelect: () => openDesktopLink(desktopHref) }] : []),
+                ...(desktopHref && !isPhoneDevice ? [{ label: 'Open in termag desktop', onSelect: () => openDesktopLink(desktopHref) }] : []),
                 ...(sidePanel ? [{ label: sidePanel.open ? 'Hide tools' : 'Show tools', onSelect: sidePanel.toggle }] : []),
               ]} />
             ) : <>
+              <SessionSpend workstream={workstream} />
               <Link className="btn-ghost chat-full-ui" to={fullUiHref(project?.id, ws)} onClick={() => recordLabOpened('header')}>
                 <span className="chat-full-ui-long">Open in Lab</span>
                 <span className="chat-full-ui-short">Lab</span>
               </Link>
               {desktopHref && (
-                <a className="btn-ghost" href={desktopHref} title="A new thread in this project in termag desktop, with its chats to import">Desktop</a>
+                <a className="btn-ghost" href={desktopHref} onClick={() => expectDesktopOpen(desktopHref)} title="A new thread in this project in termag desktop, with its chats to import">Desktop</a>
               )}
+              <PaneInboxBell />
               <SidePanelButton />
             </>}
           </div>
         </header>
 
-        <div className="chat-transcript" ref={scroller} onScroll={onScroll} {...transcriptFocus}>
+        <div className="chat-transcript" ref={scroller} onScroll={onScroll} {...transcriptFocus} tabIndex={-1}>
           <div className="chat-transcript-inner">
             {showSteps && project && (
               <div className="chat-setup">
@@ -364,18 +482,33 @@ export function ChatView() {
             {!held && hasAgent && parsed == null && !capture.error && !echo && queued == null && <div className="chat-empty">Loading…</div>}
             {capture.error === 'denied' && <div className="chat-notice">This session is not reachable.</div>}
             {capture.error === 'failed' && <div className="chat-notice">Capture failed · retrying</div>}
+            {/* The screen keeps no scrollback; a pane Claude's transcript does (chat/paneEarlier.ts). Any pane Claude's chat,
+                it's the chat's own conversation (routes/chatPaneSubagents.ts). */}
+            {blocks && project && provider === 'claude' && (
+              <PaneEarlier projectId={project.id} workstream={ws}
+                screenPrompts={blocks.filter(b => b.kind === 'you').map(b => b.text)} scroller={scroller} />
+            )}
             {blocks && restart.session && <RestartNotice notice={restart.session} />}
             {blocks?.map((b, i) => (
               <BlockView key={i} block={b} agentLabel={agentLabel}
                 dialogHint={b.options ? 'question · answer with the keys below' : `${agentLabel} is asking · use the keys below`} />
             ))}
-            {blocks && blocks.length === 0 && !capture.error && !queued && <div className="chat-empty">Nothing yet. Say hello.</div>}
+            {blocks && blocks.length === 0 && !capture.error && !queued && !stuck && <div className="chat-empty">Nothing yet. Say hello.</div>}
             {blocks && restart.side && <RestartNotice notice={restart.side} side />}
             {parsed?.draft ? <DraftView draft={parsed.draft} /> : null}
             {echo && !queued && !blocks?.some(b => b.kind === 'you') && (
               <div className="m-block m-block-you">
                 <div className="m-block-who">you</div>
                 <div className="m-block-text">{echo}</div>
+              </div>
+            )}
+            {stuckTail.length > 0 && project && (
+              <div className="chat-box-says chat-stuck" data-stuck="">
+                <div className="chat-box-says-label">{agentLabel} isn't at its prompt yet. Its pane shows:</div>
+                <pre className={REPLAY_BLOCK_CLASS}>{stuckTail.join('\n')}</pre>
+                <div className="chat-box-says-hint">
+                  Answer with the keys below{queued ? `; your message sends once ${agentLabel} is up` : ''}, or <Link to={fullUiHref(project.id, ws)} onClick={() => recordLabOpened('stuck-hint')}>open it in Lab</Link>.
+                </div>
               </div>
             )}
             {queued && (
@@ -390,8 +523,12 @@ export function ChatView() {
         <div className="chat-bottom">
           {unseen && <button type="button" className="chat-jump" onClick={jumpToBottom}>↓ new output</button>}
           {project && claudeSignInApplies(provider) && (
-            <ClaudeLoginCard projectId={project.id} owner={project.role !== 'collaborator'} enabled box={box?.status}
+            <ClaudeLoginCard projectId={project.id} instanceId={project.instanceId} owner={project.role !== 'collaborator'} enabled box={box?.status}
               hostShowsBox={line.tone === 'offline' || line.tone === 'setup'} />
+          )}
+          {/* The owner's parked box, which this pane can't reach: Start box here, then its wake (Bugbot on #2379). */}
+          {startHere && project && box && paneChatShowsStartBox(box.status, { claudePane, down: paneDown }) && (
+            <StartBoxNotice instanceId={project.instanceId} className="chat-start-box" />
           )}
           {/* The status line, and at its end a multi-repo session's repo pill: one row, as SdkComposer's. */}
           <div className="chat-status-row">
@@ -401,7 +538,7 @@ export function ChatView() {
           {answerKeys.length > 0 && (
             <div className="chat-keys" role="toolbar" aria-label="Answer keys">
               {answerKeys.map(k => (
-                <button key={k.label} type="button" className="btn-tiny" onClick={() => onQuick(k)} disabled={sending || !canSend} title={k.title}>{k.label}</button>
+                <button key={k.label} type="button" className="btn-tiny" onClick={() => onQuick(k)} disabled={sending || !canSend || (claudePane ? !paneCurrent : offline)} title={k.title}>{k.label}</button>
               ))}
             </div>
           )}
@@ -421,7 +558,7 @@ export function ChatView() {
                 // Enter sends; newlines cannot be sent into a pane (chat/compose.ts).
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); onSend(); }
               }}
-              placeholder={!canSend ? (setupFailed ? 'Setup failed' : 'Not available') : !up ? `Message ${agentLabel}… (sent when it is up)` : status?.status === 'working' ? `Message ${agentLabel}… (queues while it works)` : `Message ${agentLabel}…`}
+              placeholder={!canSend ? (setupFailed ? 'Setup failed' : project && !hasAgent ? 'This session has no agent' : offline ? (boxStarting ? `Waking ${box?.name ?? 'the box'}…` : 'Box offline') : !project ? 'Loading…' : `Waiting for ${agentLabel}`) : !up ? `Message ${agentLabel}… (sent when it is up)` : agentStatus?.status === 'working' ? `Message ${agentLabel}… (queues while it works)` : `Message ${agentLabel}…`}
               rows={1}
               disabled={!canSend}
             />

@@ -138,17 +138,17 @@ export function loopbackUrl(value: string | null | undefined): string | null {
  */
 export function browserPortHref(projectId: string, workstream: string, url: string): string {
   const q = new URLSearchParams({ project: projectId, ws: workstream, browser: 'open', browserUrl: url });
-  return `${import.meta.env.BASE_URL.replace(/\/$/, '')}/?${q}`;
+  return `${import.meta.env.BASE_URL.replace(/\/$/, '')}/labs?${q}`;
 }
 
 /**
  * The browser key (`<project>/<workstream>`) the page was loaded for: the
- * simple UI's `/chat/p/<id>?ws=`, else the workspace's `?project=&ws=`.
+ * simple UI's `/p/<id>?ws=`, else the workspace's `?project=&ws=`.
  */
 export function handoffBrowserKey(pathname: string, search: string): string | null {
   const sp = new URLSearchParams(search);
   const ws = sp.get('ws') || 'main';
-  const chat = /\/chat\/p\/([^/?#]+)/.exec(pathname);
+  const chat = /\/p\/([^/?#]+)/.exec(pathname);
   const project = chat ? decodeURIComponent(chat[1]) : sp.get('project');
   return project ? `${project}/${ws}` : null;
 }

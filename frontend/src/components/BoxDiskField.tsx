@@ -11,7 +11,8 @@
 // with a range from the box's current disk (grow only) to the server's cap.
 //
 // Both show what the server says a box for the repository gets (its
-// .termag/environment.json resources.diskGiB, else 120) until the person types,
+// .termag/environment.json resources.diskGiB, else the configured default) until
+// the person types,
 // and send only what was typed (utils/boxDisk.ts). The range is the server's,
 // which checks it again.
 import React from 'react';

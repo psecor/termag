@@ -3,7 +3,7 @@ import { easeWarp } from '../utils/warp';
 
 // How often the sidebar speed readout steps toward its target. The starfield
 // used to report at this rate from its draw loop; a timer keeps the readout
-// alive when the canvas is not mounted (solid background, the feature-flag kill switch)
+// alive when the canvas is not mounted (a solid background)
 // or not animating (reduced motion).
 export const WARP_READOUT_INTERVAL_MS = 100;
 

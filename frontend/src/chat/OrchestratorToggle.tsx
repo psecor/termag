@@ -22,29 +22,46 @@ function HubIcon() {
   );
 }
 
-const ABOUT = 'Claude starts with the agent-orchestrator skill: it splits the work into tasks, hands them to other agents '
+const ABOUT = 'The session starts with the agent-orchestrator skill: it splits the work into tasks, hands them to other agents '
   + 'with termag ask, keeps plans and handoffs in a termag space, and combines what comes back instead of doing the work itself.';
 
-/** The tooltip's first line: what the switch does, or why it can't yet. */
-export function orchestratorLead(on: boolean, state: OrchestratorState): string {
-  if (state === 'needs-trust') return 'Needs Full access: a read-only session cannot run commands';
+/**
+ * Where the switch's choice is kept: on a new checkout (`checkout`,
+ * Project.chatOrchestrator), so sessions branched off it inherit it; on a
+ * worktree session (`session`), on that
+ * session alone (Workstream.chatOrchestrator).
+ */
+export type OrchestratorScope = 'checkout' | 'session';
+
+/**
+ * The tooltip's first line: what the switch does, or why it can't yet. `kept`: it is on, and held for when this
+ * read-only session is given full access (New session's Read only off a trusted checkout).
+ */
+export function orchestratorLead(on: boolean, state: OrchestratorState, scope: OrchestratorScope = 'checkout', kept = false): string {
+  if (state === 'needs-trust') {
+    return kept ? 'On once this session gets Full access: a read-only session cannot run commands' : 'Needs Full access: a read-only session cannot run commands';
+  }
   if (state === 'setup-off') return SETUP_OFF_TOOLTIP;
-  // Stored on the project (Project.chatOrchestrator), so sessions branched off this one inherit it.
-  return on ? 'On for this session, and for sessions you branch off it later' : 'Act as an orchestrator';
+  if (!on) return 'Act as an orchestrator';
+  return scope === 'session' ? 'On for this session only' : 'On for this session, and for sessions you branch off it later';
 }
 
 export const ORCHESTRATOR_ABOUT = ABOUT;
 
-export function OrchestratorToggle({ on, onChange, state, disabled }: {
+export function OrchestratorToggle({ on, onChange, state, disabled, scope = 'checkout', kept = false }: {
   on: boolean;
   onChange: (on: boolean) => void;
   state: OrchestratorState;
   disabled?: boolean;
+  scope?: OrchestratorScope;
+  /** On, and kept for when this read-only session is given full access (orchestratorLead). */
+  kept?: boolean;
 }) {
   const unavailable = state !== 'available';
   const pressed = on && !unavailable;
+  const lead = orchestratorLead(pressed, state, scope, kept);
   return (
-    <Tooltip content={state === 'setup-off' ? orchestratorLead(pressed, state) : <><strong>{orchestratorLead(pressed, state)}</strong><span className="ui-tooltip-sub">{ABOUT}</span></>}>
+    <Tooltip content={state === 'setup-off' ? lead : <><strong>{lead}</strong><span className="ui-tooltip-sub">{ABOUT}</span></>}>
     <button
       type="button"
       className="chat-compose-model-btn chat-orchestrator-btn"

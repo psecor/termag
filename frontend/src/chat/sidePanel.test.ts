@@ -12,6 +12,7 @@ import {
   SIDE_PANEL_KEY,
   SIDE_PANEL_MIN_WIDTH,
   SIDE_PANEL_OPEN_KEY,
+  SIDE_PANEL_OVERLAY_KEY,
   SIDE_PANEL_OPEN_MAX,
   SIDE_PANEL_TABS_KEY,
   SIDE_PANEL_TABS_MAX,
@@ -130,6 +131,14 @@ describe('the places the panel is open in', () => {
     s.setItem(SIDE_PANEL_OPEN_KEY, JSON.stringify(Array.from({ length: SIDE_PANEL_OPEN_MAX + 10 }, (_, i) => `session:p${i}|main`)));
     expect(readOpenSidePanels(s)).toHaveLength(SIDE_PANEL_OPEN_MAX);
     expect(readOpenSidePanels(null)).toEqual([]);
+  });
+
+  it("keeps the narrow window's overlay list apart from the docked one", () => {
+    const s = memory();
+    writeOpenSidePanels(s, ['session:a|main']);
+    writeOpenSidePanels(s, ['session:b|main'], SIDE_PANEL_OVERLAY_KEY);
+    expect(readOpenSidePanels(s)).toEqual(['session:a|main']);
+    expect(readOpenSidePanels(s, SIDE_PANEL_OVERLAY_KEY)).toEqual(['session:b|main']);
   });
 });
 

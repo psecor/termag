@@ -32,12 +32,16 @@ export interface Column<T> {
   render?: (row: T) => React.ReactNode;
   align?: 'left' | 'right';
   title?: string;
+  /** A class on this column's header and every cell of it, for a table's own column widths and wrapping. */
+  className?: string;
   /**
    * What the text filter matches in this column. By default the string value and the text of the
    * rendered cell; give it when the cell is a component (whose text the table can't read), or to
    * leave the column out of the filter (return '').
    */
   text?: (row: T) => string;
+  /** A class and inline style for this column's <td> in a row (e.g. a per-cell custom property a tint reads). */
+  cellProps?: (row: T) => { className?: string; style?: React.CSSProperties };
 }
 
 const cellText = <T,>(c: Column<T>, row: T): string => {
@@ -122,7 +126,7 @@ export function DataTable<T>({ rows, columns, rowKey, defaultSort, defaultDesc =
         <table className={`admin-table ${dense ? 'admin-table--dense' : ''} ${className ?? ''}`}>
           <thead>
             <tr>{columns.map(c => (
-              <th key={c.id} className={c.align ?? 'left'} title={c.title} onClick={() => click(c.id)} aria-sort={sort === c.id ? (desc ? 'descending' : 'ascending') : 'none'}>
+              <th key={c.id} className={[c.align ?? 'left', c.className].filter(Boolean).join(' ')} title={c.title} onClick={() => click(c.id)} aria-sort={sort === c.id ? (desc ? 'descending' : 'ascending') : 'none'}>
                 {c.label}{sort === c.id ? (desc ? ' ▾' : ' ▴') : ''}
               </th>
             ))}</tr>
@@ -138,7 +142,10 @@ export function DataTable<T>({ rows, columns, rowKey, defaultSort, defaultDesc =
                 onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onRowClick(r); } },
               } : {};
               const cls = [onRowClick ? 'admin-row--selectable' : '', selected ? 'admin-row--selected' : ''].filter(Boolean).join(' ');
-              return <tr key={key} className={cls || undefined} {...select}>{columns.map(c => <td key={c.id} className={c.align ?? 'left'}>{c.render ? c.render(r) : (c.value(r) ?? '—')}</td>)}</tr>;
+              return <tr key={key} className={cls || undefined} {...select}>{columns.map(c => {
+                const extra = c.cellProps?.(r);
+                return <td key={c.id} className={[c.align ?? 'left', c.className, extra?.className].filter(Boolean).join(' ')} style={extra?.style}>{c.render ? c.render(r) : (c.value(r) ?? '—')}</td>;
+              })}</tr>;
             })}
           </tbody>
         </table>

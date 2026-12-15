@@ -7,6 +7,8 @@
 // checks, Bugbot and the Security agent clean on this head, and auto-merge,
 // said out loud. Approve waits for them, confirms, and when auto-merge is on
 // says it merges; "Turn off auto-merge, then approve" is the other way.
+// A check that read an older head than the PR's (the author pushed again, or
+// the checkout couldn't move) offers Check the fixes at the new head.
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, ButtonGroup, Dialog, Heading, Modal, ModalOverlay, ProgressBar, Text } from '@launchpad-ui/components';
 import { Icon, type IconName } from '@launchpad-ui/icons';
@@ -16,18 +18,25 @@ import { apiErrorText, PRS_CHANGED_EVENT } from '../../utils/prPipeline';
 import { approvalGates, type ApprovalGate } from '../../chat/approvalGates';
 import type { ReviewFollowUp } from '../../chat/reviewCard';
 import { cardKey, updateCard, useCardState } from '../../chat/reviewDrafts';
-import { prShort } from '../../chat/reviews';
+import { prShort, type QueueItem } from '../../chat/reviews';
 import { CardHead, FollowUpList } from './ReviewCard';
+import { checkTheFixesAgain, fixesAskedAgain, fixesFailed, fixesStep, followedUp, useFixesAsks } from './FollowUpStrip';
 
 const GATE_ICON: Record<ApprovalGate['key'], IconName> = {
   threads: 'chat-bubble-outline', checks: 'check-circle-outline', bugbot: 'bug', security: 'shield-account-outline', head: 'arrow-merge', automerge: 'arrow-merge',
 };
 
-export function FollowUpCard({ fence, projectId, workstream, repo, number, viewer, approvedOnServer = false }: {
-  fence: ReviewFollowUp; projectId: string; workstream: string; repo: string; number: number; viewer: string | null;
+export function FollowUpCard({ fence, fenceText = '', projectId, workstream, repo, number, viewer, approvedOnServer = false, review = null }: {
+  fence: ReviewFollowUp;
+  /** The block's text, which tells two cards of one round apart (FollowUpStrip.tsx againKey). */
+  fenceText?: string;
+  projectId: string; workstream: string; repo: string; number: number; viewer: string | null;
   /** The server has this round's approval (pr_review_rounds). */
   approvedOnServer?: boolean;
+  /** The session's row in the review queue, for Check the fixes again. */
+  review?: QueueItem | null;
 }) {
+  useFixesAsks();
   const key = cardKey(projectId, workstream, fence.round);
   const state = useCardState(key);
   const [pr, setPr] = useState<PrOverview | null>(null);
@@ -51,6 +60,13 @@ export function FollowUpCard({ fence, projectId, workstream, repo, number, viewe
   // A read that failed after one that worked leaves the gates as they were: nothing to approve on until one works.
   const ready = gatesReady && !unread;
   const allFixed = fence.addressed.every(a => a.fixed) && fence.fresh.length === 0;
+  // This round's check read an older head than the PR's now: Check the fixes again, at the head the queue knows. Only
+  // on the card of the round after the user's last posted one (older rounds' cards are history), on an open PR.
+  const nowHead = review ? followedUp(review) : null;
+  const again = !!(review?.session && review.round && nowHead && pr?.state === 'OPEN' && fence.round === review.round.round + 1
+    && !nowHead.toLowerCase().startsWith(fence.head.slice(0, 7).toLowerCase())) ? review : null;
+  const againStep = again ? fixesStep(again) : null;
+  const askedAgain = again ? fixesAskedAgain(again, fence.round, fence.head, fenceText) : false;
 
   const approve = async (turnOffFirst: boolean) => {
     if (!pr) return;
@@ -114,10 +130,19 @@ export function FollowUpCard({ fence, projectId, workstream, repo, number, viewe
         ))}
       </ul>
       </>}
+      {!approved && again && nowHead && (askedAgain && !againStep
+        ? <p className="rv-note rv-pad" role="status">Asked to check the fixes again at <code>{nowHead.slice(0, 7)}</code>: the answer comes as a new card.</p>
+        : againStep || !fixesFailed(again) ? null
+          : <p className="rv-note rv-pad" role="alert">The session didn't take the message: is its box up?</p>)}
       {!approved && pr && (
         <div className="rv-foot">
           <ButtonGroup className="rv-actions">
-            <Button variant="primary" isDisabled={!ready || busy} onPress={() => setConfirming('approve')}>{pr.autoMerge ? 'Approve and merge…' : 'Approve…'}</Button>
+            {again && nowHead && !(askedAgain && !againStep) && (
+              <Button variant="primary" isDisabled={!!againStep} onPress={() => { void checkTheFixesAgain(again, fence.round, fence.head, fenceText); }}>
+                {againStep === 'checkout' ? 'Moving the checkout…' : againStep ? 'Sending…' : `Check the fixes at ${nowHead.slice(0, 7)}`}
+              </Button>
+            )}
+            <Button variant={again && !askedAgain ? 'default' : 'primary'} isDisabled={!ready || busy} onPress={() => setConfirming('approve')}>{pr.autoMerge ? 'Approve and merge…' : 'Approve…'}</Button>
             {pr.autoMerge && <Button variant="default" isDisabled={!ready || busy} onPress={() => setConfirming('off-then-approve')}>Turn off auto-merge, then approve</Button>}
           </ButtonGroup>
           {!ready && <span className="rv-as">Approve waits for every gate</span>}

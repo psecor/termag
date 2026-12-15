@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { adminApi, type SpendModel, type SpendPerson, type SpendPool, type SpendPoolCost, type SpendProviderCost } from '../../services/adminApi';
+import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { adminApi, type SpendModel, type SpendPerson, type SpendPool, type SpendPoolCost, type SpendProviderCost, type SpendBackendCost } from '../../services/adminApi';
 import { ChartCard } from '../dashboard/ChartCard';
 import { AdminBoxCost } from './AdminBoxCost';
 import { TICK, GRID_STROKE, SURFACE, BAR_MAX, CHART_HEIGHT, HUE, CURSOR, DashTooltip, SeriesLegend } from '../dashboard/chartTheme';
 import { shortDate } from '../dashboard/range';
-import { DataTable, TableReset, KeyValues, errorText, fmtPct, fmtTok, pendingText, useAdminPolled, type Column } from './shared';
+import { DataTable, TableReset, KeyValues, errorText, fmtPct, fmtTok, pendingText, useAdminPolled, chartAsOf, type Column } from './shared';
 import { fmtShare, fmtUsd, mixToText, pricesToText, textToMix, textToPrices, windowKeys } from './spendText';
 
 const WINDOWS = [7, 30, 90] as const;
@@ -13,6 +13,19 @@ type SpendWindow = typeof WINDOWS[number];
 const SERIES_COLORS = [HUE.blue, HUE.green, HUE.purple, HUE.amber, HUE.gray, HUE.red];
 const SHARE_TEXT: Record<SpendPoolCost['share'], string> = { proportional: 'proportional', usage: 'measured usage', full: 'all of it' };
 const SPLIT_TEXT: Record<SpendPoolCost['allocation'], string> = { even: 'split evenly', 'by-tokens': 'split by tokens', 'by-usage': 'split by agent time' };
+// The inference backends a token row's `backend` names, in the words the tab
+// uses elsewhere ('' = the rows name none).
+const BACKEND_LABEL: Record<string, string> = {
+  '': 'not recorded',
+  bedrock: 'Bedrock gateway',
+  anthropic: 'Claude login / cloud',
+  vertex: 'Vertex',
+  custom: 'custom base URL',
+  fireworks: 'Fireworks',
+  selfhost: 'Self-hosted',
+  openai: 'OpenAI',
+};
+const backendLabel = (b: string): string => BACKEND_LABEL[b] ?? b;
 
 function Choice<T extends string | number>({ label, value, options, onChange, render }: { label: string; value: T; options: readonly T[]; onChange: (v: T) => void; render?: (v: T) => string }) {
   return (
@@ -62,6 +75,15 @@ export function AdminSpend() {
     { id: 'savings', label: 'cache savings', value: x => x.cacheSavingsUsd, align: 'right', render: x => fmtUsd(x.cacheSavingsUsd), title: 'what cache reads would have cost at the input price, minus what they cost' },
     { id: 'est', label: 'estimated (not counted)', value: x => x.estimatedTokens, align: 'right', render: x => (x.estimatedTokens ? `${fmtTok(x.estimatedTokens)} · ${fmtUsd(x.estimatedCostUsd)}` : '—'), title: 'tmux-poller guesses, priced but kept out of the totals' },
   ];
+  const backendCols: Column<SpendBackendCost>[] = [
+    { id: 'backend', label: 'inference backend', value: x => backendLabel(x.backend), render: x => <span title={x.backend || 'the rows name no backend'}>{backendLabel(x.backend)}</span> },
+    { id: 'users', label: 'people', value: x => x.users, align: 'right' },
+    { id: 'tokens', label: 'tokens', value: x => x.tokens, align: 'right', render: x => fmtTok(x.tokens) },
+    { id: 'cost', label: 'metered cost', value: x => x.costUsd, align: 'right', render: x => fmtUsd(x.costUsd), title: 'tokens × dated prices; pool-covered spend (Self-hosted) shows under Cost pools, not here' },
+    { id: 'perM', label: '$/M tokens', value: x => x.usdPerMTokens, align: 'right', render: x => fmtUsd(x.usdPerMTokens) },
+    { id: 'perMnc', label: '$/M ex. cache reads', value: x => x.usdPerMExcludingCacheReads, align: 'right', render: x => fmtUsd(x.usdPerMExcludingCacheReads), title: 'cost over tokens other than cache reads' },
+    { id: 'savings', label: 'cache savings', value: x => x.cacheSavingsUsd, align: 'right', render: x => fmtUsd(x.cacheSavingsUsd), title: 'what cache reads would have cost at the input price, minus what they cost' },
+  ];
 
   const series = useMemo(() => {
     // Metered providers first, then the pools, so the stack order stays put week to week.
@@ -74,6 +96,20 @@ export function AdminSpend() {
   const prefixed = (pre: string, o: Record<string, number>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [`${pre}${k}`, v]));
   const trendRows = (trend.data?.weeks ?? []).map(w => ({ label: shortDate(w.week), ...prefixed('m:', w.metered), ...prefixed('p:', w.pools), total: w.totalUsd, partial: w.days < 7 }));
 
+  // $/M tokens per week per backend: the cost-efficiency view (the Fireworks
+  // crossover). A week with no tokens for a backend is a gap, not a zero.
+  // Keys are namespaced (`b:`): a backend name comes from agent telemetry and
+  // must not collide with the week-label field.
+  const backendSeries = useMemo(() => {
+    const names = new Set<string>();
+    for (const w of trend.data?.weeks ?? []) Object.keys(w.backends).forEach(k => names.add(k));
+    return [...names].map((k, i) => ({ id: `b:${k}`, label: backendLabel(k), color: SERIES_COLORS[i % SERIES_COLORS.length] }));
+  }, [trend.data]);
+  const effRows = (trend.data?.weeks ?? []).map(w => ({
+    label: shortDate(w.week),
+    ...Object.fromEntries(backendSeries.map(s => [s.id, w.backends[s.id.slice(2)]?.usdPerM ?? null])),
+  }));
+
   const t = r?.totals;
   return (
     // The window and the denominator change every table's rows: back to page 1 (Bugbot on #1298).
@@ -84,11 +120,12 @@ export function AdminSpend() {
       </div>
 
       <ChartCard title="Spend" value={t ? fmtUsd(t.totalUsd, { compact: true }) : undefined} stale={report.loading}
-        subtitle={r ? `${r.window.since} → ${r.window.until} (UTC) · estimate: tokens × prices (Claude at the assumed model mix) plus cost pools · ${r.denominator.users} ${r.denominator.mode === 'all' ? 'termag users' : 'active users'}` : pendingText(report)}>
+        subtitle={r ? `${r.window.since} → ${r.window.until} (UTC) · estimate: tokens × dated prices, per model where the logs name it (else the assumed model mix) plus cost pools · ${r.denominator.users} ${r.denominator.mode === 'all' ? 'termag users' : 'active users'}` : pendingText(report)}>
         {t && r && <KeyValues items={[
           ['per head', `${fmtUsd(t.perHeadUsd)} in the window · ${fmtUsd(t.perHeadMonthlyUsd)} a month`],
           ['share of loaded cost', `${fmtShare(t.shareOfLoaded)} of ${r.denominator.users} × ${fmtUsd(r.config.loadedCostUsd)} a year · ${fmtUsd(t.annualizedUsd, { compact: true })} a year annualised`],
           ['metered', `${fmtUsd(t.meteredUsd)} · ${fmtTok(t.tokens)} tokens in all · ${fmtUsd(t.usdPerMTokens)} per million blended`],
+          ['by inference backend', r.backends.filter(b => b.tokens > 0).map(b => `${backendLabel(b.backend)} ${fmtUsd(b.costUsd, { compact: true })}`).join(' · ') || 'no tokens'],
           ['cost pools', `${fmtUsd(t.poolUsd)} (${r.pools.map(p => `${p.name} ${fmtUsd(p.costUsd)}`).join(', ') || 'none'})`],
           ['per person', `median ${fmtUsd(r.distribution.p50)} · p90 ${fmtUsd(r.distribution.p90)} · mean ${fmtUsd(r.distribution.mean)} · max ${fmtUsd(r.distribution.max)}`],
           ['users', `${r.denominator.allUsers} termag users, ${r.denominator.activeUsers} active in the window`],
@@ -119,7 +156,11 @@ export function AdminSpend() {
         <DataTable rows={r?.providers ?? []} columns={provCols} rowKey={x => x.provider} defaultSort="cost" dense empty={r ? 'no tokens in this window' : pendingText(report)} />
       </ChartCard>
 
-      <ChartCard title="Weekly spend" subtitle={trend.data ? 'Monday-UTC weeks; the current week is partial' : pendingText(trend)} stale={trend.loading}
+      <ChartCard title="Inference backends" subtitle="who served the tokens: the harnesses' split by backend, metered cost only (pool-covered spend sits under Cost pools)" stale={report.loading}>
+        <DataTable rows={r?.backends ?? []} columns={backendCols} rowKey={x => x.backend} defaultSort="cost" dense empty={r ? 'no tokens in this window' : pendingText(report)} />
+      </ChartCard>
+
+      <ChartCard title="Weekly spend" subtitle={trend.data ? `weeks start Monday (UTC) · current week to date${chartAsOf(trend.fetchedAt)}` : pendingText(trend)} stale={trend.loading}
         table={trend.data ? { columns: ['week', ...series.map(s => s.label), 'total'], rows: trendRows.map(w => [w.label, ...series.map(s => fmtUsd((w as Record<string, unknown>)[s.id] as number ?? 0)), fmtUsd(w.total)]) } : undefined}>
         <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
           <BarChart data={trendRows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">
@@ -133,13 +174,27 @@ export function AdminSpend() {
         <SeriesLegend series={series} />
       </ChartCard>
 
+      <ChartCard title="Cost efficiency by backend" subtitle={trend.data ? `$ per million tokens, metered · weeks start Monday (UTC)${chartAsOf(trend.fetchedAt)}` : pendingText(trend)} stale={trend.loading}
+        table={trend.data ? { columns: ['week', ...backendSeries.map(s => s.label)], rows: effRows.map(w => [w.label, ...backendSeries.map(s => fmtUsd((w as Record<string, unknown>)[s.id] as number ?? null))]) } : undefined}>
+        <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
+          <LineChart data={effRows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+            <CartesianGrid vertical={false} stroke={GRID_STROKE} />
+            <XAxis dataKey="label" tick={TICK} tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={24} />
+            <YAxis tick={TICK} tickLine={false} axisLine={false} width={48} tickFormatter={v => fmtUsd(v)} />
+            <Tooltip cursor={CURSOR} content={<DashTooltip fmt={v => fmtUsd(v)} zeros />} />
+            {backendSeries.map(s => <Line key={s.id} dataKey={s.id} name={s.label} stroke={s.color} strokeWidth={2} dot={{ r: 2, strokeWidth: 0 }} isAnimationActive={false} />)}
+          </LineChart>
+        </ResponsiveContainer>
+        <SeriesLegend series={backendSeries} />
+      </ChartCard>
+
       <ChartCard title="People" subtitle={r ? `${r.people.length} ${r.denominator.mode === 'all' ? 'termag users' : 'active users'}; pools split per their rule · % of loaded is the window annualised` : pendingText(report)} stale={report.loading}>
         <DataTable rows={r?.people ?? []} columns={peopleCols} rowKey={x => x.userId} defaultSort="total" dense search="filter people" storageKey="spend-people" empty={r ? 'nobody in this window' : pendingText(report)} />
       </ChartCard>
 
-      <AdminBoxCost from={keys.from} to={keys.to} />
+      <AdminBoxCost days={win} />
 
-      <SpendModelEditor onSaved={report.refresh} />
+      <SpendModelEditor onSaved={() => { report.refresh(); trend.refresh(); }} />
     </TableReset>
   );
 }

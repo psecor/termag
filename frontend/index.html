@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <!-- Installable app (docs/mobile.md §5). The manifest's start_url, /termag/app, opens the
+    <!-- Installable app. The manifest's start_url, /termag/app, opens the
          phone client on a touch device and the simple UI on a desktop.
          use-credentials: Chrome fetches a manifest without cookies otherwise, and behind the
          ALB's authenticate-oidc rule that fetch gets the Okta redirect, so Android can't install. -->
@@ -17,10 +17,13 @@
     <link rel="apple-touch-icon" href="/icons/icon-180.png" />
     <title>termag</title>
     <!-- Pre-paint palette: theme/apply.ts caches the last applied palette under this key
-         (PALETTE_STORAGE_KEY), so a light user is light before /auth/me answers. -->
+         (PALETTE_STORAGE_KEY), so a light user is light before /auth/me answers;
+         'system' (Match my computer) asks the device. -->
     <script>
       try {
-        if (localStorage.getItem('termag.palette') === 'light') {
+        var p = localStorage.getItem('termag.palette');
+        // 'system' is Match my computer: theme/apply.ts PREFERS_LIGHT_QUERY.
+        if (p === 'light' || (p === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches)) {
           document.documentElement.dataset.palette = 'light';
           document.documentElement.style.colorScheme = 'light';
           document.querySelector('meta[name="theme-color"]').content = '#f6f8fa';

@@ -3,7 +3,7 @@
 // the tooltips of its box icon and its project icon. Pure, so they're tested
 // on their own.
 import type { Instance } from '../types';
-import { opensReview, stateSince, type InboxRow } from '../mobile/inbox';
+import { reviewSince, stateSince, type InboxRow } from '../mobile/inbox';
 import type { RowState, RowStateKind } from './rowState';
 
 /** What a chip is coloured by: Needs you is one colour (amber) whatever it waits on; a failed turn is red. */
@@ -62,16 +62,21 @@ export function shortAge(ms: number): string {
  * The time a card's chip counts from: the session's own, never its project's. A row with no status of its
  * own has nothing to count from (`ownStatus` false: mobile/inbox.ts buildRows gives such a row its
  * project's lastActiveAt for a clock, so a not-running session read "Not running for 1m" whenever another
- * session in its project had just worked). Otherwise a review-led row counts from its review
- * (stateSince), unless the open chat's live status leads it (`live`); else from when the session entered
- * its status (the status frame's statusSince), then its last status write.
+ * session in its project had just worked). Otherwise a row its review leads (`reviewLed`, chat/rowState.ts:
+ * open or not) counts from its review (reviewSince); else from when the session entered its status
+ * (the status frame's statusSince), then its last status write. An open chat's error or approval beside an
+ * unseen review is the session's own state, so it counts from the session's time, not the review's.
  */
 export function chipSince(
-  row: Pick<InboxRow, 'status' | 'ring' | 'review' | 'updatedAt' | 'statusSince'>, opts: { ownStatus: boolean; live: boolean },
+  row: Pick<InboxRow, 'status' | 'ring' | 'review' | 'updatedAt' | 'statusSince'>,
+  opts: { ownStatus: boolean; reviewLed: boolean; boxDown?: Pick<Instance, 'downSince' | 'hibernatedAt'> | null },
 ): string | null {
+  // Not running because its box is down (chat/rowState.ts chatRowState): since the box went down, not since the agent's
+  // last status, which a session idle for days would otherwise read as "Not running for 2d" a minute after it parked.
+  // Unknown (a box still stopping, an older orchestrator): no time.
+  if (opts.boxDown) return opts.boxDown.downSince ?? opts.boxDown.hibernatedAt ?? null;
   if (!opts.ownStatus) return null;
-  const since = stateSince(row);
-  return opensReview(row) && !opts.live ? since : (row.statusSince ?? since);
+  return opts.reviewLed ? reviewSince(row) : (row.statusSince ?? stateSince(row));
 }
 
 /** How long since `since` (ISO), as the chip shows it; null when unknown. */
@@ -117,6 +122,21 @@ export function boxTip(box: BoxFacts | null | undefined, label: string, now: num
   return lines.join('\n');
 }
 
+/**
+ * Where a card shows its model. Under its own project's head the project's
+ * icon would only repeat the head's, so the card's icon is the model's mark (`icon`). Anywhere sessions of several
+ * projects mix (Group by Status or Space, Needs you, Pinned, the bottom row's sections, Archived) the card keeps its
+ * project's icon, and the model is a muted word at the end of Standard's second line (`line`), or, in Compact, only in
+ * the project icon's tooltip (`tooltip`).
+ */
+export type ModelPlace = 'icon' | 'line' | 'tooltip';
+
+export function modelPlace(underOwnProject: boolean, standard: boolean, ownIcon = false): ModelPlace {
+  // A session with its own emoji or image has no model mark in its glyph slot, so it names its model like a mixed list's cards do.
+  if (underOwnProject && !ownIcon) return 'icon';
+  return standard ? 'line' : 'tooltip';
+}
+
 /** The project icon's tooltip: the project, its repositories, its sessions and PRs, and this session's model. */
 export function projectTip(p: { name: string; repos: readonly string[]; sessions: number; prs: number; model: string }): string {
   return [
@@ -129,10 +149,11 @@ export function projectTip(p: { name: string; repos: readonly string[]; sessions
 
 /**
  * An archived chat's card tooltip (pages/chat/ArchivedRows.tsx): its session's title, its project when that's
- * another name, its repository, how long ago it was archived, and where its box is.
+ * another name, its repository, how long ago it was archived, and where its box is. `model`: only for a card whose own
+ * icon hides the model mark that its glyph's tooltip would carry.
  */
-export function archivedCardTip(a: { title: string; project: string; repo: string | null; age: string | null; box: string }): string {
-  return [a.title, a.project !== a.title ? a.project : null, a.repo, a.age ? `Archived ${a.age} ago` : 'Archived', a.box].filter(Boolean).join('\n');
+export function archivedCardTip(a: { title: string; project: string; repo: string | null; age: string | null; box: string; model?: string | null }): string {
+  return [a.title, a.project !== a.title ? a.project : null, a.repo, a.age ? `Archived ${a.age} ago` : 'Archived', a.box, a.model ? `Model: ${a.model}` : null].filter(Boolean).join('\n');
 }
 
 /** A PR's pill text: "#123" from the pipeline's "owner/repo#123". */

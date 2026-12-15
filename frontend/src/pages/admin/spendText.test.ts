@@ -35,4 +35,9 @@ describe('spend text formats', () => {
     expect(textToMix(mixToText(mix))).toEqual({ mix });
     expect(textToMix('claude claude-opus-5-5=1')).toHaveProperty('error');
   });
+  it('accepts a Fireworks model id in the mix, slash-qualified as the logs name it', () => {
+    const mix = { fireworks: { 'accounts/fireworks/models/glm-5p3-flash': 1 } };
+    expect(textToMix('fireworks: accounts/fireworks/models/glm-5p3-flash=1')).toEqual({ mix });
+    expect(mixToText(mix)).toBe('fireworks: accounts/fireworks/models/glm-5p3-flash=1');
+  });
 });

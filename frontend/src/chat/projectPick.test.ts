@@ -92,6 +92,10 @@ describe('nextCheckoutName', () => {
     expect(nextCheckoutName('termag', 'termag', ['termag-2', 'TERMAG-3'])).toBe('termag-4');
     expect(nextCheckoutName('metaterm', 'metaterm-2', [])).toBe('metaterm-3');
     expect(nextCheckoutName('a.b', 'a.b-9', [])).toBe('a.b-10');
+    // A repository's own digits are the base, not a counter: one past them
+    // would round to itself on a long number and never leave the while loop.
+    expect(nextCheckoutName('web-2026', 'web-2026', [])).toBe('web-2026-2');
+    expect(nextCheckoutName('web-2026', 'web-2026', ['web-2026-2'])).toBe('web-2026-3');
   });
 });
 

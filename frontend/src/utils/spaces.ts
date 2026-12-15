@@ -184,6 +184,8 @@ export function previewKind(path: string): PreviewKind {
 
 /** Text previews stop here; the rest is a download. */
 export const TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
+/** How much of an HTML page the file view reads under page-comments-enabled: what its /files/ link shows inline (backend HTML_LINK_MAX_BYTES). */
+export const PAGE_HTML_MAX_BYTES = 10 * 1024 * 1024;
 
 export function prettyText(path: string, text: string): string {
   if (extension(path) !== 'json') return text;
@@ -218,6 +220,18 @@ const ACTIONS: Record<string, string> = {
   'box.remove': 'removed box',
   'space.rename': 'renamed space',
   'space.delete': 'deleted space',
+  // A project's sessions moved into its Project files (sessions/move-to): in both spaces' history.
+  'session.move': 'moved sessions',
+  // The server's record of a memory it copied with them, beside that copy's 'uploaded'.
+  'memory.copy': 'copied memory',
+  // Page comments: the event's path is the page, its note the thread.
+  'comment.add': 'commented on',
+  'comment.reply': 'replied on',
+  'comment.resolve': 'resolved a comment on',
+  'comment.reopen': 'reopened a comment on',
+  'comment.rm': 'removed a comment on',
+  'comment.send': 'sent a comment to an agent on',
+  'comment.unsend': 'took back a comment sent to an agent on',
   // Spaces in Slack; these come with surface 'slack'.
   'slack.enable': 'turned on Slack for the space',
   'slack.disable': 'turned off Slack for the space',
@@ -225,6 +239,7 @@ const ACTIONS: Record<string, string> = {
   'slack.channel_unlink': 'unlinked a Slack channel',
   'slack.channel_create': 'created a Slack channel',
   'slack.channel_pause': 'paused a Slack channel',
+  'slack.channel_resume': 'resumed a Slack channel',
   'slack.pause': 'paused the space in Slack',
   'slack.resume': 'resumed the space in Slack',
   'slack.suspend': 'suspended the space in Slack',

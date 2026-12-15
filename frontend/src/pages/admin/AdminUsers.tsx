@@ -6,19 +6,37 @@ import { ChartCard } from '../dashboard/ChartCard';
 import { TICK, GRID_STROKE, SURFACE, BAR_MAX, CHART_HEIGHT, HUE, CURSOR, DashTooltip, SeriesLegend } from '../dashboard/chartTheme';
 import { shortDate } from '../dashboard/range';
 import { growthRows, growthSpan, BUCKET_NOUN, PREVIOUS_NOUN } from './growth';
-import { useAdminPolled, useSelectedDetail, pendingText, refreshFailedText, DataTable, Dot, KeyValues, fmtAgo, fmtUntil, fmtMs, fmtTok, fmtPct, type Column } from './shared';
+import { useAdminPolled, useSelectedDetail, pendingText, refreshFailedText, DataTable, Dot, KeyValues, fmtAgo, fmtUntil, fmtMs, fmtTok, fmtPct, chartAsOf, type Column } from './shared';
 import { cloudCountCell } from '../../utils/adminCloud';
+import { Checkbox } from '@launchpad-ui/components';
+import { LP_THEME } from '../../launchpad/theme';
+import { passesOktaFilter, suspendedByOkta, type OktaFilterId } from '../../utils/userSuspension';
+import { OktaTag, UsersSuspendBar, UserSuspensionCard } from './UserSuspension';
 
 const GROWTH_BUCKETS: GrowthBucket[] = ['day', 'week', 'month'];
 const NEW_COLOR = HUE.green;
 const TOTAL_COLOR = HUE.blue;
 
+const TOKEN_SERIES = { id: 'usedTokens', label: 'used tokens', color: HUE.green } as const;
 const SERIES = [
   { id: 'agentWorked', label: 'agent worked', color: HUE.blue },
   { id: 'humanWorked', label: 'human typed', color: HUE.amber },
-  { id: 'usedTokens', label: 'used tokens', color: HUE.green },
   { id: 'switchedProjects', label: 'switched projects', color: HUE.teal },
-];
+] as const;
+
+function UserActivityChart({ rows, series }: { rows: Array<{ label: string }>; series: Array<{ id: string; label: string; color: string }> }) {
+  return (
+    <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
+      <BarChart data={rows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">
+        <CartesianGrid vertical={false} stroke={GRID_STROKE} />
+        <XAxis dataKey="label" tick={TICK} tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={24} />
+        <YAxis tick={TICK} tickLine={false} axisLine={false} width={28} allowDecimals={false} />
+        <Tooltip cursor={CURSOR} content={<DashTooltip fmt={v => String(v)} />} />
+        {series.map(s => <Bar key={s.id} dataKey={s.id} name={s.label} fill={s.color} maxBarSize={10} isAnimationActive={false} />)}
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}
 
 export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
   const [params, setParams] = useSearchParams();
@@ -28,11 +46,27 @@ export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
   const { detail, error: detailError } = useSelectedDetail<AdminUserDetail>(selected, id => adminApi.user(id, range), [range, users.fetchedAt]);
   // Growth is all-time, so it has its own bucket picker instead of the range.
   const [bucket, setBucket] = useState<GrowthBucket>('week');
+  // The Last Okta sign-in filter and the users ticked for Suspend.
+  const [oktaFilter, setOktaFilter] = useState<OktaFilterId>('all');
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
+  const shownUsers = (users.data ?? []).filter(u => passesOktaFilter(u.lastOktaSignInAt, oktaFilter, now, u.signedIn));
+  const tickedUsers = (users.data ?? []).filter(u => ticked.has(u.id));
+  const tick = (id: string, on: boolean) => setTicked(prev => { const n = new Set(prev); if (on) n.add(id); else n.delete(id); return n; });
+  const refresh = () => { users.refresh(); };
   const growth = useAdminPolled(useCallback(() => adminApi.userGrowth(bucket), [bucket]), 5 * 60_000, { deps: [bucket] });
 
   const cols: Column<AdminUser>[] = [
+    // A control, not data: it sorts by the tick and the text filter skips it. Its clicks stay off the row, which opens the detail.
+    { id: 'tick', label: '', value: r => (ticked.has(r.id) ? 1 : 0), text: () => '',
+      render: r => (
+        <span className={LP_THEME} onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+          <Checkbox aria-label={`select ${r.unixUsername}`} isSelected={ticked.has(r.id)} onChange={on => tick(r.id, on)} />
+        </span>
+      ) },
     { id: 'user', label: 'user', value: r => r.unixUsername, render: r => <button type="button" className="admin-link" onClick={() => setParams({ user: r.id })}>{r.unixUsername}{r.role === 'admin' ? ' ★' : ''}</button>, title: '★ admin' },
-    { id: 'seen', label: 'last seen', value: r => r.lastSeenAt ? Date.parse(r.lastSeenAt) : null, render: r => fmtAgo(r.lastSeenAt, now) },
+    { id: 'okta', label: 'Last Okta sign-in', value: r => r.lastOktaSignInAt ? Date.parse(r.lastOktaSignInAt) : null, render: r => r.signedIn ? fmtAgo(r.lastOktaSignInAt, now) : 'never signed in', title: 'The latest request the ALB verified as this user through Okta' },
+    { id: 'state', label: 'access', value: r => r.suspended ? 'suspended' : 'active', render: r => r.suspended ? <span><span className="admin-bad" title={r.suspended.reason ?? undefined}>suspended</span>{suspendedByOkta(r.suspended) && <> <OktaTag /></>}</span> : 'active' },
+    { id: 'seen', label: 'last seen', value: r => r.lastSeenAt ? Date.parse(r.lastSeenAt) : null, render: r => r.signedIn ? fmtAgo(r.lastSeenAt, now) : 'never signed in' },
     { id: 'agent', label: 'agent time', value: r => r.agentMs, align: 'right', render: r => fmtMs(r.agentMs) },
     { id: 'human', label: 'human time', value: r => r.humanMs, align: 'right', render: r => fmtMs(r.humanMs) },
     { id: 'lev', label: 'leverage', value: r => r.humanMs > 0 ? r.agentMs / r.humanMs : null, align: 'right', render: r => r.humanMs > 0 ? `${(r.agentMs / r.humanMs).toFixed(1)}×` : '—', title: 'agent time ÷ human time' },
@@ -49,6 +83,8 @@ export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
 
   const a = active.data;
   const rows = (a?.days ?? []).map(d => ({ ...d, label: shortDate(d.date) }));
+  const tokenRows = a?.tokenDays?.map(d => ({ ...d, label: shortDate(d.date) }));
+  const series = tokenRows ? [...SERIES] : [...SERIES, TOKEN_SERIES];
   const g = growth.data;
   const gRows = growthRows(g);
   return (
@@ -76,19 +112,17 @@ export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
       </ChartCard>
       <div className="dash-grid-2">
         <ChartCard title="Active users" subtitle={a ? `${a.registered} registered · distinct over range: ${Object.entries(a.totals).map(([k, v]) => `${v} ${k}`).join(' · ')}` : pendingText(active)} stale={active.loading}
-          table={{ columns: ['date', ...SERIES.map(s => s.label)], rows: rows.map(r => [r.label, ...SERIES.map(s => (r as unknown as Record<string, number>)[s.id])]) }}>
-          <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
-            <BarChart data={rows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">
-              <CartesianGrid vertical={false} stroke={GRID_STROKE} />
-              <XAxis dataKey="label" tick={TICK} tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={24} />
-              <YAxis tick={TICK} tickLine={false} axisLine={false} width={28} allowDecimals={false} />
-              <Tooltip cursor={CURSOR} content={<DashTooltip fmt={v => String(v)} />} />
-              {SERIES.map(s => <Bar key={s.id} dataKey={s.id} name={s.label} fill={s.color} maxBarSize={10} isAnimationActive={false} />)}
-            </BarChart>
-          </ResponsiveContainer>
-          <SeriesLegend series={SERIES} />
+          table={{ columns: ['date', ...series.map(s => s.label)], rows: rows.map(r => [r.label, ...series.map(s => r[s.id])]) }}>
+          <UserActivityChart rows={rows} series={series} />
+          <SeriesLegend series={series} />
           {a && <div className="usage-dim dash-card-note">{a.note}</div>}
         </ChartCard>
+        {tokenRows && (
+          <ChartCard title="Users with token usage" subtitle={`distinct users per UTC day${chartAsOf(active.fetchedAt)}`} stale={active.loading}
+            table={{ columns: ['UTC day', 'users'], rows: tokenRows.map(r => [r.label, r.usedTokens]) }}>
+            <UserActivityChart rows={tokenRows} series={[TOKEN_SERIES]} />
+          </ChartCard>
+        )}
         <ChartCard title={detail ? detail.unixUsername : 'User'} subtitle={detail ? `${detail.displayName} · ${detail.email} · ${detail.role}${detail.adminSource ? ` (${detail.adminSource})` : ''}${refreshFailedText(detailError)}` : selected ? pendingText({ error: detailError }) : 'select a user in the table'} stale={!!selected && !detail}>
           {detail && (
             <>
@@ -101,6 +135,7 @@ export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
                 ['cloud sessions', detail.cloud ? `${detail.cloud.runsInRange} run${detail.cloud.runsInRange === 1 ? '' : 's'} in range${cloudCountCell(detail.cloud) ? ` · ${cloudCountCell(detail.cloud)} now` : ''}` : '—'],
                 ['tokens', detail.tokenList.map(t => `${t.name} [${t.scope}]${t.expiresAt ? ` (${fmtUntil(t.expiresAt, now)})` : ''}`).join(' · ') || 'none'],
               ]} />
+              <UserSuspensionCard user={detail} now={now} onChanged={refresh} />
               <div className="dash-section-title" style={{ marginTop: 8 }}>projects</div>
               <div className="dash-rows">
                 {detail.projectList.slice(0, 12).map(p => (
@@ -115,8 +150,9 @@ export function AdminUsers({ range, now }: { range: AdminRange; now: number }) {
       </div>
       <section className="dash-section">
         <div className="dash-section-title">Users {users.data && <span className="dash-count">{users.data.length}</span>}</div>
-        <DataTable rows={users.data ?? []} columns={cols} rowKey={r => r.id} defaultSort="agent" selectedKey={selected}
-          search="filter users" storageKey="users" resetKey={range} empty={users.data ? 'no users' : pendingText(users)} />
+        <UsersSuspendBar filter={oktaFilter} onFilter={setOktaFilter} selected={tickedUsers} onClearSelection={() => setTicked(new Set())} onChanged={refresh} />
+        <DataTable rows={shownUsers} columns={cols} rowKey={r => r.id} defaultSort="agent" selectedKey={selected}
+          search="filter users" storageKey="users" resetKey={[range, oktaFilter]} empty={users.data ? 'no users' : pendingText(users)} />
       </section>
     </>
   );

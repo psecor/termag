@@ -3,7 +3,8 @@
 // Only a box that says it is not signed in, or a sign-in in progress, gets
 // the sign-in title. A box that is down or a status read that failed says
 // that instead: it is no evidence that sign-in is missing.
-import { PROVIDERS } from '../providers/registry';
+import { CHAT_PROVIDER_ID, PROVIDERS } from '../providers/registry';
+import { CODEX_CHAT_PROVIDER, chatModelWire, parseChatModelId } from './composer';
 import type { InstanceStatus } from '../types';
 
 export type LoginPhase =
@@ -40,6 +41,20 @@ export type LoginTransport = 'offline' | 'unreachable' | 'missing' | 'no-box' | 
 export function claudeSignInApplies(provider: string | null | undefined): boolean {
   if (!provider) return false;
   return provider === 'claude' || PROVIDERS[provider]?.chatEngine === 'claude';
+}
+
+/**
+ * Whether a chat's composer shows the Claude sign-in: by the engine its next message runs on. A Claude or Codex chat
+ * switches engine with the pick (backend routes/chat.ts codexTurn), so a GPT pick shows none and a Claude pick in a
+ * Codex chat shows it; any other provider, as claudeSignInApplies says.
+ */
+export function claudeSignInFor(provider: string | null | undefined, model: string | null | undefined): boolean {
+  const switches = provider === CHAT_PROVIDER_ID || provider === CODEX_CHAT_PROVIDER;
+  if (switches && model) {
+    const { backend } = chatModelWire(parseChatModelId(model) ?? model);
+    return backend !== 'codex';
+  }
+  return claudeSignInApplies(provider);
 }
 
 export interface LoginCardModel {
@@ -160,15 +175,23 @@ function retry(error: string | undefined, fallback: string): LoginCardModel {
   };
 }
 
+/**
+ * A parked box's way back, said where the person is: the owner's message starts it (a send in the chat wakes its box),
+ * and the chat UI has no Boxes list to start it from. Only the owner can start a box (services/boxPowerPolicy.ts).
+ */
+function parkedBody(owner: boolean): string {
+  return owner ? 'Send a message to start it.' : 'Only the owner of this box can start it.';
+}
+
 /** The box or its agent is not answering. The box feed says which. */
-function boxDown(box: InstanceStatus | null | undefined): LoginCardModel {
+function boxDown(box: InstanceStatus | null | undefined, owner: boolean): LoginCardModel {
   switch (box) {
     case 'provisioning': case 'awaiting-agent': case 'warming': case 'warm': case 'starting':
       return { mode: 'offline', title: 'Box is starting', body: 'Waiting for this box to come online.' };
     case 'stopping': case 'stopped':
-      return { mode: 'offline', title: 'Box is stopped', body: 'Start it from the Boxes list to use it.' };
+      return { mode: 'offline', title: 'Box is stopped', body: parkedBody(owner) };
     case 'hibernating': case 'hibernated':
-      return { mode: 'offline', title: 'Box is hibernated', body: 'Start it from the Boxes list to use it.' };
+      return { mode: 'offline', title: 'Box is hibernated', body: parkedBody(owner) };
     case 'failed': case 'terminated':
       return { mode: 'offline', title: 'Box is gone', body: 'This box failed or was terminated.' };
     case 'ready':
@@ -178,6 +201,8 @@ function boxDown(box: InstanceStatus | null | undefined): LoginCardModel {
   }
 }
 
+const PARKED: ReadonlySet<InstanceStatus> = new Set(['stopping', 'stopped', 'hibernating', 'hibernated']);
+
 const HIDDEN: LoginCardModel = { mode: 'hidden', title: '', body: '' };
 
 /**
@@ -185,9 +210,9 @@ const HIDDEN: LoginCardModel = { mode: 'hidden', title: '', body: '' };
  * Hidden when the chat already says the box or its agent is down (its
  * status line, beside the box's own actions): the card does not repeat it.
  */
-function notSignIn(transport: LoginTransport, box: InstanceStatus | null | undefined, error?: string, hostShowsBox?: boolean): LoginCardModel | null {
+function notSignIn(transport: LoginTransport, box: InstanceStatus | null | undefined, owner: boolean, error?: string, hostShowsBox?: boolean): LoginCardModel | null {
   if (hostShowsBox && (transport === 'offline' || transport === 'unreachable')) return HIDDEN;
-  if (transport === 'offline') return boxDown(box);
+  if (transport === 'offline') return boxDown(box, owner);
   if (transport === 'unreachable') {
     return { mode: 'offline', title: "Couldn't reach termag", body: 'Check your connection. This will try again.' };
   }
@@ -216,10 +241,10 @@ export function loginCard(
     authLost?: boolean;
   },
 ): LoginCardModel | null {
-  const boxCard = () => (opts.hostShowsBox ? HIDDEN : boxDown(opts.box));
+  const boxCard = () => (opts.hostShowsBox ? HIDDEN : boxDown(opts.box, opts.owner));
   if (!opts.owner) {
     if (opts.transport === 'missing' || opts.transport === 'no-box') return null;
-    const down = notSignIn(opts.transport, opts.box, opts.transportError, opts.hostShowsBox);
+    const down = notSignIn(opts.transport, opts.box, opts.owner, opts.transportError, opts.hostShowsBox);
     if (down) return down;
     if (view?.phase === 'offline') return boxCard();
     if (opts.authLost && view && (view.phase === 'ready' || view.phase === 'owner')) {
@@ -242,7 +267,9 @@ export function loginCard(
   // failed read or Sign in since then says so; it never falls to "Signed in".
   if (view?.phase === 'ready' && opts.authLost) {
     if (!opts.transport) return lost(view);
-    return notSignIn(opts.transport, opts.box, opts.transportError, opts.hostShowsBox)
+    // A Sign in refused because the box is parked: how to start it, as below.
+    if (opts.transport === 'failed' && opts.box && PARKED.has(opts.box)) return boxCard();
+    return notSignIn(opts.transport, opts.box, opts.owner, opts.transportError, opts.hostShowsBox)
       ?? (opts.transport === 'rate'
         ? retry(opts.transportError, 'Too many sign-in attempts. Wait a few minutes and try again.')
         : retry(opts.transportError, 'Claude sign-in failed. Try again.'));
@@ -253,13 +280,16 @@ export function loginCard(
   }
   // An open sign-in keeps its card (and its paste field) through a blip.
   if (!view || !OPEN_LOGIN.has(view.phase)) {
-    const down = notSignIn(opts.transport, opts.box, opts.transportError, opts.hostShowsBox);
+    const down = notSignIn(opts.transport, opts.box, opts.owner, opts.transportError, opts.hostShowsBox);
     if (down) return down;
   }
   if (opts.transport === 'rate') return retry(opts.transportError, 'Too many sign-in attempts. Wait a few minutes and try again.');
   // A failed Sign in keeps the loaded `needed` view. That view used to win
   // and redraw the same button with no error.
   if (opts.transport === 'failed' && (!view || view.phase === 'needed')) {
+    // Refused because the box is parked (the route's "Start it from the Boxes list first"): the card says how to start
+    // it from here instead, as for an offline read.
+    if (opts.box && PARKED.has(opts.box)) return boxCard();
     return retry(opts.transportError, 'Claude sign-in failed. Try again.');
   }
   if (!view) return null;

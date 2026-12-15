@@ -1,6 +1,7 @@
 // A project's menu in the sidebar's Projects view
 // , under user-projects-enabled: its group head's ⋯ (also its right
-// click) opens New session here, Rename project… and Archive project…, all LaunchPad.
+// click) opens New session here, Project settings… and Archive project…, all LaunchPad (moved Rename,
+// Change icon, the files, Share and Slack into Project settings, ProjectSettings.tsx, whose rows open their dialogs).
 // - Rename changes the project's name only (PATCH /api/user-projects/:id { name }); its
 //   checkouts keep theirs. A taken name says so on the field; any other failure is an Alert,
 //   and what was typed stays.
@@ -23,19 +24,27 @@ import { useProjects } from '../../contexts/ProjectContext';
 import { announceChatsChanged, archiveBoxNotice, saveRunningBox } from '../../chat/archive';
 import { boxFeed } from '../../services/boxFeed';
 import { LP_THEME } from '../../launchpad/theme';
-import { useSimpleDataIfAny, type OwnProject } from './simpleData';
+import { useProjectsDataIfAny, type OwnProject } from './simpleData';
 import { ChangeIconDialog } from './ProjectIconPicker';
 import { UseSpaceDialog } from './UseSpaceDialog';
 import { SpaceSlackDialog } from './SpaceSlackDialog';
 import { SpaceShareDialog } from './SpaceShareDialog';
 import { useAuth } from '../../contexts/AuthContext';
+import { ProjectSettingsDialog } from './ProjectSettings';
+import { TeamMembersDialog } from './TeamMembersDialog';
+import { mayChange } from '../../chat/teamProjects';
+import { useNewProject } from './NewProjectHost';
+import { repolessShareWarning } from '../../chat/projectShareCopy';
 import { FLAGS, useFlag } from '../../flags';
 
 /** The project record's name limit (backend services/userProjects.ts USER_PROJECT_NAME_MAX). */
 const NAME_MAX = 60;
 
 /** New session with this project picked (NewChat reads ?project=). */
-export const newSessionHereHref = (userProjectId: string) => `/chat/new?project=${encodeURIComponent(userProjectId)}`;
+export const newSessionHereHref = (userProjectId: string) => `/new?project=${encodeURIComponent(userProjectId)}`;
+
+/** Settings › Projects on this project, where Project settings… goes while settings-redesign-enabled is on. */
+export const projectSettingsHref = (userProjectId: string) => `/settings?project=${encodeURIComponent(userProjectId)}#projects`;
 
 const sessions = (n: number) => `${n} ${n === 1 ? 'session' : 'sessions'}`;
 
@@ -51,6 +60,12 @@ export function boxFateLine(b: UserProjectArchivePlan['boxes'][number]): string 
  * Lab's checkouts archive as Lab's own Archive does, and reopen there, not from
  * this sidebar's Archived (it lists chats): say so, by name.
  */
+/** A team project's archive takes the other members' live sessions too, and leaves their boxes running. */
+export function othersLine(plan: Pick<UserProjectArchivePlan, 'sessions' | 'otherSessions'>): string | null {
+  const others = plan.otherSessions ?? 0;
+  return others > 0 ? `${plan.sessions} of your sessions and ${others} of other members' sessions will be archived. Their boxes keep running.` : null;
+}
+
 export function labLine(plan: Pick<UserProjectArchivePlan, 'checkouts'>): string | null {
   const lab = plan.checkouts.filter(c => c.kind === 'lab').map(c => c.name);
   if (lab.length === 0) return null;
@@ -95,7 +110,7 @@ const errorText = (err: unknown, fallback: string) => {
 
 /** After a change: the page's projects and the project list again (a push follows, for the other tabs). */
 function useAfterChange() {
-  const data = useSimpleDataIfAny();
+  const data = useProjectsDataIfAny();
   const { reloadProjects } = useProjects();
   return async (archived: boolean) => {
     await Promise.all([
@@ -110,15 +125,21 @@ function useAfterChange() {
 }
 
 /** Which of a project's dialogs is open, and for which project: the list draws it, so it outlives the project's group (an archive takes the group away). */
-export type ProjectDialog = { kind: 'rename' | 'icon' | 'archive' | 'files' | 'slack' | 'share'; project: OwnProject } | null;
+export type ProjectDialog = { kind: 'settings' | 'rename' | 'icon' | 'archive' | 'files' | 'slack' | 'share' | 'members'; project: OwnProject } | null;
 
 /** The open dialog, drawn where it stays mounted (ProjectsList.tsx, outside the groups). */
-export function ProjectDialogs({ dialog, onClose, onLeftSpace }: {
+export function ProjectDialogs({ dialog, onClose, onLeftSpace, onSwitch }: {
   dialog: ProjectDialog; onClose: () => void;
   /** Share…'s Leave: the list reads the spaces again and leaves what's on screen in it (ProjectsList.tsx leftSpace). */
   onLeftSpace?: (space: string) => void;
+  /** Project settings' rows: that row's dialog in the settings' place. */
+  onSwitch?: (dialog: NonNullable<ProjectDialog>) => void;
 }) {
   if (!dialog) return null;
+  if (dialog.kind === 'settings') {
+    return <ProjectSettingsDialog project={dialog.project} onClose={onClose} onOpen={kind => (onSwitch ? onSwitch({ kind, project: dialog.project }) : onClose())} />;
+  }
+  if (dialog.kind === 'members') return <TeamMembersDialog project={dialog.project} onClose={onClose} />;
   if (dialog.kind === 'icon') return <ChangeIconDialog project={dialog.project} onClose={onClose} />;
   if (dialog.kind === 'share') return <ProjectShareDialog project={dialog.project} onClose={onClose} onLeft={onLeftSpace} />;
   if (dialog.kind === 'files' || dialog.kind === 'slack') return <ProjectFilesDialog kind={dialog.kind} project={dialog.project} onClose={onClose} />;
@@ -133,9 +154,9 @@ export function ProjectDialogs({ dialog, onClose, onLeftSpace }: {
  * existing channel dialog for the project's files (behind space-channels-enabled too).
  */
 function ProjectFilesDialog({ kind, project, onClose }: { kind: 'files' | 'slack'; project: OwnProject; onClose: () => void }) {
-  const data = useSimpleDataIfAny();
+  const data = useProjectsDataIfAny();
   const filesSpace = data?.userProjects.list?.find(p => p.id === project.id)?.filesSpace?.name ?? null;
-  if (kind === 'slack') return filesSpace ? <SpaceSlackDialog space={filesSpace} onClose={onClose} /> : null;
+  if (kind === 'slack') return filesSpace ? <SpaceSlackDialog space={filesSpace} project={project.name} onClose={onClose} /> : null;
   return (
     <UseSpaceDialog
       title={`Use an existing space for ${project.name}'s files`}
@@ -147,8 +168,7 @@ function ProjectFilesDialog({ kind, project, onClose }: { kind: 'files' | 'slack
   );
 }
 
-/** Share…'s hint, as a space head's Share space says what it shares (chat/spaceShare.ts). */
-export const shareHint = (project: string) => `People and boxes with access to ${project}'s files`;
+export { shareHint } from '../../chat/projectShareCopy';
 
 /**
  * Share… (under project-files-enabled): the space share dialog on the project's Project files, which is what a
@@ -156,7 +176,7 @@ export const shareHint = (project: string) => `People and boxes with access to $
  * A project with no Project files yet gets them first, as the side panel's Files makes them on first use (FilesTool.tsx).
  */
 export function ProjectShareDialog({ project, onClose, onLeft }: { project: OwnProject; onClose: () => void; onLeft?: (space: string) => void }) {
-  const data = useSimpleDataIfAny();
+  const data = useProjectsDataIfAny();
   const { user } = useAuth();
   const listed = data?.userProjects.list?.find(p => p.id === project.id)?.filesSpace?.name ?? null;
   const [made, setMade] = useState<string | null>(null);
@@ -164,6 +184,8 @@ export function ProjectShareDialog({ project, onClose, onLeft }: { project: OwnP
   const [tries, setTries] = useState(0);
   const [fetched, setFetched] = useState<SpaceView | null>(null);
   const name = listed ?? made;
+  const collectsRepoless = data?.userProjects.list?.find(p => p.id === project.id)?.collectsRepoless === true;
+  const openNewProject = useNewProject();
   // From the spaces ChatApp read, else read on its own (made a moment ago, after they were read).
   const space = name ? data?.spaces.spaces.find(x => x.name === name) ?? (fetched?.name === name ? fetched : undefined) : undefined;
   const reloadSpaces = () => data?.spaces.reload?.();
@@ -196,7 +218,14 @@ export function ProjectShareDialog({ project, onClose, onLeft }: { project: OwnP
   // Making them, or only reading the ones it has.
   const waiting = name ? `Opening ${project.name}'s files` : `Setting up ${project.name}'s files`;
   if (space) {
-    return <SpaceShareDialog space={space} label={`${project.name}'s files`} userId={user?.id} onClose={onClose}
+    // Scratch (the project repo-less sessions join) shares all of their files: say so first, and offer New project.
+    const warning = collectsRepoless ? (
+      <Alert status="warning" hideIcon actionsLayout="inline">
+        <AlertText><Text elementType="p">{repolessShareWarning(project.name)}</Text></AlertText>
+        {openNewProject && <ButtonGroup><Button size="small" onPress={() => { onClose(); openNewProject(); }}>New project…</Button></ButtonGroup>}
+      </Alert>
+    ) : null;
+    return <SpaceShareDialog space={space} label={`${project.name}'s files`} warning={warning} userId={user?.id} onClose={onClose}
       onChanged={() => { void reloadSpaces(); }} onLeft={() => { onClose(); if (onLeft) onLeft(space.name); else void reloadSpaces(); }} />;
   }
   return (
@@ -233,10 +262,11 @@ export function ProjectMenu({ project, isOpen, onOpenChange, onDialog }: {
   onDialog: (dialog: NonNullable<ProjectDialog>) => void;
 }) {
   const navigate = useNavigate();
-  const projectFiles = useFlag(FLAGS.projectFiles, false);
-  const slackOn = useFlag(FLAGS.spaceChannels, false);
-  const data = useSimpleDataIfAny();
-  const hasFiles = Boolean(data?.userProjects.list?.find(p => p.id === project.id)?.filesSpace);
+  // The redesigned Settings has Project settings as its Projects section: open it there.
+  const settingsPage = useFlag(FLAGS.settingsRedesign, false);
+  // Team projects (T9): Members…, and Archive for its owners only.
+  const teamOn = useFlag(FLAGS.agentProcesses, false);
+  const view = useProjectsDataIfAny()?.userProjects.list?.find(p => p.id === project.id);
   return (
     <>
       <MenuTrigger isOpen={isOpen} onOpenChange={onOpenChange}>
@@ -245,49 +275,35 @@ export function ProjectMenu({ project, isOpen, onOpenChange, onDialog }: {
           <Menu aria-label={`${project.name}: actions`}
             onAction={key => {
               if (key === 'new') navigate(newSessionHereHref(project.id));
+              else if (key === 'settings') {
+                if (settingsPage) navigate(projectSettingsHref(project.id));
+                else onDialog({ kind: 'settings', project });
+              }
               else if (key === 'rename') onDialog({ kind: 'rename', project });
               else if (key === 'icon') onDialog({ kind: 'icon', project });
               else if (key === 'archive') onDialog({ kind: 'archive', project });
               else if (key === 'files') onDialog({ kind: 'files', project });
               else if (key === 'slack') onDialog({ kind: 'slack', project });
               else if (key === 'share') onDialog({ kind: 'share', project });
+              else if (key === 'members') onDialog({ kind: 'members', project });
             }}>
             <MenuItem id="new" textValue="New session here">
               <Icon name="add" size="medium" aria-hidden="true" />
               <Text slot="label">New session here</Text>
             </MenuItem>
-            <MenuItem id="rename" textValue="Rename project…">
-              <Icon name="edit" size="medium" aria-hidden="true" />
-              <Text slot="label">Rename project…</Text>
-              <Text slot="description">Its sessions keep their names</Text>
+            <MenuItem id="settings" textValue="Project settings…">
+              <Icon name="gear-outline" size="medium" aria-hidden="true" />
+              <Text slot="label">Project settings…</Text>
+              <Text slot="description">Name, repositories, files, sharing</Text>
             </MenuItem>
-            <MenuItem id="icon" textValue="Change icon…">
-              <Icon name="photo" size="medium" aria-hidden="true" />
-              <Text slot="label">Change icon…</Text>
-              <Text slot="description">A favicon, the letters, or an upload</Text>
-            </MenuItem>
-            {projectFiles && (
-              <MenuItem id="files" textValue="Use an existing space for files…">
-                <Icon name="folders" size="medium" aria-hidden="true" />
-                <Text slot="label">Use an existing space for files…</Text>
-                <Text slot="description">One that already has its files or Slack channels</Text>
+            {teamOn && (
+              <MenuItem id="members" textValue="Members…">
+                <Icon name="group" size="medium" aria-hidden="true" />
+                <Text slot="label">Members…</Text>
+                <Text slot="description">{view?.team ? 'Who is in it, and their roles' : 'Make it a team project'}</Text>
               </MenuItem>
             )}
-            {projectFiles && (
-              <MenuItem id="share" textValue="Share…">
-                <Icon name="share" size="medium" aria-hidden="true" />
-                <Text slot="label">Share…</Text>
-                <Text slot="description">{shareHint(project.name)}</Text>
-              </MenuItem>
-            )}
-            {projectFiles && slackOn && hasFiles && (
-              <MenuItem id="slack" textValue="Slack channels…">
-                <Icon name="hash" size="medium" aria-hidden="true" />
-                <Text slot="label">Slack channels…</Text>
-                <Text slot="description">Linked to its Project files</Text>
-              </MenuItem>
-            )}
-            <MenuItem id="archive" textValue="Archive project…">
+            <MenuItem id="archive" textValue="Archive project…" isDisabled={!mayChange(view, 'archive')}>
               <Icon name="archive-outline" size="medium" aria-hidden="true" />
               <Text slot="label">Archive project…</Text>
               <Text slot="description">With its sessions. Asks first.</Text>
@@ -357,9 +373,9 @@ type PlanRead = { kind: 'loading' } | { kind: 'ready'; plan: UserProjectArchiveP
 export function ArchiveProjectDialog({ project, onClose }: { project: OwnProject; onClose: () => void }) {
   const navigate = useNavigate();
   // The session on screen (its checkout): it goes with the archive, as a session's own archive leaves it.
-  const openId = useMatch('/chat/p/:projectId')?.params.projectId ?? null;
+  const openId = useMatch('/p/:projectId')?.params.projectId ?? null;
   const leaveIfArchived = (report: UserProjectArchiveReport | undefined) => {
-    if (openId && report?.archived.some(a => a.projectId === openId)) navigate('/chat');
+    if (openId && report?.archived.some(a => a.projectId === openId)) navigate('/');
   };
   const [read, setRead] = useState<PlanRead>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
@@ -382,9 +398,11 @@ export function ArchiveProjectDialog({ project, onClose }: { project: OwnProject
     setBusy(true); setError('');
     try {
       const res = await userProjectsApi.update(project.id, { archived: true });
-      await after(true);
       const stillRunning = res.archive ? saveStillRunning(plan, res.archive) : [];
+      // Off the session before the lists reload: the reload drops its checkout, and the route would show "This
+      // session is not in your project list" until the navigation.
       leaveIfArchived(res.archive);
+      await after(true);
       // A box that wouldn't stop is said here, as a session's own archive says it; the rest just closes.
       setAgain(false);
       if (stillRunning.length > 0 && res.archive) { setLeft(res.archive); setNotes(stillRunning); } else onClose();
@@ -398,8 +416,8 @@ export function ArchiveProjectDialog({ project, onClose }: { project: OwnProject
         // Busy (a 503): the checkouts are archived, the project isn't marked yet; the same archive finishes it.
         setNotes(code === 'user_projects_unavailable' ? [errorText(err, 'The project is busy; archive it again to finish'), ...stillRunning] : stillRunning);
         setAgain(code === 'user_projects_unavailable');
-        await after(true);
         leaveIfArchived(report);
+        await after(true);
       } else setError(errorText(err, "Couldn't archive the project")); // a retry that fails this way can be tried again
     } finally {
       setBusy(false);
@@ -425,7 +443,9 @@ export function ArchiveProjectDialog({ project, onClose }: { project: OwnProject
                   {plan.boxes.map(b => <li key={b.boxId} data-fate={b.fate}>{boxFateLine(b)}</li>)}
                 </ul>
               )}
-              {labLine(plan) && <Text elementType="p" slot="description" className="chat-project-dialog-note">{labLine(plan)}</Text>}
+              {/* A plain paragraph: LaunchPad's Dialog takes only a subtitle Text, and a Text with any other slot throws. */}
+              {othersLine(plan) && <p className="chat-project-dialog-note">{othersLine(plan)}</p>}
+              {labLine(plan) && <p className="chat-project-dialog-note">{labLine(plan)}</p>}
             </>
           )}
           {left && (left.failed.length > 0 || notes.length > 0) && (

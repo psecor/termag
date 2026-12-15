@@ -32,14 +32,14 @@ describe('RecordClientOpened', () => {
   it('records the view shown once the load has redirected, not the URL it opened at', async () => {
     const router = createMemoryRouter(routes, { initialEntries: ['/'] });
     await act(async () => root.render(<RouterProvider router={router} />));
-    await act(async () => { await router.navigate('/chat'); });
+    await act(async () => { await router.navigate('/'); });
     expect(recorded).toEqual([]);
     await act(async () => { vi.advanceTimersByTime(OPENED_SETTLE_MS); });
     expect(recorded).toEqual([{ name: 'client.opened', attributes: expect.objectContaining({ 'termag.view': 'simple', 'termag.resumed': false }) }]);
   });
 
   it('records the first open from the timer, even when the tab is focused before it fires', async () => {
-    const router = createMemoryRouter(routes, { initialEntries: ['/chat'] });
+    const router = createMemoryRouter(routes, { initialEntries: ['/'] });
     await act(async () => root.render(<RouterProvider router={router} />));
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
     expect(recorded).toEqual([]);
@@ -54,7 +54,7 @@ describe('RecordClientOpened', () => {
     act(() => root.unmount());
     vi.advanceTimersByTime(REOPEN_AFTER_MS);
     root = createRoot(document.createElement('div'));
-    await act(async () => root.render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: ['/chat'] })} />));
+    await act(async () => root.render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: ['/'] })} />));
     await act(async () => { vi.advanceTimersByTime(OPENED_SETTLE_MS); });
     expect(recorded).toHaveLength(1);
   });

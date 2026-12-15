@@ -30,7 +30,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); });
 
 function routerAt(entry: { pathname: string; search?: string; state?: unknown }) {
-  return createMemoryRouter([{ path: '/chat/p/:id', element: <Chat /> }], { initialEntries: [entry] });
+  return createMemoryRouter([{ path: '/p/:id', element: <Chat /> }], { initialEntries: [entry] });
 }
 
 function mount(router: ReturnType<typeof routerAt>) {
@@ -39,7 +39,7 @@ function mount(router: ReturnType<typeof routerAt>) {
 
 describe('useComposerText', () => {
   it('starts with the handed draft under Strict Mode and clears it from the history entry', async () => {
-    const router = routerAt({ pathname: '/chat/p/1', state: { draft: 'fix the bug' } });
+    const router = routerAt({ pathname: '/p/1', state: { draft: 'fix the bug' } });
     await mount(router);
     expect(seen.text).toBe('fix the bug');
     expect(seen.state).toBeNull();
@@ -52,25 +52,25 @@ describe('useComposerText', () => {
   });
 
   it('keeps each chat\'s own draft across chat switches', async () => {
-    const router = routerAt({ pathname: '/chat/p/1', state: { draft: 'fix the bug' } });
+    const router = routerAt({ pathname: '/p/1', state: { draft: 'fix the bug' } });
     await mount(router);
     await act(async () => { seen.setText!('more'); });
     expect(seen.text).toBe('more');
-    await act(async () => { await router.navigate('/chat/p/2'); });
+    await act(async () => { await router.navigate('/p/2'); });
     expect(seen.text).toBe('');
     await act(async () => { seen.setText!('other chat'); });
-    await act(async () => { await router.navigate('/chat/p/1'); });
+    await act(async () => { await router.navigate('/p/1'); });
     expect(seen.text).toBe('more');
-    await act(async () => { await router.navigate('/chat/p/2'); });
+    await act(async () => { await router.navigate('/p/2'); });
     expect(seen.text).toBe('other chat');
   });
 
   it('brings a draft back after a reload, and drops it once the composer is emptied', async () => {
-    await mount(routerAt({ pathname: '/chat/p/1' }));
+    await mount(routerAt({ pathname: '/p/1' }));
     await act(async () => { seen.setText!('half a thought'); });
     act(() => root.unmount());
     root = createRoot(document.createElement('div'));
-    await mount(routerAt({ pathname: '/chat/p/1' }));
+    await mount(routerAt({ pathname: '/p/1' }));
     expect(seen.text).toBe('half a thought');
     await act(async () => { seen.setText!(''); });
     expect(readDraft(localStorage, '1')).toBe('');
@@ -85,7 +85,7 @@ describe('useComposerText', () => {
   });
 
   it('leaves the history alone when nothing was handed over', async () => {
-    const router = routerAt({ pathname: '/chat/p/1', search: '?ws=tui', state: { other: 1 } });
+    const router = routerAt({ pathname: '/p/1', search: '?ws=tui', state: { other: 1 } });
     await mount(router);
     expect(seen.text).toBe('');
     expect(seen.state).toEqual({ other: 1 });

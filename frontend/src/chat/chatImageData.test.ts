@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { admitImages, preparePdf, base64Bytes, createImageCache, dragHasFiles, filesOf, isPdfFile, isChatImageType, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, scaledSize, storedImageUrl } from './chatImageData';
+import { describe, expect, it, vi } from 'vitest';
+import { adaptImagesForBackend, convertForFireworks, admitImages, preparePdf, base64Bytes, createImageCache, dragHasFiles, filesOf, isPdfFile, isChatImageType, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES, scaledSize, storedImageUrl } from './chatImageData';
 
 const file = (type: string, name = 'f') => ({ type, name }) as File;
+const prepared = (mediaType: string) => ({ id: mediaType, mediaType, data: 'aGk=', src: `data:${mediaType};base64,aGk=`, name: 'f' });
 
 describe('chat image helpers', () => {
   it('takes the four types the Messages API reads, never SVG', () => {
@@ -33,6 +34,7 @@ describe('chat image helpers', () => {
     expect(filesOf(list).map(f => f.name)).toEqual(['a', 'b.pdf', 'c.PDF', 'd.txt']);
     expect(filesOf(null)).toEqual([]);
     expect(isPdfFile(file('', 'c.PDF'))).toBe(true);
+    expect(isPdfFile(file('application/octet-stream', 'c.PDF'))).toBe(true);
     expect(isPdfFile(file('text/plain', 'x.pdf'))).toBe(false);
     const without = admitImages(0, filesOf(list));
     expect(without.take.map(f => f.name)).toEqual(['a']);
@@ -63,6 +65,52 @@ describe('chat image helpers', () => {
   it('reads a stored image through the project image route', () => {
     expect(storedImageUrl('p 1', 'main', '~/.termag/chat-images/k/a.png'))
       .toBe('/termag/api/projects/p%201/image?workstream=main&path=%7E%2F.termag%2Fchat-images%2Fk%2Fa.png');
+  });
+});
+
+describe('images for the backend', () => {
+  it('takes the formats a Fireworks chat must not send as they are', async () => {
+    // Fireworks' endpoint refuses these two with a 400; PNG and JPEG pass.
+    expect((await adaptImagesForBackend([prepared('image/webp'), prepared('image/gif')], 'fireworks')).map(i => i.id)).toEqual(['image/webp', 'image/gif']);
+  });
+
+  it('leaves images alone for the backends that read every format, and with no backend at all', async () => {
+    const images = [prepared('image/webp'), prepared('image/gif'), prepared('image/png')];
+    expect((await adaptImagesForBackend(images, undefined)).map(i => i.mediaType)).toEqual(images.map(i => i.mediaType));
+    expect((await adaptImagesForBackend(images, 'codex')).map(i => i.mediaType)).toEqual(images.map(i => i.mediaType));
+    expect((await adaptImagesForBackend(images, null)).map(i => i.mediaType)).toEqual(images.map(i => i.mediaType));
+  });
+
+  it('keeps a PNG as it is even on Fireworks', async () => {
+    const png = prepared('image/png');
+    const [out] = await adaptImagesForBackend([png], 'fireworks');
+    expect(out.mediaType).toBe('image/png');
+    expect(out.data).toBe(png.data);
+  });
+
+  it('returns the original when the browser cannot re-encode it, so the send still goes', async () => {
+    // jsdom has no image decoder: the WebP's re-encode fails and the original goes out instead.
+    const webp = prepared('image/webp');
+    const [out] = await adaptImagesForBackend([webp], 'fireworks');
+    expect(out.mediaType).toBe('image/webp');
+    expect(out.data).toBe(webp.data);
+  });
+
+  it('re-encodes a WebP as a PNG when the browser can', async () => {
+    // A canvas whose encode works: the drawImage runs, the PNG fits the cap,
+    // and the converted copy carries the new media type and bytes.
+    const ctx = { drawImage: vi.fn(), fillRect: vi.fn(), globalCompositeOperation: 'source-over' };
+    const canvas = { width: 0, height: 0, getContext: () => ctx, toDataURL: vi.fn(() => 'data:image/png;base64,QUJD') };
+    vi.stubGlobal('Image', class { onload: (() => void) | null = null; set src(_v: string) { queueMicrotask(() => this.onload?.()); } });
+    vi.stubGlobal('document', { createElement: () => canvas });
+    try {
+      const out = await convertForFireworks({ id: 'img1', mediaType: 'image/webp', data: 'aGk=', src: 'data:image/webp;base64,aGk=', name: 'f' });
+      expect(out.mediaType).toBe('image/png');
+      expect(out.data).toBe('QUJD');
+      expect(ctx.drawImage).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

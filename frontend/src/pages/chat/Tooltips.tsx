@@ -8,6 +8,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { scrollMoves } from '../../utils/scrollMoves';
+// Its own styles, so Lab, which loads no chat.css, draws the same bubble.
+import './tooltips.css';
 
 const DELAY_MS = 450;
 const RETIP_EVENT = 'termag:retip';
@@ -45,6 +47,24 @@ function focusVisible(el: Element): boolean {
   try { return el.matches(':focus-visible'); } catch { return false; }
 }
 
+/**
+ * The box `el` is drawn inside: its nearest scrolling ancestor's, or the window's. A label can leave its scroller
+ * (the transcript under the header, or past the composer) while still inside the window, and the bubble is fixed and
+ * unclipped, so it would otherwise sit over UI the label is no longer over.
+ */
+function clipOf(el: HTMLElement): { top: number; bottom: number; left: number; right: number } {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const s = getComputedStyle(p);
+    if (/(auto|scroll|overlay)/.test(`${s.overflowY} ${s.overflowX}`)) {
+      const r = p.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+    }
+  }
+  return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+}
+
+const sameRect = (a: DOMRect, b: DOMRect) => a.top === b.top && a.left === b.left && a.bottom === b.bottom && a.right === b.right;
+
 export function Tooltips() {
   const [tip, setTip] = useState<{ text: string; rect: DOMRect; over: boolean } | null>(null);
   useEffect(() => {
@@ -81,8 +101,26 @@ export function Tooltips() {
       show(el, true);
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') hide(); };
-    // Only a scroll that moves the element: the chat streaming beside it leaves its tip up.
-    const onScroll = (e: Event) => { if (scrollMoves(e, current)) hide(); };
+    // Only a scroll that moves the element: the chat streaming beside it leaves its tip up. The scroll a Tab
+    // made (the browser bringing the focused element into view) doesn't take the tip back down: focus stays on
+    // the element, so nothing would show it again. The bubble follows it while it stays inside its scroller's box
+    // (clipOf: the window's when nothing scrolls around it) and is taken down once that box or the scroll carries it
+    // out — the bubble is fixed and unclipped, and would otherwise sit over the header, the composer, or UI beside
+    // a horizontally scrolled pane till focus left (Bugbot and vadim-korolik's reviews on #2750).
+    const onScroll = (e: Event) => {
+      if (!scrollMoves(e, current)) return;
+      if (current && document.activeElement === current && focusVisible(current)) {
+        const rect = current.getBoundingClientRect();
+        const box = clipOf(current);
+        if (rect.bottom < box.top || rect.top > box.bottom || rect.right < box.left || rect.left > box.right) { hide(); return; }
+        // A scroll that left the label where it was changes nothing on screen: don't redraw the bubble.
+        const text = tipText(current);
+        const over = !current.closest('.chat-root');
+        setTip(prev => (prev && prev.text === text && prev.over === over && sameRect(prev.rect, rect) ? prev : { text, rect, over }));
+        return;
+      }
+      hide();
+    };
     document.addEventListener('pointerover', onOver);
     document.addEventListener('focusin', onFocus);
     document.addEventListener('focusout', hide);

@@ -12,15 +12,23 @@ export const SHARE_ROLE_HINT: Record<SpaceRole, string> = {
   editor: 'Adds, changes and deletes files, and adds their own boxes',
   viewer: 'Opens and downloads files',
 };
+/** Under page-comments-enabled a viewer also comments on a space's pages, and the words say so. */
+export function shareRoleWords(pageComments: boolean): { label: Record<SpaceRole, string>; hint: Record<SpaceRole, string> } {
+  return pageComments
+    ? { label: { ...SHARE_ROLE_LABEL, viewer: 'Can view and comment' }, hint: { ...SHARE_ROLE_HINT, viewer: 'Opens and downloads files, and comments on pages' } }
+    : { label: SHARE_ROLE_LABEL, hint: SHARE_ROLE_HINT };
+}
 /** The role picker's order, its first the default. */
 export const SHARE_ROLES: readonly SpaceRole[] = ['editor', 'viewer', 'owner'];
 export const DEFAULT_SHARE_ROLE: SpaceRole = 'editor';
 
 export interface ShareAbilities {
-  /** The add form: shown, or not the caller's to use. */
-  addPeople: 'yes' | 'not_owner';
+  /** The add form: shown, not the caller's to use, or a team project's (its members are the project's: `managedNote`). */
+  addPeople: 'yes' | 'not_owner' | 'managed';
   /** Change roles, remove people and cancel invites. */
   manage: boolean;
+  /** Remove another member's box: an owner's, a team project's files too (only the people are the project's). */
+  manageBoxes: boolean;
   /** Add one of their own boxes (editor and up, as POST /boxes). */
   addBoxes: boolean;
 }
@@ -30,16 +38,23 @@ export interface ShareAbilities {
  * decide it (routes/spaces.ts): owners manage, editors add their boxes, and a
  * read-only space (no owner left) lets no one change anything.
  */
-export function shareAbilities(role: SpaceRole | undefined, readOnly: boolean): ShareAbilities {
+export function shareAbilities(role: SpaceRole | undefined, readOnly: boolean, managed = false): ShareAbilities {
   const owner = role === 'owner' && !readOnly;
   return {
-    addPeople: owner ? 'yes' : 'not_owner',
-    manage: owner,
+    addPeople: managed ? 'managed' : owner ? 'yes' : 'not_owner',
+    manage: owner && !managed,
+    manageBoxes: owner,
     addBoxes: roleAtLeast(role, 'editor') && !readOnly,
   };
 }
 
-/** The space's page in the simple UI, `/termag/chat/files/<space>`: its New tab, or a no-access note for anyone else. */
+/**
+ * A team project's Project files: its people are the project's members, changed in the project's Members, so the
+ * space's own member controls are off (the routes answer 409 managed_by_project), as the backend's message says.
+ */
+export const managedNote = (projectName: string) => `Members are managed by the project ${projectName}: change them in its Project settings, under Members.`;
+
+/** The space's page in the simple UI, `/termag/files/<space>`: its New tab, or a no-access note for anyone else. */
 export function spaceShareLink(origin: string, baseUrl: string, space: string): string {
   return `${origin}${baseUrl.replace(/\/$/, '')}${itemHref({ kind: 'explorer', space })}`;
 }

@@ -8,7 +8,7 @@ export const RECENTS_DEFAULT_LIMIT = 10;
 /** Workspace URL that opens a session (URL is the source of truth for the active project). */
 export function recentHref(row: Pick<RecentRow, 'projectId' | 'workstream'>): string {
   const ws = row.workstream && row.workstream !== 'main' ? `&ws=${encodeURIComponent(row.workstream)}` : '';
-  return `/?project=${encodeURIComponent(row.projectId)}${ws}`;
+  return `/labs?project=${encodeURIComponent(row.projectId)}${ws}`;
 }
 
 export type RecentsBucket = 'Today' | 'Yesterday' | 'Earlier';

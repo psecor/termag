@@ -335,7 +335,7 @@ export function AdminSoftware({ now }: { now: number }) {
         </ChartCard>
       ))}
 
-      <ChartCard title="Clients" subtitle={clients.data ? `web and mobile vs the orchestrator's running build (${clients.data.runningCommit?.slice(0, 7) ?? '?'}): an older build is a browser that has not reloaded since a deploy · CLI, TUI and metaterm vs the newest seen` : pendingText(clients)} stale={clients.loading}>
+      <ChartCard title="Clients" subtitle={clients.data ? `web and mobile vs the orchestrator's running build (${clients.data.runningCommit?.slice(0, 7) ?? '?'}): an older build is a browser that has not reloaded since a deploy · CLI, Go CLI (cli-go), TUI and metaterm, each vs its own newest seen` : pendingText(clients)} stale={clients.loading}>
         <DataTable rows={clients.data?.clients ?? []} columns={clientCols} rowKey={r => `${r.userId}:${r.kind}`} defaultSort="seen" dense search="filter clients" storageKey="software-clients" empty={clients.data ? 'no clients seen yet' : pendingText(clients)} />
       </ChartCard>
     </>

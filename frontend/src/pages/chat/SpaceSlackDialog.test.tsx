@@ -134,13 +134,13 @@ describe('the Slack channels dialog', () => {
   it('validates a new channel\'s name before asking the server', async () => {
     await open();
     await press([...document.querySelectorAll('label')].find(l => l.textContent === 'A new channel') as HTMLElement);
-    const name = [...document.querySelectorAll('input')].find(i => i.value === 'space-payments') as HTMLInputElement;
+    const name = [...document.querySelectorAll('input')].find(i => i.value === 'trm-payments') as HTMLInputElement;
     expect(name).toBeDefined();
     await flush();
-    expect(mocks.preview).toHaveBeenLastCalledWith('payments', { create: { name: 'space-payments', private: false, inviteMembers: false } });
+    expect(mocks.preview).toHaveBeenLastCalledWith('payments', { create: { name: 'trm-payments', private: false, inviteMembers: false } });
     mocks.preview.mockClear();
     await typeInto(name, 'proj-x');
-    expect(text()).toContain('proj-… names are for workstream channels');
+    expect(text()).toContain('proj-… names are for session channels');
     expect(mocks.preview).not.toHaveBeenCalled();
     expect(button('Create and link')!.disabled || button('Create and link')!.getAttribute('aria-disabled') === 'true').toBe(true);
   });
@@ -193,15 +193,15 @@ describe('the Slack channels dialog', () => {
   });
 
   it('empties the create form after a create, so a second press can\'t send it again', async () => {
-    mocks.preview.mockResolvedValue({ bystanders: 0, needsInvite: false, firstLink: false, channelName: 'space-payments', isPrivate: false });
-    mocks.link.mockResolvedValue({ channel: { ...GENERAL, channelId: 'C0NEW', name: 'space-payments', createdByTermag: true }, already: false, failedInvites: [] });
+    mocks.preview.mockResolvedValue({ bystanders: 0, needsInvite: false, firstLink: false, channelName: 'trm-payments', isPrivate: false });
+    mocks.link.mockResolvedValue({ channel: { ...GENERAL, channelId: 'C0NEW', name: 'trm-payments', createdByTermag: true }, already: false, failedInvites: [] });
     await open();
     await press([...document.querySelectorAll('label')].find(l => l.textContent === 'A new channel') as HTMLElement);
     await flush();
     await press(button('Create and link'));
     await flush();
     expect(mocks.link).toHaveBeenCalledTimes(1);
-    expect(text()).toContain('Linked #space-payments to payments.');
+    expect(text()).toContain('Linked #trm-payments to payments.');
     expect(button('Create and link')).toBeUndefined();
     expect(combobox()).not.toBe(null);
   });
@@ -212,9 +212,9 @@ describe('the Slack channels dialog', () => {
     await open();
     await press([...document.querySelectorAll('label')].find(l => l.textContent === 'A new channel') as HTMLElement);
     await flush();
-    const name = [...document.querySelectorAll('input')].find(i => i.value === 'space-payments') as HTMLInputElement;
+    const name = [...document.querySelectorAll('input')].find(i => i.value === 'trm-payments') as HTMLInputElement;
     await typeInto(name, 'proj-x');
-    await act(async () => { resolve({ bystanders: 7, needsInvite: false, firstLink: true, channelName: 'space-payments', isPrivate: false }); });
+    await act(async () => { resolve({ bystanders: 7, needsInvite: false, firstLink: true, channelName: 'trm-payments', isPrivate: false }); });
     await flush();
     expect(text()).not.toContain('7 people');
     expect(text()).not.toContain('first channel');

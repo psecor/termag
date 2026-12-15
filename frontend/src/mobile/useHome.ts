@@ -16,10 +16,9 @@ export function useHome(opts: { hideAskChats?: boolean } = {}): Home & { now: nu
     const t = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(t);
   }, []);
-  // Cloud sessions ride along behind the flag; App starts the feed.
-  const cloudOn = useFlag(FLAGS.cloudSessions, false);
+  // Cloud sessions ride along; ProjectContext starts the feed.
   const cloudAll = useSyncExternalStore(cloudSessionFeed.subscribe, cloudSessionFeed.getSnapshot);
-  const cloudSessions = cloudOn ? cloudAll : null;
+  const cloudSessions = cloudAll;
   const hideAskChats = opts.hideAskChats;
   const home = useMemo(
     () => buildHome(projects, statusMap, user?.unixUsername ?? '', { cloudSessions, hideAskChats }),

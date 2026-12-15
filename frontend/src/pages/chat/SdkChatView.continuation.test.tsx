@@ -37,6 +37,7 @@ vi.mock('../../chat/ClaudeLoginCard', () => ({ ClaudeLoginCard: () => null }));
 
 import { SdkChatView } from './SdkChatView';
 import { forgetChrome } from '../../chat/composerChrome';
+import { forgetSnapshots } from '../../chat/chatSnapshot';
 import { readQueued, writeQueued } from '../../chat/newChat';
 
 const project = {
@@ -58,12 +59,12 @@ async function flush() {
   await act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 }
 
-async function render() {
+async function render(on: Project = project) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(<MemoryRouter><SdkChatView project={project} workstream="main" /></MemoryRouter>);
+    root.render(<MemoryRouter><SdkChatView project={on} workstream="main" /></MemoryRouter>);
   });
   await flush();
 }
@@ -77,6 +78,7 @@ const statusText = () => document.querySelector('.chat-status')?.textContent ?? 
 const composer = () => document.querySelector('textarea.chat-input') as HTMLTextAreaElement | null;
 
 beforeEach(() => {
+  forgetSnapshots();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
   sessionStorage.clear();
@@ -87,7 +89,7 @@ beforeEach(() => {
 
 afterEach(() => { if (container?.isConnected) unmount(); });
 
-describe('SdkChatView: a chat whose box is gone carries on when its owner sends (docs/chat-resume.md)', () => {
+describe('SdkChatView: a chat whose box is gone carries on when its owner sends', () => {
   it('reads like any chat, with no Continue button, and the composer works', async () => {
     mocks.history.mockResolvedValue(storedChat);
     await render();
@@ -114,6 +116,19 @@ describe('SdkChatView: a chat whose box is gone carries on when its owner sends 
     await render();
     expect(composer()?.disabled).toBe(true);
     expect(composer()?.placeholder).toBe('Only Pat can continue this chat');
+  });
+
+  it('a sharee reads a Self-hosted chat, whose sends the backend refuses: the composer is off and says who can send', async () => {
+    mocks.history.mockResolvedValue({ ...storedChat, model: 'glm-5.3-flash', backend: 'selfhost' });
+    await render({ ...project, role: 'collaborator' });
+    expect(composer()?.disabled).toBe(true);
+    expect(composer()?.placeholder).toBe('Only the owner can send in a Self-hosted chat');
+  });
+
+  it("the chat's owner keeps the Self-hosted composer", async () => {
+    mocks.history.mockResolvedValue({ ...storedChat, model: 'glm-5.3-flash', backend: 'selfhost' });
+    await render();
+    expect(composer()?.disabled).toBe(false);
   });
 
   it('a message queued before the history came goes out once it says the chat takes sends, and stays when it does not', async () => {

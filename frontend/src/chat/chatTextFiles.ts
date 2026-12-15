@@ -23,7 +23,7 @@ export interface TextFile { id: string; name: string; text: string }
  * is uploading, or waiting for the box to wake.
  */
 export interface BoxFile {
-  id: string; name: string; size: number | string; path: string | null; status: 'uploading' | 'waking' | 'kept';
+  id: string; name: string; size: number | string; path: string | null; status: 'pending' | 'uploading' | 'waking' | 'kept';
   /** The chat's space it is in, or (uploading) going to (chat/chatSpaceFiles.ts); absent: the box. */
   space?: string;
   /** Its browser link, once in a space. */
@@ -278,13 +278,13 @@ export function heldTextFiles(files: ReadonlyArray<Pick<TextFile, 'name' | 'text
  * blocks must stay at the message's end, and only within MAX_CHAT_TEXT.
  * Answers why not, or null.
  */
-export function queueJoinRefusal(waiting: string, text: string): string | null {
+export function queueJoinRefusal(waiting: string, text: string, agentName = 'Claude'): string | null {
   const a = splitTextFiles(waiting);
   const b = splitTextFiles(text);
   if (a.files.length || b.files.length || a.boxFiles || b.boxFiles) {
-    return 'A message is already waiting for Claude, and files go in a message of their own: send this once Claude is ready';
+    return `A message is already waiting for ${agentName}, and files go in a message of their own. Send this once ${agentName} is ready`;
   }
-  if (messageTooLong(`${waiting} ${text}`)) return 'This and the message already waiting for Claude are too long to send together: send it once Claude is ready';
+  if (messageTooLong(`${waiting} ${text}`)) return `This and the message already waiting for ${agentName} are too long to send together. Send it once ${agentName} is ready`;
   return null;
 }
 

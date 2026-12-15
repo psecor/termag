@@ -1,7 +1,8 @@
 // A new box's disk (backend services/boxDiskSize.ts): what the New box disk
 // fields show and send, and how a box's disk reads where its size does. The
 // server decides the disk (the one asked for, else the repositories'
-// .termag/environment.json resources.diskGiB, else 120) and checks the range;
+// .termag/environment.json resources.diskGiB, else the configured default) and
+// checks the range;
 // GET /api/instances/sizes `disk` says the range and what a box for the picked
 // repository gets, so nothing here is a second copy of that order.
 
@@ -41,10 +42,13 @@ export function diskInputError(disk: BoxDiskOptions | null, typed: string | null
 /**
  * Every warm-pool box has the default disk, so a bigger one launches cold.
  * Said only when that is slower than what the person would get otherwise: a
- * ready box is waiting. A smaller one is not a cold launch: the server raises
- * a disk to its image's snapshot (the default's 120 GB, services/
- * boxImageFloor.ts) before it looks for a warm box, so it can still be
- * claimed — the same test newBoxSummary applies (pages/chat/LaunchDrawer.tsx).
+ * ready box is waiting. Only a bigger one is said today, the same test
+ * newBoxSummary applies (pages/chat/LaunchDrawer.tsx). The server raises a
+ * disk to its image's snapshot (120 GB, services/boxImageFloor.ts) before it
+ * looks for a warm box, so a smaller one is claimed only when that raise
+ * reaches the default; with a configured default above the snapshot (200,
+ * say) a smaller disk launches cold too, unsaid, since the browser isn't told
+ * the snapshot's size.
  */
 export function diskNote(disk: BoxDiskOptions | null, typed: string | null, warmBoxReady: boolean): string | null {
   if (!disk || !warmBoxReady) return null;

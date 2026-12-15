@@ -60,6 +60,9 @@ export function mixToText(mix: SpendSettings['modelMix']): string {
 }
 
 export function textToMix(text: string): { mix: SpendSettings['modelMix'] } | { error: string } {
+  // A model id as the logs name it — Fireworks' `accounts/fireworks/models/kimi-k3`
+  // included — the same shape the server's validator accepts (spend/config.ts).
+  const MODEL_ID = /^[A-Za-z0-9._:/@[\]-]{1,160}$/;
   const out: SpendSettings['modelMix'] = {};
   for (const [i, raw] of text.split('\n').entries()) {
     const line = raw.replace(/#.*/, '').trim();
@@ -68,7 +71,7 @@ export function textToMix(text: string): { mix: SpendSettings['modelMix'] } | { 
     if (!m) return { error: `mix line ${i + 1}: want provider: model=weight, model=weight` };
     const models: Record<string, number> = {};
     for (const part of m[2].split(',').map(s => s.trim()).filter(Boolean)) {
-      const kv = /^([a-z0-9][a-z0-9._-]*)\s*=\s*([0-9.]+)$/.exec(part);
+      const kv = new RegExp(`^(${MODEL_ID.source.slice(1, -1)})\\s*=\\s*([0-9.]+)$`).exec(part);
       if (!kv || !Number.isFinite(Number(kv[2]))) return { error: `mix line ${i + 1}: bad entry "${part}"` };
       models[kv[1]] = Number(kv[2]);
     }

@@ -109,7 +109,7 @@ describe('the redrawn first run', () => {
     await press(button('Start a session'));
     expect(mocks.setOnboarded).toHaveBeenCalledWith(true);
     expect(localStorage.getItem('termag-ui-mode')).toBe('simple');
-    expect(mocks.navigate).toHaveBeenCalledWith('/chat/new', { replace: true });
+    expect(mocks.navigate).toHaveBeenCalledWith('/new', { replace: true });
   });
 
   it('opens a Lab user\'s first project in Lab', async () => {
@@ -121,7 +121,7 @@ describe('the redrawn first run', () => {
     await act(async () => { await mocks.created!({ id: 'p1' }); });
     expect(mocks.setOnboarded).toHaveBeenCalledWith(true);
     expect(localStorage.getItem('termag-ui-mode')).toBe('full');
-    expect(mocks.navigate).toHaveBeenCalledWith('/?project=p1', { replace: true });
+    expect(mocks.navigate).toHaveBeenCalledWith('/labs?project=p1', { replace: true });
   });
 
   it('opens each step at its top, not where the last one was scrolled to', async () => {
@@ -141,7 +141,7 @@ describe('the redrawn first run', () => {
     await press(button('Skip for now'));
     expect(mocks.setOnboarded).toHaveBeenCalledWith(true);
     expect(localStorage.getItem('termag-ui-mode')).toBe('simple');
-    expect(mocks.navigate).toHaveBeenCalledWith('/chat', { replace: true });
+    expect(mocks.navigate).toHaveBeenCalledWith('/', { replace: true });
   });
 
   it('holds the first step while adding a box needs a GitHub token', async () => {
@@ -257,7 +257,7 @@ describe('leaving the first step with an SSH key typed', () => {
     expect(dialog()).not.toBeNull();
     expect(mocks.navigate).not.toHaveBeenCalled();
     await press(button('Continue without it'));
-    expect(mocks.navigate).toHaveBeenCalledWith('/chat', { replace: true });
+    expect(mocks.navigate).toHaveBeenCalledWith('/', { replace: true });
   });
 
   it('counts a key the server already has as added once the list confirms it', async () => {
@@ -373,7 +373,7 @@ describe('the MCP servers step', () => {
     await press(button('Continue'));
     expect(heading()).toBe("You're ready");
     await press(button('Start a session'));
-    expect(mocks.navigate).toHaveBeenCalledWith('/chat/new', { replace: true });
+    expect(mocks.navigate).toHaveBeenCalledWith('/new', { replace: true });
   });
 
   it('shows a failed sign-in with Retry, which signs in again', async () => {

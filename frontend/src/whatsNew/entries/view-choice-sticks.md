@@ -1,8 +1,7 @@
 ---
-title: termag opens where you chose, not where you last were
+title: Chat is home; Lab has its own address
 surface: termag
 category: changed
 date: 2026-11-09
-flag: chat-ui-nudge-enabled
 ---
-Only a switch, Open Lab or Lab's Open in termag, changes where termag opens; following a link into Lab, or opening one session there, doesn't. With the chat as your choice, a link to a session, from Slack say, opens its chat.
+Home always opens chat. Open Lab takes you to `/labs`, and Lab's Switch to the chat view takes you back to your sessions. On phones, Lab links retain the mobile redirect unless you've opted out.

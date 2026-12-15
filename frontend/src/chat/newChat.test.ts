@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   queueKey, sessionWords, worktreeName, worktreeTargets,
-  agentUp, bootEstimateMinutes, boxComingUp, CLAIM_TTL_MS, claimHeldUntil, claimQueued, finishQueued, queuedSendId, renewClaim, newChatNames, orchestratorOption, preLaunchTail,
+  agentUp, bootEstimateMinutes, boxComingUp, CLAIM_PREFIX, CLAIM_TTL_MS, claimHeldUntil, claimQueued, finishQueued, forgetAllQueued, queuedSendId, renewClaim, newChatNames, orchestratorOption, preLaunchTail, statusSinceConnect, stuckPaneTail, SEND_ID_PREFIX,
   readLastPick, readLastStart, readQueued, releaseQueued, rememberStartPick, setupComplete, setupSteps, showSetup, startBlocker, uniqueName, writeLastPick, writeLastStart, writeQueued,
   type SetupInput,
 } from './newChat';
@@ -16,9 +16,12 @@ describe('uniqueName', () => {
 
 describe('newChatNames', () => {
   it('names the project after the repo and the box after the project', () => {
-    expect(newChatNames('web', [], [])).toEqual({ projectName: 'web', boxName: 'web' });
-    expect(newChatNames('web', ['web'], ['web'])).toEqual({ projectName: 'web-2', boxName: 'web-2' });
-    expect(newChatNames('web', ['web'], ['web-2'])).toEqual({ projectName: 'web-2', boxName: 'web-2-2' });
+    expect(newChatNames('web', [], [])).toEqual({ projectName: 'web', projectBase: 'web', boxName: 'web' });
+    expect(newChatNames('web', ['web'], ['web'])).toEqual({ projectName: 'web-2', projectBase: 'web', boxName: 'web-2' });
+    expect(newChatNames('web', ['web'], ['web-2'])).toEqual({ projectName: 'web-2', projectBase: 'web', boxName: 'web-2-2' });
+  });
+  it("keeps the base the suffixes hang from, a repository's own digits included", () => {
+    expect(newChatNames('web-2026', [], [])).toEqual({ projectName: 'web-2026', projectBase: 'web-2026', boxName: 'web-2026' });
   });
   it('falls back to a valid box name', () => {
     expect(newChatNames('web.app', [], []).boxName).toBe('chat');
@@ -117,6 +120,16 @@ describe('setupSteps', () => {
     expect(setupComplete(up)).toBe(true);
   });
 
+  it("names the chat's own agent: a Devin or Cursor chat's card never says Claude", () => {
+    const ready = { ...base, box: { ...base.box!, status: 'ready' as const }, setupStatus: 'ready' };
+    for (const agentName of ['Devin', 'Cursor']) {
+      expect(setupSteps({ ...ready, agentName })[2]).toEqual({ id: 'agent', state: 'active', text: `Starting ${agentName}` });
+      expect(setupSteps({ ...ready, agentName, agentUp: true })[2]).toEqual({ id: 'agent', state: 'done', text: `${agentName} is ready` });
+    }
+    // None named (the Lab's pane chat): Claude, as before.
+    expect(setupSteps({ ...ready, agentUp: true })[2].text).toBe('Claude is ready');
+  });
+
   it('reports a failed box or clone with its reason and holds Claude', () => {
     const boxFailed = setupSteps({ ...base, box: { ...base.box!, status: 'failed', provisioningError: 'No box AMI found' } });
     expect(boxFailed[0]).toEqual({ id: 'box', state: 'failed', text: 'Box web failed to launch: No box AMI found' });
@@ -162,6 +175,50 @@ function memory() {
       removeItem: (k: string) => { m.delete(k); },
     };
 }
+
+describe('forgetAllQueued', () => {
+  function enumerable() {
+    const m = new Map<string, string>();
+    return {
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => { m.set(k, v); },
+      removeItem: (k: string) => { m.delete(k); },
+      get length() { return m.size; },
+      key: (i: number) => [...m.keys()][i] ?? null,
+    };
+  }
+
+  it("forgets every chat's queued message, claim and send id, and nothing else", () => {
+    const s = enumerable();
+    writeQueued(s, 'p1', 'fix the login bug');
+    writeQueued(s, 'p2@side', 'fix it here');
+    s.setItem(CLAIM_PREFIX + 'p1', JSON.stringify({ tab: 'tab-a', at: 1_000 }));
+    s.setItem(SEND_ID_PREFIX + 'p2@side', JSON.stringify({ id: 'send-0001', text: 'fix it here' }));
+    s.setItem('termag.chat.draft.p1|main', 'a draft is not a queued message');
+    forgetAllQueued(s);
+    expect(readQueued(s, 'p1')).toBeNull();
+    expect(readQueued(s, 'p2@side')).toBeNull();
+    expect(s.getItem(CLAIM_PREFIX + 'p1')).toBeNull();
+    expect(s.getItem(SEND_ID_PREFIX + 'p2@side')).toBeNull();
+    expect(s.getItem('termag.chat.draft.p1|main')).toBe('a draft is not a queued message');
+  });
+
+  it('keeps nothing when the store refuses', () => {
+    expect(() => forgetAllQueued(null)).not.toThrow();
+  });
+
+  it('does not throw when the browser store itself is blocked', () => {
+    // Site data blocked: the property's getter throws on the read the default argument makes.
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { get() { throw new Error('SecurityError: access denied'); }, configurable: true });
+    try {
+      expect(() => forgetAllQueued()).not.toThrow();
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
+});
 
 describe('queued first message', () => {
 
@@ -230,6 +287,30 @@ describe('queued first message', () => {
     const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('denied'); }, removeItem: () => {} };
     expect(() => writeQueued(broken, 'p1', 'x')).not.toThrow();
     expect(readQueued(broken, 'p1')).toBeNull();
+  });
+});
+
+describe('statusSinceConnect', () => {
+  it("drops a status written before the box's agent last connected, which a reload doesn't forget", () => {
+    const idle = { status: 'idle' as const, updatedAt: '2026-11-19T07:00:00Z' };
+    // The box parked overnight and its agent connected again at 1:16 PM: last night's idle isn't the agent's now.
+    expect(statusSinceConnect(idle, '2026-11-19T18:16:02Z')).toBeUndefined();
+    expect(agentUp(statusSinceConnect(idle, '2026-11-19T18:16:02Z')?.status, null)).toBe(false);
+    // Written since the connect, or with either time unknown, it stands.
+    expect(statusSinceConnect(idle, '2026-11-19T06:00:00Z')).toBe(idle);
+    expect(statusSinceConnect(idle, null)).toBe(idle);
+    const undated: { status: 'idle'; updatedAt?: string } = { status: 'idle' };
+    expect(statusSinceConnect(undated, '2026-11-19T18:16:02Z')).toBe(undated);
+  });
+});
+
+describe('stuckPaneTail', () => {
+  it("is the pane's last lines as plain text, blanks dropped", () => {
+    const pane = 'one\n\n\x1b[1mtwo\x1b[0m  \n\x1b]8;;https://x.test\x1b\\three\x1b]8;;\x1b\\\n   \n';
+    expect(stuckPaneTail(pane)).toEqual(['one', 'two', 'three']);
+    expect(stuckPaneTail(pane, 2)).toEqual(['two', 'three']);
+    expect(stuckPaneTail(null)).toEqual([]);
+    expect(stuckPaneTail('')).toEqual([]);
   });
 });
 

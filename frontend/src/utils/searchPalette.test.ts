@@ -37,6 +37,11 @@ describe('paletteItems', () => {
     expect(items.map(i => i.kind)).toEqual(['row', 'pr', 'hit']);
   });
 
+  it('typing: a session found by the PR it is linked to says how', () => {
+    const items = paletteItems({ ...base, q: '#7', hits: [row('a'), row('b')], notes: new Map([['a', 'Opened a/x#7']]) });
+    expect(items.slice(0, 2)).toEqual([{ kind: 'row', row: row('a'), note: 'Opened a/x#7' }, { kind: 'row', row: row('b') }]);
+  });
+
   it('empty query: no pull requests, even when given', () => {
     expect(paletteItems({ ...base, prs: [pr(1)] })).toEqual([]);
   });

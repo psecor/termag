@@ -19,7 +19,7 @@ export function RowTag({ text }: { text: string }) {
   return <span className="chat-item-tag" aria-hidden="true">{text}</span>;
 }
 
-export function StandardRowBody({ name, age, where, state, folded = null, tag = null }: {
+export function StandardRowBody({ name, age, where, state, folded = null, tag = null, spend = null }: {
   name: React.ReactNode;
   age: string | null;
   /** The project and workstream under a titled session, or a file's space and path. */
@@ -29,12 +29,15 @@ export function StandardRowBody({ name, age, where, state, folded = null, tag = 
   folded?: number | null;
   /** RowTag's text, first in the meta line. */
   tag?: string | null;
+  /** The session's own spend (SessionSpend.tsx RowSpend), beside its age. */
+  spend?: React.ReactNode;
 }) {
   return (
     <span className="chat-item-body">
       <span className="chat-item-top">
         <span className="chat-item-name">{name}</span>
         {folded !== null && <FoldedCount n={folded} />}
+        {spend}
         {age && <span className="chat-item-age" aria-hidden="true">{age}</span>}
       </span>
       {(where || state || tag) && (

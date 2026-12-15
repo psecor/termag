@@ -1,7 +1,7 @@
 ---
-title: Opening termag from Okta lands where you last were
+title: Opening termag from Okta lands in chat
 surface: termag
 category: fixed
 date: 2026-11-09
 ---
-Opening termag from its Okta tile always opened Lab, and made Lab where termag opened from then on. It now opens where you last were, the chat included.
+Opening termag from its Okta tile opens chat, regardless of the UI you used last. Open Lab is still available from your sessions.

@@ -2,6 +2,7 @@
 // pointed at the e2e backend's port and caching under the stack's temp root.
 import { mergeConfig } from 'vite';
 import base from './vite.config';
+import { previewLinkProxy, SPACE_FILES_PROXY } from './devProxy';
 
 const backend = process.env.E2E_BACKEND_URL;
 if (!backend) throw new Error('E2E_BACKEND_URL is required (set by scripts/e2e/up.sh)');
@@ -15,9 +16,8 @@ export default mergeConfig(base, {
       '/termag/api': backend,
       '/termag/ws': { target: ws, ws: true },
       '/termag/health': backend,
-      '/termag/files': backend,
-      // Share links; the slash keeps /termag/preview/ in the SPA.
-      '/termag/p/': backend,
+      [SPACE_FILES_PROXY]: backend,
+      '/termag/p/': previewLinkProxy(backend),
     },
   },
 });

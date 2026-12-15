@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { retryDelay, usePolled, type PolledOptions } from './useDashboardData';
+import { retryDelay, usePolled, type Polled, type PolledOptions } from './useDashboardData';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -118,5 +118,33 @@ describe('usePolled', () => {
     await advance(0);
     expect(fetcher).toHaveBeenCalledTimes(1);
     unmount();
+  });
+
+  it('drops an error from the inputs the viewer has left when the inputs change', async () => {
+    let state!: Polled<string>;
+    let calls = 0;
+    let resolveSecond!: (value: string) => void;
+    const fetcher = vi.fn((): Promise<string> => {
+      calls++;
+      return calls === 1 ? Promise.reject(new Error('504')) : new Promise<string>(r => { resolveSecond = r; });
+    });
+    const root = createRoot(document.createElement('div'));
+    const View = ({ deps }: { deps: string[] }) => {
+      state = usePolled(fetcher, 60_000, { deps, retryMs: 20_000 });
+      return null;
+    };
+    await act(async () => { root.render(<View deps={['7d']} />); });
+    await advance(0);
+    expect(state.error).toBeTruthy();
+    // A new range: the 7-day error must not show while the 30-day fetch is in flight.
+    await act(async () => { root.render(<View deps={['30d']} />); });
+    await advance(0);
+    expect(state.loading).toBe(true);
+    expect(state.error).toBeNull();
+    await act(async () => { resolveSecond('ok'); });
+    await advance(0);
+    expect(state.data).toBe('ok');
+    expect(state.error).toBeNull();
+    act(() => root.unmount());
   });
 });

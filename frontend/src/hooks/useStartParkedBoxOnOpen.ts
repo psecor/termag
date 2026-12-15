@@ -13,6 +13,16 @@ const selectBoxStarter = new SelectBoxStarter(
 );
 
 /**
+ * Start a parked box for a message sent while its chat was already open (the
+ * box parked after the open's decision): the same once-per-tab starter, so a
+ * send and an open never both ask. A box that isn't parked, isn't the caller's
+ * or is already starting is left alone.
+ */
+export function startParkedBoxForSend(box: Parameters<SelectBoxStarter['open']>[0]): void {
+  void selectBoxStarter.open(box);
+}
+
+/**
  * Start the open project's box when it is stopped or hibernated
  * (utils/selectBoxStart.ts). Decided once per open of a project and
  * workstream (and box: a project moved onto a parked box while open is a new

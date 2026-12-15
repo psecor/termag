@@ -6,12 +6,17 @@
 import React from 'react';
 import { boxStripeColor } from '../utils/boxColor';
 
-export function BoxPill({ instanceId, label, className = '' }: { instanceId: string | null | undefined; label: string; className?: string }) {
+export function BoxPill({ instanceId, label, className = '', title, lead, after }: {
+  instanceId: string | null | undefined; label: string; className?: string; title?: string;
+  /** Drawn before the name in place of the dot (multiplayer chat's owner avatar), and after it (the box's state). */
+  lead?: React.ReactNode; after?: React.ReactNode;
+}) {
   const color = boxStripeColor(instanceId);
   return (
-    <span className={`chat-box-tag ${className}`.trim()} title={`Runs on ${label}`} style={color ? { '--chat-box': color } as React.CSSProperties : undefined}>
-      {color && <span className="chat-box-tag-dot" aria-hidden="true" />}
+    <span className={`chat-box-tag ${className}`.trim()} title={title ?? `Runs on ${label}`} style={color ? { '--chat-box': color } as React.CSSProperties : undefined}>
+      {lead ?? (color && <span className="chat-box-tag-dot" aria-hidden="true" />)}
       <span className="chat-box-tag-name">{label}</span>
+      {after}
     </span>
   );
 }

@@ -51,28 +51,28 @@ describe('mobileHrefFromWorkspaceSearch', () => {
 });
 
 describe('phoneLandingHref', () => {
-  const on = (search: string, hasChat = false) => phoneLandingHref({ search, phoneChat: true, hasChat });
-  const off = (search: string, hasChat = false) => phoneLandingHref({ search, phoneChat: false, hasChat });
+  const on = (search: string, hasChat = false) => phoneLandingHref({ search, loaded: true, hasChat });
+  const off = (search: string, hasChat = false) => phoneLandingHref({ search, loaded: false, hasChat });
 
-  it('flag on: the workspace URL opens the chat', () => {
-    expect(on('')).toBe('/chat');
-    expect(on('?')).toBe('/chat');
-    expect(on('?iss=https%3A%2F%2Fexample.okta.com')).toBe('/chat');
+  it('a page loaded here: the workspace URL opens the chat', () => {
+    expect(on('')).toBe('/');
+    expect(on('?')).toBe('/');
+    expect(on('?iss=https%3A%2F%2Fexample.okta.com')).toBe('/');
   });
 
-  it('flag on: a link to a session the chat can show opens its chat', () => {
-    expect(on('?project=abc', true)).toBe('/chat/p/abc');
-    expect(on('?project=abc&ws=main', true)).toBe('/chat/p/abc');
-    expect(on('?project=abc&ws=fix-64', true)).toBe('/chat/p/abc?ws=fix-64');
-    expect(on('?project=a%2Fb&ws=x%20y', true)).toBe('/chat/p/a%2Fb?ws=x%20y');
+  it('a page loaded here: a link to a session the chat can show opens its chat', () => {
+    expect(on('?project=abc', true)).toBe('/p/abc');
+    expect(on('?project=abc&ws=main', true)).toBe('/p/abc');
+    expect(on('?project=abc&ws=fix-64', true)).toBe('/p/abc?ws=fix-64');
+    expect(on('?project=a%2Fb&ws=x%20y', true)).toBe('/p/a%2Fb?ws=x%20y');
   });
 
-  it('flag on: a link to a session the chat cannot show (MetaTerm, an automation\'s main, unlisted, a failed read) stays on /m', () => {
+  it('a page loaded here: a link to a session the chat cannot show (MetaTerm, an automation\'s main, unlisted, a failed read) stays on /m', () => {
     expect(on('?project=abc', false)).toBe('/m/p/abc');
     expect(on('?project=abc&ws=fix-64', false)).toBe('/m/p/abc?ws=fix-64');
   });
 
-  it('flag on: a link that opens Lab on purpose, or carries what the chat has no equivalent for, stays on /m', () => {
+  it('a page loaded here: a link that opens Lab on purpose, or carries what the chat has no equivalent for, stays on /m', () => {
     expect(on('?project=abc&lab=1', true)).toBe('/m/p/abc');
     expect(on('?lab=1', true)).toBe('/m');
     expect(on('?prs=needs_you', true)).toBe('/m');
@@ -81,7 +81,7 @@ describe('phoneLandingHref', () => {
     expect(on('?project=abc&ws=x&browser=open&browserShare=s1', true)).toBe('/m/p/abc?ws=x');
   });
 
-  it('flag off: every landing is today\'s /m route', () => {
+  it('a page navigated to, not loaded here: every landing is the /m route', () => {
     expect(off('')).toBe('/m');
     expect(off('?project=abc', true)).toBe('/m/p/abc');
     expect(off('?project=abc&ws=fix-64', true)).toBe('/m/p/abc?ws=fix-64');

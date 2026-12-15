@@ -25,7 +25,9 @@ export type LabOpenedFrom =
   // An archived session whose box still runs: Open in Lab, where the box can be stopped.
   | 'archived'
   // An automation's Open in Lab, to edit its schedule and prompt.
-  | 'automation';
+  | 'automation'
+  // Start in Lab (Settings, Lab): a page load at the bare address went to Lab, not the chat.
+  | 'start-in-lab';
 
 export function recordLabOpened(from: LabOpenedFrom): void {
   recordProductEvent('lab.opened', { 'termag.from': from });

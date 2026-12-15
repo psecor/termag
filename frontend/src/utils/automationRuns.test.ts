@@ -87,12 +87,14 @@ describe('labels', () => {
     const a = { schedule: '0 9 * * 1-5', timezone: 'UTC', enabled: true, pausedReason: null, nextRunAt: null, lastRun: null };
     expect(runsSubtitle(a, now)).toBe('weekdays at 09:00 (UTC)');
     expect(runsSubtitle({ ...a, pausedReason: 'consecutive_failures' }, now)).toBe('paused: kept failing');
+    // A schedule beside an incoming webhook says both.
+    expect(runsSubtitle({ ...a, triggers: [{ kind: 'schedule' }, { kind: 'webhook' }], triggersLabel: 'weekdays at 09:00 (UTC) · incoming webhook' }, now)).toBe('weekdays at 09:00 (UTC) · incoming webhook');
     expect(runsSubtitle({ ...a, enabled: false }, now)).toBe('off');
     expect(runsSubtitle({ ...a, schedule: '*/30 * * * *' }, now)).toBe('every 30 min');
     expect(runsSubtitle({ ...a, schedule: '0 */6 * * *' }, now)).toBe('every 6 h');
   });
   it('links Show all to the automation’s page', () => {
-    expect(automationHref('a b')).toBe('/automations/a%20b');
+    expect(automationHref('a b')).toBe('/labs/automations/a%20b');
   });
 });
 

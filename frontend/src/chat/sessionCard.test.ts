@@ -1,6 +1,6 @@
 // The words on a session's sidebar card (chat/sessionCard.ts).
 import { describe, expect, it } from 'vitest';
-import { boxParked, boxTip, chipAge, chipKind, chipSince, chipTip, prPill, projectTip, shortAge } from './sessionCard';
+import { boxParked, boxTip, chipAge, chipKind, chipSince, chipTip, modelPlace, prPill, projectTip, shortAge } from './sessionCard';
 
 const NOW = Date.parse('2026-11-13T20:00:00Z');
 const ago = (ms: number) => new Date(NOW - ms).toISOString();
@@ -84,6 +84,24 @@ it('shows a PR as its number', () => {
   expect(prPill(null)).toBeNull();
 });
 
+describe("where a card shows its model", () => {
+  it("is the card's icon under its own project's head, in either density: the project's icon would repeat the head's", () => {
+    expect(modelPlace(true, false)).toBe('icon');
+    expect(modelPlace(true, true)).toBe('icon');
+  });
+
+  it("is a word (Standard) or a tooltip line (Compact) under its own project when the session has its own icon", () => {
+    expect(modelPlace(true, true, true)).toBe('line');
+    expect(modelPlace(true, false, true)).toBe('tooltip');
+    expect(modelPlace(true, true, false)).toBe('icon');
+  });
+
+  it("is a word in Standard's second line where projects mix, and only the project icon's tooltip in Compact", () => {
+    expect(modelPlace(false, true)).toBe('line');
+    expect(modelPlace(false, false)).toBe('tooltip');
+  });
+});
+
 describe("the chip's time", () => {
   const row = (over: Partial<Parameters<typeof chipSince>[0]> = {}) => ({
     status: 'not_running' as const, ring: null, review: null, updatedAt: ago(MIN), statusSince: null, ...over,
@@ -91,19 +109,36 @@ describe("the chip's time", () => {
 
   it("is never its project's: a session with no status of its own has no time to show", () => {
     // buildRows gives such a row its project's lastActiveAt; the chip read "Not running for 1m".
-    expect(chipSince(row(), { ownStatus: false, live: false })).toBeNull();
-    expect(chipSince(row({ statusSince: ago(3 * DAY) }), { ownStatus: false, live: true })).toBeNull();
+    expect(chipSince(row(), { ownStatus: false, reviewLed: false })).toBeNull();
+    expect(chipSince(row({ statusSince: ago(3 * DAY) }), { ownStatus: false, reviewLed: false })).toBeNull();
   });
 
   it('counts from when the session entered its status, then from its last status write', () => {
-    expect(chipSince(row({ status: 'idle', statusSince: ago(2 * HOUR), updatedAt: ago(MIN) }), { ownStatus: true, live: false })).toBe(ago(2 * HOUR));
-    expect(chipSince(row({ status: 'idle', updatedAt: ago(5 * MIN) }), { ownStatus: true, live: false })).toBe(ago(5 * MIN));
+    expect(chipSince(row({ status: 'idle', statusSince: ago(2 * HOUR), updatedAt: ago(MIN) }), { ownStatus: true, reviewLed: false })).toBe(ago(2 * HOUR));
+    expect(chipSince(row({ status: 'idle', updatedAt: ago(5 * MIN) }), { ownStatus: true, reviewLed: false })).toBe(ago(5 * MIN));
   });
 
-  it("counts a review-led row from its review, unless the open chat's live status leads", () => {
+  // the open card reads the review's state too (chat/rowState.ts reviewLed), so it counts the review's time, as
+  // it does when the session isn't open: opening or leaving it moves neither the section nor the clock.
+  it('counts a row its review leads from its review, open or not', () => {
     const review = { state: 'done', at: ago(20 * MIN), doneAt: ago(9 * MIN) } as never;
     const led = row({ status: 'idle', ring: 'done', review, statusSince: ago(4 * HOUR) });
-    expect(chipSince(led, { ownStatus: true, live: false })).toBe(ago(9 * MIN));
-    expect(chipSince(led, { ownStatus: true, live: true })).toBe(ago(4 * HOUR));
+    expect(chipSince(led, { ownStatus: true, reviewLed: true })).toBe(ago(9 * MIN));
+    // A review that's still reading counts from when it started, while the agent beside it rests.
+    const reading = row({ status: 'idle', ring: 'reviewing', review: { state: 'reviewing', at: ago(3 * MIN), doneAt: null } as never, statusSince: ago(4 * HOUR) });
+    expect(chipSince(reading, { ownStatus: true, reviewLed: true })).toBe(ago(3 * MIN));
+    // Devin, #2015: the open chat's error or approval beside that review is the session's own state, so it counts from
+    // the session's time, not the review's.
+    expect(chipSince(led, { ownStatus: true, reviewLed: false })).toBe(ago(4 * HOUR));
+  });
+
+  // Devin Review: a session idle for days read "Not running for 2d" a minute after its box parked.
+  it('counts Not running for a box that is down from when the box went down, and shows none when that is unknown', () => {
+    const idle = row({ status: 'idle', statusSince: ago(2 * DAY) });
+    expect(chipSince(idle, { ownStatus: true, reviewLed: false, boxDown: { downSince: ago(MIN), hibernatedAt: null } })).toBe(ago(MIN));
+    expect(chipSince(idle, { ownStatus: true, reviewLed: false, boxDown: { downSince: null, hibernatedAt: ago(HOUR) } })).toBe(ago(HOUR));
+    expect(chipSince(idle, { ownStatus: true, reviewLed: false, boxDown: { downSince: null, hibernatedAt: null } })).toBeNull();
+    // Not given (the box is up, or the session waits on you): its own status's time, as before.
+    expect(chipSince(idle, { ownStatus: true, reviewLed: false, boxDown: null })).toBe(ago(2 * DAY));
   });
 });

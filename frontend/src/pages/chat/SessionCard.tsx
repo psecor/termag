@@ -12,6 +12,9 @@ import { Link } from 'react-router-dom';
 import { ProgressBar } from '@launchpad-ui/components';
 import type { RowState } from '../../chat/rowState';
 import { chipKind } from '../../chat/sessionCard';
+import type { ModelMarkInfo } from '../../chat/modelMark';
+import { ModelName } from './ModelMark';
+import { RowSpendFigure, rowSpendTip, useSessionSpendView } from './SessionSpend';
 import './sessionCard.css';
 
 /** The chip's mark: one meaning each (a spinner, amber or red, blue for unseen, a tick, a ring). */
@@ -28,19 +31,35 @@ export interface CardLinesProps {
   title: string;
   /** A review session: a review mark before the title. */
   review?: boolean;
-  /** The project's icon, with the model's mark on it (ProjectGlyph). */
+  /** The card's icon: the project's (ProjectGlyph), or under its own project's head the model's (ModelIcon). */
   glyph: React.ReactNode;
   state: RowState;
   /** Time in this status (chat/sessionCard.ts chipAge); null when unknown. */
   age: string | null;
   standard: boolean;
   branch: string | null;
+  /** "+N" after the branch: how many other labels a multi-repo project's repositories have (chat/checkoutLabel.ts). */
+  branchMore?: number;
+  /** The branch's tip: each repository's branch and commit; null in a single-repository project. */
+  branchTip?: string | null;
   pr: string | null;
   /** The box's name, for the box icon; null for none. */
   box: string | null;
   boxTip: string | null;
   /** What a screen reader hears after the title. */
   sr: string;
+  /** The session's own spend (SessionSpend.tsx RowSpend), before the chip; none for an automation's card. */
+  spend?: React.ReactNode;
+  /**
+   * In place of a session's branch, PR and box: what an automation's card says (its schedule, its runs). Muted after
+   * the title in Compact, Standard's second line in Standard.
+   */
+  detail?: string | null;
+  /**
+   * The model, named at the end of Standard's second line, where the card's icon is its project's
+   * (chat/sessionCard.ts modelPlace); null where the icon is the model's own.
+   */
+  model?: ModelMarkInfo | null;
 }
 
 /**
@@ -57,31 +76,38 @@ function ReviewMark() {
 }
 
 /** The card's first line (the icon, the title, the chip) and Standard's second, inside whatever the card is. */
-export function CardLines({ title, review = false, glyph, state, age, standard, branch, pr, box, boxTip, sr }: CardLinesProps) {
+export function CardLines({ title, review = false, glyph, state, age, standard, branch, branchMore = 0, branchTip = null, pr, box, boxTip, sr, detail = null, model = null, spend = null }: CardLinesProps) {
+  const named = model && <ModelName {...model} />;
   return (
     <>
       <span className="sc-l1">
         {glyph}
         {review && <span className="sc-review" data-tip="A review session"><ReviewMark /><span className="chat-sr">Review: </span></span>}
-        <span className="sc-title">{title}</span>
+        <span className="sc-title">{title}{detail && !standard && <span className="sc-detail" aria-hidden="true"> · {detail}</span>}</span>
+        {spend}
         <span className="sc-chip" data-kind={chipKind(state.kind)} data-unseen={state.unseen || undefined} aria-hidden="true">
           <span className="sc-chip-mark"><ChipMark state={state} /></span>
           {age && <span className="sc-chip-time">{age}</span>}
         </span>
       </span>
-      {standard && (
+      {standard && detail && <span className="sc-l2" aria-hidden="true"><span className="sc-detail">{detail}</span>{named}</span>}
+      {standard && !detail && (
         <span className="sc-l2" aria-hidden="true">
           <svg className="sc-branch-icon" viewBox="0 0 16 16">
             <circle cx="4.5" cy="3.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><circle cx="11.5" cy="5.5" r="1.5" />
             <path d="M4.5 5v6M11.5 7c0 2.5-3 2.5-6 4.2" />
           </svg>
-          <span className="sc-branch">{branch ?? 'main'}</span>
+          <span className="sc-branch" data-tip={branchTip ?? undefined}>
+            <span className="sc-branch-name">{branch ?? 'main'}</span>
+            {branchMore > 0 && <span className="sc-branch-more">+{branchMore}</span>}
+          </span>
           {pr && <span className="sc-pr">{pr}</span>}
           {box && (
             <span className="sc-box" data-tip={boxTip ?? box}>
               <svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2" /><rect x="2" y="9" width="12" height="4.5" rx="1.2" /></svg>
             </span>
           )}
+          {named}
         </span>
       )}
       <span className="chat-sr">, {sr}</span>
@@ -90,22 +116,28 @@ export function CardLines({ title, review = false, glyph, state, age, standard, 
 }
 
 export function SessionCard({
-  href, standard, open, state, tip, depth = 0, actions, onKeyDown, ...lines
+  href, standard, open, state, tip, depth = 0, actions, onKeyDown, spendOf = null, ...lines
 }: CardLinesProps & {
   href: string;
   open: boolean;
   tip: string;
+  /**
+   * The workstream whose own spend the card shows (SessionSpend.tsx RowSpend), behind session-spend-enabled. Its
+   * words go in the card's tip too: on hover the card's actions cover the figure.
+   */
+  spendOf?: { id: string | null | undefined; createdAt?: string | null } | null;
   depth?: number;
   /** Float over the card's right end while it is hovered or focused. */
   actions?: React.ReactNode;
   onKeyDown?: React.KeyboardEventHandler;
 }) {
+  const spend = useSessionSpendView(spendOf?.id ? { id: spendOf.id, createdAt: spendOf.createdAt } : null);
   return (
     <div className="sc-wrap" style={depth ? { '--sc-depth': depth } as React.CSSProperties : undefined}>
       <Link to={href} draggable={false} className="sc" aria-current={open ? 'page' : undefined}
         data-state={state.kind} data-unseen={state.unseen || undefined} data-density={standard ? 'standard' : 'compact'}
-        data-tip={tip} onKeyDown={onKeyDown}>
-        <CardLines standard={standard} state={state} {...lines} />
+        data-tip={spend ? `${tip}\n${rowSpendTip(spend)}` : tip} onKeyDown={onKeyDown}>
+        <CardLines standard={standard} state={state} {...lines} spend={spend ? <RowSpendFigure view={spend} /> : lines.spend} />
       </Link>
       {actions && <span className="sc-over">{actions}</span>}
     </div>

@@ -3,6 +3,7 @@ import { contextLevel } from '../utils/thresholds';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { ConfirmDialog, type ConfirmTone } from './ConfirmDialog';
+import { SpendLabSummary } from '../usage/SpendSummary';
 import { BoxLifecycleDialog } from './BoxLifecycleDialog';
 import { BoxResizeDialog } from './BoxResizeDialog';
 import { AnchoredMenu, useMenuAnchor } from './AnchoredMenu';
@@ -490,12 +491,11 @@ export function ProjectControl() {
     const pruned = pruneCollapsedGroups(collapsedGroups, new Set(boxes.map(b => b.id)));
     if (pruned !== collapsedGroups) updateCollapsed(pruned);
   }, [boxesLoaded, boxes, collapsedGroups, updateCollapsed]);
-  // Claude Code cloud sessions on those boxes,
-  // behind the flag; App starts the feed. Owner only.
-  const cloudSessionsOn = useFlag(FLAGS.cloudSessions, false);
+  // Claude Code cloud sessions on those boxes.
+  // ProjectContext starts the feed. Owner only.
   const cloudAll = useSyncExternalStore(cloudSessionFeed.subscribe, cloudSessionFeed.getSnapshot);
-  const cloud = cloudSessionsOn ? cloudByBox(cloudAll) : { byBox: new Map<string, CloudSession[]>(), queued: [] as CloudSession[] };
-  const cloudActiveCount = cloudSessionsOn ? [...cloud.byBox.values()].reduce((n, l) => n + l.length, 0) + cloud.queued.length : 0;
+  const cloud = cloudByBox(cloudAll);
+  const cloudActiveCount = [...cloud.byBox.values()].reduce((n, l) => n + l.length, 0) + cloud.queued.length;
   const [cloudMenuKey, setCloudMenuKey] = useState<string | null>(null);
   const [cloudLog, setCloudLog] = useState<{ title: string; log: string } | null>(null);
   const [cloudError, setCloudError] = useState('');
@@ -1342,7 +1342,7 @@ export function ProjectControl() {
           } else if (projectKindTraits(p.kind).isAutomation) {
             // An automation's panes are shells with no conversation in them
             // (its runs are chat-runner turns): open the automation instead.
-            navigate(`/automations/${encodeURIComponent(p.id)}`);
+            navigate(`/labs/automations/${encodeURIComponent(p.id)}`);
           } else {
             setActiveProject(p.id);
           }
@@ -1461,7 +1461,7 @@ export function ProjectControl() {
                     </button>
                   )}
                   {projectKindTraits(p.kind).isAutomation && (
-                    <button onClick={() => { navigate(`/automations/${encodeURIComponent(p.id)}`); setMenuOpenId(null); }}>
+                    <button onClick={() => { navigate(`/labs/automations/${encodeURIComponent(p.id)}`); setMenuOpenId(null); }}>
                       Automation…
                     </button>
                   )}
@@ -1681,10 +1681,9 @@ export function ProjectControl() {
                 title="Phone view"
                 aria-label="Phone view"
               >📱</button>
-              {/* A switch: the chat is where termag opens from now on (chat/uiMode.ts). */}
-              <button ref={chatSwitchRef} className="btn-ghost" onClick={() => { recordUiMode('simple'); navigate('/chat'); }} title="Open in termag" aria-label="Open in termag">💬</button>
+              <button ref={chatSwitchRef} className="btn-ghost" onClick={() => { recordUiMode('simple'); navigate('/'); }} title="Switch to the chat view" aria-label="Switch to the chat view">💬</button>
               <ChatNudge anchor={chatSwitchRef} />
-              <button className="btn-ghost" onClick={() => navigate('/settings')} title="Settings" aria-label="Settings">⚙</button>
+              <button className="btn-ghost" onClick={() => navigate('/settings?from=labs')} title="Settings" aria-label="Settings">⚙</button>
             </span>
           </div>
           <div className="sidebar-links">
@@ -1701,7 +1700,7 @@ export function ProjectControl() {
             )}
             <WhatsNewLabLink />
             {/* Shared environments: repositories plus the file that sizes their box. */}
-            {environmentsOn && <Link className="sidebar-docs-link" to="/environments">Environments</Link>}
+            {environmentsOn && <Link className="sidebar-docs-link" to="/labs/environments">Environments</Link>}
           </div>
         </div>
 
@@ -1738,6 +1737,9 @@ export function ProjectControl() {
             </div>
           );
         })()}
+
+        {/* A person's own spend, behind usage-spend-enabled: the small summary under New project. */}
+        <SpendLabSummary />
 
         {/* Replaces the old project-name Filter…. */}
         <SearchPalette actions={paletteActions} />

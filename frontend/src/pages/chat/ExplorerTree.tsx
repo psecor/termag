@@ -130,7 +130,7 @@ export function useAgentTree({ shut, rerender, activeKey, show, agentRef, chatSp
   const { enabled: pages, list } = useAutomations();
   const index = useAutomationIndex(!pages && agents.some(n => n.row.kind === 'automation'));
   const automations = useMemo(() => (pages ? new Map((list ?? []).map(a => [a.projectId, a])) : index), [pages, list, index]);
-  const shownPage = useMatch('/chat/automations/:id')?.params.id ?? null;
+  const shownPage = useMatch('/automations/:id')?.params.id ?? null;
   const goTo = openPage ?? ((href: string) => navigate(href));
   const nestedOn = useFlag(FLAGS.chatNestedAgents, false);
   const { reloadProjects } = useProjects();

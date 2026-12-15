@@ -12,10 +12,10 @@ vi.mock('../../services/api', () => ({
   sessionsApi: { search: vi.fn() },
   prsApi: {
     list: () => Promise.resolve({
-      connected: true, viewer: 'psecor', prod: { sha: null, source: 'unknown' }, boxes: 0,
+      connected: true, viewer: 'ada', prod: { sha: null, source: 'unknown' }, boxes: 0,
       lanes: [{ id: 'mine', label: 'Mine', rows: [{
         kind: 'pr', lane: 'mine', repo: 'example-org/termag', number: 612, title: 'Box pills', url: 'https://github.com/example-org/termag/pull/612',
-        author: 'psecor', headRefName: 'box-pills', baseRefName: 'main', at: null, badges: [], failingChecks: [], pendingChecks: [],
+        author: 'ada', headRefName: 'box-pills', baseRefName: 'main', at: null, badges: [], failingChecks: [], pendingChecks: [],
         waitingOn: [], blockedBy: null, mergedAt: null, mergeCommit: null, deploy: null, workstream: null, requestedAt: null, reviewTarget: null,
       }] }],
     }),
@@ -26,7 +26,7 @@ vi.mock('../../services/api', () => ({
 
 function row(projectId: string, workstream: string, instanceId: string): InboxRow {
   return {
-    key: `${projectId}|${workstream}`, projectId, projectName: 'sysadmin', workstream, owner: 'psecor', shared: false,
+    key: `${projectId}|${workstream}`, projectId, projectName: 'sysadmin', workstream, owner: 'ada', shared: false,
     provider: 'claude', instanceId, kind: 'normal', pinned: false, status: 'idle', waitingReason: null,
     updatedAt: new Date().toISOString(), message: null, contextTokens: null, rateLimited: null, review: null, ring: null, band: 'other',
   };
@@ -50,7 +50,7 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => root.render(
-    <MemoryRouter initialEntries={['/chat']}><ChatSearch rows={rows} now={Date.now()} boxNameOf={boxNameOf} /><Probe /></MemoryRouter>,
+    <MemoryRouter initialEntries={['/']}><ChatSearch rows={rows} now={Date.now()} boxNameOf={boxNameOf} /><Probe /></MemoryRouter>,
   ));
 });
 afterEach(() => {
@@ -78,7 +78,7 @@ describe('ChatSearch', () => {
     expect(results).toHaveLength(1);
     expect(results[0].querySelector('.recents-box')?.textContent).toBe('psecor-dev03');
     press('Enter');
-    expect(path).toBe('/chat/p/p2?ws=ops');
+    expect(path).toBe('/p/p2?ws=ops');
     expect(input()).toBeNull();
   });
 
@@ -97,7 +97,7 @@ describe('ChatSearch', () => {
       type('pills');
       press('Enter');
       expect(openWin).toHaveBeenCalledWith('https://github.com/example-org/termag/pull/612', '_blank', 'noopener');
-      expect(path).toBe('/chat');
+      expect(path).toBe('/');
     } finally {
       openWin.mockRestore();
     }

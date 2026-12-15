@@ -90,6 +90,7 @@ export function ChatPalette(props: PaletteViewProps) {
         <span className="chat-palette-body">
           <span className="chat-palette-title">{name}</span>
           {sub && <span className="chat-palette-sub">{sub}</span>}
+          {it.note && <span className="chat-palette-sub chat-palette-pr-link">{it.note}</span>}
         </span>
         {box && <BoxPill instanceId={r.instanceId} label={box} className="chat-palette-box" />}
         {age && <span className="chat-palette-meta">{age}</span>}

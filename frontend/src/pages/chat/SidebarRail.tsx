@@ -1,6 +1,7 @@
 // The redesigned sidebar collapsed to a rail,
 // on a desktop width only: Show the sidebar, New session and Search, then Needs
-// you with its count, then each of the person's projects as its icon with a
+// you with its count, then (under agent-processes-enabled) what agent processes wait on you for, with its count,
+// opening the Needs-you page (NeedsYouPage.tsx), then each of the person's projects as its icon with a
 // live dot (amber while one of its sessions needs you, the accent while one
 // works). A project's icon opens the sidebar on that project's head
 // (chat/revealProject.ts); Needs you opens it on Needs you, unfolded (on Pinned
@@ -15,14 +16,22 @@ import { useNavigate } from 'react-router-dom';
 import { Button, IconButton, Tooltip, TooltipTrigger } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
 import { useProjects } from '../../contexts/ProjectContext';
+import { useRowBox } from '../../chat/useRowBox';
+import { FLAGS, useFlag } from '../../flags';
 import { chatLiveKey } from '../../chat/chatLiveStatus';
-import { chatRowState, liveUnlessWaiting, type RowStateKind } from '../../chat/rowState';
+import { chatRowState, sidebarLive, type RowState, type RowStateKind } from '../../chat/rowState';
+import { asAgent, foldAgentsOut, withAgents } from '../../chat/agentsOutOfSidebar';
+import { useAgentsKeptListed } from './chatChrome';
+import { boxIsDown } from '../../chat/storedOpen';
 import { revealProject } from '../../chat/revealProject';
 import { useSidebarView } from '../../chat/sidebarView';
 import { needsCount, railDot, railLabel, railShortcutLabel, setSidebarCollapsed, useRailProjects } from '../../chat/sidebarRail';
 import { LP_THEME } from '../../launchpad/theme';
 import { OPEN_PALETTE_EVENT } from '../../utils/searchPalette';
+import { RailInboxBell } from './InboxBell';
 import { ProjectGlyph } from './ProjectGlyph';
+import { UsageRailDot } from './UsageWidget';
+import { badgeText, entryLabel, NEEDS_YOU_LABEL, needsYou, useNeedsYouEntry, type NeedsYouStore } from '../../chat/needsYou';
 import { useSimpleData } from './simpleData';
 
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -75,15 +84,37 @@ function RailButton({ label, tip, onPress, children, className }: {
   );
 }
 
-export function SidebarRail() {
+export function SidebarRail({ shortcutHelp, needsYouStore = needsYou }: { shortcutHelp?: React.ReactNode; needsYouStore?: NeedsYouStore }) {
   const navigate = useNavigate();
+  // What agent processes wait on you for (NeedsYouRow.tsx's count, behind agent-processes-enabled and the server's word).
+  const processes = useNeedsYouEntry(useFlag(FLAGS.agentProcesses, false), needsYouStore);
   const { projects } = useProjects();
-  const { rows, live, setupOf, unseen, userProjects } = useSimpleData();
-  const byId = new Map(projects.map(p => [p.id, p]));
+  const { rows: allRows, live, setupOf, unseen, userProjects, links } = useSimpleData();
+  // Under chat-agents-panel-enabled the list draws a session's agents on its card, not as rows (agentsOutOfSidebar.ts);
+  // the rail counts what the list draws, so an ask that needs you lights its session once, and an open or pinned one
+  // the list keeps as its own row counts as itself.
+  const keep = useAgentsKeptListed();
+  // A session whose box is down is Not running, open or not, as the list reads it (chat/useRowBox.ts, rowState.ts).
+  const boxOfRow = useRowBox(useFlag(FLAGS.userProjects, false));
   // A review session that's your call lights Needs you, as the list files it (reviewsData.tsx useYourCallReviews).
   const yourCall = useYourCallReviews();
-  const kindOf = (r: (typeof rows)[number]): RowStateKind =>
-    reviewCallKind(chatRowState(r, liveUnlessWaiting(r, live.get(chatLiveKey(r.projectId, r.workstream))), setupOf.get(r.projectId), unseen.has(r.key)).kind, yourCall.has(r.key));
+  const ownState = (r: (typeof allRows)[number]): RowState => {
+    const st = chatRowState(r, sidebarLive(r, live.get(chatLiveKey(r.projectId, r.workstream)), boxOfRow(r)), setupOf.get(r.projectId), unseen.has(r.key),
+      boxOfRow(r));
+    return { ...st, kind: reviewCallKind(st.kind, yourCall.has(r.key)) };
+  };
+  // What the list keeps a quiet automation ask out for: a row the rail reads as working, needing you or setting up.
+  const needsKeys = new Set(allRows.filter(r => {
+    const k = ownState(r).kind;
+    return k !== 'done' && k !== 'off';
+  }).map(r => r.key));
+  const fold = useFlag(FLAGS.chatAgentsPanel, false) ? foldAgentsOut(allRows, links, keep, allRows, needsKeys) : null;
+  const rows = fold ? fold.rows : allRows;
+  const byId = new Map(projects.map(p => [p.id, p]));
+  const kindOf = (r: (typeof rows)[number]): RowStateKind => {
+    const agents = fold?.agentsOf.get(r.key);
+    return agents ? withAgents(ownState(r), agents.map(a => asAgent(ownState(a), a, boxIsDown(boxOfRow(a))))).kind : ownState(r).kind;
+  };
   // Each of the person's projects, in the order the list has them (most recently active first), with its sessions' states.
   const kindsBy = new Map<string, RowStateKind[]>();
   for (const r of rows) {
@@ -111,18 +142,29 @@ export function SidebarRail() {
           onPress={() => { setSidebarCollapsed(false); focusSoon('.sb-collapse'); }} />
         <Tooltip placement="right" className={LP_THEME}>Show the sidebar {RAIL_KEYS}</Tooltip>
       </TooltipTrigger>
-      <RailButton label="New session" tip="New session" onPress={() => navigate('/chat/new')}>
+      {/* The inbox, where the page's header doesn't hold it (InboxBell.tsx RailInboxBell). */}
+      <RailInboxBell />
+      <RailButton label="New session" tip="New session" onPress={() => navigate('/new')}>
         <Icon name="edit" size="medium" aria-hidden="true" />
       </RailButton>
       <RailButton label="Search" tip="Search" onPress={() => window.dispatchEvent(new CustomEvent(OPEN_PALETTE_EVENT))}>
         <Icon name="search" size="medium" aria-hidden="true" />
       </RailButton>
+      {shortcutHelp}
       <span className="sb-rail-sep" aria-hidden="true" />
       <RailButton label={needs ? `Needs you, ${needs}` : 'Needs you, none'} tip={needs ? `Needs you: ${needs}` : 'Nothing needs you'}
         className="sb-rail-needs" onPress={() => openOn(needs > 0 ? ['needs-you', 'pinned'] : ['needs-you'])}>
         <Icon name="warning" size="medium" aria-hidden="true" />
         {needs > 0 && <span className="sb-rail-badge" aria-hidden="true">{needs}</span>}
       </RailButton>
+      {processes.shown && (
+        <RailButton label={entryLabel(processes.count)}
+          tip={processes.count ? `${NEEDS_YOU_LABEL} · agent processes: ${processes.count}` : `${NEEDS_YOU_LABEL} · agent processes: nothing`}
+          className="sb-rail-processes" onPress={() => navigate('/needs-you')}>
+          <Icon name="notifications" size="medium" aria-hidden="true" />
+          {processes.count > 0 && <span className="sb-rail-badge" aria-hidden="true">{badgeText(processes.count)}</span>}
+        </RailButton>
+      )}
       <div className="sb-rail-projects">
         {own.map(p => {
           const kinds = kindsBy.get(p.id) ?? [];
@@ -139,6 +181,8 @@ export function SidebarRail() {
           );
         })}
       </div>
+      {/* The spend pace, at the rail's foot. */}
+      <UsageRailDot />
     </div>
   );
 }

@@ -11,7 +11,7 @@ import { useDailyTheme } from '../../theme/daily/useDailyTheme';
 // palette's base (in dark, the colour the starfield fades to), so picking
 // "Solid color" changes nothing but stopping the stars. A colour the user
 // saved applies as it is in either palette; only the offer changes.
-const PRESETS: Record<ThemePalette, { color: string; name: string }[]> = {
+export const PRESETS: Record<ThemePalette, { color: string; name: string }[]> = {
   dark: [
     { color: BASE_BACKGROUND_COLORS.dark, name: 'Default' },
     { color: '#000000', name: 'Black' },
@@ -33,13 +33,13 @@ const PRESETS: Record<ThemePalette, { color: string; name: string }[]> = {
 };
 
 // A colour-picker drag fires a change per pixel; persist once the hand stops.
-const SAVE_DEBOUNCE_MS = 400;
+export const SAVE_DEBOUNCE_MS = 400;
 
-function apiError(err: unknown, fallback: string): string {
+export function apiError(err: unknown, fallback: string): string {
   return (err as { response?: { data?: { error?: string } } })?.response?.data?.error || fallback;
 }
 
-function sameTheme(a: ThemeSettings, b: ThemeSettings): boolean {
+export function sameTheme(a: ThemeSettings, b: ThemeSettings): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
@@ -47,11 +47,11 @@ function sameTheme(a: ThemeSettings, b: ThemeSettings): boolean {
 // Maple Mono: the server fills a theme's absent optional keys from the stored
 // one, so DEFAULT_THEME alone would keep light (and the turkeys, the theme of
 // the day, and JetBrains Mono).
-const RESET_THEME: ThemeSettings = { ...DEFAULT_THEME, palette: 'dark', starfieldTurkeys: false, dailyTheme: false, terminalFont: 'maple' };
+export const RESET_THEME: ThemeSettings = { ...DEFAULT_THEME, palette: 'dark', starfieldTurkeys: false, dailyTheme: false, terminalFont: 'maple' };
 
 // Each choice shows a line of terminal text in its own face, italic included:
 // the italic is where the two differ most (Maple Mono's is cursive).
-const TERMINAL_FONTS: { value: TerminalFont; name: string; meta: string }[] = [
+export const TERMINAL_FONTS: { value: TerminalFont; name: string; meta: string }[] = [
   { value: 'maple', name: 'Maple Mono', meta: 'Rounder, with a cursive italic. The default.' },
   { value: 'jetbrains', name: 'JetBrains Mono', meta: 'The face of code blocks and the file viewer, with a plain slanted italic.' },
 ];

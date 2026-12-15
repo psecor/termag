@@ -18,8 +18,10 @@ import { useChatLiveStatuses, type ChatLiveStatus } from '../../chat/chatLiveSta
 import { useSharedChatSpaces, type SharedChatSpaces } from '../../chat/useChatSpaces';
 import { activeTab, itemForRoute, itemKey, tabForRoute } from '../../chat/openItems';
 import { useOpenItems, useOpenOnRoute, type OpenItemsApi } from '../../chat/useOpenItems';
+import { isFileWindow } from '../../chat/fileWindow';
 import type { SpawnLink } from '../../chat/explorerAgents';
 import { askLinks } from '../../chat/agentTree';
+import { withoutKept } from '../../chat/agentsOutOfSidebar';
 import { spawnsApi, userProjectsApi, type UserProjectView } from '../../services/api';
 import { PROJECTS_PUSH_EVENT } from '../../utils/workspacePush';
 import { FLAGS, useFlag } from '../../flags';
@@ -129,7 +131,8 @@ export function SimpleDataProvider({ children }: { children: React.ReactNode }) 
     return (projectId: string): OwnProject | null => byCheckout.get(projectId) ?? null;
   }, [userProjects.list, projects]);
   const { pathname, search } = useLocation();
-  const route = itemForRoute(pathname, search);
+  // A file's own window (chat/fileWindow.ts) is a second view of a file the main window has: it records no tab.
+  const route = isFileWindow(search) ? null : itemForRoute(pathname, search);
   const tab = tabForRoute(search);
   useOpenOnRoute(items, route, tab);
 
@@ -172,7 +175,13 @@ export function SimpleDataProvider({ children }: { children: React.ReactNode }) 
       .catch(() => { if (!cancelled) setSpawnLinks([]); });
     return () => { cancelled = true; };
   }, [signedIn, sessionsKey]);
-  const links = useMemo(() => [...askLinks(rows), ...spawnLinks], [rows, spawnLinks]);
+  // Under chat-agents-panel-enabled an agent kept as a session (InboxRow.keptAsSession) has no parent: every list
+  // shows it as a session of its own.
+  const agentsPanel = useFlag(FLAGS.chatAgentsPanel, false);
+  const links = useMemo(() => {
+    const all = [...askLinks(rows), ...spawnLinks];
+    return agentsPanel ? withoutKept(all, rows) : all;
+  }, [rows, spawnLinks, agentsPanel]);
 
   // Stopped since you looked, in the Lab's store: the chat
   // the route shows, while the tab is visible, is seen on arrival and again
@@ -216,6 +225,26 @@ export function useSimpleData(): SimpleData {
 /** The page's data, or null outside SimpleDataProvider. */
 export function useSimpleDataIfAny(): SimpleData | null {
   return useContext(SimpleDataContext);
+}
+
+/**
+ * What a project's dialogs (ProjectMenu.tsx, ProjectIconPicker.tsx, NewProjectHost.tsx) read: the person's projects
+ * and the spaces, with a reload for each. In the chat they're SimpleData's; Settings › Projects, outside the chat,
+ * provides its own (ProjectsDataProvider), so the dialogs know a project's files, icon and Scratch there too.
+ */
+export interface ProjectsData {
+  userProjects: Pick<UserProjectsRead, 'list' | 'reload'>;
+  spaces: Pick<SharedChatSpaces, 'spaces' | 'reload'>;
+}
+const ProjectsDataContext = createContext<ProjectsData | null>(null);
+export function ProjectsDataProvider({ value, children }: { value: ProjectsData; children: React.ReactNode }) {
+  return <ProjectsDataContext.Provider value={value}>{children}</ProjectsDataContext.Provider>;
+}
+/** The chat's projects and spaces, else a ProjectsDataProvider's, else null. */
+export function useProjectsDataIfAny(): ProjectsData | null {
+  const chat = useContext(SimpleDataContext);
+  const own = useContext(ProjectsDataContext);
+  return chat ?? own;
 }
 
 /** `children` with the page's data, loading it here when nothing above did. */

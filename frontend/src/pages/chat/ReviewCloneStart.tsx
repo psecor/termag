@@ -9,6 +9,8 @@ import { cloneOutcomeFor, cloneProgressText, noteCloneOutcome, useCloneOutcome, 
 import { prPath, prShort } from '../../chat/reviews';
 import { chatHref } from '../../chat/simpleChat';
 import { ChatHistoryButton } from './chatChrome';
+import { PaneInboxBell } from './InboxBell';
+import { ChatNavButtons } from './ChatNavButtons';
 
 /** What the page says: a step, the failure, or (nothing started from this page load) that nothing is starting. */
 export function cloneStartView(
@@ -48,11 +50,13 @@ export function ReviewCloneStart() {
       <section className="chat-conv">
         <header className="chat-header">
           <ChatHistoryButton />
+          <ChatNavButtons />
           <div className="chat-title">
             <Link to={prPath(repo, number)} className="rv-crumb">{pr}</Link>
             <span className="chat-crumb-sep rv-sep" aria-hidden="true">/</span>
             <span className="chat-title-name">{view.kind === 'error' ? "Couldn't start the review" : view.kind === 'idle' ? 'Nothing starting' : 'Starting the review'}</span>
           </div>
+          <div className="chat-header-actions"><PaneInboxBell /></div>
         </header>
         <div className="chat-transcript">
           <div className="rv-clone-start">

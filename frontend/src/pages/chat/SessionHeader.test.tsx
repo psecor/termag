@@ -2,6 +2,7 @@
 // A session's header under the chrome refresh.
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../types';
 import { ChatChromeProvider, SidePanelButton, type ChatChrome } from './chatChrome';
@@ -14,6 +15,15 @@ vi.mock('../../flags', async () => {
 vi.mock('../../chat/useChatSpaces', () => ({
   useSharedChatSpaces: () => ({ loaded: true, current: true, spaces: [{ id: 's-notes', name: 'notes' }], index: new Map([['box-1', ['notes']]]), colorOf: () => '#888888' }),
 }));
+// The Following chips read their own API (FollowChips.test.tsx covers them): here, only which PR they're offered.
+vi.mock('./FollowChips', () => ({
+  FollowChips: ({ pr }: { pr?: { repo: string | null; number: number | null } | null }) => <span className="follow-chips-stub" data-pr={pr ? `${pr.repo}#${pr.number}` : 'own read'} />,
+}));
+const reviewOf = vi.hoisted(() => ({ item: null as null | Record<string, unknown> }));
+vi.mock('./reviewsData', async () => {
+  const actual = await vi.importActual<typeof import('./reviewsData')>('./reviewsData');
+  return { ...actual, useReviewOf: () => reviewOf.item };
+});
 vi.mock('../../components/BoxPill', () => ({ BoxPill: ({ label }: { label: string }) => <span className="box-pill">{label}</span> }));
 
 const project = {
@@ -36,9 +46,10 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  reviewOf.item = null;
 });
 
-function show(props: Partial<SessionHeaderProps> = {}, chrome: Partial<ChatChrome> = {}) {
+function show(props: Partial<SessionHeaderProps> = {}, chrome: Partial<ChatChrome> = {}, routed = false) {
   const value: ChatChrome = {
     mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true,
     sidePanel: { open: false, toggle: () => {} }, ...chrome,
@@ -47,12 +58,20 @@ function show(props: Partial<SessionHeaderProps> = {}, chrome: Partial<ChatChrom
     project, workstream: 'main', repo: null, box: { name: 'box-2' }, working: false, opening: false, onOpenFull: () => {},
     archive: { label: 'Archive', disabled: false, hint: 'The box stops when this is its only session', onArchive: () => {} }, ...props,
   };
-  act(() => root.render(<ChatChromeProvider value={value}><header><SessionHeader {...all} /></header></ChatChromeProvider>));
+  const tree = <ChatChromeProvider value={value}><header><SessionHeader {...all} /></header></ChatChromeProvider>;
+  act(() => root.render(routed ? <MemoryRouter>{tree}</MemoryRouter> : tree));
 }
 
 const press = async (el: Element) => { await act(async () => { (el as HTMLElement).click(); }); };
 
 describe('SessionHeader', () => {
+  it("offers a review chat's Follow chips its PR, as any session's (Bugbot, #2041)", () => {
+    reviewOf.item = { key: 'example-org/termag#2041', repo: 'example-org/termag', number: 2041, title: 'Follow chips', row: { headRefName: 'atr278', mergedAt: null } };
+    show({ workstream: 'review-2041' }, {}, true);
+    expect(host.querySelector('.rv-crumb')?.textContent).toBe('Reviews');
+    expect(host.querySelector('.follow-chips-stub')?.getAttribute('data-pr')).toBe('example-org/termag#2041');
+  });
+
   it('reads space / title, with the project as a chip and the box after', () => {
     show();
     expect(host.querySelector('.chat-title-space')?.textContent).toContain('notes');
@@ -66,8 +85,8 @@ describe('SessionHeader', () => {
   it('shows a Working pill only during a turn', () => {
     show();
     expect(host.querySelector('.chat-title-state')).toBeNull();
-    show({ working: true });
-    expect(host.querySelector('.chat-title-state [role="progressbar"]')).not.toBeNull();
+    show({ working: true, agentName: 'Self-hosted' });
+    expect(host.querySelector('.chat-title-state [role="progressbar"]')?.getAttribute('aria-label')).toBe('Self-hosted is working');
   });
 
   it('puts Open in Lab and Archive under ⋯', async () => {
@@ -95,6 +114,24 @@ describe('SessionHeader', () => {
     expect(items[2].querySelector('[slot="description"]')?.textContent).toBe('Medium: 4 vCPU 16GB RAM');
     await press(items[2]);
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers Hand off… between Resize box and Archive, with its hint, disabled with its reason', async () => {
+    const onOpen = vi.fn();
+    show({ resize: { hint: 'Medium', onOpen: () => {} }, handoff: { disabled: false, hint: 'Have the agent write a handoff, then start fresh from it', onOpen } });
+    await press(host.querySelector('.chat-session-more')!);
+    let items = [...document.querySelectorAll('[role="menuitem"]')];
+    expect(items.map(i => i.querySelector('[slot="label"]')?.textContent)).toEqual(['Open in Lab', 'Open in termag desktop', 'Resize box', 'Hand off…', 'Archive']);
+    expect(items[3].querySelector('[slot="description"]')?.textContent).toContain('write a handoff');
+    await press(items[3]);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    act(() => root.render(<></>));
+    show({ handoff: { disabled: true, hint: 'Wait for Claude to finish, or stop it, first.', onOpen } });
+    await press(host.querySelector('.chat-session-more')!);
+    items = [...document.querySelectorAll('[role="menuitem"]')];
+    const item = items.find(i => i.textContent?.includes('Hand off…'))!;
+    expect(item.getAttribute('aria-disabled')).toBe('true');
+    expect(item.textContent).toContain('Wait for Claude to finish');
   });
 
   it('disables Archive during a turn, and has none for a collaborator', async () => {

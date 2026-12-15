@@ -1,0 +1,15 @@
+/* A project's Members (TeamMembersDialog.tsx), on Project settings' dialog (projectSettings.css): the add form, the
+   members and team-project invites as rows, and a confirm in the body's place. The UI font throughout. */
+.chat-tm-add { display: flex; align-items: flex-end; gap: 8px; font-family: var(--font-ui); }
+.chat-tm-email { flex: 1; min-width: 0; }
+.chat-tm-add-note { margin-top: -10px; }
+.chat-tm-list { list-style: none; margin: 0; padding: 0; }
+.chat-tm-avatar { width: 26px; height: 26px; flex-shrink: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--bg-hover); color: var(--text-secondary); font-size: 11px; font-weight: 600; }
+.chat-tm-invited .chat-tm-avatar { background: transparent; border: 1px dashed var(--border); }
+.chat-tm-role-text { color: var(--text-secondary); font-size: 12.5px; white-space: nowrap; }
+.chat-tm-role-button { gap: 4px; }
+.chat-tm-role-button svg { fill: currentColor; }
+.chat-tm-confirm { display: flex; flex-direction: column; gap: 10px; font-size: 13.5px; line-height: 20px; color: var(--text-primary); }
+.chat-tm-confirm p { margin: 0; }
+.chat-tm-keep { display: flex; flex-direction: column; gap: 6px; padding-left: 2px; }

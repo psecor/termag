@@ -31,7 +31,7 @@ export function AppMenu() {
   if (install === 'ios-instructions') actions.push({ label: 'Add to Home Screen…', onClick: () => setOpen('install-ios') });
   actions.push(
     { label: 'Reload app', onClick: reloadApp },
-    { label: 'Lab', onClick: () => { recordLabOpened('phone'); optOutOfMobile(); navigate('/'); } },
+    { label: 'Lab', onClick: () => { recordLabOpened('phone'); optOutOfMobile(); navigate('/labs'); } },
   );
 
   return (

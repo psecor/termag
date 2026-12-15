@@ -8,10 +8,10 @@
 // chat-nested-agents-enabled, a kept ask's row has what its own session runs
 // under it: its subagents and its asks (SessionAgentsRows).
 import React, { createContext, useState } from 'react';
-import { Button } from '@launchpad-ui/components';
+import { Button, IconButton } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
 import { useNavigate } from 'react-router-dom';
-import { askAgentName, askDuration, askElapsed, askLine, askRowSub, askTold, askWaitingText, capitalized, asksSummary, isAskActive, targetBox, UNKNOWN_AGENT, type AskCall, type AskState, type AskView } from '../../chat/asks';
+import { askAgentName, askDuration, askElapsed, askLine, askRowSub, hasCompletionNotice, askWaitingText, capitalized, asksSummary, isAskActive, targetBox, UNKNOWN_AGENT, type AskCall, type AskState, type AskView } from '../../chat/asks';
 import type { SubagentStatus } from '../../chat/subagents';
 import type { ToolItem } from '../../chat/toolRuns';
 import { NESTED_DEPTH, NestedRows, SubagentMark, SubagentRow, useTicking } from './Subagents';
@@ -67,8 +67,8 @@ export function AskWaiting({ view, agent }: { view: AskView; agent: string }) {
   if (!text) return null;
   const tip = view.waiting === 'agent'
     ? `A command in this chat is waiting for its reply, and ${agent} will read it.`
-    : askTold(view)
-      ? `termag tells this chat when the ask finishes, and ${agent} reads its reply then. Open the ask to read its answer.`
+    : hasCompletionNotice(view)
+      ? 'Termag sends a completion notice separately from the reply. Open the ask to read its answer.'
       : view.noWait
         ? `${capitalized(agent)} sent this with --no-wait and carries on without the reply, and nothing tells this chat when it finishes. The reply is kept for termag ask --reply. Open the ask to read its answer.`
         : 'Nothing in this chat is waiting for its reply. Open the ask to read its answer.';
@@ -125,7 +125,7 @@ export function AsksLine({ items, ui }: { items: readonly ToolItem[]; ui: AsksUi
     : `Asked ${views.length} ${views.length === 1 ? 'agent' : 'agents'}`;
   const boxes = [...new Set(views.map(v => targetBox(v.target)).filter(Boolean))];
   const active = views.some(v => isAskActive(v.state));
-  const nobody = views.every(v => v.waiting === 'nobody' && v.noWait && !askTold(v));
+  const nobody = views.every(v => v.waiting === 'nobody' && v.noWait && !hasCompletionNotice(v));
   const Agent = capitalized(ui.agent);
   const waiting = nobody ? (active ? `${Agent} isn’t waiting for replies` : `Not sent back to ${ui.agent}`)
     : views.every(v => v.waiting === 'agent') ? `${Agent} is waiting` : null;
@@ -172,7 +172,7 @@ export function AskKeptRow({ view, ui, onOpen, agent }: { view: AskView; ui?: As
 }
 
 /** An ask's own chat runs Claude (backend services/askChat.ts ASK_CHAT_PROVIDER). */
-const ASK_CHAT_PROVIDER = 'claude-chat';
+export const ASK_CHAT_PROVIDER = 'claude-chat';
 
 /**
  * The agents a session runs, as rows nested under its row (chat-nested-agents-enabled): its Claude's subagents, then the asks it sent, each with its own under it while
@@ -232,33 +232,84 @@ export function AsksCardSection({ list, ui }: { list: readonly AskView[]; ui: As
 
 /**
  * The drawer on the composer's top edge, for asks, while the context card
- * doesn't show them: one line, "2 asks working · Codex isn't waiting for
+ * doesn't show them: one line, "2 agents working · Codex isn't waiting for
  * replies"; opened, their rows above it. It stays after the agent's turn ends
  * while any ask is going.
+ *
+ * The lead counts only this drawer's asks — this turn's, with their ends —
+ * while the side panel's Agents tab counts the session's whole ledger (every
+ * ask it ever sent and session it spawned, `GET …/chat/agents`). So the two
+ * disagree whenever the session's asks run agents of their own or earlier
+ * turns' still go, which reads as a contradiction. With `sessionGoing` (that
+ * ledger's `counts.active`, which the chat reads for the panel) the lead says
+ * both numbers, its own and the session's: "2 asks · 7 agents working" (the
+ * session's count includes the drawer's); when they agree it stays as it was,
+ * and while the turn's asks have all ended it says what still works on:
+ * "2 agents finished · 7 still working".
+ *
+ * With `onOpenAgents` the line is a link to that whole list: its press opens
+ * the side panel's Agents tab, and the fold is its own control beside it, so
+ * the rows here — which the tab's ledger doesn't hold (an ask another session
+ * started, that this chat only followed up on) — stay reachable. Without one
+ * (the panel's flag off, a phone's width before its overlay, the pane chat)
+ * the line folds the rows itself, as it did.
  */
-export function AsksDrawer({ list, ui }: { list: readonly AskView[]; ui: AsksUi }) {
+export function AsksDrawer({ list, ui, sessionGoing = null, onOpenAgents }: {
+  list: readonly AskView[]; ui: AsksUi; sessionGoing?: number | null;
+  /** Opens the side panel's Agents tab (the session's whole ledger), the head's press where the panel is there. */
+  onOpenAgents?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   if (!list.length) return null;
   const active = list.filter(v => isAskActive(v.state));
-  const nobody = list.every(v => v.waiting === 'nobody' && v.noWait && !askTold(v));
+  const nobody = list.every(v => v.waiting === 'nobody' && v.noWait && !hasCompletionNotice(v));
+  // Only when it adds something: the session's count, when it is in and past this drawer's own.
+  const whole = sessionGoing != null && sessionGoing > active.length ? sessionGoing : null;
   const lead = active.length
-    ? `${active.length} ${active.length === 1 ? 'ask' : 'asks'} working`
-    : `${list.length} ${list.length === 1 ? 'ask' : 'asks'} ${list.every(v => v.state === 'done') ? 'finished' : 'ended'}`;
+    ? whole
+      ? `${active.length} ${active.length === 1 ? 'ask' : 'asks'} · ${whole} agents working`
+      : `${active.length} ${active.length === 1 ? 'agent' : 'agents'} working`
+    : whole
+      ? `${list.length} ${list.length === 1 ? 'agent' : 'agents'} ${list.every(v => v.state === 'done') ? 'finished' : 'ended'} · ${whole} still working`
+      : `${list.length} ${list.length === 1 ? 'agent' : 'agents'} ${list.every(v => v.state === 'done') ? 'finished' : 'ended'}`;
   // After the lead, only what it doesn't say: the ended ones while some still go, and whether the agent is waiting.
   const waiting = nobody ? (active.length ? `${capitalized(ui.agent)} isn’t waiting for replies` : `Not sent back to ${ui.agent}`)
     : list.every(v => v.waiting === 'agent') ? `${capitalized(ui.agent)} is waiting`
     : list.every(v => v.reply === 'delivered') ? `Returned to ${ui.agent}` : null;
   const rest = active.length ? asksSummary(list.filter(v => !isAskActive(v.state))) : '';
   const detail = [rest || null, waiting].filter(Boolean).join(' · ');
+  const rows = list.map(v => <AskBranch key={v.thread} view={v} ui={ui} />);
+  const link = onOpenAgents != null;
+  if (!link) {
+    return (
+      <div className="agent-drawer ask-drawer" data-open={open || undefined} data-done={!active.length || undefined}>
+        {open && <div className="agent-drawer-list" id="ask-drawer-list">{rows}</div>}
+        <Button variant="minimal" className="agent-drawer-head" onPress={() => setOpen(o => !o)} aria-expanded={open} aria-controls={open ? 'ask-drawer-list' : undefined}>
+          <span className="agent-drawer-marks" aria-hidden="true">{list.slice(0, 5).map(v => <AskMark key={v.thread} state={v.state} />)}</span>
+          <span className="agent-drawer-lead">{lead}</span>
+          {detail && <span className="agent-drawer-now">· {detail}</span>}
+          <Icon name={open ? 'chevron-down' : 'chevron-up'} size="small" className="agent-drawer-chevron" />
+        </Button>
+      </div>
+    );
+  }
+  // The link: the line opens the Agents panel, speaking its whole state (the count and the waiting detail) in its
+  // name; the fold is its own control, for the rows the panel's ledger doesn't hold.
   return (
     <div className="agent-drawer ask-drawer" data-open={open || undefined} data-done={!active.length || undefined}>
-      {open && <div className="agent-drawer-list" id="ask-drawer-list">{list.map(v => <AskBranch key={v.thread} view={v} ui={ui} />)}</div>}
-      <Button variant="minimal" className="agent-drawer-head" onPress={() => setOpen(o => !o)} aria-expanded={open} aria-controls={open ? 'ask-drawer-list' : undefined}>
-        <span className="agent-drawer-marks" aria-hidden="true">{list.slice(0, 5).map(v => <AskMark key={v.thread} state={v.state} />)}</span>
-        <span className="agent-drawer-lead">{lead}</span>
-        {detail && <span className="agent-drawer-now">· {detail}</span>}
-        <Icon name={open ? 'chevron-down' : 'chevron-up'} size="small" className="agent-drawer-chevron" />
-      </Button>
+      {open && <div className="agent-drawer-list" id="ask-drawer-list">{rows}</div>}
+      <div className="agent-drawer-bar">
+        <Button variant="minimal" className="agent-drawer-head" onPress={onOpenAgents}
+          aria-label={`${lead}${detail ? ` · ${detail}` : ''}. Opens the Agents panel`}>
+          <span className="agent-drawer-marks" aria-hidden="true">{list.slice(0, 5).map(v => <AskMark key={v.thread} state={v.state} />)}</span>
+          <span className="agent-drawer-lead">{lead}</span>
+          {detail && <span className="agent-drawer-now">· {detail}</span>}
+          <Icon name="sidebar-right-expand" size="small" className="agent-drawer-chevron" />
+        </Button>
+        <IconButton icon={open ? 'chevron-down' : 'chevron-up'} size="small" variant="minimal" className="agent-drawer-fold"
+          aria-label={open ? 'Hide the asks’ rows' : 'Show the asks’ rows'} aria-expanded={open}
+          aria-controls={open ? 'ask-drawer-list' : undefined} onPress={() => setOpen(o => !o)} />
+      </div>
     </div>
   );
 }

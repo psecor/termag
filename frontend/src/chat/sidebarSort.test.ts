@@ -21,6 +21,38 @@ describe('activityOf (Sort by recent activity)', () => {
     expect(activityOf({ state: 'off', startedAt: 100, status: status(800, 300), projectAt: 900 })).toEqual(idle(300));
   });
 
+  // the server's own time (Workstream.lastActivityAt) for a turn's end, so a park isn't activity.
+  it("with the server's time, a session parked while it waited keeps the time it was last busy, not the park's", () => {
+    // Its turn ended at 300 (waiting on you); the box parked at 800, which stamped stoppedAt.
+    expect(activityOf({ state: 'off', startedAt: 100, status: status(800, 800), projectAt: 900 })).toEqual(idle(800));
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: 300, status: status(800, 800), projectAt: 900 })).toEqual(idle(300));
+  });
+
+  it("with the server's time, the card's time still counts live (a turn that just ended), and the start does", () => {
+    expect(activityOf({ state: 'other', startedAt: 100, lastActivityAt: 300, status: status(500, 500), projectAt: null })).toEqual(idle(500));
+    expect(activityOf({ state: 'other', startedAt: 100, lastActivityAt: 600, status: status(500, 500), projectAt: null })).toEqual(idle(600));
+    expect(activityOf({ state: 'other', startedAt: 700, lastActivityAt: 600, status: null, projectAt: 900 })).toEqual(idle(700));
+  });
+
+  it("without it (none yet, or an older orchestrator) the last turn's end stands in, as before", () => {
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: null, status: status(800, 300), projectAt: 900 })).toEqual(idle(300));
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: NaN, status: status(800, 300), projectAt: 900 })).toEqual(idle(300));
+  });
+
+  // Devin and Bugbot, #2038: the project list's time is as old as its last load; the status's activeAt is live.
+  it("a turn since the project list loaded counts by its status's live activeAt, through a park after it", () => {
+    // Loaded with 300; a turn ended at 600 (its status's activeAt); parked at 800 from waiting.
+    const parked = { since: 800, stoppedAt: 800, activeAt: 600 };
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: 300, status: parked, projectAt: null })).toEqual(idle(600));
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: null, status: parked, projectAt: null })).toEqual(idle(600));
+    // A status restored after a restart has none: the project list's time stands.
+    expect(activityOf({ state: 'off', startedAt: 100, lastActivityAt: 300, status: { since: 800, stoppedAt: 800, activeAt: null }, projectAt: null })).toEqual(idle(300));
+  });
+
+  it("a working session's order stays when it started working: the server's time moves while it works", () => {
+    expect(activityOf({ state: 'working', startedAt: 100, lastActivityAt: 950, status: status(400), projectAt: null })).toEqual(working(400));
+  });
+
   it("takes its project's time only when the session has none of its own, and is unknown with none at all", () => {
     expect(activityOf({ state: 'other', startedAt: null, status: null, projectAt: 900 })).toEqual(idle(900));
     expect(activityOf({ state: 'other', startedAt: NaN, status: status(null), projectAt: 900 })).toEqual(idle(900));

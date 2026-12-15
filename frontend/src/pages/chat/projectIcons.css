@@ -3,6 +3,12 @@
    diagonal split, and is drawn as the repository made it (a favicon brings its own background). */
 .pg-img { position: absolute; inset: 0; border-radius: 26%; overflow: hidden; display: block; }
 .pg-img > img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.pg-emoji { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border-radius: 26%; background: var(--bg-surface); font: normal calc(var(--pg-size) * .9)/1 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif; }
+.pi-emoji-dialog { width: min(440px, 90vw); padding: 16px; font-family: var(--font-ui); background: var(--bg-surface); color: var(--text); }
+.pi-emoji-scroll { max-height: 50vh; overflow-y: auto; margin-block: 12px; }
+.pi-emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); gap: 4px; }
+.pi-emoji-grid button { padding: 4px; min-width: 0; height: 40px; }
+.pi-native-emoji { font: 24px/1 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif; }
 .pg-split .pg-img { border-radius: 0; }
 .pg-img[data-half='a'] { clip-path: polygon(0 0, 100% 0, 0 100%); }
 .pg-img[data-half='b'] { clip-path: polygon(100% 0, 100% 100%, 0 100%); }

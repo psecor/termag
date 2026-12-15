@@ -1,4 +1,22 @@
-import { AgentStatus, StatusMap } from '../types';
+import type { AgentStatus, Project, StatusMap } from '../types';
+import { sessionName } from './sessionName';
+import { statusKey } from './statusKey';
+
+/** One agent per active workstream, whether its status comes from a pane or the chat runner. */
+export function workstreamStatuses(projects: readonly Project[], statuses: StatusMap, username: string): StatusMap {
+  const out: StatusMap = {};
+  for (const project of projects) {
+    if (!project.workflows.some(w => w.type === 'agent')) continue;
+    for (const ws of project.workstreams) {
+      if (ws.archived) continue;
+      const session = sessionName(project.ownerUsername ?? username, project.name, 'agent', ws.name);
+      const key = statusKey(project.instanceId, session);
+      const status = statuses[key];
+      if (status) out[key] = status;
+    }
+  }
+  return out;
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));

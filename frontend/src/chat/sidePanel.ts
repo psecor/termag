@@ -7,8 +7,11 @@
 // page: sidePanelPlace): it starts shut, on Terminal, and the places it was
 // left open in and the tab each last showed are remembered in localStorage,
 // the last SIDE_PANEL_OPEN_MAX and SIDE_PANEL_TABS_MAX of them. The width is
-// one record, shared by every place in this browser. The phone overlay always
-// starts shut.
+// one record, shared by every place in this browser. The narrow window's
+// overlay is each session's too, in its own list (SIDE_PANEL_OVERLAY_KEY): in
+// sessionStorage, so coming back to a session in this tab reopens it as it was
+// left, while a fresh open (a push's tap, a new tab) lands on the chat; other
+// places start each page with it shut (chat/useSidePanelOverlay.ts).
 // Where the user has spaces it also has Files, the space's explorer of agents
 // and files, and then it shows beside a space file and on a new tab too,
 // where Files is its only tab. Beside a session its owner may share, it also
@@ -22,12 +25,14 @@ export const SIDE_PANEL_KEY = 'termag-chat-side-panel';
 export const SIDE_PANEL_OPEN_KEY = 'termag-chat-side-panel-open';
 /** How many places the panel's open state is remembered for; past it the oldest starts shut again. */
 export const SIDE_PANEL_OPEN_MAX = 50;
+/** The places the narrow window's overlay was left open in, the most recent first (sessionStorage). */
+export const SIDE_PANEL_OVERLAY_KEY = 'termag-chat-side-panel-overlay';
 /** The tab each place last showed, the most recent first. */
 export const SIDE_PANEL_TABS_KEY = 'termag-chat-side-panel-tabs';
 /** How many places the panel's tab is remembered for; past it the oldest opens on DEFAULT_SIDE_PANEL_TAB again. */
 export const SIDE_PANEL_TABS_MAX = 50;
 
-export type SidePanelTab = 'files' | 'terminal' | 'browser' | 'share' | 'pr' | 'review';
+export type SidePanelTab = 'files' | 'terminal' | 'browser' | 'share' | 'pr' | 'agents' | 'review';
 
 /** What every place shares. */
 export interface SidePanelPrefs {
@@ -60,7 +65,7 @@ export const DEFAULT_SIDE_PANEL_TAB: SidePanelTab = 'terminal';
 export const DEFAULT_SIDE_PANEL_PREFS: SidePanelPrefs = { width: SIDE_PANEL_DEFAULT_WIDTH };
 export const DEFAULT_SIDE_PANEL: SidePanelState = { open: false, tab: DEFAULT_SIDE_PANEL_TAB, ...DEFAULT_SIDE_PANEL_PREFS };
 
-const TABS: readonly SidePanelTab[] = ['files', 'terminal', 'browser', 'share', 'pr', 'review'];
+const TABS: readonly SidePanelTab[] = ['files', 'terminal', 'browser', 'share', 'pr', 'agents', 'review'];
 const isSidePanelTab = (v: unknown): v is SidePanelTab => TABS.includes(v as SidePanelTab);
 
 type ReadStorage = Pick<Storage, 'getItem'> | null | undefined;
@@ -102,16 +107,17 @@ export function sidePanelPlace(at: {
 const PLACE_MAX_LENGTH = 400;
 
 /** The places the panel was left open in, most recent first: strings only, each once, at most SIDE_PANEL_OPEN_MAX. */
-export function readOpenSidePanels(storage: ReadStorage): string[] {
+export function readOpenSidePanels(storage: ReadStorage, key: string = SIDE_PANEL_OPEN_KEY): string[] {
   let raw: unknown;
-  try { raw = JSON.parse(storage?.getItem(SIDE_PANEL_OPEN_KEY) ?? 'null'); } catch { return []; }
+  try { raw = JSON.parse(storage?.getItem(key) ?? 'null'); } catch { return []; }
   if (!Array.isArray(raw)) return [];
   const places = raw.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length <= PLACE_MAX_LENGTH);
   return [...new Set(places)].slice(0, SIDE_PANEL_OPEN_MAX);
 }
 
-export function writeOpenSidePanels(storage: WriteStorage, places: readonly string[]): void {
-  try { storage?.setItem(SIDE_PANEL_OPEN_KEY, JSON.stringify(places)); } catch { /* private mode: not remembered */ }
+/** `key`: SIDE_PANEL_OPEN_KEY for the docked panel, SIDE_PANEL_OVERLAY_KEY for the narrow window's overlay. */
+export function writeOpenSidePanels(storage: WriteStorage, places: readonly string[], key: string = SIDE_PANEL_OPEN_KEY): void {
+  try { storage?.setItem(key, JSON.stringify(places)); } catch { /* private mode: not remembered */ }
 }
 
 /**
@@ -183,9 +189,10 @@ export function clampSidePanelWidth(width: number, mainWidth: number): number {
  * need (absent beside a file or on a new tab); `share`, a session whose
  * preview this user may share (its owner, not a
  * collaborator); `pr`, a session's Pull request tab (the chrome
- * refresh's, PrTab.tsx); `review`, its review panes.
+ * refresh's, PrTab.tsx); `agents`, every ask a session sent and session it spawned (AgentsTab.tsx,
+ * chat-agents-panel-enabled); `review`, its review panes.
  */
-export interface SidePanelOffer { files: boolean; session: boolean; share?: boolean; pr?: boolean; review?: boolean }
+export interface SidePanelOffer { files: boolean; session: boolean; share?: boolean; pr?: boolean; agents?: boolean; review?: boolean }
 
 const SESSION_ONLY: SidePanelOffer = { files: false, session: true };
 
@@ -199,6 +206,7 @@ export function sidePanelTabs(offer: SidePanelOffer = SESSION_ONLY): SidePanelTa
   if (offer.session) tabs.push('terminal', 'browser');
   if (offer.session && offer.share) tabs.push('share');
   if (offer.session && offer.pr) tabs.push('pr');
+  if (offer.session && offer.agents) tabs.push('agents');
   if (offer.session && offer.review) tabs.push('review');
   return tabs;
 }

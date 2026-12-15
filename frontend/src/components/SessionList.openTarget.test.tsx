@@ -28,7 +28,7 @@ async function focusFor(t: WorkspaceTarget): Promise<FocusPaneDetail | null> {
   return got;
 }
 
-describe('useOpenTarget: which review pane (docs/parallel-reviews.md, Bugbot and Devin on #786)', () => {
+describe('useOpenTarget: which review pane (Bugbot and Devin on #786)', () => {
   it('opens the review pane a target names', async () => {
     expect(await focusFor({ kind: 'pane', projectId: 'p1', workstream: 'feat', pane: 'review', session: 'u-p-feat-review-3' }))
       .toEqual({ projectId: 'p1', workstream: 'feat', pane: 'review', session: 'u-p-feat-review-3' });

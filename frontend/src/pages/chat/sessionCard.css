@@ -33,21 +33,29 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 .pg-split { position: absolute; inset: 0; border-radius: 26%; overflow: hidden; }
 .pg-split .pg-letter { border-radius: 0; display: block; font-size: calc(var(--pg-size) * 0.46); }
 .pg-split .pg-letter > span { position: absolute; line-height: 1; transform: translate(-50%, -50%); }
-/* Each letter sits on its own triangle's centroid, clear of the diagonal. On a card the model's
-   mark covers the second one's corner, so there the second repository is its colour alone. */
+/* Each letter sits on its own triangle's centroid, clear of the diagonal. */
 .pg-letter[data-half='a'] { clip-path: polygon(0 0, 100% 0, 0 100%); }
 .pg-letter[data-half='a'] > span { left: 34%; top: 36%; }
 .pg-letter[data-half='b'] { clip-path: polygon(100% 0, 100% 100%, 0 100%); }
 .pg-letter[data-half='b'] > span { left: 67%; top: 69%; }
-.pg[data-badged] .pg-letter[data-half='b'] > span { visibility: hidden; }
-/* The diagonal and the mark's ring are the colour behind the icon (--pg-bg: the card's or the head's fill). */
+/* The diagonal is the colour behind the icon (--pg-bg: the card's or the head's fill). */
 .pg-split::after { content: ''; position: absolute; inset: 0;
   background: linear-gradient(to top left, transparent calc(50% - 0.8px), var(--pg-bg, var(--chrome-window, var(--bg-base))) calc(50% - 0.8px),
     var(--pg-bg, var(--chrome-window, var(--bg-base))) calc(50% + 0.8px), transparent calc(50% + 0.8px)); }
 .pg-scratch { position: absolute; inset: 0; border-radius: 26%; border: 1.5px dashed var(--text-muted); }
-.pg-badge { position: absolute; right: -4px; bottom: -4px; width: 10px; height: 10px; border-radius: 50%; display: grid; place-items: center;
-  background: var(--pg-bg, var(--chrome-window, var(--bg-base))); box-shadow: 0 0 0 1.5px var(--pg-bg, var(--chrome-window, var(--bg-base))); }
-.sc-mark, .sc-mark svg { display: block; width: 8px; height: 8px; }
+/* The model's mark (ModelMark.tsx, chat/sessionCard.ts modelPlace). It's never a badge on the project icon: an
+   8 px Claude spark on a round badge read as a status dot, and a white tile there was the loudest thing in
+   the list. Under its own project's head a card's icon would only repeat the head's, so it's the model's: its logo
+   alone in the icon's 15 px slot, in its brand colour, with no tile or padding (from review: "why is it in a gray
+   box?"). Where projects mix, the card keeps its project's icon and Standard names the model at the end of its second
+   line: the logo in its brand colour too ("why is it grayscale???"), the word muted. Compact leaves it to
+   the project icon's tooltip. A mark its brand draws in black takes the text colour (ModelMark.tsx), so it reads on
+   a dark sidebar without the tile. */
+.chat-root[data-chrome='refresh'] .sc-model-icon { position: relative; width: 15px; height: 15px; flex: none; display: block; }
+.chat-root[data-chrome='refresh'] .sc-model-icon svg { display: block; width: 100%; height: 100%; }
+.chat-root[data-chrome='refresh'] .sc-model { flex: none; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 11.5px;
+  color: var(--text-muted); }
+.chat-root[data-chrome='refresh'] .sc-model svg { display: block; width: 10px; height: 10px; flex: none; }
 
 /* Card */
 .chat-root[data-chrome='refresh'] .sc-li { list-style: none; position: relative; }
@@ -94,8 +102,11 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 /* Standard's second line, flush under the icon: the branch (code, so mono), the PR, the box */
 .chat-root[data-chrome='refresh'] .sc-l2 { display: flex; align-items: center; gap: 6px; min-width: 0; height: 16px; color: var(--text-muted); font-size: 12px; }
 .chat-root[data-chrome='refresh'] .sc-branch-icon { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
-.chat-root[data-chrome='refresh'] .sc-branch { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+.chat-root[data-chrome='refresh'] .sc-branch { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 4px; }
+.chat-root[data-chrome='refresh'] .sc-branch-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   font-family: var(--font-mono); font-size: 11.5px; }
+/* A multi-repo project's other labels (chat/checkoutLabel.ts): a count, so the UI font, never clipped. */
+.chat-root[data-chrome='refresh'] .sc-branch-more { flex: none; font-family: var(--font-ui); font-size: 11.5px; color: var(--text-muted); }
 .chat-root[data-chrome='refresh'] .sc-pr { flex: none; font-size: 11px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--bg-surface);
   color: color-mix(in srgb, var(--success) 70%, var(--text-primary)); }
 .chat-root[data-chrome='refresh'] .sc-box { flex: none; width: 18px; height: 16px; display: grid; place-items: center; border-radius: 4px; }
@@ -163,7 +174,7 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 .chat-root[data-chrome='refresh'] .pj-head .pj-fold:is(:focus-visible, [data-focus-visible]) { outline: none; }
 .chat-root[data-chrome='refresh'] .pj-icon { width: 20px; height: 20px; flex: none; display: grid; place-items: center; color: var(--text-secondary); }
 /* LaunchPad's icons fill with its own primary text colour; a head's takes the head's. */
-.chat-root[data-chrome='refresh'] .pj-head :is(.pj-icon, .pj-lone, .pj-folded-mark, .pj-chev) [data-icon],
+.chat-root[data-chrome='refresh'] .pj-head :is(.pj-icon, .pj-chev) [data-icon],
 .chat-root[data-chrome='refresh'] .pj-head svg.pj-chev { fill: currentColor; }
 .chat-root[data-chrome='refresh'] .pj-lbl { display: flex; align-items: baseline; gap: 6px; min-width: 0; line-height: 18px; }
 .chat-root[data-chrome='refresh'] .pj-name { font: 600 13px/18px var(--font-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -175,33 +186,48 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 .chat-root[data-chrome='refresh'] .pj-head[data-tone='idle'] :is(.pj-name, .pj-icon) { color: var(--sc-idle); }
 .chat-root[data-chrome='refresh'] .pj-head[data-tone='off'] :is(.pj-name, .pj-icon) { color: var(--text-muted); }
 .chat-root[data-chrome='refresh'] .pj-head[data-tone='quiet'] .pj-name { color: var(--text-secondary); font-weight: 500; }
-/* The head's controls: +, the project menu, the PR count and the chevron, over its right end on hover or focus. */
-.chat-root[data-chrome='refresh'] .pj-over { position: absolute; right: 2px; top: 0; bottom: 0; display: none; align-items: center; gap: 1px; padding-left: 18px;
-  border-radius: 0 7px 7px 0; background: linear-gradient(to right, transparent, var(--sc-hover-solid) 16px); color: var(--text-muted); pointer-events: none; }
+/* The head's controls: +, the project menu, the PR count and the chevron, over its right end. They're always
+   laid out there, each in its own place, and hidden at rest; hover or focus on the head shows them where they are, so
+   nothing moves as they appear: not the +, not the name or its count (the controls float over the name's end, as a
+   session card's do). Hidden, they take no click and no Tab; shown, they follow the head's fold in the tab order.
+   Focus anywhere in the head shows them: :has(:focus-visible) hides the + for a moment as Tab leaves the fold, and
+   Chrome then drops the focus to the page. */
+.chat-root[data-chrome='refresh'] .pj-over { position: absolute; right: 2px; top: 0; bottom: 0; display: flex; align-items: center; gap: 1px; padding-left: 18px;
+  border-radius: 0 7px 7px 0; color: var(--text-muted); pointer-events: none; }
+.chat-root[data-chrome='refresh'] .pj-over > * { visibility: hidden; }
+.chat-root[data-chrome='refresh'] .pj-head:is(:hover, :focus-within) .pj-over,
+.chat-root[data-chrome='refresh'] .pj-over:has([aria-haspopup][aria-expanded='true']) { background: linear-gradient(to right, transparent, var(--sc-hover-solid) 16px); }
+.chat-root[data-chrome='refresh'] .pj-head:is(:hover, :focus-within) .pj-over > *,
+.chat-root[data-chrome='refresh'] .pj-over:has([aria-haspopup][aria-expanded='true']) > * { visibility: visible; }
 /* Only the controls take a click; the rest of the overlay, the chevron included, lets it through to the head's fold. */
 .chat-root[data-chrome='refresh'] .pj-over > :not(.pj-chev) { pointer-events: auto; }
-.chat-root[data-chrome='refresh'] .pj-head:is(:hover, :focus-within) .pj-over,
-.chat-root[data-chrome='refresh'] .pj-over:has([aria-haspopup][aria-expanded='true']) { display: flex; }
 .chat-root[data-chrome='refresh'] .pj-over :is(button, [role='button']):not(.chat-group-prs) { width: 24px; height: 24px; min-width: 24px; padding: 0; border-radius: 6px; }
 .chat-root[data-chrome='refresh'] .chat-items .pj-over .chat-project-menu { position: static; opacity: 1; color: var(--text-secondary); }
 .chat-root[data-chrome='refresh'] .pj-over .chat-group-prs { height: 24px; padding: 0 6px; font-size: 12px; }
 .chat-root[data-chrome='refresh'] .pj-chev { width: 20px; height: 20px; margin-right: 2px; color: var(--text-muted); transition: transform 0.12s ease; }
 .chat-root[data-chrome='refresh'] .chat-group[data-folded] .pj-chev { transform: rotate(-90deg); }
-/* A folded group keeps its chevron in sight; an empty project keeps its +. Both sit over the head's end, let a
-   click through to its fold (or its New session), and hide under the controls. The name stops short of them. */
-.chat-root[data-chrome='refresh'] .pj-folded-mark, .chat-root[data-chrome='refresh'] .pj-lone {
-  position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: grid; place-items: center; color: var(--text-muted);
-  pointer-events: none; }
-.chat-root[data-chrome='refresh'] :is(.pj-head[data-empty], .chat-group[data-folded] .pj-head) .pj-fold { padding-right: 32px; }
-.chat-root[data-chrome='refresh'] .pj-head:is(:hover, :focus-within) :is(.pj-folded-mark, .pj-lone) { visibility: hidden; }
+/* A folded group keeps its chevron in sight at rest: the same one, in the same place, as hover shows. The name stops
+   short of it. */
+.chat-root[data-chrome='refresh'] .chat-group[data-folded] .pj-over > .pj-chev { visibility: visible; }
+.chat-root[data-chrome='refresh'] .chat-group[data-folded] .pj-head .pj-fold { padding-right: 32px; }
+/* An empty project has no chevron; its place stays (20 px, its 2 px margin, the 1 px gap), so every head's + and menu
+   line up in one column. */
+.chat-root[data-chrome='refresh'] .pj-head[data-empty] .pj-over { padding-right: calc(20px + 2px + 1px); }
 @media (pointer: coarse) {
   .chat-root[data-chrome='refresh'] .pj-head { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 }
-/* No hover on a touchscreen: the controls always show, with the chevron for the fold, and the resting marks go. */
+/* No hover on a touchscreen: the controls always show, in the same places, the + among them. */
 @media (hover: none) {
-  .chat-root[data-chrome='refresh'] .pj-over { display: flex; background: none; }
-  .chat-root[data-chrome='refresh'] :is(.pj-lone, .pj-folded-mark) { display: none; }
+  .chat-root[data-chrome='refresh'] .pj-over { background: none; }
+  .chat-root[data-chrome='refresh'] .pj-over > * { visibility: visible; }
 }
+
+/* An automation's card: its schedule and runs muted after its name in Compact, as Standard's second line in
+   Standard, in the UI font (they're words, not code). */
+.chat-root[data-chrome='refresh'] .sc-title .sc-detail { color: var(--text-muted); }
+.chat-root[data-chrome='refresh'] .sc-l2 .sc-detail { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+/* Under an automation's card, after its newest runs: Show all N runs, on its page. Indented as a run's card is. */
+.chat-root[data-chrome='refresh'] .sb-runs-all { list-style: none; padding: 2px 0 4px 31px; font: 12px var(--font-ui); }
 
 /* The bottom row (ProjectsList.tsx): Shared with me, Automations, Older and Archived as LaunchPad toggle buttons, each
    with its count, sticky at the bottom of the list; a pressed one's section is open at the list's end. Its auto top
@@ -210,6 +236,12 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
   margin-top: auto; padding: 6px 0 8px; border-top: 1px solid color-mix(in srgb, var(--text-primary) 6%, transparent);
   background: var(--sb-bg, var(--chrome-window, var(--bg-base))); }
 /* With no bottom row, the list's end carries the bottom fade alone. */
+/* New project at the end of the projects: quiet, a row's height, its icon where a head's glyph sits. */
+.chat-root[data-chrome='refresh'] .sb-new-project { list-style: none; margin: 4px 0 6px; padding: 0; }
+.chat-root[data-chrome='refresh'] .sb-new-project-btn { width: 100%; justify-content: flex-start; gap: 8px; height: 30px; padding: 0 6px; border-radius: 8px;
+  font: 500 13px var(--font-ui); color: var(--text-secondary); background: transparent; }
+.chat-root[data-chrome='refresh'] .sb-new-project-btn:is([data-hovered], :hover) { background: var(--chrome-row-hover); color: var(--text-primary); }
+.chat-root[data-chrome='refresh'] .sb-new-project-btn svg { fill: var(--text-muted); flex-shrink: 0; }
 .chat-root[data-chrome='refresh'] .sb-end { list-style: none; position: sticky; bottom: 0; z-index: 3; height: 0; margin: 0; margin-top: auto; padding: 0; }
 .chat-root[data-chrome='refresh'] .chat-projects[data-more-below] :is(.sb-dock, .sb-end)::before {
   content: ''; position: absolute; left: 0; right: 0; bottom: 100%; height: var(--sb-fade); pointer-events: none;
@@ -219,6 +251,11 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 .chat-root[data-chrome='refresh'] .sb-dock-btn:is([data-hovered], :hover) { background: var(--chrome-row-hover); color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .sb-dock-btn[data-selected] { background: var(--chrome-row-active); color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .sb-dock-btn [data-icon] { fill: currentColor; }
+/* Automations' button while a run works: a dot in the accent, the working mark's colour, so a live run is
+   in sight with the section folded. */
+.chat-root[data-chrome='refresh'] .sb-dock-btn[data-live] { position: relative; }
+.chat-root[data-chrome='refresh'] .sb-dock-btn[data-live]::after { content: ''; position: absolute; top: 4px; left: 20px; width: 6px; height: 6px;
+  border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 1.5px var(--sb-bg, var(--chrome-window, var(--bg-base))); }
 .chat-root[data-chrome='refresh'] .sb-archived { list-style: none; }
 .chat-root[data-chrome='refresh'] .sb-archived:empty { display: none; }
 /* Archived's list under its redesign head, without the section's own (ArchivedRows.tsx `bare`). */
@@ -249,9 +286,24 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 
 /* Archive's Undo toast (useCardActions.tsx): LaunchPad's snackbar over the sidebar's bottom left, above its bottom row,
    instead of the page's bottom centre, where it would sit on the composer. The region is portalled to the body, so
-   these are doubled up to outrank LaunchPad's own region classes rather than scoped under .chat-root. */
-.sb-toast-region.sb-toast-region { left: 12px; right: auto; bottom: 112px; align-items: flex-start; font-family: var(--font-ui); }
-.sb-toast.sb-toast { width: min(320px, calc(100vw - 24px)); }
+   these are doubled up to outrank LaunchPad's own region classes rather than scoped under .chat-root.
+   It's no wider than the sidebar (--sb-toast-room, its width, set on the region), 12 px in from either edge, so a
+   narrow sidebar's toast never hangs over the chat. Its title is one line: the lead in bold, then the session's name in
+   the normal weight, cut with an ellipsis (the whole name is its tooltip); the lead is never cut. A description under
+   it wraps; Undo is on its own line under them, and the close button keeps its place. */
+/* --sb-usage-h: the sidebar's usage card, when it shows (UsageWidget.tsx), which the foot grew by. */
+.sb-toast-region.sb-toast-region { left: 12px; right: auto; bottom: calc(112px + var(--sb-usage-h, 0px)); align-items: flex-start; font-family: var(--font-ui); }
+.sb-toast.sb-toast { width: min(320px, calc(var(--sb-toast-room, 100vw) - 24px)); box-sizing: border-box; }
+.sb-toast > :has(> [slot='title']) { min-width: 0; overflow-wrap: anywhere; }
+.sb-toast [slot='title'] { min-width: 0; }
+.sb-toast .sb-toast-line { display: flex; min-width: 0; gap: var(--lp-spacing-200); font-family: var(--font-ui); }
+/* The verb ("Archived", "Bringing … back", "Couldn't archive", "is back") never shrinks or ellipsizes: only the name
+   does, down to nothing, and its tooltip has it whole. */
+.sb-toast .sb-toast-lead { flex: none; white-space: nowrap; }
+.sb-toast .sb-toast-name { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: var(--lp-font-weight-regular, 400); }
+.sb-toast > :is(svg, button) { flex-shrink: 0; }
+/* Narrower than LaunchPad's 320 px: its next spacing steps down, so the words keep more of the width. */
+.sb-toast-region[data-narrow] .sb-toast.sb-toast { padding: var(--lp-spacing-400); gap: var(--lp-spacing-300); }
 .sb-toast .sb-toast-actions { margin-top: var(--lp-spacing-200); }
 
 /* The sidebar collapsed to its rail (SidebarRail.tsx): 52 px, one column of 34 px buttons, centred. */
@@ -260,6 +312,8 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 .chat-root[data-chrome='refresh'] .chat-sidebar[data-sidebar-ux][data-collapsed] > :not(.sb-rail) { display: none; }
 .chat-root[data-chrome='refresh'] .sb-rail { display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; min-height: 0;
   box-sizing: border-box; padding: calc(7px + env(safe-area-inset-top, 0px)) 0 10px; overflow-y: auto; scrollbar-width: none; font-family: var(--font-ui); }
+/* Its first button on the headers' row: 7 px into a 48 px row that starts where the cards' headers do. */
+.chat-root[data-chrome='refresh'][data-pane='docked'] .sb-rail { padding-top: calc(7px + var(--chrome-card-top) + env(safe-area-inset-top, 0px)); }
 .chat-root[data-chrome='refresh'] .sb-rail-projects { display: flex; flex-direction: column; align-items: center; gap: 6px; }
 .chat-root[data-chrome='refresh'] .sb-rail-btn { position: relative; flex: none; width: 34px; height: 34px; min-width: 34px; padding: 0; border: 0;
   border-radius: 9px; display: grid; place-items: center; color: var(--text-secondary); background: transparent; }
@@ -312,6 +366,13 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --sc-idle: #12804
 }
 .chat-root[data-chrome='refresh'] .sb-reviews-button[data-hovered] { background: color-mix(in srgb, var(--text-primary) 11%, transparent); color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .sb-reviews-button [data-icon] { fill: currentColor; }
+/* A dot at the review icon's corner while a review waits on you (ReviewAsks.tsx), on the row and on the button. */
+.chat-root[data-chrome='refresh'] .sb-reviews-button-icon { position: relative; display: inline-flex; }
+.chat-root[data-chrome='refresh'] .sb-reviews-dot {
+  position: absolute; top: -3px; right: -4px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent);
+  box-shadow: 0 0 0 2px var(--sb-bg, var(--bg-surface));
+}
+.chat-root[data-chrome='refresh'] .sb-reviews .sb-reviews-dot { background: var(--text-primary); }
 /* A review session's card: the review mark just before its title. */
 .sc-review { display: inline-flex; align-items: center; flex: none; color: var(--text-secondary); margin-right: -3px; }
 .sc-review svg { display: block; }

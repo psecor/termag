@@ -16,13 +16,18 @@ export function channelNameProblem(name: string): string | null {
   if (!name) return 'Name the channel';
   if (name.length > SLACK_CHANNEL_NAME_MAX) return `At most ${SLACK_CHANNEL_NAME_MAX} characters`;
   if (!/^[a-z0-9_-]+$/.test(name)) return 'Only lowercase letters, digits, - and _';
-  if (name.startsWith('proj-')) return 'proj-… names are for workstream channels';
+  if (name.startsWith('proj-')) return 'proj-… names are for session channels';
   return null;
 }
 
-/** The name the create form starts with. */
-export function defaultChannelName(space: string): string {
-  return `space-${space}`.slice(0, SLACK_CHANNEL_NAME_MAX);
+/**
+ * The name the create form starts with: `trm-<project>`, or `trm-<space>` for a
+ * team space (backend slack/channels.ts defaultSpaceChannelName, kept in step).
+ */
+export function defaultChannelName(space: string, project?: string): string {
+  // Prefixed before the slug, as the backend does, so `!foo` gives trm-foo (not trm--foo).
+  return `trm-${project ?? space}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, SLACK_CHANNEL_NAME_MAX)
+    .replace(/-{2,}/g, '-').replace(/-+$/, '');
 }
 
 const VIA: Record<string, string> = {

@@ -93,7 +93,7 @@ export function nodeTokenTotal(n: Pick<SpawnNode, 'tokens'>): number | null {
 export function childLink(n: Pick<SpawnNode, 'child'>): string | null {
   if (!n.child.projectId) return null;
   const ws = n.child.workstream === 'main' ? '' : `&ws=${encodeURIComponent(n.child.workstream)}`;
-  return `/?project=${encodeURIComponent(n.child.projectId)}${ws}`;
+  return `/labs?project=${encodeURIComponent(n.child.projectId)}${ws}`;
 }
 
 /** Which lifecycle buttons a row offers (the server decides whether they work). */

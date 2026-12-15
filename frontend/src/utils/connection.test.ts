@@ -8,8 +8,12 @@ import {
   shouldReconnectOnForeground,
   starfieldTargets,
   DRAIN_CLOSE_CODE,
+  DRAIN_QUICK_REDIALS,
   STATUS_RECONNECT_MS,
   statusReconnectDelayMs,
+  drainRecoveryDelayMs,
+  RECONNECT_REFETCH_MAX_MS,
+  reconnectRefetchDelayMs,
 } from './connection';
 
 const NOW = 1_000_000_000;
@@ -238,5 +242,52 @@ describe('statusReconnectDelayMs', () => {
 
   it('keeps the usual 3 s after any other close', () => {
     expect(statusReconnectDelayMs(1006)).toBe(STATUS_RECONNECT_MS);
+  });
+});
+
+describe('drainRecoveryDelayMs', () => {
+  it('keeps every redial in the quick window as quick as the drain close itself', () => {
+    for (let attempt = 2; attempt <= DRAIN_QUICK_REDIALS; attempt += 1) {
+      expect(drainRecoveryDelayMs(attempt, () => 0)).toBe(250);
+      expect(drainRecoveryDelayMs(attempt, () => 0.999)).toBe(749);
+    }
+  });
+
+  it('falls back to the usual 3 s once the window is spent', () => {
+    expect(drainRecoveryDelayMs(DRAIN_QUICK_REDIALS + 1, () => 0)).toBe(STATUS_RECONNECT_MS);
+    expect(drainRecoveryDelayMs(50, () => 0.999)).toBe(STATUS_RECONNECT_MS);
+  });
+
+  it('covers the warm-up bound: even at the slowest draws the socket is back within a second of the listen', () => {
+    // Simulate the worst case: every draw is the slowest, and the replacement
+    // process listens only at the 10 s warm-up bound.
+    const warmup = 10_000;
+    let at = statusReconnectDelayMs(DRAIN_CLOSE_CODE, () => 0.999);
+    let attempt = 2;
+    while (at < warmup) {
+      at += drainRecoveryDelayMs(attempt, () => 0.999);
+      attempt += 1;
+    }
+    expect(at).toBeLessThan(warmup + 1_000);
+  });
+});
+
+describe('reconnectRefetchDelayMs', () => {
+  it('starts at once and spreads up to just under the cap', () => {
+    expect(reconnectRefetchDelayMs(() => 0)).toBe(0);
+    expect(reconnectRefetchDelayMs(() => 0.5)).toBe(RECONNECT_REFETCH_MAX_MS / 2);
+    expect(reconnectRefetchDelayMs(() => 0.999999)).toBe(RECONNECT_REFETCH_MAX_MS - 1);
+  });
+
+  it('never reaches or exceeds the cap, which is the point of the jitter', () => {
+    for (const r of [0, 0.1, 0.25, 1 / 3, 0.5, 0.75, 0.9, 0.999999999]) {
+      const ms = reconnectRefetchDelayMs(() => r);
+      expect(ms).toBeGreaterThanOrEqual(0);
+      expect(ms).toBeLessThan(RECONNECT_REFETCH_MAX_MS);
+    }
+  });
+
+  it('is long enough to spread a tab room over seconds', () => {
+    expect(RECONNECT_REFETCH_MAX_MS).toBe(5000);
   });
 });

@@ -20,7 +20,84 @@ const TAB_ID = randomId();
 const inFlight = new Set<string>();
 // Same-tab storage writes fire no `storage` event; this one tells every mounted
 // hook a send for that project settled.
-const SETTLED_EVENT = 'termag-chat-queue-settled';
+export const SETTLED_EVENT = 'termag-chat-queue-settled';
+// What each queue's send last took, as sent: a view mounted while another sender (New session's hand-off) sent it
+// echoes it once it settles, until the transcript or the chat's held list shows it.
+const lastSent = new Map<string, string>();
+// A hand-off's refusal that let go of what can't be sent again (its attachments: chat/firstSend.ts queueRefusal), for
+// the chat's view to show with Retry, as if it had sent it itself, rather than send what's left on its own.
+const handOffRefusals = new Map<string, string>();
+
+/** The refusal a hand-off left for this queue, once: the view that shows it takes it (Devin on #1976). */
+function takeHandOffRefusal(key: string): string | null {
+  const text = handOffRefusals.get(key) ?? null;
+  handOffRefusals.delete(key);
+  return text;
+}
+
+type Send = QueuedMessageOptions['send'];
+type Started =
+  | { kind: 'none' }
+  | { kind: 'elsewhere'; until: number | null }
+  | { kind: 'sending'; keys: string; done: Promise<{ ok: true; shown: string } | { ok: false; err: unknown }> };
+
+/**
+ * Send what this chat's queue holds, from this tab, once: claim it (no other
+ * tab sends it meanwhile), send it with its send id, then drop it, or give the
+ * claim back and keep it for Retry. The send outlives the view that started
+ * it, and so does its claim, renewed until it settles.
+ */
+function startSend(key: string, projectId: string, workstream: string, send: Send, raw: boolean | undefined, handOff = false): Started {
+  if (inFlight.has(key)) return { kind: 'elsewhere', until: null };
+  if (readQueued(store(), key) == null) return { kind: 'none' };
+  const text = claimQueued(store(), key, TAB_ID, Date.now());
+  if (!text) return { kind: 'elsewhere', until: claimHeldUntil(store(), key) };
+  const keys = raw ? text.trim() : flattenForSend(text);
+  // A send whose answer never came (the box may have taken it) goes again with the same id, on Retry or from another tab.
+  const sendId = queuedSendId(store(), key, text, randomId) ?? undefined;
+  inFlight.add(key);
+  // The claim stays this tab's while the send is in flight, however long the orchestrator holds it,
+  // so no other tab sends the message again meanwhile. It stops when the send settles.
+  const renew = setInterval(() => renewClaim(store(), key, TAB_ID, Date.now()), CLAIM_RENEW_MS);
+  // The key is the queue's (project@workstream for a worktree); the send is the project's.
+  const done = send(projectId, workstream, keys, sendId)
+    .then(sent => {
+      finishQueued(store(), key, text);
+      // What the echo shows: what the send says went (a first message of attachments alone shows no text), else as queued.
+      const shown = sent && typeof sent.shown === 'string' ? sent.shown : keys;
+      lastSent.set(key, shown);
+      return { ok: true, shown } as const;
+    })
+    .catch(err => {
+      releaseQueued(store(), key, TAB_ID);
+      // Before the settle below, so a view mounted meanwhile reads it there.
+      if (handOff && isQueueRefusal(err)) handOffRefusals.set(key, sendErrorText(err));
+      return { ok: false, err } as const;
+    })
+    .finally(() => {
+      clearInterval(renew);
+      inFlight.delete(key);
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(SETTLED_EVENT, { detail: key }));
+    });
+  return { kind: 'sending', keys, done };
+}
+
+/**
+ * Send this chat's queued message now, from wherever the person is (New
+ * session, right after it made the session), with the same claim
+ * and send id the chat's own view uses, so the two never both send it. A view
+ * of the chat mounted meanwhile shows it queued, then echoes it. A failure
+ * leaves it queued for that view to send, or Retry.
+ */
+export function handOffQueued(o: { key: string; projectId: string; workstream: string; send: Send; raw?: boolean; onSent?: () => void }): void {
+  const started = startSend(o.key, o.projectId, o.workstream, o.send, o.raw, true);
+  if (started.kind === 'sending' && o.onSent) void started.done.then(r => { if (r.ok) o.onSent!(); });
+}
+
+/** A refusal a queued send made that Retry must answer (chat/firstSend.ts queueRefusal), not a failure to try again. */
+function isQueueRefusal(err: unknown): boolean {
+  return (err as { queueRefusal?: unknown } | null)?.queueRefusal === true;
+}
 
 export interface QueuedMessageOptions {
   /** The conversation's project; null while it is not known. */
@@ -34,7 +111,7 @@ export interface QueuedMessageOptions {
    * `sendId` is the same for every try of the same queued text (chat/newChat.ts queuedSendId):
    * the chat runner takes a message once however often it is sent with its id.
    */
-  send: (projectId: string, workstream: string, keys: string, sendId?: string) => Promise<void>;
+  send: (projectId: string, workstream: string, keys: string, sendId?: string) => Promise<void | { shown?: string }>;
   /** Send the text as typed (newlines kept) rather than flattened for a pane, for the chat runner. */
   raw?: boolean;
 }
@@ -65,7 +142,8 @@ export function useQueuedMessage(o: QueuedMessageOptions): QueuedMessage {
   useEffect(() => {
     setQueued(key ? readQueued(store(), key) : null);
     setEcho(null);
-    setError(null);
+    // A hand-off's refusal shows here, waiting for Retry, as this view's own would (New session's, before this view).
+    setError(key ? takeHandOffRefusal(key) : null);
   }, [key]);
 
   // Another tab (storage) or another mount in this tab (SETTLED_EVENT) moved
@@ -74,7 +152,15 @@ export function useQueuedMessage(o: QueuedMessageOptions): QueuedMessage {
     if (!key || typeof window === 'undefined') return;
     const reread = () => { setQueued(readQueued(store(), key)); setAttempt(n => n + 1); };
     const onStorage = (e: StorageEvent) => { if (isQueueKey(e.key, key)) reread(); };
-    const onSettled = (e: Event) => { if ((e as CustomEvent<string>).detail === key) reread(); };
+    const onSettled = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== key) return;
+      // Sent by another sender in this tab (New session's hand-off): echo it here, as this view's own send would.
+      const sent = lastSent.get(key);
+      if (sent != null && readQueued(store(), key) == null) { lastSent.delete(key); setEcho(sent); }
+      const refused = takeHandOffRefusal(key);
+      if (refused) setError(refused);
+      reread();
+    };
     window.addEventListener('storage', onStorage);
     window.addEventListener(SETTLED_EVENT, onSettled);
     return () => {
@@ -86,18 +172,18 @@ export function useQueuedMessage(o: QueuedMessageOptions): QueuedMessage {
   const { projectId, up, offline, send, workstream, raw } = o;
   useEffect(() => {
     if (!key || !queued || !up || offline || error || inFlight.has(key)) return;
-    if (readQueued(store(), key) == null) {
+    const started = startSend(key, projectId!, workstream, send, raw);
+    if (started.kind === 'none') {
       // Storage no longer holds it (sent elsewhere, or never stored): nothing to send.
       setQueued(null);
       return;
     }
-    const text = claimQueued(store(), key, TAB_ID, Date.now());
-    if (!text) {
+    if (started.kind === 'elsewhere') {
       // Another tab holds the claim: its send settles through a storage
       // event, and if that tab went away, this one takes over when the claim
       // expires. With no claim in the future (storage refusing writes), say
       // so and leave the retry to the user, never to a timer.
-      const until = claimHeldUntil(store(), key);
+      const until = started.until;
       if (until == null || until <= Date.now()) {
         setError('this browser could not reserve the message for sending');
         return;
@@ -105,29 +191,10 @@ export function useQueuedMessage(o: QueuedMessageOptions): QueuedMessage {
       const t = setTimeout(() => setAttempt(n => n + 1), until - Date.now() + 50);
       return () => clearTimeout(t);
     }
-    const keys = raw ? text.trim() : flattenForSend(text);
-    // A send whose answer never came (the box may have taken it) goes again with the same id, on Retry or from another tab.
-    const sendId = queuedSendId(store(), key, text, randomId) ?? undefined;
-    inFlight.add(key);
-    // The claim stays this tab's while the send is in flight, however long the orchestrator holds it,
-    // so no other tab sends the message again meanwhile. Not cleared by this effect's cleanup: the send
-    // outlives a re-render or unmount, and the claim with it; it stops when the send settles.
-    const renew = setInterval(() => renewClaim(store(), key, TAB_ID, Date.now()), CLAIM_RENEW_MS);
-    // The key is the queue's (project@workstream for a worktree); the send is the project's.
-    send(projectId!, workstream, keys, sendId)
-      .then(() => {
-        finishQueued(store(), key, text);
-        if (current.current === key) setEcho(keys);
-      })
-      .catch(err => {
-        releaseQueued(store(), key, TAB_ID);
-        if (current.current === key) setError(sendErrorText(err));
-      })
-      .finally(() => {
-        clearInterval(renew);
-        inFlight.delete(key);
-        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(SETTLED_EVENT, { detail: key }));
-      });
+    void started.done.then(r => {
+      if (current.current !== key) return;
+      if (r.ok) { lastSent.delete(key); setEcho(r.shown); } else setError(sendErrorText(r.err));
+    });
   }, [key, projectId, queued, up, offline, error, send, workstream, raw, attempt]);
 
   const enqueue = useCallback((text: string): boolean => {

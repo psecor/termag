@@ -91,7 +91,7 @@ afterEach(() => {
 
 describe('PrsOverlay review groups', () => {
   it('heads Needs my review with the card, leaving its members out of the list, the counts unchanged', () => {
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     expect(cardLabels()).toEqual(['termag#646', 'terraform#28576', 'termag#647', 'termag#648']);
     expect(listTitles()).toEqual(['unrelated review']);
     expect(tabCount('My review')).toBe('3');
@@ -99,20 +99,20 @@ describe('PrsOverlay review groups', () => {
   });
   it('does the same on Needs you, with the closed groups folded at its foot', () => {
     mocks.data = { ...RES, groups: [GROUP, { ...GROUP, id: 'g2', name: 'Old', closedAt: new Date(Date.now() - 86_400_000).toISOString(), members: [] }] };
-    render('/?prs=needs_you');
+    render('/labs?prs=needs_you');
     expect(cardLabels()).toEqual(['termag#646', 'terraform#28576', 'termag#647', 'termag#648']);
     expect(listTitles()).toEqual(['unrelated review']);
     expect(document.querySelectorAll('.prg-card')).toHaveLength(1);
     expect([...document.querySelectorAll('.prso-deferred-toggle')].map(b => b.textContent)).toContain('▸ Closed groups (1)');
   });
   it('picks a member no lane lists, so it opens in the detail pane', () => {
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     act(() => (document.querySelectorAll('.prg-member')[1] as HTMLElement).click());
     expect(new URLSearchParams(search).get('pr')).toBe('example-org/terraform#28576');
     expect(document.querySelector('.prso-detail-head .pro-label')?.textContent).toBe('terraform#28576');
   });
   it('keeps a grouped row in other lanes, with its place in the group as a pill', () => {
-    render('/?prs=checks');
+    render('/labs?prs=checks');
     expect(listTitles()).toEqual(['my installer']);
     expect(document.querySelector('.prg-pill')?.textContent).toBe('Desktop bridge 4/4');
     expect(document.querySelectorAll('.prg-card')).toHaveLength(0);
@@ -120,13 +120,13 @@ describe('PrsOverlay review groups', () => {
   it('does the same on Team reviews: a team-requested member leaves the lane for the card (its only lane)', () => {
     const TEAM = row({ lane: 'team_review', number: 649, title: 'team ask', askedYou: false });
     mocks.data = { ...RES, lanes: [...(RES as unknown as { lanes: PrLane[] }).lanes, lane('team_review', [TEAM, OTHER])], groups: [{ ...GROUP, members: [...GROUP.members, member(TEAM, { askedYou: false })] }] };
-    render('/?prs=team_review');
+    render('/labs?prs=team_review');
     expect(cardLabels()).toEqual(['termag#646', 'terraform#28576', 'termag#647', 'termag#648', 'termag#649']);
     expect(listTitles()).toEqual(['unrelated review']);
     expect(document.querySelectorAll('.prg-pill')).toHaveLength(0);
   });
   it('j/k walk the card members first, then the list', () => {
-    render('/?prs=needs_my_review&pr=example-org%2Ftermag%23646');
+    render('/labs?prs=needs_my_review&pr=example-org%2Ftermag%23646');
     const press = (key: string) => act(() => { document.querySelector<HTMLElement>('.prso')!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
     const at = () => new URLSearchParams(search).get('pr');
     press('j');
@@ -139,26 +139,26 @@ describe('PrsOverlay review groups', () => {
     expect(at()).toBe('example-org/termag#648');
   });
   it('offers no Defer on a card member, and d does nothing there (Devin)', () => {
-    render('/?prs=needs_my_review&pr=example-org%2Ftermag%23647');
+    render('/labs?prs=needs_my_review&pr=example-org%2Ftermag%23647');
     expect([...document.querySelectorAll('.prso-detail-head button')].map(b => b.textContent)).not.toContain('Defer a day');
     act(() => { document.querySelector<HTMLElement>('.prso')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true })); });
     expect(mocks.defer).not.toHaveBeenCalled();
   });
   it('still defers a row in the list', () => {
-    render('/?prs=needs_my_review&pr=example-org%2Ftermag%23700');
+    render('/labs?prs=needs_my_review&pr=example-org%2Ftermag%23700');
     expect([...document.querySelectorAll('.prso-detail-head button')].map(b => b.textContent)).toContain('Defer a day');
     act(() => { document.querySelector<HTMLElement>('.prso')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', bubbles: true })); });
     expect(mocks.defer).toHaveBeenCalledWith('example-org/termag#700');
   });
   it('offers Add to group on the shown PR', () => {
-    render('/?prs=needs_my_review&pr=example-org%2Ftermag%23700');
+    render('/labs?prs=needs_my_review&pr=example-org%2Ftermag%23700');
     expect([...document.querySelectorAll('.prso-detail-head button')].map(b => b.textContent)).toContain('Add to group…');
   });
   it('Review all with Devin starts one review of the members left, after a confirm', async () => {
     const termag = { projectId: 'p1', projectName: 'termag', workstream: 'main' };
     const withPane = (m: PrGroupMember) => (m.row && m.repo === 'example-org/termag' ? { ...m, row: { ...m.row, reviewTarget: termag } } : m);
     mocks.data = { ...RES, groups: [{ ...GROUP, members: GROUP.members.map(withPane) }] };
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     const button = [...document.querySelectorAll('.prg-card button')].find(b => b.textContent === 'Review all with Devin') as HTMLButtonElement;
     expect(button.disabled).toBe(false);
     act(() => button.click());
@@ -177,17 +177,17 @@ describe('PrsOverlay review groups', () => {
     const termag = { projectId: 'p1', projectName: 'termag', workstream: 'main' };
     const withPane = (m: PrGroupMember) => ({ ...m, pane: termag });
     mocks.data = { ...RES, groups: [{ ...GROUP, members: GROUP.members.map(withPane) }] };
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     act(() => ([...document.querySelectorAll('.prg-card button')].find(b => b.textContent === 'Review all with Devin') as HTMLButtonElement).click());
     expect(document.body.textContent).toContain('Start one Devin review');
     mocks.data = { ...RES, groups: [{ ...GROUP, members: GROUP.members.map(m => ({ ...withPane(m), checked: true, askedYou: false })) }] };
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     expect(document.body.textContent).not.toContain('Start one Devin review');
     expect(document.querySelector('[role="alert"]')?.textContent).toBe('Nothing left to review in this group');
     expect(mocks.start).not.toHaveBeenCalled();
   });
   it('disables Review all with Devin, saying why, when no member has a pane', () => {
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     const button = [...document.querySelectorAll('.prg-card button')].find(b => b.textContent === 'Review all with Devin') as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.title).toBe('No checkout to review from: make a project for one of these repositories');
@@ -203,7 +203,7 @@ describe('suggested groups in the overlay (phase 3)', () => {
 
   it('offers a suggestion above the cards: make a group after naming it, or Not these', async () => {
     mocks.data = { ...RES, suggestions: [SUGG] };
-    render('/?prs=needs_my_review');
+    render('/labs?prs=needs_my_review');
     const card = document.querySelector('.prg-suggestion')!;
     expect(card.textContent).toContain('Suggested group');
     expect(card.textContent).toContain('2 PRs · their descriptions name each other');
@@ -224,7 +224,7 @@ describe('suggested groups in the overlay (phase 3)', () => {
   });
   it('adds to the group that holds some, after its own members', async () => {
     mocks.data = { ...RES, suggestions: [{ ...SUGG, target: { id: 'g1', name: 'Desktop bridge' } }] };
-    render('/?prs=needs_you');
+    render('/labs?prs=needs_you');
     expect(document.querySelector('.prg-suggestion')?.textContent).toContain('Suggested for Desktop bridge');
     await press('Add 2 to Desktop bridge');
     expect(mocks.setGroupMembers).toHaveBeenCalledWith('g1', [
@@ -235,16 +235,16 @@ describe('suggested groups in the overlay (phase 3)', () => {
   });
   it('says nothing needs you only when no suggestion is shown either (Bugbot)', () => {
     mocks.data = { ...RES, lanes: [], groups: [], suggestions: [SUGG] };
-    render('/?prs=needs_you');
+    render('/labs?prs=needs_you');
     expect(document.querySelector('.prg-suggestion')).not.toBeNull();
     expect(document.body.textContent).not.toContain('needs you right now');
     mocks.data = { ...RES, lanes: [], groups: [], suggestions: [] };
-    render('/?prs=needs_you');
+    render('/labs?prs=needs_you');
     expect(document.body.textContent).toContain('Nothing needs you right now.');
   });
   it('shows no suggestion in other lanes', () => {
     mocks.data = { ...RES, suggestions: [SUGG] };
-    render('/?prs=checks');
+    render('/labs?prs=checks');
     expect(document.querySelector('.prg-suggestion')).toBeNull();
   });
 });

@@ -27,22 +27,29 @@ export interface InboxRow {
   workstream: string;
   /** The workstream's id; absent for a project with no workstreams yet (its implicit main). */
   workstreamId?: string | null;
+  /** When the workstream was made, for the first day its spend figure counts (pages/chat/SessionSpend.tsx RowSpend). */
+  workstreamCreatedAt?: string | null;
   /** Claude's own title for the session, or a person's rename, from its workstream; null before it has one. */
   sessionTitle?: string | null;
   /** Who set sessionTitle (Workstream.sessionTitleSource): a person's rename wins over the ask's title (chat/sessionTitle.ts). */
   sessionTitleSource?: string | null;
+  icon?: Workstream['icon'];
   /** The chat's own space (Workstream.spaceId), by id; null for none. */
   spaceId?: string | null;
   /** The server fixed that space (chat/chatSpaces.ts chatHomeSpace); false only from an older backend. */
   spaceFixed?: boolean;
   /** Its owner archived it from a space's Files (Workstream.explorerArchivedAt, chat-nested-agents-enabled). */
   explorerArchived?: boolean;
+  /** An agent (an ask's chat, a spawned session) its owner kept as a session of its own (Workstream.keptAsSessionAt): the sidebar lists it as any session (chat/agentsOutOfSidebar.ts withoutKept). */
+  keptAsSession?: boolean;
   /** An ask thread's chat: the thread's title (`termag ask --title`, else from its prompt), shown in place of `ask-<thread>`. */
   askTitle?: string | null;
   /** An ask thread's chat: the thread's id. */
   askThreadId?: string | null;
   /** An ask thread's chat: the session that sent it, which the sidebar nests it under (chat/agentTree.ts). */
   askParent?: { projectId: string; workstream: string } | null;
+  /** The ask came from a managed automation checkout outside the regular project list. */
+  automationAsk?: boolean;
   /** An ask thread's chat: the workstream and repository its asks name, so a follow-up names them too; null from an older orchestrator. */
   askTarget?: { workstream: string; repo: string | null } | null;
   owner: string;                     // unix user whose tmux holds the session
@@ -59,6 +66,10 @@ export interface InboxRow {
   updatedAt: string | null;
   /** When the agent last came to rest from working or waiting (AgentStatus.stoppedAt): it has had a turn. */
   stoppedAt?: string | null;
+  /** When it last had activity by its status (AgentStatus.activeAt): a turn starting, running or ending; never a park. */
+  activeAt?: string | null;
+  /** Messages held on the orchestrator for it to come up (Workstream.heldWaiting): it's starting, not Not running. */
+  heldWaiting?: number;
   /** When it entered its current status (AgentStatus.statusSince), when the status frame said. */
   statusSince?: string | null;
   message: string | null;
@@ -123,8 +134,8 @@ export function buildRows(projects: Project[], statusMap: Record<string, AgentSt
     const owner = p.ownerUsername ?? username;
     const workstreams = p.workstreams.filter(ws => !ws.archived);
     const list: Array<{
-      id?: string; name: string; sessionTitle?: string | null; sessionTitleSource?: string | null; spaceId?: string | null; spaceFixedAt?: string | null; askThread?: Workstream['askThread'];
-      explorerArchivedAt?: string | null;
+      id?: string; createdAt?: string; name: string; sessionTitle?: string | null; sessionTitleSource?: string | null; icon?: Workstream['icon']; spaceId?: string | null; spaceFixedAt?: string | null; askThread?: Workstream['askThread'];
+      explorerArchivedAt?: string | null; keptAsSessionAt?: string | null; heldWaiting?: number; automationAsk?: boolean;
     }> = workstreams.length > 0 ? workstreams : [{ id: undefined, name: 'main' }];
     for (const ws of list) {
       const session = sessionName(owner, p.name, 'agent', ws.name);
@@ -135,11 +146,16 @@ export function buildRows(projects: Project[], statusMap: Record<string, AgentSt
         projectName: p.name,
         workstream: ws.name,
         workstreamId: ws.id ?? null,
+        workstreamCreatedAt: ws.createdAt ?? null,
         sessionTitle: ws.sessionTitle ?? null,
         sessionTitleSource: ws.sessionTitleSource ?? null,
+        icon: ws.icon,
         spaceId: ws.spaceId ?? null,
         spaceFixed: ws.spaceFixedAt != null,
         ...(ws.explorerArchivedAt ? { explorerArchived: true } : {}),
+        ...(ws.keptAsSessionAt ? { keptAsSession: true } : {}),
+        ...(ws.automationAsk ? { automationAsk: true } : {}),
+        ...(ws.heldWaiting ? { heldWaiting: ws.heldWaiting } : {}),
         ...(ws.askThread ? {
           askTitle: ws.askThread.title?.trim() || null,
           askThreadId: ws.askThread.id,
@@ -158,6 +174,7 @@ export function buildRows(projects: Project[], statusMap: Record<string, AgentSt
         waitingReason: st?.waitingReason ?? null,
         updatedAt: st?.updatedAt ?? p.lastActiveAt ?? null,
         stoppedAt: st?.stoppedAt ?? null,
+        activeAt: st?.activeAt ?? null,
         statusSince: st?.statusSince ?? null,
         message: st?.message?.trim() || null,
         contextTokens: st?.contextTokens ?? null,
@@ -386,13 +403,19 @@ export function waitingLabel(reason: AgentStatus['waitingReason']): string {
  * while the agent works.
  */
 export function statusLabel(row: Pick<InboxRow, 'status' | 'waitingReason' | 'ring' | 'review'>): string {
-  const pr = row.review?.pr != null ? ` #${row.review.pr}` : '';
   if (row.status === 'waiting') return waitingLabel(row.waitingReason);
-  if (row.ring === 'waiting') return statusText('Needs you', 'Devin');
-  if (row.ring === 'done') return statusText('Needs you', `review${pr} ready`);
+  if (row.ring === 'waiting' || row.ring === 'done') return reviewRingLabel(row, row.ring);
   if (row.status === 'working') return statusText('Working');
-  if (row.ring === 'reviewing') return statusText('Working', `reviewing${pr}`);
+  if (row.ring === 'reviewing') return reviewRingLabel(row, row.ring);
   return statusText(row.status === 'idle' ? 'Idle' : 'Not running');
+}
+
+/** What a session's review pane says of it (statusLabel): Devin asks, its review is ready, or it's still reading. */
+export function reviewRingLabel(row: Pick<InboxRow, 'review'>, ring: RingState): string {
+  const pr = row.review?.pr != null ? ` #${row.review.pr}` : '';
+  if (ring === 'waiting') return statusText('Needs you', 'Devin');
+  if (ring === 'done') return statusText('Needs you', `review${pr} ready`);
+  return statusText('Working', `reviewing${pr}`);
 }
 
 /**
@@ -401,7 +424,11 @@ export function statusLabel(row: Pick<InboxRow, 'status' | 'waitingReason' | 'ri
  * whatever the agent beside it last did), as in attention sorting.
  */
 export function stateSince(row: Pick<InboxRow, 'status' | 'ring' | 'review' | 'updatedAt'>): string | null {
-  if (!opensReview(row)) return row.updatedAt;
+  return opensReview(row) ? reviewSince(row) : row.updatedAt;
+}
+
+/** When a session's review entered the state it shows: a finished review's done, else its last change. */
+export function reviewSince(row: Pick<InboxRow, 'ring' | 'review' | 'updatedAt'>): string | null {
   return (row.ring === 'done' ? row.review?.doneAt : null) ?? row.review?.at ?? row.updatedAt;
 }
 

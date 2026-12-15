@@ -11,16 +11,22 @@ import { PROJECT_FOLDS_KEY } from '../../chat/sidebarGroups';
 import { revealProject } from '../../chat/revealProject';
 import { ChatChromeProvider } from './chatChrome';
 import { ProjectsList } from './ProjectsList';
+import { NewProjectContext } from './NewProjectHost';
 import { statusKey } from '../../utils/statusKey';
 import { sessionName } from '../../utils/sessionName';
-import { chatsApi, workstreamsApi } from '../../services/api';
+import { chatsApi, teamProjectsApi, usageSpendApi, workstreamsApi } from '../../services/api';
+import { resetSessionSpendForTests } from '../../usage/useSessionSpend';
 import { snackbarQueue } from '@launchpad-ui/components';
 import { useRailProjects } from '../../chat/sidebarRail';
 import { chatLiveKey } from '../../chat/chatLiveStatus';
 import { NOT_RUNNING_SECTION } from '../../chat/sidebarLayout';
+import { resetUnfoldedRuns } from '../../chat/automationRunGroups';
 
-const noBoxes: never[] = [];
-vi.mock('../../services/boxFeed', () => ({ boxFeed: { subscribe: () => () => {}, getSnapshot: () => noBoxes, reload: async () => {} } }));
+// session-spend-enabled (T11b): off unless a test turns it on.
+const spendMock = vi.hoisted(() => ({ on: false }));
+// The person's boxes (services/boxFeed.ts): none unless a test lists some.
+const boxesMock = vi.hoisted(() => ({ list: [] as unknown[] }));
+vi.mock('../../services/boxFeed', () => ({ boxFeed: { subscribe: () => () => {}, getSnapshot: () => boxesMock.list, reload: async () => {} } }));
 
 interface ProjectsState {
   projects: Project[];
@@ -34,16 +40,36 @@ let projectsState: ProjectsState;
 vi.mock('../../contexts/ProjectContext', () => ({ useProjects: () => ({ statusMap: {}, ...projectsState }) }));
 
 const automationIndex = new Map<string, { timezone?: string }>();
-vi.mock('../../chat/automationRunGroups', () => ({ useAutomationIndex: () => automationIndex }));
+// The simple UI's automations (chat/useAutomations.tsx): its pages and its list, off unless a test turns them on;
+// automations-enabled; and whether the list asked for the automation index (useAutomationIndex's `wanted`).
+const automationsMock = vi.hoisted(() => ({ pages: false, list: null as null | unknown[], flag: false, indexWanted: false }));
+vi.mock('../../chat/automationRunGroups', async importOriginal => ({
+  ...await importOriginal<typeof import('../../chat/automationRunGroups')>(),
+  useAutomationIndex: (wanted: boolean) => { automationsMock.indexWanted = wanted; return automationIndex; },
+}));
+vi.mock('../../chat/useAutomations', () => ({
+  useAutomationsEnabled: () => automationsMock.pages,
+  useAutomations: () => ({ enabled: automationsMock.pages, list: automationsMock.list, error: null, reload: async () => {} }),
+}));
 
 const mocks = vi.hoisted(() => ({
   projectsOn: false,
-  userProjects: null as null | Array<{ id: string; name: string; archived: boolean; lastActiveAt: string; checkouts?: Array<{ sessions: number; archived: boolean }> }>,
+  sessionIconsOn: false,
+  userProjects: null as null | Array<{ id: string; name: string; archived: boolean; lastActiveAt: string; checkouts?: Array<{ sessions: number; archived: boolean }>; team?: boolean; role?: string; added?: { by: string | null } }>,
+  teamOn: false,
   prs: null as unknown,
 }));
 vi.mock('../../flags', async importOriginal => {
   const actual = await importOriginal<typeof import('../../flags')>();
-  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key === 'user-projects-enabled' ? mocks.projectsOn as T : fallback) };
+  return {
+    ...actual,
+    useFlag: <T,>(key: string, fallback: T) => (key === 'user-projects-enabled' ? mocks.projectsOn as T
+      : key === 'project-icon-emoji-enabled' ? mocks.sessionIconsOn as T
+      : key === 'automations-enabled' ? automationsMock.flag as T
+      : key === 'chat-agents-panel-enabled' ? linksMock.agentsPanel as T
+      : key === 'agent-processes-enabled' ? mocks.teamOn as T
+      : key === 'session-spend-enabled' ? spendMock.on as T : fallback),
+  };
 });
 vi.mock('../dashboard/useDashboardData', () => ({
   usePolled: () => ({ data: mocks.prs, loading: false, error: null, refresh: () => {} }),
@@ -80,6 +106,7 @@ const spacesMock = vi.hoisted(() => ({ spaces: [] as Array<{ id: string; name: s
 // The asks and spawns the sessions nest by (simpleData.tsx links).
 const linksMock = vi.hoisted(() => ({
   links: [] as Array<{ projectId: string; workstream: string; parentProjectId: string; parentWorkstream: string }>,
+  agentsPanel: false,
   setUnseen: vi.fn(),
 }));
 // The open chats' live statuses (chat/chatLiveStatus.ts), by chatLiveKey; empty unless a test sets one.
@@ -89,7 +116,7 @@ const simpleData = () => ({
     spaces: { loaded: spacesMock.loaded, spaces: spacesMock.spaces, index: new Map(), current: true, colorOf: () => null },
     userProjects: { list: mocks.userProjects, failed: false, settled: true, reload: async () => {} },
   });
-vi.mock('./simpleData', () => ({ useSimpleData: () => simpleData(), useSimpleDataIfAny: () => simpleData() }));
+vi.mock('./simpleData', () => ({ useSimpleData: () => simpleData(), useSimpleDataIfAny: () => simpleData(), useProjectsDataIfAny: () => simpleData() }));
 
 // Touched a minute ago, for the sessions Older (chat/sidebarLayout.ts) must leave where they are.
 const JUST_NOW = new Date(Date.now() - 60_000).toISOString();
@@ -116,7 +143,14 @@ let host: HTMLDivElement;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   mocks.projectsOn = false;
+  mocks.sessionIconsOn = false;
   mocks.userProjects = null;
+  mocks.teamOn = false;
+  automationsMock.pages = false;
+  automationsMock.list = null;
+  automationsMock.flag = false;
+  automationsMock.indexWanted = false;
+  resetUnfoldedRuns();
   mocks.prs = null;
   pinned.pins = [];
   pinned.archived = 0;
@@ -124,6 +158,8 @@ beforeEach(() => {
   spacesMock.spaces = [];
   spacesMock.loaded = true;
   linksMock.links = [];
+  linksMock.agentsPanel = false;
+  boxesMock.list = [];
   pinned.pin.mockClear();
   localStorage.clear();
   resetSidebarViewForTests();
@@ -144,12 +180,14 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  spendMock.on = false;
+  resetSessionSpendForTests();
 });
 
 let at = '';
 function Where() { const l = useLocation(); at = `${l.pathname}${l.search}`; return null; }
 
-function show(path = '/chat') {
+function show(path = '/') {
   act(() => root.render(
     <ChatChromeProvider value={{ mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true }}>
       <MemoryRouter initialEntries={[path]}><ProjectsList /><Where /></MemoryRouter>
@@ -164,6 +202,36 @@ const groupNames = () => [...host.querySelectorAll('.chat-group-name, .pj-name')
 const rowNames = () => [...host.querySelectorAll('.chat-item .chat-item-name, .sc .sc-title')].map(n => n.textContent);
 const button = (name: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === name)!;
 const click = (el: Element) => act(() => { (el as HTMLElement).click(); });
+
+describe('ProjectsList, each session\'s own spend (T11b)', () => {
+  it('shows each row its figure, and whose it is and since when in the row\'s own tip, in the list rows and in the cards, with one read (Devin on #2552)', async () => {
+    spendMock.on = true;
+    const read = vi.spyOn(usageSpendApi, 'sessions').mockResolvedValue({ 'termag-main': 12.3, 'scratch-main': 0 });
+    rows = [{ ...row('termag'), workstreamId: 'termag-main' }, { ...row('scratch'), workstreamId: 'scratch-main' }];
+    for (const cards of [false, true]) {
+      mocks.projectsOn = cards;
+      await act(async () => { show(); });
+      await act(async () => {});
+      const figures = [...host.querySelectorAll('.chat-row-spend')].map(e => e.textContent);
+      expect(figures.sort()).toEqual(['$12', '–']);
+      const link = [...host.querySelectorAll<HTMLElement>(cards ? 'a.sc' : 'a.chat-item')].find(a => a.textContent?.includes('$12'))!;
+      // A bare "$12" on the row; its tip says it is that chat's, and since when.
+      expect(link.getAttribute('data-tip')).toContain('This chat: $12 spent since ');
+      expect(link.getAttribute('data-tip')).toContain(', its first day. An estimate at list prices');
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    read.mockRestore();
+  });
+
+  it('shows nothing while the flag is off, and asks nothing', async () => {
+    const read = vi.spyOn(usageSpendApi, 'sessions');
+    rows = [{ ...row('termag'), workstreamId: 'termag-main' }];
+    await act(async () => { show(); });
+    expect(host.querySelector('.chat-row-spend')).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    read.mockRestore();
+  });
+});
 
 describe('ProjectsList', () => {
   it('shows the loading row while the list loads, never "No sessions"', () => {
@@ -225,7 +293,7 @@ describe('ProjectsList', () => {
     expect(JSON.parse(localStorage.getItem(PROJECT_FOLDS_KEY)!)).toEqual({ 'repos:example-org/termag': true });
     act(() => root.unmount());
     root = createRoot(host);
-    show('/chat/p/termag');
+    show('/p/termag');
     expect(rowNames()).toContain('termag');
     expect(host.querySelector('.chat-item.active')?.getAttribute('aria-current')).toBe('page');
   });
@@ -239,6 +307,181 @@ describe('ProjectsList', () => {
     // 09:00 UTC is 01:00 in Los Angeles in November, as Tabs says.
     expect(rowNames()).toEqual([expect.stringMatching(/^nightly · .*01:00/)]);
     automationIndex.clear();
+  });
+
+  describe('Automations lists automations, not runs', () => {
+    const runRow = (projectId: string, workstream: string, status: InboxRow['status'] = 'idle'): InboxRow =>
+      ({ ...row(projectId, status), key: `${projectId}|${workstream}`, workstream, workstreamId: `${projectId}-${workstream}`, kind: 'automation' } as InboxRow);
+    // Half-hourly, as a babysitter: twelve runs, 10:00 to 15:30.
+    const babysitter = () => Array.from({ length: 12 }, (_, i) => runRow('babysitter', `run-20261116-${String(10 + Math.floor(i / 2)).padStart(2, '0')}${i % 2 ? '30' : '00'}`)).reverse();
+    const automation = (projectId: string, over: Record<string, unknown> = {}) => ({
+      id: `a-${projectId}`, projectId, projectName: projectId, schedule: '*/30 * * * *', timezone: 'UTC', enabled: true, pausedReason: null,
+      nextRunAt: null, lastRun: null, archived: false, owner: true, ...over,
+    });
+    const dockButton = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('.sb-dock button')].find(b => b.getAttribute('aria-label')?.startsWith(name));
+    const section = () => host.querySelector('[data-dock="automations"]');
+    const titles = () => [...(section()?.querySelectorAll('.sc .sc-title') ?? [])].map(n => n.childNodes[0]?.textContent);
+    const card = (name: string) => [...(section()?.querySelectorAll<HTMLAnchorElement>('.sc') ?? [])].find(a => a.querySelector('.sc-title')?.childNodes[0]?.textContent === name);
+
+    beforeEach(() => {
+      mocks.projectsOn = true;
+      automationsMock.pages = true;
+      automationsMock.list = [automation('babysitter')];
+      projectsState = { ...projectsState, projects: [project('termag', ['example-org/termag']), project('babysitter', ['example-org/observability'])] };
+      rows = [row('termag'), ...babysitter()];
+    });
+
+    it("is one card per automation, with its schedule and runs; the bottom row's count is automations", () => {
+      show();
+      expect(dockButton('Automations')?.getAttribute('aria-label')).toBe('Automations, 1');
+      click(dockButton('Automations')!);
+      expect(titles()).toEqual(['babysitter']);
+      expect(card('babysitter')?.querySelector('.sc-detail')?.textContent).toBe(' · every 30 min · 12 runs');
+      // No run is a card of its own, here or in the list.
+      expect(rowNames().filter(n => n?.includes('Mon'))).toEqual([]);
+    });
+
+    it("opens the automation's page, the simple UI's, else the full UI's", () => {
+      show();
+      click(dockButton('Automations')!);
+      expect(card('babysitter')?.getAttribute('href')).toBe('/automations/babysitter');
+      expect(card('babysitter')?.getAttribute('data-tip')).toMatch(/Its last run finished/);
+      automationsMock.pages = false;
+      show();
+      expect(card('babysitter')?.getAttribute('href')).toBe('/labs/automations/babysitter');
+    });
+
+    it('shows its newest runs under it, newest first and named by when they ran, then Show all on its page', () => {
+      show();
+      click(dockButton('Automations')!);
+      const chevron = section()!.querySelector<HTMLButtonElement>('button[aria-label="Show the runs of babysitter"]')!;
+      click(chevron);
+      const runs = [...section()!.querySelectorAll('.sc .sc-title')].slice(1).map(n => n.textContent);
+      expect(runs).toHaveLength(10);
+      expect(runs[0]).toMatch(/15:30/);
+      expect(runs[1]).toMatch(/15:00/);
+      // Under its automation a run isn't called by the automation's name.
+      expect(runs[0]).not.toMatch(/babysitter/);
+      expect(section()!.querySelector('.sb-runs-all')?.textContent).toBe('Show all 12 runs');
+      click(section()!.querySelector('button[aria-label="Hide the runs of babysitter"]')!);
+      expect(titles()).toEqual(['babysitter']);
+    });
+
+    it('marks a working run on its card and on the folded button', () => {
+      rows = [row('termag'), runRow('babysitter', 'run-20261116-1630', 'working'), ...babysitter()];
+      show();
+      expect(dockButton('Automations')?.hasAttribute('data-live')).toBe(true);
+      expect(dockButton('Automations')?.getAttribute('aria-label')).toBe('Automations, 1, a run is working');
+      click(dockButton('Automations')!);
+      expect(card('babysitter')?.dataset.state).toBe('working');
+      expect(card('babysitter')?.querySelector('.sc-detail')?.textContent).toBe(' · every 30 min · 1 running · 13 runs');
+      expect(card('babysitter')?.getAttribute('data-tip')).toMatch(/A run is working/);
+    });
+
+    it("leaves a run that needs you in Needs you, and says a paused automation is at rest", () => {
+      automationsMock.list = [automation('babysitter', { pausedReason: 'consecutive_failures' })];
+      rows = [row('termag'), { ...runRow('babysitter', 'run-20261116-1630', 'waiting'), waitingReason: 'user_input' } as InboxRow, ...babysitter()];
+      show();
+      expect(groupNames()[0]).toBe('Needs you');
+      expect(host.querySelector('[data-group="needs-you"] .sc-title')?.textContent).toMatch(/^babysitter · .*16:30/);
+      click(dockButton('Automations')!);
+      expect(card('babysitter')?.dataset.state).toBe('off');
+      expect(card('babysitter')?.getAttribute('data-tip')).toContain('The scheduler paused it: it kept failing. Resume clears the pause.');
+      expect(card('babysitter')?.querySelector('.sc-detail')?.textContent).toBe(' · paused: kept failing · 13 runs');
+      // Show all says the same count as the card: its page has every run (Bugbot, #1966).
+      click(section()!.querySelector('button[aria-label="Show the runs of babysitter"]')!);
+      expect(section()!.querySelector('.sb-runs-all')?.textContent).toBe('Show all 13 runs');
+    });
+
+    it("has Show its runs and Hide its runs in its menu, for a phone's long press", async () => {
+      show();
+      click(dockButton('Automations')!);
+      const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(i => i.textContent?.includes(text));
+      await act(async () => { card('babysitter')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+      expect([...document.querySelectorAll('[role="menuitem"]')].map(i => i.textContent)).toEqual(['Open', 'Open in new browser tab', 'Show its runs']);
+      await act(async () => { item('Show its runs')!.click(); });
+      expect(titles()).toHaveLength(11);
+      await act(async () => { card('babysitter')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+      await act(async () => { item('Hide its runs')!.click(); });
+      expect(titles()).toEqual(['babysitter']);
+    });
+
+    it("reads the automations before any run when the simple UI's list is off", () => {
+      automationsMock.pages = false;
+      automationsMock.flag = true;
+      rows = [row('termag')];
+      automationIndex.set('weekly', automation('weekly', { schedule: '0 9 * * 1' }));
+      show();
+      expect(automationsMock.indexWanted).toBe(true);
+      click(dockButton('Automations')!);
+      expect(titles()).toEqual(['weekly']);
+      expect(card('weekly')?.getAttribute('href')).toBe('/labs/automations/weekly');
+      automationIndex.clear();
+      // Not for someone without automations, and not with the flag off.
+      automationsMock.flag = false;
+      show();
+      expect(automationsMock.indexWanted).toBe(false);
+    });
+
+    it('nests what a run started under that run, once, and counts it as no run (Bugbot, #1966)', () => {
+      const ask = { ...runRow('babysitter', 'ask-t1'), sessionTitle: 'Check the flaky test' } as InboxRow;
+      rows = [row('termag'), ...babysitter(), ask];
+      linksMock.links = [{ projectId: 'babysitter', workstream: 'ask-t1', parentProjectId: 'babysitter', parentWorkstream: 'run-20261116-1530' }];
+      show('/p/babysitter?ws=run-20261116-1530');
+      click(dockButton('Automations')!);
+      expect(card('babysitter')?.querySelector('.sc-detail')?.textContent).toBe(' · every 30 min · 12 runs');
+      const shown = titles();
+      expect(shown.filter(t => t === 'Check the flaky test')).toHaveLength(1);
+      // Right under the run that started it.
+      expect(shown.slice(0, 3)).toEqual(['babysitter', expect.stringMatching(/15:30/), 'Check the flaky test']);
+      expect(section()!.querySelector('.sb-runs-all')?.textContent).toBe('Show all 12 runs');
+    });
+
+    it('put away, shows only the session on screen under its automation, not its whole run (Bugbot, #1966)', () => {
+      const ask = { ...runRow('babysitter', 'ask-t1'), sessionTitle: 'Check the flaky test' } as InboxRow;
+      rows = [row('termag'), ...babysitter(), ask];
+      linksMock.links = [{ projectId: 'babysitter', workstream: 'ask-t1', parentProjectId: 'babysitter', parentWorkstream: 'run-20261116-1530' }];
+      show('/p/babysitter?ws=ask-t1');
+      expect(titles()).toEqual(['babysitter', 'Check the flaky test']);
+    });
+
+    it('lists an automation before its first run', () => {
+      automationsMock.list = [automation('babysitter'), automation('weekly', { schedule: '0 9 * * 1' })];
+      show();
+      expect(dockButton('Automations')?.getAttribute('aria-label')).toBe('Automations, 2');
+      click(dockButton('Automations')!);
+      expect(titles()).toEqual(['babysitter', 'weekly']);
+      expect(card('weekly')?.querySelector('.sc-detail')?.textContent).toMatch(/no runs yet$/);
+    });
+
+    it('put away, still shows the run on screen under its automation, and the automation whose page is open', () => {
+      show('/p/babysitter?ws=run-20261116-1300');
+      expect(titles()).toEqual(['babysitter', expect.stringMatching(/13:00/)]);
+      act(() => root.unmount());
+      root = createRoot(host);
+      const scroll = vi.fn();
+      Element.prototype.scrollIntoView = scroll;
+      show('/automations/a-babysitter');
+      expect(titles()).toEqual(['babysitter']);
+      expect(card('babysitter')?.getAttribute('aria-current')).toBe('page');
+      // Brought into view, as the open session's card is (Bugbot, #1966).
+      expect(scroll.mock.contexts.some(el => (el as Element).closest?.('[data-dock="automations"]'))).toBe(true);
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    });
+
+    it("tells a screen reader its head's count is automations", () => {
+      automationsMock.list = [automation('babysitter'), automation('weekly', { schedule: '0 9 * * 1' })];
+      show();
+      click(dockButton('Automations')!);
+      expect(section()!.querySelector('.pj-head .chat-sr')?.textContent).toBe(', 2 automations');
+    });
+
+    it('keeps the run list as it was with the flag off', () => {
+      mocks.projectsOn = false;
+      localStorage.setItem(PROJECT_FOLDS_KEY, JSON.stringify({ automations: false }));
+      show();
+      expect(rowNames().filter(n => n?.startsWith('babysitter ·'))).toHaveLength(12);
+    });
   });
 
   it('gives each group its own list id, however alike their repositories read', () => {
@@ -255,11 +498,11 @@ describe('ProjectsList', () => {
     Element.prototype.scrollIntoView = scroll;
     rows = [];
     projectsState = { ...projectsState, projects: [], projectsLoaded: false };
-    show('/chat/p/termag');
+    show('/p/termag');
     expect(scroll).not.toHaveBeenCalled();
     rows = [row('termag'), row('scratch')];
     projectsState = { ...projectsState, projects: [project('termag', ['example-org/termag']), project('scratch', [])], projectsLoaded: true };
-    show('/chat/p/termag');
+    show('/p/termag');
     expect(scroll).toHaveBeenCalledTimes(1);
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
   });
@@ -268,7 +511,7 @@ describe('ProjectsList', () => {
     show();
     const scratch = [...host.querySelectorAll('.chat-item')].find(a => a.querySelector('.chat-item-name')?.textContent === 'scratch')!;
     expect(scratch.querySelector('.chat-item-tag')?.textContent).toBe('Lab');
-    expect(scratch.getAttribute('href')).toBe('/chat/p/scratch');
+    expect(scratch.getAttribute('href')).toBe('/p/scratch');
     const termag = [...host.querySelectorAll('.chat-item')].find(a => a.querySelector('.chat-item-name')?.textContent === 'termag')!;
     expect(termag.querySelector('.chat-item-tag')).toBeNull();
   });
@@ -276,6 +519,14 @@ describe('ProjectsList', () => {
 
 describe('ProjectsList under user-projects-enabled', () => {
   const withProject = (p: Project, userProjectId: string) => ({ ...p, userProjectId }) as Project;
+  // New project's host (NewProjectHost.tsx), as ChatApp has it: the row opens its dialog.
+  function showWithNewProject(open: () => void) {
+    act(() => root.render(
+      <ChatChromeProvider value={{ mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true }}>
+        <NewProjectContext.Provider value={open}><MemoryRouter initialEntries={['/']}><ProjectsList /><Where /></MemoryRouter></NewProjectContext.Provider>
+      </ChatChromeProvider>,
+    ));
+  }
   const pr = (projectId: string, number: number, mergedAt: string | null = null) => ({
     kind: 'pr', repo: 'example-org/termag', number, mergedAt, workstream: { projectId, workstream: 'main' },
   });
@@ -286,6 +537,25 @@ describe('ProjectsList under user-projects-enabled', () => {
       ...projectsState,
       projects: [withProject(project('termag', ['example-org/termag'], 'claude-chat', '2026-11-10T12:30:00Z'), 'up-t'), project('scratch', [], 'claude')],
     };
+  });
+
+  it('ends the projects with a quiet New project row that opens the dialog', () => {
+    const open = vi.fn();
+    showWithNewProject(open);
+    const row = host.querySelector<HTMLButtonElement>('.sb-new-project button')!;
+    expect(row.textContent?.trim()).toBe('New project');
+    // After the last project's group, before the bottom row.
+    const items = [...host.querySelectorAll('.chat-projects > li')];
+    const at = items.findIndex(li => li.classList.contains('sb-new-project'));
+    expect(items.slice(0, at).some(li => li.classList.contains('chat-group'))).toBe(true);
+    expect(items.slice(at + 1).some(li => li.matches('.chat-group:not(.sb-archived)'))).toBe(false);
+    click(row);
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('has no New project row without the dialog (outside its host)', () => {
+    show();
+    expect(host.querySelector('.sb-new-project')).toBeNull();
   });
 
   it("keeps the repository sets' names until the projects are read, then names the groups by project", () => {
@@ -306,14 +576,15 @@ describe('ProjectsList under user-projects-enabled', () => {
     show();
     expect(groupNames()).toEqual(['Termag web', 'No repo', 'Brand new']);
     const fresh = host.querySelector('[data-group="userproject:up-new"]')!;
-    // No "No sessions yet" row and no count: the head says it to a screen reader, and shows its + always.
+    // No "No sessions yet" row and no count: the head says it to a screen reader. Its + is with the head's other
+    // controls, shown on hover or focus in the same place, not a resting mark that moves when they show.
     expect(fresh.querySelector('.pj-head')?.hasAttribute('data-empty')).toBe(true);
     expect(fresh.querySelector('.pj-count')).toBeNull();
-    expect(fresh.querySelector('.pj-lone')).toBeTruthy();
+    expect(fresh.querySelector('.pj-over [aria-label="New session in Brand new"]')).toBeTruthy();
     expect(fresh.querySelector('.pj-fold')?.textContent).toContain('no sessions yet: start one');
     expect(fresh.textContent).not.toContain('New session here');
     click(fresh.querySelector('.pj-fold')!);
-    expect(at).toBe('/chat/new?project=up-new');
+    expect(at).toBe('/new?project=up-new');
     // A fold kept from before (an empty project has nothing to fold) doesn't take that away.
     localStorage.setItem(PROJECT_FOLDS_KEY, JSON.stringify({ 'userproject:up-new': true }));
     act(() => root.unmount());
@@ -321,9 +592,55 @@ describe('ProjectsList under user-projects-enabled', () => {
     show();
     const kept = host.querySelector('[data-group="userproject:up-new"]')!;
     expect(kept.querySelector('.pj-head')?.hasAttribute('data-empty')).toBe(true);
-    expect(kept.querySelector('.pj-folded-mark')).toBeNull();
+    expect(kept.querySelector('.pj-chev')).toBeNull();
     click(kept.querySelector('.pj-fold')!);
-    expect(at).toBe('/chat/new?project=up-new');
+    expect(at).toBe('/new?project=up-new');
+  });
+
+  it('puts team projects in a section of their own after the person\'s, marked, with a "new" dot until opened (T9)', async () => {
+    mocks.teamOn = true;
+    mocks.userProjects = [
+      { id: 'up-t', name: 'Termag web', archived: false, lastActiveAt: '2026-11-10T12:30:00Z' },
+      { id: 'up-team', name: 'Team thing', archived: false, lastActiveAt: '2026-11-10T13:00:00Z', team: true, role: 'editor', added: { by: 'Alice' } },
+    ];
+    const seen = vi.spyOn(teamProjectsApi, 'seen').mockResolvedValue({});
+    show();
+    expect(groupNames()).toEqual(['Termag web', 'No repo', 'Team thing']);
+    const head = host.querySelector('.sb-team-head')!;
+    expect(head.textContent).toBe('Team projects');
+    expect(head.nextElementSibling?.getAttribute('data-group')).toBe('userproject:up-team');
+    const team = host.querySelector('[data-group="userproject:up-team"]')!;
+    expect(team.querySelector('.pj-team')).toBeTruthy();
+    expect(team.querySelector('.pj-added')?.getAttribute('data-tip')).toBe('New: Alice added you');
+    expect(team.querySelector('.pj-fold')?.textContent).toContain('team project, new: alice added you');
+    expect(host.querySelector('[data-group="userproject:up-t"] .pj-team')).toBeNull();
+    await act(async () => { click(team.querySelector('.pj-fold')!); });
+    expect(seen).toHaveBeenCalledWith('up-team');
+    // Without agent-processes-enabled it's a plain project, in its place.
+    mocks.teamOn = false;
+    show();
+    expect(groupNames()).toEqual(['Team thing', 'Termag web', 'No repo']);
+    expect(host.querySelector('.sb-team-head, .pj-team, .pj-added')).toBeNull();
+    seen.mockRestore();
+  });
+
+  it("marks a new team project seen from its + too, and again after someone adds the person back (Bugbot)", async () => {
+    mocks.teamOn = true;
+    const team = (added: boolean) => [{ id: 'up-team', name: 'Team thing', archived: false, lastActiveAt: '2026-11-10T13:00:00Z', team: true, role: 'editor', ...(added ? { added: { by: 'Alice' } } : {}) }];
+    mocks.userProjects = team(true);
+    const seen = vi.spyOn(teamProjectsApi, 'seen').mockResolvedValue({});
+    show();
+    const plus = () => host.querySelector<HTMLElement>('[data-group="userproject:up-team"] [aria-label="New session in Team thing"]')!;
+    await act(async () => { click(plus()); });
+    expect(seen).toHaveBeenCalledTimes(1);
+    // Seen, then removed and added back: new again, and marked seen again.
+    mocks.userProjects = team(false);
+    show();
+    mocks.userProjects = team(true);
+    show();
+    await act(async () => { click(host.querySelector('[data-group="userproject:up-team"] .pj-fold')!); });
+    expect(seen).toHaveBeenCalledTimes(2);
+    seen.mockRestore();
   });
 
   it("doesn't call a project with sessions empty while the project list hasn't put them under it", () => {
@@ -352,7 +669,7 @@ describe('ProjectsList under user-projects-enabled', () => {
     expect(count.textContent).toBe('2 PRs');
     expect(count.getAttribute('aria-label')).toBe('2 PRs open in Termag web: open the latest session with one');
     click(count);
-    expect(at).toBe('/chat/p/termag');
+    expect(at).toBe('/p/termag');
     expect(host.querySelector('[data-group="no-repo"] .chat-group-prs')).toBeNull();
   });
 
@@ -392,7 +709,7 @@ describe('ProjectsList under user-projects-enabled', () => {
     expect(host.querySelector('[data-group="no-repo"] .chat-project-menu')).toBeNull();
     await act(async () => { head.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
     expect([...document.querySelectorAll('[role="menuitem"]')].map(i => i.querySelector('[slot="label"]')?.textContent))
-      .toEqual(['New session here', 'Rename project…', 'Change icon…', 'Archive project…']);
+      .toEqual(['New session here', 'Project settings…', 'Archive project…']);
   });
 
   it("keeps a project's dialog open when its group goes away (an archive takes it)", async () => {
@@ -401,6 +718,10 @@ describe('ProjectsList under user-projects-enabled', () => {
     const head = host.querySelector('[data-group="userproject:up-t"] .pj-head')!;
     await act(async () => { head.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
     await act(async () => { ([...document.querySelectorAll('[role="menuitem"]')][1] as HTMLElement).click(); });
+    expect(document.querySelector('.chat-ps-dialog')).toBeTruthy();
+    // A settings row opens its own dialog in the settings' place (ProjectDialogs' onSwitch).
+    await act(async () => { ([...document.querySelectorAll<HTMLButtonElement>('.chat-ps-dialog button')].find(b => b.textContent === 'Rename…')!).click(); });
+    expect(document.querySelector('.chat-ps-dialog')).toBeNull();
     expect(document.querySelector('.chat-project-dialog')).toBeTruthy();
     // The project archived: its group is gone, the dialog stays.
     mocks.userProjects = [{ id: 'up-t', name: 'Termag web', archived: true, lastActiveAt: '2026-11-10T12:30:00Z' }];
@@ -451,6 +772,21 @@ describe('ProjectsList under user-projects-enabled', () => {
       expect(names('older')).toEqual(['b', 'c']);
     });
 
+    it('keeps a session out of Older while an ask it started, out of the list, was active lately (chat-agents-panel-enabled, Bugbot)', () => {
+      const fiveAgo = new Date(Date.now() - 5 * 60_000).toISOString();
+      const own = (r: InboxRow) => [statusKey(r.instanceId, sessionName(r.owner, r.projectName, 'agent', r.workstream)), { status: r.status, updatedAt: r.updatedAt }];
+      // a's ask (c) finished a turn five minutes ago; a and b haven't been touched since 11-01.
+      const c = { ...ws('termag', 'c', 'idle'), updatedAt: fiveAgo, statusSince: fiveAgo, stoppedAt: fiveAgo };
+      rows = [ws('termag', 'main', 'working'), ws('termag', 'a'), ws('termag', 'b'), c];
+      projectsState = { ...projectsState, statusMap: Object.fromEntries([c].map(own)) };
+      linksMock.links = [{ projectId: 'termag', workstream: 'c', parentProjectId: 'termag', parentWorkstream: 'a' }];
+      linksMock.agentsPanel = true;
+      show();
+      expect(names()).toEqual(['termag', 'a']);
+      click(dockButton('Older')!);
+      expect(names('older')).toEqual(['b']);
+    });
+
     it('opens Older at the end of the list from its button, and keeps it open in this browser', () => {
       show();
       click(dockButton('Older')!);
@@ -467,7 +803,7 @@ describe('ProjectsList under user-projects-enabled', () => {
     });
 
     it('never moves the session on screen, and moves nothing after Never', () => {
-      show('/chat/p/termag?ws=b');
+      show('/p/termag?ws=b');
       expect(names()).toHaveLength(2);
       expect(dockButton('Older')?.getAttribute('aria-label')).toBe('Older, 2');
       setSidebarView({ olderDays: 0 });
@@ -491,7 +827,7 @@ describe('ProjectsList under user-projects-enabled', () => {
       rows = [...rows, { ...ws('termag', 'q', 'waiting'), waitingReason: 'approval' }];
       show();
       expect(groupNames().slice(0, 2)).toEqual(['Pinned', 'Needs you']);
-      expect([...group('pinned').querySelectorAll('.sc')].map(c => c.getAttribute('href'))).toEqual(['/chat/p/termag?ws=c', '/chat/p/termag?ws=a']);
+      expect([...group('pinned').querySelectorAll('.sc')].map(c => c.getAttribute('href'))).toEqual(['/p/termag?ws=c', '/p/termag?ws=a']);
       expect(dockButton('Older')?.getAttribute('aria-label')).toBe('Older, 1');
     });
 
@@ -515,7 +851,7 @@ describe('ProjectsList under user-projects-enabled', () => {
 
     it("pins and unpins from a card's menu", async () => {
       show();
-      const card = () => [...host.querySelectorAll('.sc-li')].find(li => li.querySelector('.sc')?.getAttribute('href') === '/chat/p/termag')!;
+      const card = () => [...host.querySelectorAll('.sc-li')].find(li => li.querySelector('.sc')?.getAttribute('href') === '/p/termag')!;
       await act(async () => { card().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
       const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(i => i.textContent?.includes(text));
       await act(async () => { item('Pin to top')!.click(); });
@@ -553,6 +889,70 @@ describe('ProjectsList under user-projects-enabled', () => {
       expect(names('status:recent')).toEqual(['a']);
     });
 
+    // : a working ask sat alone at the top of Working, cut off from its idle parent in Idle.
+    it('groups by Status with a session and what it started together, nested, in the most active section', () => {
+      setSidebarView({ olderDays: 0, groupBy: 'status' });
+      rows = [ws('termag', 'main', 'idle'), ws('termag', 'a', 'working'), ws('termag', 'b', 'idle'), ws('termag', 'c', 'idle')];
+      linksMock.links = ['a', 'b'].map(w => ({ projectId: 'termag', workstream: w, parentProjectId: 'termag', parentWorkstream: 'main' }));
+      show();
+      expect(groupNames()).toEqual(['Working', 'Idle']);
+      const cards = (key: string) => [...group(key).querySelectorAll<HTMLElement>('.sc-wrap')]
+        .map(w => `${w.style.getPropertyValue('--sc-depth') || '0'}:${w.querySelector('.sc-title')?.textContent}`);
+      expect(cards('status:working')).toEqual(['0:termag', '1:a', '1:b']);
+      expect(cards('status:recent')).toEqual(['0:c']);
+      // Each card still shows its own status: the parent and b are idle, a works.
+      expect([...group('status:working').querySelectorAll<HTMLElement>('.sc')].map(c => c.dataset.state)).toEqual(['done', 'working', 'done']);
+      // Once a is done too, the tree is Idle, still nested.
+      rows = rows.map(r => (r.workstream === 'a' ? { ...r, status: 'idle' as const } : r));
+      show();
+      expect(groupNames()).toEqual(['Idle']);
+      expect(cards('status:recent')).toEqual(['0:termag', '1:a', '1:b', '0:c']);
+    });
+
+    // : "clicking on subagent sometimes moves it to not running". Its box had parked: the card read Idle
+    // (the hooks' last word) until it was opened, then Not running (its chat's line), and moved to the end of the list.
+    it('files a session on a parked box under Not running whether it is open or not, so opening it moves nothing', () => {
+      setSidebarView({ olderDays: 0, groupBy: 'status' });
+      projectsState = { ...projectsState, projects: [{ ...termag(), instanceId: 'box-p' } as Project] };
+      boxesMock.list = [{ id: 'box-p', name: 'termag-7', kind: 'ec2', status: 'stopped', ec2InstanceId: 'i-7' }];
+      rows = [ws('termag', 'main', 'working'), { ...ws('termag', 'a', 'idle'), instanceId: 'box-p' }];
+      const notRunning = () => dockButton('Not running')?.getAttribute('aria-label');
+      try {
+        show();
+        expect(groupNames()).toEqual(['Working']);
+        expect(notRunning()).toBe('Not running, 1');
+        // Its clock counts from when the box went down, not from its last turn days ago.
+        boxesMock.list = [{ ...(boxesMock.list[0] as object), downSince: new Date(Date.now() - 5 * 60_000).toISOString() }];
+        act(() => { dockButton('Not running')!.click(); });
+        expect(group(NOT_RUNNING_SECTION).querySelector('.sc-chip')?.textContent).toBe('5m');
+        act(() => { dockButton('Not running')!.click(); });
+        // Open it: its chat says the box is down, and it stays where it was (the bottom row's section shows it, folded).
+        liveMock.map.set(chatLiveKey('termag', 'a'), { tone: 'off', text: 'Not running · box is stopped, sending a message starts it', preview: null });
+        // A fresh router, so the route is the session's (a MemoryRouter keeps its first entry across renders).
+        act(() => root.unmount());
+        root = createRoot(host);
+        show('/p/termag?ws=a');
+        expect(notRunning()).toBe('Not running, 1');
+        expect(group(NOT_RUNNING_SECTION).querySelector<HTMLElement>('.sc')?.dataset.state).toBe('off');
+        // Nor when the chat couldn't reach the box at all: that's the box being down, not a turn that needs you.
+        liveMock.map.set(chatLiveKey('termag', 'a'), { tone: 'error', text: "Needs you · The box's agent is offline", preview: null });
+        show('/p/termag?ws=a');
+        expect(groupNames()).toEqual(['Working', 'Not running']);
+        // Sending a message starts the box: that is newer, and it's Working.
+        liveMock.map.set(chatLiveKey('termag', 'a'), { tone: 'working', text: 'Working · starting the box…', preview: null });
+        show('/p/termag?ws=a');
+        expect(names('status:working')).toEqual(['termag', 'a']);
+        // Once its box is up again, it's Idle.
+        boxesMock.list = [{ id: 'box-p', name: 'termag-7', kind: 'ec2', status: 'ready', ec2InstanceId: 'i-7' }];
+        liveMock.map.clear();
+        show();
+        expect(groupNames()).toEqual(['Working', 'Idle']);
+        expect(notRunning()).toBeUndefined();
+      } finally {
+        liveMock.map.clear();
+      }
+    });
+
     // From review: "not running should go in the bottom button bar when it's collapsed".
     it("folds Group by Status's Not running into the bottom row, opens it at the list's end, and folds it back", () => {
       setSidebarView({ olderDays: 0, groupBy: 'status' });
@@ -577,7 +977,7 @@ describe('ProjectsList under user-projects-enabled', () => {
       // Folded, it still shows the session on screen, as Older does.
       act(() => root.unmount());
       root = createRoot(host);
-      show('/chat/p/termag?ws=b');
+      show('/p/termag?ws=b');
       expect(names(NOT_RUNNING_SECTION)).toEqual(['b']);
     });
 
@@ -600,8 +1000,11 @@ describe('ProjectsList under user-projects-enabled', () => {
       const desktop = group('space:Desktop').querySelector('.pj-head')!;
       expect(desktop.hasAttribute('data-empty')).toBe(true);
       click(desktop.querySelector('.pj-fold')!);
-      expect(at).toBe('/chat/new?space=Desktop');
+      expect(at).toBe('/new?space=Desktop');
       expect(names('space:(none)')).toEqual(['a']);
+      // Spaces mix projects, so a card keeps its project's icon, as by Status.
+      expect(host.querySelector('.sc .pg')).toBeTruthy();
+      expect(host.querySelector('.sc .sc-model-icon')).toBeNull();
       // Until the spaces are read, nothing is placed (it would all be under No space, then move).
       spacesMock.loaded = false;
       show();
@@ -653,7 +1056,7 @@ describe('ProjectsList under user-projects-enabled', () => {
       rows = [...rows, { ...ws('peter', 'main', 'idle'), shared: true, owner: 'peter' }, { ...ws('peter', 'aurora', 'idle'), shared: true, owner: 'peter' }];
       projectsState = { ...projectsState, projects: [termag(), project('peter', ['example-org/termag'])] };
       pinned.pins = [{ workstreamId: 't-aurora', projectId: 'peter', workstream: 'aurora', pinnedAt: '2026-11-13T10:00:00Z' }];
-      show('/chat/p/peter');
+      show('/p/peter');
       // One shared session is pinned: Shared lists the other, and says one.
       expect(dockButton('Shared with me')?.getAttribute('aria-label')).toBe('Shared with me, 1');
       // Closed, Shared still shows the one on screen.
@@ -703,17 +1106,55 @@ describe('ProjectsList: session cards (user-projects-enabled)', () => {
           review: r.review as unknown as InboxRow['review'] }];
         projectsState = { ...projectsState, statusMap: ownStatusOf(rows) };
         liveMock.map.set(chatLiveKey('termag', 'main'), parked);
-        show('/chat/p/termag');
+        show('/p/termag');
         expect(groupNames(), r.ring).toEqual(['Needs you']);
         const card = host.querySelector<HTMLElement>('[data-group="needs-you"] .sc')!;
         expect(card.querySelector('.sc-chip')?.textContent, r.ring).toBe('9m');
         expect(card.dataset.tip, r.ring).toContain('Needs you · ');
         expect(card.dataset.tip, r.ring).not.toContain('Not running');
       }
-      // With the box up the open chat's live line still leads, as before.
+      // With the box up, the review still leads: the open chat knows nothing of it.
       liveMock.map.set(chatLiveKey('termag', 'main'), { tone: 'idle', text: 'Idle · your turn', preview: null });
-      show('/chat/p/termag');
-      expect(host.querySelector('[data-group="needs-you"] .sc')).toBeNull();
+      show('/p/termag');
+      expect(groupNames()).toEqual(['Needs you']);
+    } finally {
+      liveMock.map.clear();
+    }
+  });
+
+  // From review: "if I have a session in Idle and i click to a different session, that section header changes to
+  // Needs you.... why????" His Review with Devin had finished in a review pane, unseen. A card keeps its section when
+  // you open it or leave it.
+  it('keeps a session in the same section open or not: a review it holds needs you either way, until it is looked at', () => {
+    mocks.projectsOn = true;
+    const other = { ...row('termag'), key: 'termag|b', workstream: 'b', statusSince: minutesAgo(30), updatedAt: minutesAgo(30) };
+    const ready = { ...row('termag'), statusSince: minutesAgo(240), updatedAt: minutesAgo(240), ring: 'done' as const, band: 'attention' as const,
+      review: { pr: 1463, state: 'done', doneAt: minutesAgo(9) } as unknown as InboxRow['review'] };
+    const idle = { tone: 'idle', text: 'Idle · your turn', preview: null };
+    const at = (path: string, open: string | null) => {
+      liveMock.map.clear();
+      if (open) liveMock.map.set(chatLiveKey('termag', open), idle);
+      act(() => root.unmount());
+      root = createRoot(host);
+      show(path);
+      return Object.fromEntries([...host.querySelectorAll<HTMLElement>('.chat-group')].map(g => [g.dataset.group,
+        [...g.querySelectorAll('.sc .sc-title')].map(n => n.textContent)]).filter(([, names]) => (names as string[]).length));
+    };
+    try {
+      setSidebarView({ groupBy: 'status', showIdle: true, olderDays: 0 });
+      rows = [ready, other];
+      projectsState = { ...projectsState, statusMap: ownStatusOf(rows) };
+      // Open it, then click to the other session: Needs you both times, with the review's words and clock.
+      expect(at('/p/termag', 'main')).toEqual({ 'needs-you': ['termag'], 'status:recent': ['b'] });
+      const card = host.querySelector<HTMLElement>('[data-group="needs-you"] .sc')!;
+      expect(card.dataset.tip).toContain('Needs you · review #1463 ready');
+      expect(card.querySelector('.sc-chip')?.textContent).toBe('9m');
+      expect(at('/p/termag?ws=b', 'b')).toEqual({ 'needs-you': ['termag'], 'status:recent': ['b'] });
+      expect(host.querySelector('[data-group="needs-you"] .sc .sc-chip')?.textContent).toBe('9m');
+      // Looked at (the Review tab marks it seen; the sweep drops the ring): Idle, open or not.
+      rows = [{ ...ready, ring: null, band: 'other' }, other];
+      expect(at('/p/termag', 'main')).toEqual({ 'status:recent': ['termag', 'b'] });
+      expect(at('/p/termag?ws=b', 'b')).toEqual({ 'status:recent': ['termag', 'b'] });
     } finally {
       liveMock.map.clear();
     }
@@ -733,7 +1174,7 @@ describe('ProjectsList: session cards (user-projects-enabled)', () => {
     expect(card.dataset.tip).not.toContain('Not running for');
   });
 
-  it('draws a session as a card: the project icon with the model mark, the title, the time in its status', () => {
+  it("draws a session as a card: the model's mark, the title, the time in its status", () => {
     mocks.projectsOn = true;
     show();
     const card = host.querySelector<HTMLElement>('.sc')!;
@@ -742,8 +1183,12 @@ describe('ProjectsList: session cards (user-projects-enabled)', () => {
     // The time is its own box beside the mark's, so the two centre on one line (sessionCard.css).
     expect(card.querySelector('.sc-chip > .sc-chip-mark + .sc-chip-time')?.textContent).toBe('14m');
     expect(card.querySelector('.sc-chip')?.getAttribute('data-kind')).toBe('done');
-    expect(card.querySelector('.pg-letter')?.textContent).toBe('T');
-    expect(card.querySelector('.sc-mark')?.getAttribute('data-tip')).toBe('Claude');
+    // under its project's head the card's icon is the model's (the project's would repeat the head's).
+    // (a user took the Claude mark for a "stopped" indicator): its tooltip names it as the model, and a screen reader
+    // hears the model too (the icon is aria-hidden).
+    expect(card.querySelector('.pg')).toBeNull();
+    expect(card.querySelector('.sc-l1 > .sc-model-icon[data-maker="claude"]')?.getAttribute('data-tip')).toBe('Model: Claude');
+    expect(card.querySelector(':scope > .chat-sr')?.textContent).toBe(', Idle, runs on Claude');
     expect(card.dataset.tip).toContain('Idle for 14m: it finished its turn');
     // Compact is the first line alone; the tabs' rows are gone.
     expect(card.querySelector('.sc-l2')).toBeNull();
@@ -767,13 +1212,64 @@ describe('ProjectsList: session cards (user-projects-enabled)', () => {
     mocks.projectsOn = true;
     const open = (number: number) => ({ kind: 'pr', repo: 'example-org/termag', number, mergedAt: null, workstream: { projectId: 'termag', workstream: 'main' } });
     mocks.prs = { connected: true, lanes: [{ id: 'mine', label: 'Mine', rows: [open(1802), open(1803)] }] };
+    // By status, where the card keeps its project's icon.
+    setSidebarView({ groupBy: 'status' });
     show();
     expect(host.querySelector('.sc .pg')?.getAttribute('data-tip')).toContain('1 session · 2 PRs');
   });
 
+  // : "when grouped by project, showing the project icon on the sessions is redundant anyways".
+  it("shows the model as a card's icon under its project's head, in either density, and nowhere else on the card", () => {
+    mocks.projectsOn = true;
+    setSidebarView({ density: 'standard' });
+    show();
+    const cards = [...host.querySelectorAll<HTMLElement>('.sc')];
+    expect(cards.map(c => c.querySelector('.sc-l1 > .sc-model-icon')?.getAttribute('data-maker'))).toEqual(['claude']);
+    expect(host.querySelector('.sc .pg, .sc .sc-model')).toBeNull();
+    // The heads keep their projects' icons.
+    expect(host.querySelector('.pj-head .pg-letter')?.textContent).toBe('T');
+  });
+
+  // Devin, #1982: a child from another project nests under its parent's head, where its icon repeats nothing.
+  it("keeps the project icon on a session from another project nested under a parent's head", () => {
+    mocks.projectsOn = true;
+    projectsState = { ...projectsState, projects: [...projectsState.projects, project('desk', ['example-org/termag-desktop'])] };
+    rows = [rows[0], { ...row('desk'), key: 'desk|ask-1', workstream: 'ask-1', statusSince: minutesAgo(5) }];
+    linksMock.links = [{ projectId: 'desk', workstream: 'ask-1', parentProjectId: 'termag', parentWorkstream: 'main' }];
+    show();
+    const icons = [...host.querySelectorAll<HTMLElement>('.sc')]
+      .map(c => [c.querySelector('.sc-title')?.textContent, c.querySelector('.sc-l1 > .sc-model-icon') ? 'model' : c.querySelector('.pg-letter')?.textContent]);
+    expect(icons).toEqual([['termag', 'model'], ['ask-1', 'T']]);
+  });
+
+  it('keeps the project icon where projects mix: Standard names the model, muted, Compact leaves it to the tooltip', () => {
+    mocks.projectsOn = true;
+    // A session on another engine: the row's harness names it (chat/modelMark.ts).
+    rows = [{ ...rows[0], provider: 'cursor-chat' }];
+    setSidebarView({ groupBy: 'status' });
+    show();
+    const termag = () => [...host.querySelectorAll<HTMLElement>('.sc')].find(c => c.querySelector('.sc-title')?.textContent === 'termag')!;
+    expect(termag().querySelector('.pg-letter')?.textContent).toBe('T');
+    expect(termag().querySelector('.pg')?.getAttribute('data-tip')).toContain('Model: Cursor');
+    expect(host.querySelector('.sc .sc-model-icon, .sc .sc-model')).toBeNull();
+    expect(termag().querySelector(':scope > .chat-sr')?.textContent).toBe(', Idle, runs on Cursor');
+    act(() => setSidebarView({ density: 'standard' }));
+    const named = [...host.querySelectorAll<HTMLElement>('.sc .sc-l2 > .sc-model:last-child')];
+    expect(named.map(n => [n.dataset.maker, n.textContent, n.dataset.tip])).toEqual([['cursor', 'Cursor', 'Model: Cursor']]);
+  });
+
+  it("keeps the project icon in Needs you under Group by Project, where sessions of several projects mix", () => {
+    mocks.projectsOn = true;
+    rows = [{ ...row('termag', 'waiting'), waitingReason: 'approval', statusSince: minutesAgo(3) }, { ...rows[0], key: 'termag|b', workstream: 'b' }];
+    show();
+    expect(host.querySelector('[data-group="needs-you"] .sc .pg-letter')?.textContent).toBe('T');
+    expect(host.querySelector('[data-group="needs-you"] .sc-model-icon')).toBeNull();
+    expect(host.querySelector('.chat-group:not([data-group="needs-you"]) .sc .sc-model-icon')).toBeTruthy();
+  });
+
   it('marks the open session with aria-current, and nests what it started', () => {
     mocks.projectsOn = true;
-    show('/chat/p/termag');
+    show('/p/termag');
     expect(host.querySelector('.sc')?.getAttribute('aria-current')).toBe('page');
   });
 
@@ -847,6 +1343,15 @@ describe('ProjectsList: Sort by recent activity (user-projects-enabled, chat/sid
     expect(names(TERMAG)).toEqual(['a', 'c', 'b']);
     act(() => setSidebarView({ sort: 'created' }));
     expect(names(TERMAG)).toEqual(['b', 'a', 'c']);
+  });
+
+  it("sorts a session by its own activity, never by an ask of its that's out of the list (chat-agents-panel-enabled, Bugbot)", () => {
+    // c's ask d works now; c itself was last active at 12:10, after a's 12:30.
+    setRows([...rows, ws('termag', 'd', 'working', T('12:40'))]);
+    linksMock.links = [{ projectId: 'termag', workstream: 'd', parentProjectId: 'termag', parentWorkstream: 'c' }];
+    linksMock.agentsPanel = true;
+    show();
+    expect(names(TERMAG)).toEqual(['a', 'c', 'b']);
   });
 
   it('orders the groups by their most recently active session, a working one first', () => {
@@ -934,7 +1439,7 @@ describe('ProjectsList: Sort by recent activity (user-projects-enabled, chat/sid
   });
 
   it('never moves the open session for its own activity', () => {
-    show('/chat/p/termag?ws=c');
+    show('/p/termag?ws=c');
     expect(names(TERMAG)).toEqual(['a', 'c', 'b']);
     // Working in it would put it first; it keeps its place. Another session's activity still moves that one.
     setRows([rows[0], rows[1], ws('termag', 'c', 'working', T('12:58')), rows[3]]);
@@ -993,7 +1498,7 @@ describe('ProjectsList: archived sessions (user-projects-enabled)', () => {
   it('stays where it is while it is open', () => {
     mocks.projectsOn = true;
     rows = [row('termag'), archived()];
-    show('/chat/p/termag?ws=cmdk');
+    show('/p/termag?ws=cmdk');
     expect(titles('[data-project-group="project"]')).toEqual(expect.arrayContaining(['⌘K on phones']));
   });
 
@@ -1097,7 +1602,7 @@ describe('ProjectsList: a card\'s hover actions (user-projects-enabled)', () => 
     await flush();
     expect(mark).toHaveBeenCalledWith('termag', 'termag-cmdk', true);
     expect(plan).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain('Archived “⌘K on phones”');
+    expect(document.body.textContent).toContain('Archived ⌘K on phones');
     // Undo clears the mark.
     const undo = [...document.querySelectorAll<HTMLButtonElement>('.sb-toast button')].find(b => b.textContent === 'Undo')!;
     await act(async () => { undo.click(); });
@@ -1116,7 +1621,7 @@ describe('ProjectsList: a card\'s hover actions (user-projects-enabled)', () => 
     expect(plan).toHaveBeenCalledWith('solo');
     expect(archive).toHaveBeenCalledWith('solo');
     expect(document.querySelector('.chat-archived-confirm-dialog')).toBeNull();
-    expect(document.body.textContent).toContain('Archived “solo”');
+    expect(document.body.textContent).toContain('Archived solo');
 
     archive.mockClear();
     plan.mockResolvedValue({ box: { action: 'stop', id: 'b1', name: 'demo-box' } });
@@ -1143,7 +1648,7 @@ describe('ProjectsList: a card\'s hover actions (user-projects-enabled)', () => 
     await flush();
     expect(reopen).toHaveBeenCalledWith('solo');
     // Still pending (the box's agent isn't back): it says so, and the list isn't read yet.
-    expect(document.body.textContent).toContain('Bringing “solo” back');
+    expect(document.body.textContent).toContain('Bringing solo back');
     expect(reload).not.toHaveBeenCalled();
     plan.mockRestore(); archive.mockRestore(); reopen.mockRestore();
   });
@@ -1155,36 +1660,36 @@ describe('ProjectsList: a card\'s hover actions (user-projects-enabled)', () => 
     const plan = vi.spyOn(chatsApi, 'archivePlan').mockResolvedValue({ box: { action: null, reason: 'other projects still use this box' } });
     const archive = vi.spyOn(chatsApi, 'archive').mockResolvedValue({ archived: true, box: { action: null, reason: 'other projects still use this box' } });
     const reopen = vi.spyOn(chatsApi, 'reopen').mockResolvedValue({ reopened: true, box: null });
-    show('/chat/p/solo');
+    show('/p/solo');
     await act(async () => { over('solo')!.querySelector<HTMLButtonElement>('[aria-label^="Archive "]')!.click(); });
     await flush();
     // It was on screen, so it left for the home.
-    expect(at).toBe('/chat');
+    expect(at).toBe('/');
     reload.mockClear();
     const undo = [...document.querySelectorAll<HTMLButtonElement>('.sb-toast button')].find(b => b.textContent === 'Undo')!;
     await act(async () => { undo.click(); });
     await flush();
     expect(reopen).toHaveBeenCalledWith('solo');
     expect(reload).toHaveBeenCalled();
-    expect(at).toBe('/chat/p/solo');
+    expect(at).toBe('/p/solo');
     plan.mockRestore(); archive.mockRestore(); reopen.mockRestore();
   });
 
   it("doesn't take the person back to an undone session once they've gone somewhere else", async () => {
     rows = [row('termag'), worktree()];
     const mark = vi.spyOn(workstreamsApi, 'explorerArchive').mockResolvedValue({ id: 'termag-cmdk', explorerArchivedAt: null });
-    show('/chat/p/termag?ws=cmdk');
+    show('/p/termag?ws=cmdk');
     await act(async () => { over('⌘K on phones')!.querySelector<HTMLButtonElement>('[aria-label^="Archive "]')!.click(); });
     await flush();
-    expect(at).toBe('/chat');
+    expect(at).toBe('/');
     // They open another session before pressing Undo.
-    await act(async () => { host.querySelector<HTMLAnchorElement>('.sc[href$="/chat/p/termag"]')!.click(); });
-    expect(at).toBe('/chat/p/termag');
+    await act(async () => { host.querySelector<HTMLAnchorElement>('.sc[href$="/p/termag"]')!.click(); });
+    expect(at).toBe('/p/termag');
     const undo = [...document.querySelectorAll<HTMLButtonElement>('.sb-toast button')].find(b => b.textContent === 'Undo')!;
     await act(async () => { undo.click(); });
     await flush();
     expect(mark).toHaveBeenLastCalledWith('termag', 'termag-cmdk', false);
-    expect(at).toBe('/chat/p/termag');
+    expect(at).toBe('/p/termag');
     mark.mockRestore();
   });
 
@@ -1277,6 +1782,70 @@ describe("ProjectsList: a card's session menu (user-projects-enabled)", () => {
     expect(linksMock.setUnseen).toHaveBeenCalledWith(expect.objectContaining({ key: 'termag|cmdk' }), true);
   });
 
+  it.each([false, true])('gates Change icon on the emoji flag (%s)', enabled => {
+    mocks.sessionIconsOn = enabled;
+    rows = [row('termag'), worktree()];
+    show(); openMenu();
+    expect(items().includes('Change icon…')).toBe(enabled);
+    if (enabled) {
+      expect(items().slice(0, 2)).toEqual(['Rename…', 'Change icon…']);
+      pick('Change icon…');
+      expect(document.querySelector('[aria-label="Change icon for ⌘K on phones"]')).not.toBeNull();
+    }
+  });
+
+  it.each([{ shared: true }, { kind: 'cloud' as const }])('does not offer Change icon where Rename is hidden: %j', over => {
+    mocks.sessionIconsOn = true;
+    rows = [row('termag'), worktree(over)];
+    show();
+    if (over.shared) click([...host.querySelectorAll('button')].find(b => b.getAttribute('aria-label')?.startsWith('Shared with me'))!);
+    openMenu();
+    expect(items()).not.toContain('Rename…');
+    expect(items()).not.toContain('Change icon…');
+  });
+
+  it.each([
+    { choice: 'emoji' as const, emoji: '🚀', imageId: null, src: null },
+    { choice: 'image' as const, imageId: 'i1', src: 'data:image/png;base64,cG5n' },
+  ])('renders a saved session icon even with its feature flag off: %j', icon => {
+    rows = [row('termag'), worktree({ icon })];
+    show();
+    if (icon.choice === 'emoji') expect(card().querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    else expect(card().querySelector('img')?.getAttribute('src')).toBe(icon.src);
+    expect(card().querySelector('.sc-chip')).not.toBeNull();
+  });
+
+  // a session's own icon takes its glyph slot, where the model's mark would be, so the model moves to the card's text.
+  const own = { choice: 'emoji' as const, emoji: '🚀', imageId: null, src: null };
+  const sc = () => card().querySelector<HTMLElement>('.sc')!;
+
+  it("names the model in Standard's second line when the session has its own icon", () => {
+    setSidebarView({ density: 'standard' });
+    rows = [row('termag'), worktree({ icon: own })];
+    show();
+    expect(sc().querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    expect(sc().querySelector('.sc-l2 > .sc-model')?.textContent).toBe('Claude');
+    expect(sc().querySelector('.sc-model-icon')).toBeNull();
+    expect(sc().dataset.tip).toContain('Model: Claude');
+    expect(sc().querySelector(':scope > .chat-sr')?.textContent).toContain('runs on Claude');
+  });
+
+  it("puts the model in the card's tooltip in Compact, where there is no second line", () => {
+    rows = [row('termag'), worktree({ icon: own })];
+    show();
+    expect(sc().querySelector('.sc-l2')).toBeNull();
+    expect(sc().dataset.tip).toContain('Model: Claude');
+  });
+
+  it.each(['standard', 'compact'] as const)("leaves a card without its own icon as it was, %s: the model's mark, no model line or tip", density => {
+    setSidebarView({ density });
+    rows = [row('termag'), worktree()];
+    show();
+    expect(sc().querySelector('.sc-l1 > .sc-model-icon')).not.toBeNull();
+    expect(sc().querySelector('.sc-model')).toBeNull();
+    expect(sc().dataset.tip).not.toContain('Model:');
+  });
+
   it('renames it from a dialog, as a person\'s title', async () => {
     rows = [row('termag'), worktree()];
     const rename = vi.spyOn(chatsApi, 'rename').mockResolvedValue({ title: 'Phone ⌘K', titleAt: 'now', titleSource: 'person' });
@@ -1313,12 +1882,12 @@ describe("ProjectsList: a card's session menu (user-projects-enabled)", () => {
     show();
     openMenu();
     await act(async () => { pick('Copy link'); });
-    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/\/chat\/p\/termag\?ws=cmdk$/));
+    expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/\/p\/termag\?ws=cmdk$/));
   });
 
   it("can't mark the session on screen unread: looking at it marks it seen", () => {
     rows = [row('termag'), worktree()];
-    show('/chat/p/termag?ws=cmdk');
+    show('/p/termag?ws=cmdk');
     openMenu();
     const unread = [...document.querySelectorAll<HTMLElement>('.chat-ctx-menu [role="menuitem"]')].find(i => i.querySelector('.chat-add-label')?.textContent === 'Mark as unread')!;
     expect(unread.getAttribute('aria-disabled')).toBe('true');

@@ -2,7 +2,11 @@
 // The two choices are the trust tick's (services/chatTrust.ts on the server):
 // Full access records it (bypassPermissions), Read only leaves the session
 // read-only until it is trusted from the session. The trigger names the
-// choice beside its icon.
+// choice beside its icon. A worktree session
+// gets the same two: its Read only is kept on the session alone, and its pill
+// says where Full access comes from.
+// Hand-rolled, as the bar's other pills are (ModelPicker); moving them to
+// LaunchPad's Menu together is its own change.
 import React, { useEffect, useRef } from 'react';
 import { Tooltip } from '../components/Tooltip';
 
@@ -39,64 +43,65 @@ export function permissionHint(choice: PermissionChoice, scheduled: boolean): st
     : 'Reads the code and answers. No commands or edits until you trust it from the session.';
 }
 
-function LinkIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
-      <path d="M6.6 9.4 9.4 6.6M7.3 4.6l1-1a2.6 2.6 0 0 1 3.7 3.7l-1 1M8.7 11.4l-1 1A2.6 2.6 0 0 1 4 8.7l1-1" />
-    </svg>
-  );
+/**
+ * A worktree session's own pick: the
+ * checkout it branches, the project that checkout is of (null outside
+ * projects), whether the checkout has its trust tick, whether the session
+ * starts from freshly fetched code, and the branch fetched (origin/<branch>).
+ * The words name the checkout and its project, never the box: a checkout is
+ * named like a box (`termag-22`).
+ */
+export interface WorktreePermissions {
+  checkout: string;
+  project: string | null;
+  trusted: boolean;
+  fetched: boolean;
+  branch?: string | null;
+}
+
+/** The project that names the checkout, when it says more than the checkout's own name. */
+function projectOf(w: WorktreePermissions): string | null {
+  return w.project && w.project !== w.checkout ? w.project : null;
+}
+
+function checkoutWords(w: WorktreePermissions): string {
+  const project = projectOf(w);
+  return project ? `${w.checkout}, your checkout of ${project}` : w.checkout;
+}
+
+/** The pill's words for a worktree session: the setting, and where Full access comes from. */
+export function worktreePermissionLabel(choice: PermissionChoice, w: WorktreePermissions): string {
+  return choice === 'read' ? LABEL.read : `${LABEL.full} · from ${w.checkout}`;
 }
 
 /**
- * What FollowsPermissions says under chat-session-permissions-enabled: the
- * setting the session gets (its checkout's), and that checkout with its
- * project. A checkout is named like a box (`termag-22`), so the words never
- * leave it as a bare name a person could read as the box.
+ * What each choice means for a worktree session. Read only is this session's
+ * own (backend workstreams.chatReadOnly), so the checkout keeps its trust;
+ * from a fresh fetch it is read only for good. Full access is the checkout's:
+ * New session never trusts a checkout, so on one nobody trusted the session is
+ * read only, as the checkout is, until it is trusted from the session.
  */
-export function followsWords(w: { checkout: string; project: string | null; trusted: boolean; fetched: boolean }): { label: string; lead: string; sub: string } {
-  const project = w.project && w.project !== w.checkout ? w.project : null;
-  const who = project ? `${w.checkout}, your checkout of ${project},` : w.checkout;
-  const setting = w.trusted ? 'Full access' : 'Read only';
-  return {
-    label: `${setting} · from ${w.checkout}`,
-    lead: `${setting}, from ${w.checkout}`,
-    sub: w.trusted
-      ? `A worktree runs with its checkout's permissions: ${who} is trusted, so this session runs commands and edits files without asking.`
+export function worktreePermissionHint(choice: PermissionChoice, w: WorktreePermissions): string {
+  if (choice === 'full') {
+    // From a fresh fetch the code that runs is origin's tip, not the checkout's tree: the checkout's trust doesn't vouch
+    // for that tip's hooks or MCP config, so it says what Full access grants instead (Bugbot's security review, and the review on #1880).
+    if (w.trusted && w.fetched) {
+      return `Runs the freshly fetched ${w.branch ? `origin/${w.branch}` : 'code'} with full access, its hooks and MCP servers included.`;
+    }
+    return w.trusted
+      ? `Runs commands and edits files without asking, as ${projectOf(w) ? `${checkoutWords(w)},` : w.checkout} is trusted.`
+      // Freshly fetched code from a checkout nobody trusted stays read only for good (backend `fetched`): no lift later.
       : w.fetched
-        ? `A worktree runs with its checkout's permissions, and ${who} isn't trusted. Freshly fetched code stays read only, even if ${w.checkout} is trusted later.`
-        : `A worktree runs with its checkout's permissions, and ${who} isn't trusted. Trust ${w.checkout} from the session to run commands.`,
-  };
+        ? `Not for freshly fetched code from ${w.checkout}, which isn't trusted: it stays read only. Trust ${w.checkout} in one of its sessions first, or start from its checkout under Options.`
+        : `Needs ${w.checkout} trusted: start read only, then trust it from the session.`;
+  }
+  if (w.fetched) return `Reads the code and answers. A worktree of freshly fetched code kept read only stays read only, even if ${w.checkout} is trusted later.`;
+  return w.trusted
+    ? `Reads the code and answers. No commands or edits until you give this session full access from it; ${w.checkout} keeps its own permissions.`
+    : `Reads the code and answers, as ${w.checkout} isn't trusted. Trust it from the session to run commands.`;
 }
 
-/**
- * The pill in place of the picker for a worktree session (pages/chat/
- * CheckoutPicker.tsx): a workstream runs with its project's permissions, so
- * there is no choice to make here, only whose they are. With `named`
- * (chat-session-permissions-enabled) it names the setting and the checkout
- * (followsWords) rather than "As <checkout>".
- */
-export function FollowsPermissions({ project, fetched = false, named }: {
-  project: string;
-  /** From a fresh fetch of a read-only project: read only for good, whatever the project later gets. */
-  fetched?: boolean;
-  /** The checkout's trust and the project it is a checkout of, for words that name the setting. */
-  named?: { trusted: boolean; of: string | null };
-}) {
-  const words = named ? followsWords({ checkout: project, project: named.of, trusted: named.trusted, fetched }) : null;
-  const sub = words ? words.sub : fetched
-    ? `Read only, as ${project} is. A worktree of freshly fetched code stays read only, even if ${project} is trusted later.`
-    : `A worktree runs with its project's permissions. Trust ${project} or keep it read only from its session.`;
-  return (
-    <Tooltip content={<><strong>{words ? words.lead : `${project}'s permissions`}</strong><span className="ui-tooltip-sub">{sub}</span></>}>
-      <span className="chat-compose-model-btn chat-permission-btn" data-choice="follows" tabIndex={0} aria-label={`Permissions: ${words ? words.label : `${project}'s`}`}>
-        <LinkIcon />
-        <span className="chat-compose-pill-label">{words ? words.label : `As ${project}`}</span>
-      </span>
-    </Tooltip>
-  );
-}
-
-export function PermissionPicker({ value, onChange, open, onOpenChange, scheduled = false, disabled, checkouts }: {
+export function PermissionPicker({ value, onChange, open, onOpenChange, scheduled = false, disabled, checkouts, worktree }: {
   value: PermissionChoice;
   onChange: (choice: PermissionChoice) => void;
   open: boolean;
@@ -105,7 +110,11 @@ export function PermissionPicker({ value, onChange, open, onOpenChange, schedule
   disabled?: boolean;
   /** What the choice is for, when that isn't the one repository picked: an environment's checkouts, each at its branch. */
   checkouts?: string[];
+  /** A worktree session's own pick: the words name where its permissions come from. */
+  worktree?: WorktreePermissions;
 }) {
+  const label = (choice: PermissionChoice) => (worktree ? worktreePermissionLabel(choice, worktree) : LABEL[choice]);
+  const hint = (choice: PermissionChoice) => (worktree ? worktreePermissionHint(choice, worktree) : permissionHint(choice, scheduled));
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -125,19 +134,19 @@ export function PermissionPicker({ value, onChange, open, onOpenChange, schedule
 
   return (
     <div className="chat-compose-model chat-permission" ref={rootRef}>
-      <Tooltip content={<><strong>{LABEL[value]}</strong><span className="ui-tooltip-sub">{permissionHint(value, scheduled)}</span></>}>
+      <Tooltip content={<><strong>{label(value)}</strong><span className="ui-tooltip-sub">{hint(value)}</span></>}>
       <button
         type="button"
         className="chat-compose-model-btn chat-permission-btn"
         data-choice={value}
         aria-expanded={open}
         aria-haspopup="listbox"
-        aria-label={`Permissions: ${LABEL[value]}`}
+        aria-label={`Permissions: ${label(value)}`}
         disabled={disabled}
         onClick={() => { if (!disabled) onOpenChange(!open); }}
       >
         {value === 'full' ? <BoltIcon /> : <LockIcon />}
-        <span className="chat-compose-pill-label">{LABEL[value]}</span>
+        <span className="chat-compose-pill-label">{label(value)}</span>
       </button>
       </Tooltip>
       {open && (
@@ -152,13 +161,18 @@ export function PermissionPicker({ value, onChange, open, onOpenChange, schedule
               type="button"
               role="option"
               aria-selected={choice === value}
+              // A worktree of a checkout nobody trusted can't start with full access: New session never trusts a checkout.
+              aria-disabled={worktree && choice === 'full' && !worktree.trusted ? true : undefined}
               className="chat-compose-option chat-permission-option"
-              onClick={() => { onChange(choice); onOpenChange(false); }}
+              onClick={() => {
+                if (worktree && choice === 'full' && !worktree.trusted) return;
+                onChange(choice); onOpenChange(false);
+              }}
             >
               <span className="chat-permission-icon">{choice === 'full' ? <BoltIcon /> : <LockIcon />}</span>
               <span className="chat-permission-text">
                 <span>{LABEL[choice]}</span>
-                <small>{permissionHint(choice, scheduled)}</small>
+                <small>{hint(choice)}</small>
               </span>
             </button>
           ))}

@@ -28,7 +28,7 @@ export const PANEL_TABS_KEY = 'termag.chat.panelTabs';
  * own it was one bare id, still read.
  */
 export const PANEL_AGENT_TAB_KEY = 'termag.chat.panelTabs.agent';
-const TOOLS: readonly SidePanelTab[] = ['files', 'terminal', 'browser', 'share', 'pr', 'review'];
+const TOOLS: readonly SidePanelTab[] = ['files', 'terminal', 'browser', 'share', 'pr', 'agents', 'review'];
 
 let counter = 0;
 export function panelTabId(): string {
@@ -211,30 +211,45 @@ export function addLauncher(state: PanelTabs): PanelTabs {
 }
 
 /**
- * The strip's sizes, in px (pages/chat/chrome.css keeps them): a tab with its
- * label at its narrowest, a tab that is only its icon, the gap between tabs,
- * and the + and "N more" buttons.
+ * The strip's sizes, in px (pages/chat/chrome.css keeps them): a labeled tab at its narrowest with room to spare, a
+ * tab's widest, a shrunk tab's narrowest (`short`: its icon and three or four characters, its × floating over them; any
+ * narrower and the label is no use, so it is only its icon), the tab on screen's (`shownShort`: its icon, as many
+ * characters and its ×), a tab that is only its icon, the gap between tabs, the + and "N more" buttons, and what a
+ * tab is besides its label's text: a tool's (or launcher's or subagent's) padding, icon and ×, and a file tab's
+ * padding and mark (its × floats).
  */
-export const PANEL_TAB_SIZES = { labeled: 96, icon: 32, gap: 2, add: 28, more: 44 } as const;
-
-/** How the strip fits its tabs: `compact` shows every tab but the one on screen as its icon; `hidden` go in the "N more" menu. */
-export interface PanelTabFit { compact: boolean; hidden: string[] }
+export const PANEL_TAB_SIZES = { labeled: 96, max: 176, short: 80, shownShort: 104, icon: 32, gap: 2, add: 28, more: 44, chrome: 64, fileChrome: 42 } as const;
 
 /**
- * Fits `ids` (the tabs shown, in order) in a strip `width` px wide, the tab on
- * screen (`active`, `activeWidth` px: it never shrinks, chrome.css caps it)
- * always among them. Labeled while every other tab has room for its label,
- * else icons, else as many icons as fit, from the left, and the rest in the
- * menu. Unmeasured (a width of 0, as in a test) is labeled, with none hidden.
+ * How the strip fits its tabs. `shrink`: short of room, every labeled tab shrinks from its width with room to
+ * spare (`basis`, px), in proportion, its label cut short, the tab on screen to `shownMin` px. `icons`: tabs that
+ * are only their icon (never the one on screen). `hidden`: tabs in the "N more" menu.
  */
-export function fitPanelTabs(ids: readonly string[], active: string, width: number, activeWidth: number): PanelTabFit {
-  const { labeled, icon, gap, add, more } = PANEL_TAB_SIZES;
-  const others = ids.filter(id => id !== active);
-  const room = width - add - gap - (ids.includes(active) ? activeWidth + gap : 0);
-  if (width <= 0 || others.length * (labeled + gap) <= room) return { compact: false, hidden: [] };
-  if (others.length * (icon + gap) <= room) return { compact: true, hidden: [] };
-  const fits = Math.max(0, Math.floor((room - more - gap) / (icon + gap)));
-  return { compact: true, hidden: others.slice(fits) };
+export interface PanelTabFit { shrink: boolean; basis: Record<string, number>; shownMin: number; icons: string[]; hidden: string[] }
+
+/**
+ * Fits `tabs` (the tabs shown, in order, each with `content`: its label's text and the rest, measured, in px) in a
+ * strip `width` px wide, the tab on screen (`active`) always among them. With room, each tab is its own width (at
+ * least `labeled`, at most `max`; the tab on screen at most half the strip). Short of it, they all shrink in
+ * proportion, the tab on screen to `shownShort` (or its own width, if less), the others to `short`; then, from the
+ * right, the others that would be narrower than `short` are only their icons; then as many icons as fit, from the
+ * left, and the rest in the menu. Unmeasured (a width of 0, as in a test) is labeled, with none hidden.
+ */
+export function fitPanelTabs(tabs: ReadonlyArray<{ id: string; content: number }>, active: string, width: number): PanelTabFit {
+  const { labeled, max, short, shownShort, icon, gap, add, more } = PANEL_TAB_SIZES;
+  if (width <= 0) return { shrink: false, basis: {}, shownMin: 0, icons: [], hidden: [] };
+  const basis: Record<string, number> = {};
+  for (const t of tabs) basis[t.id] = t.id === active ? Math.min(t.content, max, width / 2) : Math.min(Math.max(t.content, labeled), max);
+  const shownMin = Math.min(basis[active] ?? 0, shownShort);
+  const room = width - add - gap;
+  if (tabs.reduce((sum, t) => sum + basis[t.id] + gap, 0) <= room) return { shrink: false, basis, shownMin, icons: [], hidden: [] };
+  const others = tabs.filter(t => t.id !== active).map(t => t.id);
+  const free = room - (others.length < tabs.length ? shownMin + gap : 0);
+  // A labeled tab at its narrowest takes `short - icon` px more than an icon: as many keep their label as that leaves room for.
+  const labels = Math.floor((free - others.length * (icon + gap)) / (short - icon));
+  if (labels >= 0) return { shrink: true, basis, shownMin, icons: others.slice(labels), hidden: [] };
+  const fits = Math.max(0, Math.floor((free - more - gap) / (icon + gap)));
+  return { shrink: true, basis, shownMin, icons: others.slice(0, fits), hidden: others.slice(fits) };
 }
 
 /**

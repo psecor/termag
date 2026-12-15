@@ -1,30 +1,25 @@
-// The model an automation's next run starts on, on its page
-// (AutomationDetail.tsx): LaunchPad's Select, as the box dialog's size field
-// (components/BoxSizePicker.tsx), with New session's options
-// (chat/useChatModelOptions.ts): Claude's tiers, then the owner's Fireworks
-// models under their own heading. Not New session's ModelPicker, which is a
-// composer pill with an effort slider that automations do not take. A pick is
-// saved at once (utils/automationModel.ts); a run already going keeps the
-// model it started on.
 import React, { useEffect } from 'react';
 import { Button, Header, ListBox, ListBoxItem, ListBoxSection, Popover, Select, SelectValue } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
 import { LP_THEME } from '../../../launchpad/theme';
 import { ensureLaunchPadSprite } from '../../../launchpad/sprite';
-import { useChatModelOptions } from '../../../chat/useChatModelOptions';
+import { useAutomationVercelModels, useChatModelOptions } from '../../../chat/useChatModelOptions';
 import type { ChatModelId } from '../../../chat/composer';
-import { automationModelOptions } from '../../../utils/automationModel';
+import { automationModelGroups, automationModelOptions } from '../../../utils/automationModel';
 
-export function AutomationModelSelect({ value, onPick, disabled }: {
+export function AutomationModelSelect({ value, onPick, disabled, codex = false, vercel = true, vercelBox }: {
   value: ChatModelId;
   /** The pick, and its words for the notice. */
   onPick: (id: ChatModelId, label: string) => void;
   disabled?: boolean;
+  codex?: boolean;
+  vercel?: boolean;
+  /** The automation's box: its own Gateway rollout can offer models the viewer's catalog doesn't. */
+  vercelBox?: string;
 }) {
   useEffect(() => { void ensureLaunchPadSprite(); }, []);
-  const options = automationModelOptions(value, useChatModelOptions());
-  const claude = options.filter(o => !o.fireworks);
-  const fireworks = options.filter(o => o.fireworks);
+  const scopedVercel = useAutomationVercelModels(vercel ? vercelBox : undefined);
+  const options = automationModelOptions(value, useChatModelOptions({ codex, automation: true, vercel, vercelHarness: 'claude', vercelModels: scopedVercel.models }));
   return (
     <Select
       aria-label="Model"
@@ -34,6 +29,7 @@ export function AutomationModelSelect({ value, onPick, disabled }: {
         const picked = options.find(o => o.id === String(key));
         if (picked && picked.id !== value) onPick(picked.id, picked.label);
       }}
+      onOpenChange={open => { if (open) scopedVercel.reload(); }}
       isDisabled={disabled}
     >
       <Button className="chat-auto-model-button">
@@ -42,16 +38,10 @@ export function AutomationModelSelect({ value, onPick, disabled }: {
       </Button>
       <Popover className={`${LP_THEME} chat-auto-model-popover`} placement="bottom start">
         <ListBox>
-          <ListBoxSection id="claude">
-            <Header className="chat-auto-model-head">Claude</Header>
-            {claude.map(o => <ListBoxItem key={o.id} id={o.id} textValue={o.label}>{o.label}</ListBoxItem>)}
-          </ListBoxSection>
-          {fireworks.length > 0 && (
-            <ListBoxSection id="fireworks">
-              <Header className="chat-auto-model-head">Fireworks</Header>
-              {fireworks.map(o => <ListBoxItem key={o.id} id={o.id} textValue={o.label}>{o.label}</ListBoxItem>)}
-            </ListBoxSection>
-          )}
+          {automationModelGroups(options).map(g => <ListBoxSection key={g.label} id={g.label}>
+            <Header className="chat-auto-model-head">{g.label}</Header>
+            {g.models.map(o => <ListBoxItem key={o.id} id={o.id} textValue={o.label} isDisabled={!!o.vercelDetails?.unavailableReason}>{o.label}</ListBoxItem>)}
+          </ListBoxSection>)}
         </ListBox>
       </Popover>
     </Select>

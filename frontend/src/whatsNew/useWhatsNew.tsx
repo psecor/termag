@@ -1,19 +1,28 @@
 // What's new for a button to show and open: whether the
 // flag is on, each tab's entries for this person, what they've seen, and the
 // dialog, loaded the first time it opens.
-import React, { Suspense, lazy, useMemo, useState, useSyncExternalStore } from 'react';
+import React, { Suspense, useMemo, useState, useSyncExternalStore } from 'react';
+import { lazyChunk } from '../utils/staleChunk';
 import { FLAGS, useFlag, useOnFlags, type FlagKey } from '../flags';
 import { SEEN_KEY, addSeen, localDay, parseSeen, tabEntries, unseenIds } from './view';
 import { SURFACES, WHATS_NEW_ENTRIES, type Surface, type WhatsNewEntry } from './whatsNew';
+import { unseenTryEarly, visibleRows, type TryEarlyRow } from './tryEarly';
+import { loadTryEarly, useTryEarly } from './useTryEarly';
 import './whatsNew.css';
 
-const WhatsNewDialog = lazy(() => import('./WhatsNewDialog'));
+const WhatsNewDialog = lazyChunk(() => import('./WhatsNewDialog'));
 
 const ENTRY_FLAGS: FlagKey[] = [...new Set(WHATS_NEW_ENTRIES.flatMap(e => e.flags))];
 const KNOWN_IDS = WHATS_NEW_ENTRIES.map(e => e.id);
 const NOTHING_SEEN: ReadonlySet<string> = new Set();
 
 export type Tabs = Record<Surface, WhatsNewEntry[]>;
+
+/** The dialog's tabs: one per surface, and Try early. */
+export type DialogTab = Surface | 'try-early';
+
+/** Try early for this person: shown only under try-early-enabled; `rows` null until loaded. */
+export interface TryEarlyView { enabled: boolean; rows: TryEarlyRow[] | null; failed: boolean; seen: ReadonlySet<string>; unseen: number }
 
 // Seen state, in localStorage and shared by every button on the page: a tab
 // opened in one place clears the dot on the others, and in other windows
@@ -47,30 +56,48 @@ export function markSeen(ids: readonly string[]): void {
   listeners.forEach(l => l());
 }
 
-export function useWhatsNew(): { enabled: boolean; tabs: Tabs; seen: ReadonlySet<string> } {
+export function useWhatsNew(): { enabled: boolean; tabs: Tabs; seen: ReadonlySet<string>; tryEarly: TryEarlyView } {
   const enabled = useFlag(FLAGS.whatsNew, false);
-  const onKey = [...useOnFlags(ENTRY_FLAGS)].sort().join(' ');
+  const tryEarlyOn = useFlag(FLAGS.tryEarly, false);
+  const early = useTryEarly(enabled && tryEarlyOn);
+  const onFlags = useOnFlags(ENTRY_FLAGS);
+  const onKey = [...onFlags].sort().join(' ');
   const seen = useSyncExternalStore(subscribeSeen, readSeen, () => NOTHING_SEEN);
   const today = localDay();
   const tabs = useMemo(() => {
     const on = new Set(onKey.split(' '));
     return Object.fromEntries(SURFACES.map(s => [s, tabEntries(WHATS_NEW_ENTRIES, s, k => on.has(k), today)])) as Tabs;
   }, [onKey, today]);
-  return { enabled, tabs, seen };
+  const rows = useMemo(() => {
+    const on = new Set(onKey.split(' '));
+    return early.answer ? visibleRows(early.answer.rows, WHATS_NEW_ENTRIES, k => on.has(k)) : null;
+  }, [early.answer, onKey]);
+  const tryEarly: TryEarlyView = {
+    enabled: enabled && tryEarlyOn, rows, failed: early.failed, seen: early.seen,
+    unseen: rows ? unseenTryEarly(rows, early.seen).length : 0,
+  };
+  return { enabled, tabs, seen, tryEarly };
 }
 
 /**
  * For a What's new button in `surface`'s UI: whether to show it, how many of
- * that UI's entries are unseen (its dot), `open`, and the dialog to render
- * beside the button (null while closed).
+ * that UI's entries and of Try early's features are unseen (its dot), the
+ * Try early part alone (the account menu's line), `open` (on the surface's
+ * tab) and `openTab`, and the dialog to render beside the button (null while
+ * closed).
  */
-export function useWhatsNewDialog(surface: Surface): { enabled: boolean; unseen: number; open: () => void; dialog: React.ReactNode } {
-  const { enabled, tabs, seen } = useWhatsNew();
-  const [isOpen, setOpen] = useState(false);
-  const dialog = enabled && isOpen
-    ? <Suspense fallback={null}><WhatsNewDialog surface={surface} tabs={tabs} seen={seen} onClose={() => setOpen(false)} /></Suspense>
+export function useWhatsNewDialog(surface: Surface): { enabled: boolean; unseen: number; tryEarlyUnseen: number; open: () => void; openTab: (tab: DialogTab) => void; dialog: React.ReactNode } {
+  const { enabled, tabs, seen, tryEarly } = useWhatsNew();
+  const [openOn, setOpenOn] = useState<DialogTab | null>(null);
+  const dialog = enabled && openOn
+    ? <Suspense fallback={null}><WhatsNewDialog surface={openOn} tabs={tabs} seen={seen} tryEarly={tryEarly} onRetryTryEarly={() => void loadTryEarly()} onClose={() => setOpenOn(null)} /></Suspense>
     : null;
-  return { enabled, unseen: unseenIds(tabs[surface], seen).length, open: () => setOpen(true), dialog };
+  const openTab = (tab: DialogTab) => {
+    // Opening is when someone looks: what they see is current, not the page load's.
+    if (tryEarly.enabled) void loadTryEarly();
+    setOpenOn(tab);
+  };
+  return { enabled, unseen: unseenIds(tabs[surface], seen).length + tryEarly.unseen, tryEarlyUnseen: tryEarly.unseen, open: () => openTab(surface), openTab, dialog };
 }
 
 /** The button's accessible name: "What's new", and how many are unseen. */

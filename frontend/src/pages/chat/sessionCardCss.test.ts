@@ -82,13 +82,30 @@ describe('sessionCard.css', () => {
     expect(loose).toEqual([]);
   });
 
-  it("lets a click on the chevron or a resting mark through to the head's fold", async () => {
+  it("lets a click on the chevron through to the head's fold", async () => {
     const all = rules(await sheet());
     const props = (selector: string) => all.filter(r => r.at.length === 0 && r.selectors.includes(selector)).map(r => r.body).join(';');
     const R = ".chat-root[data-chrome='refresh']";
     expect(props(`${R} .pj-over`)).toMatch(/pointer-events:\s*none/);
     expect(props(`${R} .pj-over > :not(.pj-chev)`)).toMatch(/pointer-events:\s*auto/);
-    expect(props(`${R} .pj-folded-mark`)).toMatch(/pointer-events:\s*none/);
+  });
+
+  // hovering a head moved its + (a resting mark at the end, then the controls' own + further in). The controls
+  // are laid out at rest and only hidden, so showing them moves nothing; a folded head's chevron is the same element.
+  it("keeps the head's controls in place at rest, hidden, and shows them where they are", async () => {
+    const all = rules(await sheet());
+    const props = (selector: string) => all.filter(r => r.at.length === 0 && r.selectors.includes(selector)).map(r => r.body).join(';');
+    const R = ".chat-root[data-chrome='refresh']";
+    expect(props(`${R} .pj-over`)).toMatch(/display:\s*flex/);
+    expect(props(`${R} .pj-over`)).not.toMatch(/display:\s*none/);
+    expect(props(`${R} .pj-over > *`)).toMatch(/visibility:\s*hidden/);
+    expect(props(`${R} .pj-head:is(:hover, :focus-within) .pj-over > *`)).toMatch(/visibility:\s*visible/);
+    expect(props(`${R} .chat-group[data-folded] .pj-over > .pj-chev`)).toMatch(/visibility:\s*visible/);
+    // No resting marks of their own: nothing to swap for the controls.
+    expect(all.flatMap(r => r.selectors).filter(x => /pj-lone|pj-folded-mark/.test(x))).toEqual([]);
+    // A touchscreen shows them always, in the same places.
+    const touch = all.filter(r => r.at.includes('@media (hover: none)')).filter(r => r.selectors.includes(`${R} .pj-over > *`));
+    expect(touch.map(r => r.body).join(';')).toMatch(/visibility:\s*visible/);
   });
 
   // Measured on the stack too (0 gaps over every scroll position, both ways); these pin what makes it so.
@@ -172,6 +189,21 @@ describe('sessionCard.css', () => {
     expect(rings.length).toBeGreaterThan(0);
     for (const s of colours) expect(heavier(name, s), s).toBe(true);
     for (const s of rings) expect(heavier(focus, s), s).toBe(true);
+  });
+
+  // From review: "when provider icon is to the left, why is it in a gray box? get rid of that and the padding."
+  it("draws the model's icon with no tile or padding: the mark fills the project icon's 15 px slot", async () => {
+    const all = rules(await sheet());
+    const body = (selector: string) => all.filter(r => r.selectors.includes(selector)).map(r => r.body).join(';');
+    const R = ".chat-root[data-chrome='refresh']";
+    const icon = body(`${R} .sc-model-icon`);
+    expect(icon).toMatch(/width:\s*15px;\s*height:\s*15px/);
+    expect(icon).not.toMatch(/background|box-shadow|border|padding/);
+    expect(body(`${R} .sc-model-icon svg`)).toMatch(/width:\s*100%;\s*height:\s*100%/);
+    expect(all.some(r => /--sc-model-tile/.test(r.body))).toBe(false);
+    // The name keeps its muted word; only the mark beside it took its colours back.
+    expect(body(`${R} .sc-model`)).toMatch(/color:\s*var\(--text-muted\)/);
+    expect(body(`${R} .sc-model svg`)).not.toMatch(/filter|opacity|grayscale/);
   });
 
   it('shows the hover controls on every pointer, not only inside a media query', async () => {

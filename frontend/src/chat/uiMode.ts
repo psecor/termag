@@ -1,18 +1,5 @@
-// Which UI this browser was last in: the simple UI at /chat or the full
-// workspace. Showing /chat records simple; showing the workspace records
-// full. Under chat-ui-nudge-enabled a visit records nothing and only a switch
-// does (Lab's Open in termag, the chat's Open Lab, the Lab toast's Switch to
-// chat, the end of setup), so a deep link into Lab doesn't change where
-// termag opens. A page load at the bare workspace URL (`/termag/`) with simple
-// recorded opens /chat instead, so coming back to termag lands where the
-// user left it. Only that first load is redirected: a link or the back
-// button to `/` inside the app, and any deep link (`/?project=…`), open the
-// workspace, except a share link its owner opened, which opens in the simple
-// UI's side panel (simpleUiShareHandoff), and, under chat-ui-nudge-enabled, a
-// page loaded at a link to a project's session, which opens its chat
-// (simpleUiDeepLink). The parameters an identity provider's app tile adds
-// (Okta's `?iss=`, withoutLoginParams) don't make a landing a deep link.
-
+// The browser's last explicitly selected UI, retained for preferences and telemetry.
+// Routing is independent of this preference: / is chat and /labs is Lab.
 import { recordProductEvent } from '../observability';
 
 export const UI_MODE_KEY = 'termag-ui-mode';
@@ -103,99 +90,16 @@ export function routerEntry(loc: { pathname: string; search: string }): string {
   return `${path}${withoutLoginParams(loc.search)}`;
 }
 
-/** A router path plus query (`/?iss=…`), login-initiation parameters left out. */
-function withoutLoginParamsIn(here: string): string {
-  const q = here.indexOf('?');
-  return q < 0 ? here : `${here.slice(0, q)}${withoutLoginParams(here.slice(q))}`;
-}
+export const LAB_PARAM = 'lab';
 
-// Where this page was loaded, until the workspace has been shown once.
 let entry: string | null = typeof window !== 'undefined' ? routerEntry(window.location) : null;
 
 export function pageEntry(): string | null { return entry; }
-/** The workspace has been shown: later visits to `/` in this page are in-app navigation. */
 export function leavePageEntry(): void { entry = null; }
 
 export const INITIAL_LOCATION_KEY = 'default';
 
-/**
- * React Router keys the location a page was loaded at `default`; every router
- * navigation, push or replace, gets a fresh key. Any other key means the page
- * has navigated, wherever that happened (the phone redirect runs before the
- * workspace mounts), so a later `/` is in-app navigation, back button included.
- */
+/** A router navigation ends the initial page entry, including one before Lab mounts. */
 export function notePageLocation(key: string): void {
   if (key !== INITIAL_LOCATION_KEY) leavePageEntry();
-}
-
-/** Whether the workspace at `here` (router path + query) opens the simple UI instead. */
-export function shouldOpenSimpleUi(i: {
-  mode: UiMode; entry: string | null; here: string; locationKey: string;
-}): boolean {
-  if (i.mode !== 'simple') return false;
-  if (i.locationKey !== INITIAL_LOCATION_KEY) return false;
-  const here = withoutLoginParamsIn(i.here);
-  if (i.entry == null || here !== i.entry) return false;
-  return here === '/';
-}
-
-/**
- * A share link its owner opened, in the simple UI when that is where this
- * browser was last. The backend sends them to the workspace's own pane
- * (`/?project=&ws=&browser=open&browserShare=&browserAt=`, routes/previewShares.ts);
- * this is the same in the chat, `/chat/p/<project>?ws=&browser=open&…`, whose
- * side panel then opens on Browser at the share (useBrowserShareHandoff).
- * Null for anything else.
- */
-export function simpleUiShareHandoff(i: { mode: UiMode; search: string }): string | null {
-  if (i.mode !== 'simple') return null;
-  const sp = new URLSearchParams(i.search);
-  const project = sp.get('project');
-  if (!project || sp.get('browser') !== 'open') return null;
-  const q = new URLSearchParams({ ws: sp.get('ws') || 'main' });
-  for (const key of ['browser', 'browserShare', 'browserAt', 'browserUrl']) {
-    const value = sp.get(key);
-    if (value != null) q.set(key, value);
-  }
-  return `/chat/p/${encodeURIComponent(project)}?${q}`;
-}
-
-/**
- * Marks a link that opens Lab on purpose: the chat's and the phone's Open in
- * Lab (fullUiHref). Its page load stays in Lab (simpleUiDeepLink), so opening
- * one in a new tab, or reloading Lab after it, doesn't send a chat person
- * back to the chat.
- */
-export const LAB_PARAM = 'lab';
-
-// The workspace parameters a project's chat stands in for: the project and its session.
-const CHAT_EQUIVALENT_PARAMS: ReadonlySet<string> = new Set(['project', 'ws']);
-
-/**
- * Under chat-ui-nudge-enabled, a Lab link to a project's session
- * (`/?project=<id>[&ws=<name>]`: Slack's and the automation reports' links,
- * briefing/slack.ts sessionLink) opened by someone whose kept choice is the
- * chat: the session it names, and its chat, `/chat/p/<id>[?ws=<name>]`
- * (chatHref), where SimpleUiReturnGate sends it, as simpleUiShareHandoff does
- * for a share link, once the project list shows that the session has a
- * conversation there (simpleChat.ts sessionHasChat). Only for the page's
- * first load, as shouldOpenSimpleUi, so in-app navigation to Lab stays there;
- * and only when every parameter has a chat equivalent. Null for anything else
- * (another Lab page, `branchOff`, a link marked LAB_PARAM), which opens Lab.
- */
-export function simpleUiDeepLink(i: {
-  mode: UiMode; entry: string | null; here: string; locationKey: string;
-}): { projectId: string; workstream: string; href: string } | null {
-  if (i.mode !== 'simple' || i.locationKey !== INITIAL_LOCATION_KEY) return null;
-  const here = withoutLoginParamsIn(i.here);
-  if (i.entry == null || here !== i.entry) return null;
-  const q = here.indexOf('?');
-  if (q < 0 || here.slice(0, q) !== '/') return null;
-  const sp = new URLSearchParams(here.slice(q));
-  if ([...sp.keys()].some(key => !CHAT_EQUIVALENT_PARAMS.has(key))) return null;
-  const project = sp.get('project');
-  if (!project) return null;
-  const workstream = sp.get('ws') || 'main';
-  const href = `/chat/p/${encodeURIComponent(project)}${workstream !== 'main' ? `?ws=${encodeURIComponent(workstream)}` : ''}`;
-  return { projectId: project, workstream, href };
 }

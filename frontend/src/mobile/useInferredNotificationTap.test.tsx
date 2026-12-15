@@ -32,12 +32,12 @@ let root: Root | null = null;
 async function mount() {
   root = createRoot(document.createElement('div'));
   await act(async () => {
-    root!.render(<MemoryRouter initialEntries={['/chat']}><Probe /></MemoryRouter>);
+    root!.render(<MemoryRouter initialEntries={['/']}><Probe /></MemoryRouter>);
   });
   await act(async () => { await new Promise(r => setTimeout(r, 0)); });
 }
 
-const TAPPED = { tag: 'box-a|alice-cx-agent', url: 'https://t.example/termag/chat/p/p1?ws=feat', at: 0 };
+const TAPPED = { tag: 'box-a|alice-cx-agent', url: 'https://t.example/termag/p/p1?ws=feat', at: 0 };
 
 beforeEach(() => {
   where = '';
@@ -54,13 +54,13 @@ describe('useInferredNotificationTap', () => {
     state.statusMap = { 'box-a|alice-cx-agent': { status: 'waiting' } };
     await mount();
     expect(checkTappedNotification).toHaveBeenCalledWith(true);
-    expect(where).toBe('/chat/p/p1?ws=feat');
+    expect(where).toBe('/p/p1?ws=feat');
   });
 
   it('opens nothing once its session stopped waiting', async () => {
     state.statusMap = { 'box-a|alice-cx-agent': { status: 'working' } };
     await mount();
-    expect(where).toBe('/chat');
+    expect(where).toBe('/');
   });
 
 });

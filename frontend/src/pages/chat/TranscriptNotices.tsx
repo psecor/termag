@@ -5,23 +5,26 @@
 import React from 'react';
 import { errorHint } from '../../chat/sdkChat';
 import { UserMessageText } from '../../chat/UserMessageText';
-import { MessageTextFiles } from '../../chat/ChatImages';
+import { MessageImages, MessageTextFiles } from '../../chat/ChatImages';
 import { splitTextFiles } from '../../chat/chatTextFiles';
+import type { UnsentMessage } from '../../chat/unsentMessages';
 
-export function UnsentMessages({ texts, onSend, onDiscard, disabled }: {
-  texts: readonly string[];
+export function UnsentMessages({ messages, projectId, workstream, onSend, onDiscard, disabled }: {
+  messages: readonly UnsentMessage[];
+  projectId: string;
+  workstream: string;
   onSend: (index: number) => void;
   onDiscard: (index: number) => void;
   disabled?: boolean;
 }) {
   return (
     <>
-      {texts.map((message, i) => {
+      {messages.map(({ text: message, images }, i) => {
         // Its text files show as chips, as a sent message's do (chat/chatTextFiles.ts).
         const { text, files, boxFiles } = splitTextFiles(message);
         return (
         <div key={`unsent:${i}:${message}`} className="sdk-user sdk-unsent" data-pending="">
-          <MessageTextFiles files={files} boxFiles={boxFiles} />
+          {images.length > 0 ? <MessageImages images={images} files={files} boxFiles={boxFiles} projectId={projectId} workstream={workstream} /> : <MessageTextFiles files={files} boxFiles={boxFiles} />}
           {text && <div className="sdk-user-bubble"><UserMessageText text={text} /></div>}
           <div className="sdk-user-note">Not sent: you stopped the turn before it went.</div>
           <div className="sdk-unsent-actions">
@@ -48,12 +51,17 @@ export function HotBoxNotice({ text, onDismiss }: { text: string; onDismiss: () 
   );
 }
 
+/** An error's text with its `backticked` spans (a command to run, a path) as code; the rest stays in the UI font. */
+function withCode(text: string): React.ReactNode[] {
+  return text.split(/`([^`\n]+)`/).map((part, i) => (i % 2 === 1 ? <code key={i}>{part}</code> : part));
+}
+
 export function ChatError({ text, onRetry }: { text: string; onRetry?: () => void }) {
   const hint = errorHint(text);
   return (
     <div className="sdk-error" role="alert">
-      {hint && <div className="sdk-error-hint">{hint}</div>}
-      <div className={hint ? 'sdk-error-raw' : undefined}>{text}</div>
+      {hint && <div className="sdk-error-hint">{withCode(hint)}</div>}
+      <div className={hint ? 'sdk-error-raw' : undefined}>{withCode(text)}</div>
       {onRetry && <button type="button" className="btn-tiny sdk-error-retry" onClick={onRetry}>Retry</button>}
     </div>
   );

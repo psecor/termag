@@ -9,23 +9,26 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { Button, IconButton, Menu, MenuItem, MenuTrigger, Popover, Text, Tooltip, TooltipTrigger } from '@launchpad-ui/components';
 import { Icon, type IconName } from '@launchpad-ui/icons';
 import { FLAGS, useFlag } from '../../flags';
+import { isMacPlatform, switchToolTabShortcut } from '../../chat/shortcuts';
 import { isMenuKey } from './ContextMenu';
 import { LP_THEME } from '../../launchpad/theme';
 import type { SidePanelTab } from '../../chat/sidePanel';
 import {
   addLauncher, agentTabOf, agentTabsOnScreen, closePanelTab, fitPanelTabs, initialPanelTabs, openAgentTab, openTool, orderPanelTabs, parseAgentTabs, parsePanelTabs, placeTabs,
-  PANEL_AGENT_TAB_KEY, PANEL_TABS_KEY,
+  PANEL_AGENT_TAB_KEY, PANEL_TAB_SIZES, PANEL_TABS_KEY,
   type AgentTabRef, type PanelTab, type PanelTabs,
 } from '../../chat/panelTabs';
 
-export const TOOL_LABEL: Record<SidePanelTab, string> = { files: 'Files', terminal: 'Terminal', browser: 'Browser', share: 'Share', pr: 'Pull request', review: 'Review' };
-const TOOL_ICON: Record<SidePanelTab, IconName> = { files: 'folders', terminal: 'terminal', browser: 'globe', share: 'share', pr: 'arrow-merge', review: 'preview' };
+export const TOOL_LABEL: Record<SidePanelTab, string> = { files: 'Files', terminal: 'Terminal', browser: 'Browser', share: 'Share', pr: 'Pull request', agents: 'Agents', review: 'Review' };
+const MAC = typeof navigator !== 'undefined' && isMacPlatform(navigator.platform);
+const TOOL_ICON: Record<SidePanelTab, IconName> = { files: 'folders', terminal: 'terminal', browser: 'globe', share: 'share', pr: 'arrow-merge', agents: 'robot', review: 'preview' };
 const TOOL_DESC: Record<SidePanelTab, string> = {
   files: "The space's agents and files",
   terminal: "A shell on the session's box",
   browser: 'What the session serves, in a browser',
   share: 'A link a reviewer can open',
   pr: 'Its checks, gates, review and merge',
+  agents: 'Every ask it sent and session it started',
   review: 'A reviewer reading a PR: Devin, Claude or Cursor',
 };
 
@@ -284,11 +287,13 @@ export function usePanelTabs(
 }
 
 /**
- * The strip fits its tabs to the panel's width (fitPanelTabs): labeled while
- * they have room, then every tab but the one on screen as its icon (named by
- * its tooltip, closed by a middle click or once shown), then the ones that
- * still don't fit in an "N more" menu. The tab on screen keeps its label and
- * ×, capped so a subagent's long title can't take the strip.
+ * The strip fits its tabs to the panel's width (fitPanelTabs): each its own
+ * width while they have room, then all shrinking in proportion, their labels
+ * cut short (named in full by their tooltips), then, from the right, a tab too
+ * narrow for a useful label as only its icon (closed by a middle click or once
+ * shown), then the ones that still don't fit in an "N more" menu. The tab on
+ * screen keeps its label and ×, capped so a subagent's long title can't take
+ * the strip.
  */
 /** What a dragged panel tab carries (its id), so a drop takes only the strip's own tabs. */
 const DRAG_TYPE = 'application/x-termag-panel-tab';
@@ -296,8 +301,9 @@ const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.
 
 export function PanelTabStrip({ ui }: { ui: PanelTabsUi }) {
   const strip = useRef<HTMLDivElement | null>(null);
-  const [size, setSize] = useState({ width: 0, active: 0 });
-  const activeLabel = label(ui.active);
+  // The strip's width; each tab's width with its whole label (its label's text and PANEL_TAB_SIZES' rest), kept
+  // while it is in "N more", where it isn't drawn; and the tabs whose labels are cut short, for their tooltips.
+  const [size, setSize] = useState<{ width: number; content: Record<string, number>; cut: string[] }>({ width: 0, content: {}, cut: [] });
   // Reordering (project-files-enabled, ui.move). LaunchPad's Tabs (React Aria's) take no drag and drop, and React Aria's
   // useDrag would start a keyboard drag on Enter, which here shows a tab; React Aria isn't one of termag's own
   // dependencies either (it is LaunchPad's). So a pointer drags a tab with the browser's drag and drop, with a drop
@@ -332,26 +338,85 @@ export function PanelTabStrip({ ui }: { ui: PanelTabsUi }) {
       if (dx && typeof el.animate === 'function') el.animate([{ transform: `translateX(${dx}px)` }, { transform: 'none' }], { duration: 160, easing: 'ease-out' });
     }
   });
-  useLayoutEffect(() => {
+  // Measured after every render (a tab added, closed or renamed, or the fit changed what's cut), as the panel's width
+  // changes, and once the UI font has loaded. A label's scrollWidth is its whole text's, however narrow it's drawn.
+  const shownIds = useRef<string[]>([]);
+  shownIds.current = ui.shown.map(t => t.id);
+  const measure = useCallback(() => {
     const el = strip.current;
     if (!el) return;
-    const shown = el.querySelector<HTMLElement>('.chat-side-tab[data-selected]');
-    const measure = () => {
-      const width = el.clientWidth;
-      const active = shown?.offsetWidth ?? 0;
-      setSize(s => (s.width === width && s.active === active ? s : { width, active }));
-    };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    // The panel's width, and the shown tab's (its label, once the UI font has loaded).
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    if (shown) ro.observe(shown);
-    return () => ro.disconnect();
-  }, [ui.active.id, activeLabel]);
-  const fit = fitPanelTabs(ui.shown.map(t => t.id), ui.active.id, size.width, size.active);
+    const width = el.clientWidth;
+    const drawn: Record<string, number> = {};
+    const cut: string[] = [];
+    for (const id of shownIds.current) {
+      const tab = tabEls.current.get(id);
+      const text = tab?.querySelector<HTMLElement>('.chat-side-tab-label');
+      if (!tab || !text) continue;
+      drawn[id] = text.scrollWidth + (tab.hasAttribute('data-file') ? PANEL_TAB_SIZES.fileChrome : PANEL_TAB_SIZES.chrome);
+      if (!tab.hasAttribute('data-compact') && text.scrollWidth > text.clientWidth) cut.push(id);
+    }
+    setSize(s => {
+      const content: Record<string, number> = {};
+      for (const id of shownIds.current) { const w = drawn[id] ?? s.content[id]; if (w != null) content[id] = w; }
+      const same = s.width === width && s.cut.join('\n') === cut.join('\n')
+        && Object.keys(content).length === Object.keys(s.content).length && Object.keys(content).every(id => s.content[id] === content[id]);
+      return same ? s : { width, content, cut };
+    });
+  }, []);
+  useLayoutEffect(measure);
+  useLayoutEffect(() => {
+    const el = strip.current;
+    const fonts = typeof document === 'undefined' ? undefined : document.fonts;
+    void fonts?.ready.then(measure);
+    fonts?.addEventListener?.('loadingdone', measure);
+    const ro = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    if (el) ro?.observe(el);
+    return () => { ro?.disconnect(); fonts?.removeEventListener?.('loadingdone', measure); };
+  }, [measure]);
+  const fit = fitPanelTabs(ui.shown.map(t => ({ id: t.id, content: size.content[t.id] ?? 0 })), ui.active.id, size.width);
   const hidden = ui.shown.filter(t => fit.hidden.includes(t.id));
   const visible = ui.shown.filter(t => !fit.hidden.includes(t.id));
+  // The tabs a switch moves between, in their order (the stand-in new tab, drawn only when there are none, isn't one).
+  const switchable = ui.shown.filter(t => t.id !== STAND_IN);
+  // Show a tab, and take focus to it when focus was in the strip (a switch from the composer leaves it there).
+  const showTab = (id: string) => {
+    const hadFocus = strip.current?.contains(document.activeElement) === true;
+    const outside = !hadFocus && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    ui.show(id);
+    if (hadFocus) {
+      window.requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus());
+    } else if (outside) {
+      // A New tab's launcher autofocuses its first tile. A switch from outside
+      // the panel must not take the composer's focus with it, so put it back if
+      // the panel took it while mounting.
+      window.requestAnimationFrame(() => {
+        const panel = strip.current?.closest('#chat-side-panel');
+        if (outside.isConnected && panel?.contains(document.activeElement)) outside.focus({ preventScroll: true });
+      });
+    }
+  };
+  const switchTo = (dir: -1 | 1) => {
+    if (switchable.length < 2) return;
+    const at = switchable.findIndex(t => t.id === ui.active.id);
+    const next = switchable[(Math.max(at, 0) + dir + switchable.length) % switchable.length];
+    if (next && next.id !== ui.active.id) showTab(next.id);
+  };
+  // ⌘⇧[ / ⌘⇧] (Ctrl+Shift+[ / ]): the tools' previous or next tab, from anywhere
+  // in the page, the terminal included (chat/shortcuts.ts).
+  const switchNow = useRef(switchTo);
+  switchNow.current = switchTo;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const step = switchToolTabShortcut(e, MAC);
+      if (!step) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) switchNow.current(step);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
   // A tab's menu wherever tabs move (its file actions need no other tab), dragging where the strip has two to order.
   const menuOn = ui.move != null && ui.shown.every(t => t.id !== STAND_IN);
   const movable = menuOn && visible.length > 1;
@@ -380,7 +445,28 @@ export function PanelTabStrip({ ui }: { ui: PanelTabsUi }) {
   };
   const openMenu = (id: string, el: HTMLElement) => { menuAnchor.current = el; setMenuFor(id); };
   return (
-    <div className="chat-side-tabs" role="tablist" aria-label="Tools" ref={strip} data-fit="" data-dragging={drag ? '' : undefined}
+    <div className="chat-side-tabs" role="tablist" aria-label="Tools" ref={strip} data-fit="" data-shrink={fit.shrink || undefined} data-dragging={drag ? '' : undefined}
+      // The tablist's keys: ←/→ (and ↑/↓) move between the tabs drawn, Home and
+      // End to its ends, showing each as it takes focus, as a tab list does.
+      onKeyDown={e => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (!(e.target instanceof Element) || !e.target.closest('[role="tab"]')) return;
+        const focused = e.target.closest('[role="tab"]');
+        const ids = visible.map(t => t.id);
+        if (ids.length === 0) return;
+        // Arrows move from the tab focus is on, which needn't be the selected
+        // one (a pointer can focus a tab without showing it).
+        const at = visible.findIndex(t => tabEls.current.get(t.id)?.contains(focused));
+        if (at < 0) return;
+        const next = e.key === 'Home' ? ids[0]
+          : e.key === 'End' ? ids[ids.length - 1]
+          : e.key === 'ArrowRight' || e.key === 'ArrowDown' ? ids[(Math.max(at, 0) + 1) % ids.length]
+          : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? ids[(Math.max(at, 0) - 1 + ids.length) % ids.length]
+          : null;
+        if (!next) return;
+        e.preventDefault();
+        showTab(next);
+      }}
       onDragOver={e => {
         if (!drag || !e.dataTransfer.types.includes(DRAG_TYPE)) return;
         e.preventDefault();
@@ -402,10 +488,13 @@ export function PanelTabStrip({ ui }: { ui: PanelTabsUi }) {
       }}>
       {visible.map(t => {
         const selected = ui.active?.id === t.id;
-        const iconOnly = fit.compact && !selected;
+        const iconOnly = !selected && fit.icons.includes(t.id);
+        // Shrunk, a tab not on screen floats its × over its label's end, as a file tab does, so the label keeps the room.
+        const tight = fit.shrink && !selected && !iconOnly;
         const file = t.kind === 'file' ? ui.fileTab?.(t) : undefined;
         return (
           <div key={t.id} className="chat-side-tab" data-selected={selected || undefined} data-compact={iconOnly || undefined} data-file={t.kind === 'file' || undefined}
+            data-tight={tight || undefined} style={fit.shrink && !iconOnly ? { flexBasis: fit.basis[t.id], minWidth: selected ? fit.shownMin : undefined } : undefined}
             data-dragged={drag?.id === t.id || undefined}
             ref={el => { if (el) tabEls.current.set(t.id, el); else tabEls.current.delete(t.id); }}
             draggable={movable || undefined}
@@ -417,7 +506,7 @@ export function PanelTabStrip({ ui }: { ui: PanelTabsUi }) {
             } : undefined}
             onDragEnd={movable ? () => setDrag(null) : undefined}>
             <button type="button" role="tab" aria-selected={selected} className="chat-side-tab-main" onClick={() => ui.show(t.id)}
-              data-tip={file ? file.tip : iconOnly || t.kind === 'agent' ? label(t) : undefined}
+              data-tip={file ? file.tip : iconOnly || t.kind === 'agent' || size.cut.includes(t.id) ? label(t) : undefined}
               aria-haspopup={menuOn ? 'menu' : undefined}
               onContextMenu={menuOn ? e => { e.preventDefault(); openMenu(t.id, e.currentTarget); } : undefined}
               onKeyDown={menuOn ? e => { if (isMenuKey(e)) { e.preventDefault(); openMenu(t.id, e.currentTarget); } } : undefined}

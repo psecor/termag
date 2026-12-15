@@ -54,12 +54,12 @@ afterEach(() => {
   mocks.reload.mockReset();
 });
 
-function render(chrome: Partial<ChatChrome>, path = '/chat/files/notes?tab=t9') {
+function render(chrome: Partial<ChatChrome>, path = '/files/notes?tab=t9') {
   const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, ...chrome };
   act(() => root.render(
     <ChatChromeProvider value={value}>
       <MemoryRouter initialEntries={[path]}>
-        <Routes><Route path="/chat/files/:space" element={<FileExplorer />} /></Routes>
+        <Routes><Route path="/files/:space" element={<FileExplorer />} /></Routes>
         <Probe />
       </MemoryRouter>
     </ChatChromeProvider>,
@@ -81,7 +81,7 @@ describe('a new tab', () => {
     render({});
     act(() => (host.querySelectorAll<HTMLAnchorElement>('.nt-row')[1]).click());
     expect(mocks.pick).toHaveBeenCalledWith({ kind: 'chat', projectId: 'a', workstream: 'main' }, 't9', undefined, 'notes');
-    expect(location).toBe('/chat/p/a?tab=p7');
+    expect(location).toBe('/p/a?tab=p7');
   });
 
   it('puts Show tools under ⋮ on a phone', () => {
@@ -97,7 +97,7 @@ describe('a new tab', () => {
   const settle = () => act(async () => { for (let i = 0; i < 3; i++) await new Promise(r => setTimeout(r, 0)); });
 
   it('says so when the server has no such space for the user, and lists nothing', async () => {
-    render({ sidePanel: { open: true, toggle: () => {} } }, '/chat/files/secret?tab=t9');
+    render({ sidePanel: { open: true, toggle: () => {} } }, '/files/secret?tab=t9');
     await settle();
     expect(mocks.get).toHaveBeenCalledWith('secret');
     const note = host.querySelector('.nt-no-access')!;
@@ -110,7 +110,7 @@ describe('a new tab', () => {
   it('asks the server about a space missing from a stale list, and reloads the list when it answers', async () => {
     // Added to the space after the sidebar loaded its spaces.
     mocks.get.mockResolvedValue({ space: { name: 'fresh', role: 'editor' } });
-    render({ sidePanel: { open: true, toggle: () => {} } }, '/chat/files/fresh?tab=t9');
+    render({ sidePanel: { open: true, toggle: () => {} } }, '/files/fresh?tab=t9');
     await settle();
     expect(mocks.get).toHaveBeenCalledWith('fresh');
     expect(host.querySelector('.nt-no-access')).toBeNull();
@@ -123,7 +123,7 @@ describe('a new tab', () => {
     ['a 5xx', { response: { status: 503, data: { error: 'Spaces storage is unavailable right now' } } }],
   ])('never says no access when asking the server ends in %s', async (_what, err) => {
     mocks.get.mockRejectedValue(err);
-    render({ sidePanel: { open: true, toggle: () => {} } }, '/chat/files/secret?tab=t9');
+    render({ sidePanel: { open: true, toggle: () => {} } }, '/files/secret?tab=t9');
     await settle();
     expect(mocks.get).toHaveBeenCalledWith('secret');
     expect(host.querySelector('.nt-no-access')).toBeNull();

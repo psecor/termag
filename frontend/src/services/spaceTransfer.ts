@@ -136,15 +136,27 @@ export function uploadConditionFor(path: string, prefix: string, files: Readonly
   return { ifNoneMatch: '*' };
 }
 
-/** Starts a download through a presigned URL; the browser saves it under the file's name. */
+/** How long a download's frame stays attached: long enough for the browser to take the response, which for an attachment never fires `load`. */
+const DOWNLOAD_FRAME_MS = 60_000;
+
+/**
+ * Starts a download through a presigned URL; the browser saves it under the
+ * file's name.
+ *
+ * The URL is cross-origin (S3) and answers `Content-Disposition: attachment`,
+ * so a click on an `<a>` to it is a navigation of this page: Chrome runs
+ * beforeunload on the way, and the chat's guard (chat/navigateAwayGuard.ts)
+ * turns that into the browser's leave prompt while a message waits in this
+ * browser. A hidden frame navigates a window of its own, not this page, so the
+ * download starts without the prompt (and without dropping a queued send).
+ */
 export async function downloadFile(space: string, path: string): Promise<void> {
   const { url } = await spacesApi.download(space, path);
-  const a = document.createElement('a');
-  a.href = url;
-  a.rel = 'noopener';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.src = url;
+  document.body.appendChild(frame);
+  window.setTimeout(() => frame.remove(), DOWNLOAD_FRAME_MS);
 }
 
 /** The message an API or storage error carries, for an error banner. */

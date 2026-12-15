@@ -29,7 +29,8 @@ export interface PaletteAction {
 
 export type PaletteItem =
   | { kind: 'action'; action: PaletteAction }
-  | { kind: 'row'; row: InboxRow }
+  /** `note`: why a PR query found it, such as "Opened example-org/termag#123" (utils/prSessions.ts). */
+  | { kind: 'row'; row: InboxRow; note?: string }
   | { kind: 'pr'; row: PrRow }
   | { kind: 'cta'; q: string }
   | { kind: 'hit'; hit: PaneSearchHit; q: string }
@@ -44,8 +45,10 @@ export interface PaletteInput {
   recent: InboxRow[];
   /** The actions to list while nothing is typed (`suggested`), after the recents. */
   suggested?: PaletteAction[];
-  /** Sessions matching the query (searchRows). */
+  /** Sessions matching the query: those linked to the PR it names first (utils/prSessions.ts), then searchRows'. */
   hits: InboxRow[];
+  /** What to say of a hit by its row key: how it is linked to the PR the query names. */
+  notes?: ReadonlyMap<string, string>;
   /** Pull requests matching the query, from every lane (searchPrRows). */
   prs?: PrRow[];
   /** The query the pane search last ran for, if any. */
@@ -62,7 +65,7 @@ export interface PaletteInput {
  * has run for it — the "Search pane text for …" item (2+ characters, as the
  * route requires).
  */
-export function paletteItems({ q, actions, history, recent, suggested = [], hits, prs = [], paneQuery, paneResult }: PaletteInput): PaletteItem[] {
+export function paletteItems({ q, actions, history, recent, suggested = [], hits, notes, prs = [], paneQuery, paneResult }: PaletteInput): PaletteItem[] {
   if (!q) {
     return [
       ...history.map(h => ({ kind: 'recent-query' as const, q: h })),
@@ -72,7 +75,10 @@ export function paletteItems({ q, actions, history, recent, suggested = [], hits
   }
   const out: PaletteItem[] = [
     ...actions.map(action => ({ kind: 'action' as const, action })),
-    ...hits.map(row => ({ kind: 'row' as const, row })),
+    ...hits.map(row => {
+      const note = notes?.get(row.key);
+      return note ? { kind: 'row' as const, row, note } : { kind: 'row' as const, row };
+    }),
     ...prs.map(row => ({ kind: 'pr' as const, row })),
   ];
   if (paneQuery === q && paneResult) out.push(...paneResult.hits.map(hit => ({ kind: 'hit' as const, hit, q })));
@@ -115,6 +121,16 @@ export function paletteSelectEvent(item: PaletteItem, q: string): { key: string;
 /** Keep a highlight inside a list that shrank under it. */
 export function clampIndex(i: number, length: number): number {
   return Math.max(0, Math.min(i, length - 1));
+}
+
+/**
+ * The highlight's index once the list changed under it for the same query: the item it was on, where
+ * that moved to (results that arrive late land above it), else clamped.
+ */
+export function followIndex<T>(before: readonly T[], i: number, after: readonly T[], keyOf: (it: T) => string): number {
+  const was = before[i];
+  const at = was ? after.findIndex(it => keyOf(it) === keyOf(was)) : -1;
+  return at >= 0 ? at : clampIndex(i, after.length);
 }
 
 /** A pane hit's status for its glyph; the field is a wide string, so only own keys count. */

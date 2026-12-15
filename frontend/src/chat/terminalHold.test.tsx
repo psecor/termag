@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TerminalHoldNotice } from './TerminalHoldNotice';
-import { reduceHold, refusalFromSend, statusBesideHold, TERMINAL_HOLD_VIEW } from './terminalHold';
+import { reduceHold, refusalFromSend, statusBesideHold, TERMINAL_HOLD_VIEW, terminalHoldText } from './terminalHold';
 
 let root: Root;
 let host: HTMLDivElement;
@@ -26,10 +26,10 @@ describe('terminal hold', () => {
     // A send refused before the next poll shows the same notice.
     expect(reduceHold({ held: false, refused: true }, undefined).show).toBe(true);
     expect(refusalFromSend('terminal-holds')).toBe(true);
-    expect(TERMINAL_HOLD_VIEW.text).not.toMatch(/\/exit/);
+    expect(terminalHoldText()).not.toMatch(/\/exit/);
     expect(TERMINAL_HOLD_VIEW.returnLabel).toMatch(/Return it to this chat/);
     expect(TERMINAL_HOLD_VIEW.fullUiLabel).toBe('Continue in Lab');
-    expect(TERMINAL_HOLD_VIEW.text).toBe("Claude is open in Lab, so this chat can't send yet.");
+    expect(terminalHoldText()).toBe("Claude is open in Lab, so this chat can't send yet.");
     expect(TERMINAL_HOLD_VIEW.statusText).toBe('Idle · open in Lab');
   });
 
@@ -56,7 +56,7 @@ describe('TerminalHoldNotice', () => {
       <TerminalHoldNotice busy={false} onReturn={() => calls.push('return')} onFullUi={() => calls.push('full')} />,
     ));
     expect(host.textContent).not.toMatch(/\/exit/);
-    expect(host.textContent).toContain(TERMINAL_HOLD_VIEW.text);
+    expect(host.textContent).toContain(terminalHoldText());
     const buttons = [...host.querySelectorAll('button')];
     expect(buttons.map(b => b.textContent)).toEqual([TERMINAL_HOLD_VIEW.returnLabel, TERMINAL_HOLD_VIEW.fullUiLabel]);
     act(() => buttons[0].click());

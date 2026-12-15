@@ -44,7 +44,7 @@ export function RenameSessionDialog({ session, onRenamed, onClose }: {
         <Dialog className="chat-project-dialog" aria-label={`Rename ${session.title}`}>
           <form onSubmit={e => { e.preventDefault(); void submit(); }}>
             <Heading slot="title" level={2} size="medium">Rename session</Heading>
-            <Text elementType="p" slot="subtitle" className="chat-project-dialog-note">Your name for it stays, whatever titles Claude gives it later.</Text>
+            <Text elementType="p" slot="subtitle" className="chat-project-dialog-note">Your name for it stays, whatever titles the agent gives it later.</Text>
             <TextField value={title} onChange={setTitle} maxLength={TITLE_MAX} autoFocus isDisabled={busy} className="chat-project-name-field">
               <Label>Title</Label>
               <Input spellCheck={false} />

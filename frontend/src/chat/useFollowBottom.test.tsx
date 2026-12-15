@@ -47,6 +47,19 @@ describe('useFollowBottom', () => {
     expect(el.scrollTop).toBe(1000);
   });
 
+  it('stay keeps a follower at the bottom when something inside grows, and leaves a reader who scrolled up', () => {
+    act(() => root.render(<Harness content="a1" chat="A" />));
+    const el = scroller();
+    el.scrollTop = 0;
+    act(() => { el.dispatchEvent(new Event('scroll')); });
+    act(() => { latest.current!.stay(); });
+    expect(el.scrollTop).toBe(0);
+    el.scrollTop = 900;
+    act(() => { el.dispatchEvent(new Event('scroll')); });
+    act(() => { latest.current!.stay(); });
+    expect(el.scrollTop).toBe(1000);
+  });
+
   it('keeps following while the reader is at the bottom', () => {
     act(() => root.render(<Harness content="a1" chat="A" />));
     const el = scroller();

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { addPending, applyEvent, emptyChat, fromHistory, mergeHistory, promptImages, retryMessage, type ChatState } from './sdkChat';
 
-const run = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>(applyEvent, from);
+const run = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>((s, e) => applyEvent(s, e), from);
 const ref = (id: string) => ({ type: 'image', source: { type: 'termag', media_type: 'image/png', id, path: `~/.termag/chat-images/k/${id}.png` } });
 
 describe('images in user messages', () => {

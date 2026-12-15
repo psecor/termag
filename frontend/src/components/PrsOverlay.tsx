@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { settingsHref } from '../pages/settings/backLink';
 import { prsApi, reviewApi, type PrLaneId, type PrReviewGroup, type PrRow } from '../services/api';
 import { usePolled } from '../pages/dashboard/useDashboardData';
 import { PrDetail } from '../pages/dashboard/PrOverviewDialog';
@@ -13,6 +14,7 @@ import {
   closedGroups, groupKey, groupPill, groupPlaces, groupReviewBody, groupReviewPlan, isCardView, memberLabel, memberRows, nextMember, openGroups, suggestionsOf,
 } from '../utils/prReviewGroups';
 import { SharePrPreview } from './SharePrPreview';
+import { RECEIPT_LANES, laneReceiptTotal, receiptMoney, receiptRowKey, usePrReceiptSummaries } from '../pages/chat/PrReceipt';
 import { linkedByText } from '../utils/workstreamChoices';
 import { Dialog } from './Dialog';
 import { fmtAge } from '../utils/format';
@@ -98,6 +100,12 @@ function Panel({ view, selectedKey, repo }: { view: PrsView; selectedKey: string
   const split = useMemo(() => splitDeferred(viewEntries(view, res, now)
     .filter(e => inRepo(e.row, repo))
     .filter(e => !cardView || !places.has(groupKey(e.row) ?? '')), res, now), [view, res, now, repo, cardView, places]);
+  // The merged lanes: each of your own PRs' cost and the lane's total, behind pr-receipts-enabled (
+  // "PR receipts"). Only the author's dollars come back, so others' rows show none.
+  const receiptRows = useMemo(() => (RECEIPT_LANES.has(view as PrLaneId) ? [...split.shown, ...split.deferred].map(e => e.row) : []), [view, split]);
+  const receiptKeys = useMemo(() => receiptRows.map(receiptRowKey).filter((k): k is string => !!k), [receiptRows]);
+  const receipts = usePrReceiptSummaries(receiptKeys);
+  const receiptTotal = useMemo(() => laneReceiptTotal(receiptRows, receipts), [receiptRows, receipts]);
   // Suggested groups head the same views (phase 3).
   const suggested = useMemo(() => (cardView
     ? suggestionsOf(res).filter(sg => !repo || sg.members.some(m => m.repo.toLowerCase() === repo.toLowerCase()))
@@ -284,6 +292,8 @@ function Panel({ view, selectedKey, repo }: { view: PrsView; selectedKey: string
   const renderRow = ({ row, why }: { row: PrRow; why: string }, until?: number) => {
     const key = rowParam(row);
     const at = row.requestedAt ?? row.at;
+    const receiptKey = receiptRowKey(row);
+    const usd = receiptKey ? receipts[receiptKey]?.usd : null;
     return (
       <button
         key={key}
@@ -295,6 +305,7 @@ function Panel({ view, selectedKey, repo }: { view: PrsView; selectedKey: string
       >
         <span className="prso-row-top">
           <span className="prso-label">{rowLabel(row)}</span>
+          {usd != null && <span className="pr-receipt-row-cost" title="What termag’s agent runs on it cost, at list prices. Only you, its author, see it.">{receiptMoney(usd)}</span>}
           {at && <span className="usage-dim">{fmtAge(Math.max(0, now - Date.parse(at)))}</span>}
         </span>
         <span className="prso-row-title">{row.kind === 'pr' ? row.title : 'no pull request yet'}</span>
@@ -332,7 +343,7 @@ function Panel({ view, selectedKey, repo }: { view: PrsView; selectedKey: string
       </header>
 
       {res && !res.connected ? (
-        <div className="prso-empty"><Link to="/settings">Connect GitHub in Settings</Link> to see where your pull requests stand.</div>
+        <div className="prso-empty"><Link to={settingsHref(location.pathname)}>Connect GitHub in Settings</Link> to see where your pull requests stand.</div>
       ) : (
         <>
           <nav className="prs-strip prso-tabs" role="tablist" aria-label="PR views">
@@ -368,6 +379,11 @@ function Panel({ view, selectedKey, repo }: { view: PrsView; selectedKey: string
                   )}
                   {baking && <span className="pro-done">Bake started; it shows here within a minute.</span>}
                   {res?.connected && res.deploy && <a href={res.deploy.workflowUrl} target="_blank" rel="noreferrer">Publish AMI runs ↗</a>}
+                </div>
+              )}
+              {receiptTotal && (
+                <div className="usage-dim pr-receipt-lane-total">
+                  Your {receiptTotal.count === 1 ? 'PR' : `${receiptTotal.count} PRs`} here cost {receiptMoney(receiptTotal.usd)} in termag’s agent runs: an estimate at list prices that only you see.
                 </div>
               )}
               {!res && !prs.error && <div className="usage-dim prso-empty">Reading from GitHub…</div>}

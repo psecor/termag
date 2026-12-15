@@ -1,0 +1,15 @@
+{
+  "date": "2026-12-08",
+  "title": "Moonless violet",
+  "blurb": "Oakland's Moon was nearly dark on December 8, just before the new moon. A violet halo and three quiet stars trace what's left when the Moon fades into the sky.",
+  "sources": [
+    {
+      "label": "Termag's Oakland moon-phase calculation",
+      "url": "https://github.com/example-org/termag/blob/46091485ae65f64700e9cc95f28ca09aaf420908/scripts/theme-of-the-day/lib.mjs#L133-L149"
+    },
+    {
+      "label": "National Weather Service: Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

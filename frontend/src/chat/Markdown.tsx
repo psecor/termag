@@ -1,14 +1,15 @@
 // A reply's markdown (chat/markdownParse.ts) as React elements. Text only: no
 // HTML is ever interpreted (a `<details>` the parser read becomes a native,
 // attribute-free <details>, open only if the source said so), links are http(s) or mailto and open in a new
-// tab, and an image is a link to it, never fetched (a space file's view may draw its own,
+// tab, GitHub references link to their PR (chat/githubRefs.ts, GithubRefContext), and an image is a link to it, never fetched (a space file's view may draw its own,
 // MarkdownImageContext). A closed ```mermaid fence is a diagram (MermaidBlock);
 // one still streaming stays code until its closing fence arrives.
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useMemo, useState } from 'react';
 import { CodeFenceContext, type CodeFence } from './codeFence';
 import { MermaidBlock } from './MermaidBlock';
 import { isMermaidFence } from './mermaidFence';
-import { parseMarkdown, type Inline, type MdBlock, type MdItem } from './markdownParse';
+import { GithubRefContext, linkGithubRefs } from './githubRefs';
+import { parseMarkdown, type Inline, type MdBlock, type MdItem, type MdLines } from './markdownParse';
 
 /**
  * A plain click on a link asks this first; true means it was opened in place
@@ -29,6 +30,19 @@ export const ComposeLinkContext = createContext<((text: string) => void) | null>
  * and any other is its alt text: a reply's images are never fetched.
  */
 export const MarkdownImageContext = createContext<((img: { src: string; href: string | null; alt: string }) => React.ReactNode) | null>(null);
+
+/**
+ * Whether each block says where it is in the source: `data-md-lines="first-last"` on its element (Markdown's
+ * `marks`). Only a space file's view asks, so its comments can find a block and its lines (
+ * "Markdown files"); a reply's markdown never carries them.
+ */
+const MarksContext = createContext(false);
+
+/** The attribute that says a block's lines, when blocks are marked. */
+function useMark(): (b: MdLines) => { 'data-md-lines': string } | undefined {
+  const marks = useContext(MarksContext);
+  return b => (marks && b.lines ? { 'data-md-lines': `${b.lines[0]}-${b.lines[1]}` } : undefined);
+}
 
 /** A plain click on `href` opened in place, as the context says (MarkdownLinkContext); for links drawn outside Inlines. */
 export function useOpenInPlace(): (href: string) => ((e: React.MouseEvent) => void) | undefined {
@@ -84,14 +98,15 @@ function Summary({ nodes }: { nodes: Inline[] | null }) {
   return <summary>{nodes && nodes.length ? <Inlines nodes={nodes} /> : 'Details'}</summary>;
 }
 
-function CodeBlock({ block }: { block: CodeFence }) {
-  const drawn = useContext(CodeFenceContext)?.(block);
+function CodeBlock({ block, position }: { block: CodeFence; position: string }) {
+  const drawn = useContext(CodeFenceContext)?.(block, position);
   if (drawn != null) return drawn;
   if (isMermaidFence(block.lang) && !block.open) return <MermaidBlock source={block.text} />;
   return <PlainCodeBlock block={block} />;
 }
 
 export function PlainCodeBlock({ block }: { block: CodeFence }) {
+  const mark = useMark();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     navigator.clipboard?.writeText(block.text).then(() => {
@@ -100,7 +115,7 @@ export function PlainCodeBlock({ block }: { block: CodeFence }) {
     }).catch(() => {});
   };
   return (
-    <div className="md-pre">
+    <div className="md-pre" {...mark(block)}>
       <div className="md-pre-head">
         <span>{block.lang ?? 'code'}</span>
         <button type="button" onClick={copy}>{copied ? 'Copied' : 'Copy'}</button>
@@ -112,9 +127,10 @@ export function PlainCodeBlock({ block }: { block: CodeFence }) {
 
 /** A markdown table; also how the pane chat shows a box-drawn table (Blocks.tsx). An empty `head` has no header row. */
 export function Table({ block }: { block: Extract<MdBlock, { type: 'table' }> }) {
+  const mark = useMark();
   const style = (c: number) => (block.align[c] ? { textAlign: block.align[c]! } : undefined);
   return (
-    <div className="md-table">
+    <div className="md-table" {...mark(block)}>
       <table>
         {block.head.length > 0 && (
           <thead>
@@ -133,36 +149,39 @@ export function Table({ block }: { block: Extract<MdBlock, { type: 'table' }> })
   );
 }
 
-function Item({ item }: { item: MdItem }) {
-  if (item.task == null) return <li><Blocks blocks={item.blocks} /></li>;
+function Item({ item, position }: { item: MdItem; position: string }) {
+  const mark = useMark();
+  if (item.task == null) return <li {...mark(item)}><Blocks blocks={item.blocks} position={position} /></li>;
   return (
-    <li className="md-task">
+    <li className="md-task" {...mark(item)}>
       <input type="checkbox" checked={item.task} disabled readOnly aria-label={item.task ? 'done' : 'not done'} />
-      <Blocks blocks={item.blocks} />
+      <Blocks blocks={item.blocks} position={position} />
     </li>
   );
 }
 
-function Blocks({ blocks }: { blocks: MdBlock[] }) {
+function Blocks({ blocks, position = '' }: { blocks: MdBlock[]; position?: string }) {
+  const mark = useMark();
   return (
     <>
       {blocks.map((b, i) => {
+        const at = `${position}/${i}`;
         switch (b.type) {
-          case 'p': return <p key={i}><Inlines nodes={b.inline} /></p>;
+          case 'p': return <p key={i} {...mark(b)}><Inlines nodes={b.inline} /></p>;
           case 'h': {
             const Tag = (`h${b.level + 2 > 6 ? 6 : b.level + 2}`) as 'h3' | 'h4' | 'h5' | 'h6';
-            return <Tag key={i}><Inlines nodes={b.inline} /></Tag>;
+            return <Tag key={i} {...mark(b)}><Inlines nodes={b.inline} /></Tag>;
           }
-          case 'code': return <CodeBlock key={i} block={b} />;
-          case 'ul': return <ul key={i} className={b.tight ? 'md-tight' : undefined}>{b.items.map((it, j) => <Item key={j} item={it} />)}</ul>;
-          case 'ol': return <ol key={i} start={b.start !== 1 ? b.start : undefined} className={b.tight ? 'md-tight' : undefined}>{b.items.map((it, j) => <Item key={j} item={it} />)}</ol>;
-          case 'quote': return <blockquote key={i}><Blocks blocks={b.blocks} /></blockquote>;
+          case 'code': return <CodeBlock key={i} block={b} position={at} />;
+          case 'ul': return <ul key={i} {...mark(b)} className={b.tight ? 'md-tight' : undefined}>{b.items.map((it, j) => <Item key={j} item={it} position={`${at}/${j}`} />)}</ul>;
+          case 'ol': return <ol key={i} {...mark(b)} start={b.start !== 1 ? b.start : undefined} className={b.tight ? 'md-tight' : undefined}>{b.items.map((it, j) => <Item key={j} item={it} position={`${at}/${j}`} />)}</ol>;
+          case 'quote': return <blockquote key={i} {...mark(b)}><Blocks blocks={b.blocks} position={at} /></blockquote>;
           case 'table': return <Table key={i} block={b} />;
           case 'hr': return <hr key={i} />;
           case 'details': return (
-            <details key={i} className="md-details" open={b.open || undefined}>
+            <details key={i} className="md-details" open={b.open || undefined} {...mark(b)}>
               <Summary nodes={b.summary} />
-              <div className="md-details-body"><Blocks blocks={b.blocks} /></div>
+              <div className="md-details-body"><Blocks blocks={b.blocks} position={at} /></div>
             </details>
           );
         }
@@ -171,6 +190,10 @@ function Blocks({ blocks }: { blocks: MdBlock[] }) {
   );
 }
 
-export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
-  return <div className="md"><Blocks blocks={parseMarkdown(text, { streaming })} /></div>;
+/** `marks`: each block says its source lines (MarksContext), for a space file's comments. */
+export function Markdown({ text, streaming = false, marks = false }: { text: string; streaming?: boolean; marks?: boolean }) {
+  const scope = useContext(GithubRefContext);
+  const blocks = useMemo(() => linkGithubRefs(parseMarkdown(text, { streaming, lines: marks }), scope), [text, streaming, marks, scope]);
+  const drawn = <div className="md"><Blocks blocks={blocks} /></div>;
+  return marks ? <MarksContext.Provider value>{drawn}</MarksContext.Provider> : drawn;
 }

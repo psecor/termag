@@ -52,10 +52,18 @@ describe('reopenSettling', () => {
 });
 
 describe("Archive's words", () => {
+  it('says which session under an archived one keeps it in the list', () => {
+    expect(archiveToast('termag-5', null, 'main', 'Deploy box agent')).toEqual({
+      title: { lead: 'Archived', name: 'termag-5' },
+      description: 'It stays in the list while Deploy box agent, under it, is working or open, and moves to Archived once that stops.',
+      status: 'info',
+    });
+    expect(archiveToast('termag-5', null, 'main', null).description).toBeUndefined();
+  });
   it('names what was archived, and what its box did', () => {
-    expect(archiveToast('Deploy check for #1735')).toEqual({ title: 'Archived “Deploy check for #1735”', status: 'info' });
+    expect(archiveToast('Deploy check for #1735')).toEqual({ title: { lead: 'Archived', name: 'Deploy check for #1735' }, status: 'info' });
     expect(archiveToast('Aurora', { stopping: 'demo-box' })).toEqual({
-      title: 'Archived “Aurora”', description: 'demo-box is stopping: nothing else runs on it.', status: 'info',
+      title: { lead: 'Archived', name: 'Aurora' }, description: 'demo-box is stopping: nothing else runs on it.', status: 'info',
     });
     expect(archiveToast('Aurora', { failed: 'EC2 refused the stop' })).toMatchObject({ description: 'Its box is still running: EC2 refused the stop', status: 'error' });
   });
@@ -70,8 +78,14 @@ describe("Archive's words", () => {
     expect(archivedBox(undefined, null)).toBeNull();
   });
 
-  it('keeps a long title to one line', () => {
-    expect(toastTitle('x'.repeat(60))).toBe(`${'x'.repeat(47)}…`);
+  it("never names a session by its workstream's random id", () => {
+    const ws = 'termag-pr1463-bug-cmvzppjyv3qik1wgnxuc0lakk';
+    expect(toastTitle(ws, ws)).toBe('termag-pr1463-bug');
+    expect(archiveToast(ws, null, ws).title).toEqual({ lead: 'Archived', name: 'termag-pr1463-bug' });
+    // A real title is left alone, even one that is long (the CSS ellipsises it).
+    expect(toastTitle('x'.repeat(60), ws)).toBe('x'.repeat(60));
+    // An untitled ask keeps its whole `ask-<id>`, or two of them would read alike.
+    expect(toastTitle('ask-cmvzppjyv3qik1wgnxuc0lakk', 'ask-cmvzppjyv3qik1wgnxuc0lakk')).toBe('ask-cmvzppjyv3qik1wgnxuc0lakk');
     expect(toastTitle('  short  ')).toBe('short');
   });
 
@@ -107,6 +121,6 @@ describe("a card's session menu", () => {
   });
 
   it('copies a link with the page origin and termag base path', () => {
-    expect(sessionLink('https://app.example', '/termag/', '/chat/p/x?ws=y')).toBe('https://app.example/termag/chat/p/x?ws=y');
+    expect(sessionLink('https://app.example', '/termag/', '/p/x?ws=y')).toBe('https://app.example/termag/p/x?ws=y');
   });
 });

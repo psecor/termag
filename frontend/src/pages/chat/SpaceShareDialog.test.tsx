@@ -163,12 +163,32 @@ describe('the Share dialog, as an owner', () => {
     expect(mocks.removeBox).toHaveBeenCalledWith('notes', 'b1');
   });
 
+  it("on a team project's files, leaves the people to the project but still lets an owner remove another member's box (Bugbot)", async () => {
+    mocks.members.mockResolvedValue({
+      members: [person('ada', 'owner', 'Ada Lovelace'), person('bo', 'editor', 'Bo Ito')], invites: [],
+      managedBy: { projectId: 'up-1', name: 'Termag' },
+    });
+    mocks.boxes.mockResolvedValue({ boxes: [{ id: 'b9', name: 'bo-box', kind: 'ec2', status: 'ready', ownerEmail: 'bo@example.com', mine: false, children: [] }] });
+    await open('owner');
+    expect(dialog().textContent).toContain('Members are managed by the project Termag');
+    expect(dialog().querySelector('form.chat-share-add')).toBeNull();
+    act(() => dialog().querySelector<HTMLButtonElement>('.chat-share-disclose')!.click());
+    await act(async () => { button('Remove box bo-box').click(); });
+    expect(mocks.removeBox).toHaveBeenCalledWith('notes', 'b9');
+  });
+
+  it("shows no add form while the members load, as they may be a team project's (Bugbot)", async () => {
+    mocks.members.mockReturnValue(new Promise(() => {}));
+    await open('owner');
+    expect(dialog().querySelector('form.chat-share-add')).toBeNull();
+  });
+
   it('copies the space\'s link', async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
     await open('owner');
     await act(async () => { button('Copy link').click(); });
-    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/chat/files/notes`);
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/files/notes`);
     expect(dialog().querySelector('.chat-share-copy')!.textContent).toBe('Link copied');
   });
 });

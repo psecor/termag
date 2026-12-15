@@ -9,6 +9,14 @@
 // MIME error and, without a boundary, React unmounts everything: a blank
 // screen that a reload fixes. These helpers make that reload automatic,
 // once, and give the boundary a way to tell this case from a real crash.
+//
+// Every React.lazy goes through lazyChunk below. Never call preventDefault()
+// on Vite's `vite:preloadError`: Vite's preload helper then resolves the import
+// with undefined instead of rejecting, React.lazy reads `.default` of it, and
+// the app boundary shows "Cannot read properties of undefined (reading
+// 'default')" (Safari: "j._result.default") instead of reloading.
+
+import { lazy, type ComponentType, type LazyExoticComponent } from 'react';
 
 /** sessionStorage key: when this tab last reloaded for a stale chunk. */
 export const RELOAD_GUARD_KEY = 'termag-chunk-reload-at';
@@ -39,4 +47,67 @@ export function shouldReloadForStaleChunk(storage: Pick<Storage, 'getItem' | 'se
     // No storage (private mode) means no guard; reloading blind could loop.
     return false;
   }
+}
+
+let reloadPending = false;
+
+export interface ReloadDeps {
+  storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined;
+  now: number;
+  reload: () => void;
+}
+
+function pageReloadDeps(): ReloadDeps {
+  let storage: Storage | null = null;
+  try { storage = typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { /* storage blocked */ }
+  return { storage, now: Date.now(), reload: () => window.location.reload() };
+}
+
+/**
+ * Reload the page for a stale chunk, at most once per RELOAD_GUARD_MS per tab.
+ * True when a reload is under way (started now or earlier in this page), so the
+ * caller can wait for it instead of showing an error; false when the guard says
+ * one was already tried and the caller should let the error show.
+ */
+export function reloadForStaleChunk(deps: ReloadDeps = pageReloadDeps()): boolean {
+  if (reloadPending) return true;
+  if (!shouldReloadForStaleChunk(deps.storage, deps.now)) return false;
+  reloadPending = true;
+  deps.reload();
+  return true;
+}
+
+/** For tests: forget that this page started a reload. */
+export function resetStaleChunkReloadForTest(): void { reloadPending = false; }
+
+/** The import settled with no module (matches CHUNK_ERROR_RE, so it is treated as a stale chunk). */
+export const NO_MODULE_MESSAGE = 'Loading chunk failed: the dynamic import resolved without a module';
+
+/**
+ * Wrap a lazy import's factory so it never resolves without a module. A stale
+ * chunk starts the guarded reload and the promise never settles, so Suspense
+ * keeps its fallback until the page goes; past the guard, or for any other
+ * failure, it rejects and the error reaches a boundary.
+ */
+export function loadChunk<M extends { default: unknown }>(
+  factory: () => Promise<M>,
+  recover: () => boolean = () => reloadForStaleChunk(),
+): () => Promise<M> {
+  return () =>
+    Promise.resolve()
+      .then(factory)
+      .then((mod) => {
+        if (mod == null || typeof mod !== 'object' || mod.default === undefined) throw new Error(NO_MODULE_MESSAGE);
+        return mod;
+      })
+      .catch((err: unknown) => {
+        if (isChunkLoadError(err) && recover()) return new Promise<M>(() => {});
+        throw err;
+      });
+}
+
+/** React.lazy through loadChunk. Use it for every lazy component (lazyChunk.test.ts checks). */
+// `any` props, as React's own lazy() bound has it: a narrower bound rejects most components.
+export function lazyChunk<T extends ComponentType<any>>(factory: () => Promise<{ default: T }>): LazyExoticComponent<T> {
+  return lazy(loadChunk(factory));
 }

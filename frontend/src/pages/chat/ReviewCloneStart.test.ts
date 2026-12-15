@@ -4,7 +4,7 @@ import { cloneStartView } from './ReviewCloneStart';
 
 describe('the page a review waits on while its project is cloned', () => {
   it('is at its own URL under the PR', () => {
-    expect(cloneStartHref('example-org/termag', 4242)).toBe('/chat/review-start/example-org/termag/4242');
+    expect(cloneStartHref('example-org/termag', 4242)).toBe('/review-start/example-org/termag/4242');
   });
   it('shows the clone\'s step as it reports it', () => {
     expect(cloneStartView({ repo: 'example-org/termag', box: 'box-1', phase: 'waking' }, { pending: true }))

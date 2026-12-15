@@ -5,7 +5,7 @@ import { ChartCard } from '../dashboard/ChartCard';
 import { TICK, GRID_STROKE, SURFACE, BAR_MAX, CHART_HEIGHT, HUE, CURSOR, DashTooltip } from '../dashboard/chartTheme';
 import { groupedChartRows } from './usageRows';
 import { fmtK, fmtDurationShort } from '../../utils/format';
-import { useAdminPolled, pendingText, fmtMs, fmtTok, fmtPct } from './shared';
+import { useAdminPolled, pendingText, fmtMs, fmtTok, fmtPct, chartAsOf } from './shared';
 
 const TOKEN_GROUPS: TokenGroup[] = ['day', 'user', 'provider', 'host', 'project', 'model', 'backend'];
 const WT_GROUPS: WorktimeGroup[] = ['day', 'user', 'provider', 'project'];
@@ -34,7 +34,7 @@ export function AdminUsage({ range }: { range: AdminRange }) {
 
   return (
     <>
-      <ChartCard title="Tokens" subtitle={t ? `${t.range.since} → ${t.range.until} (UTC) · ${t.users} users · ${t.totals.calls} calls · cache ${fmtPct(t.totals.cacheRatio)}${t.totals.estimated ? ` · ${fmtTok(t.totals.estimated)} estimated` : ''}` : pendingText(tokens)}
+      <ChartCard title="Tokens" subtitle={t ? `${t.range.since} → ${t.range.until} (UTC days) · ${t.users} users · ${t.totals.calls} calls · cache ${fmtPct(t.totals.cacheRatio)}${t.totals.estimated ? ` · ${fmtTok(t.totals.estimated)} estimated` : ''}${chartAsOf(tokens.fetchedAt)}` : pendingText(tokens)}
         value={t ? fmtTok(t.totals.total) : undefined} stale={tokens.loading}
         table={{ columns: [tGroup, 'total', 'input', 'output', 'cache read', 'cache create', 'calls', 'cache %'],
           rows: tRows.map(r => [r.label, fmtTok(r.total), fmtTok(r.input), fmtTok(r.output), fmtTok(r.cacheRead), fmtTok(r.cacheCreate), r.calls, fmtPct(r.cacheRatio)]) }}>
@@ -58,7 +58,7 @@ export function AdminUsage({ range }: { range: AdminRange }) {
         </ResponsiveContainer>
         {tGroup !== 'day' && tRows.length > 25 && <div className="usage-dim dash-card-note">top 25 of {tRows.length} shown; the table has all</div>}
       </ChartCard>
-      <ChartCard title="Working time" subtitle={w ? `${w.range.since} → ${w.range.until} (server-local) · ${w.totals.sessions} agent sessions${w.unknownUsernames.length ? ` · ${w.unknownUsernames.length} unattributed usernames: ${w.unknownUsernames.slice(0, 4).join(', ')}` : ''}` : pendingText(wt)}
+      <ChartCard title="Working time" subtitle={w ? `${w.range.since} → ${w.range.until} · contributor dates · ${w.totals.sessions} agent sessions${w.unknownUsernames.length ? ` · ${w.unknownUsernames.length} unattributed usernames: ${w.unknownUsernames.slice(0, 4).join(', ')}` : ''}${chartAsOf(wt.fetchedAt)}` : pendingText(wt)}
         value={w ? `${fmtMs(w.totals.agentMs)} agent · ${fmtMs(w.totals.humanMs)} human` : undefined} stale={wt.loading}
         table={{ columns: [wGroup, 'agent', 'human', 'sessions'], rows: wRows.map(r => [r.label, fmtMs(r.agentMs), fmtMs(r.humanMs), r.sessions]) }}>
         <Picker value={wg} options={WT_GROUPS} onChange={setWg} />

@@ -18,7 +18,7 @@
 // Under project-files-enabled a file picked in Files, or a file link in a reply, opens here as a file tab of
 // its own beside the tools (chat/openItems.ts openInPanel), and the chat stays: the tab shows the file page's own view
 // (SpaceFileView.tsx), names its file, is marked with where it lives (the project's icon for its Project files, a
-// person for My files) and has Open in main panel. The Files tool's Open list is the same tabs (panelFiles.ts).
+// person for My files) and has Expand and Open in new window. The Files tool's Open list is the same tabs (panelFiles.ts).
 import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useSetupContext } from '../../hooks/useSetupContext';
@@ -44,6 +44,7 @@ import {
   type SidePanelState,
   type SidePanelTab,
 } from '../../chat/sidePanel';
+import { lockDrag } from '../../chat/dragLock';
 import { ExplorerPanel } from './FileExplorer';
 import { AgentsPanel } from './AgentsExplorer';
 import { FilesTool } from './FilesTool';
@@ -51,16 +52,20 @@ import { filesToolOpenItems } from '../../chat/filesTool';
 import { useSimpleDataIfAny } from './simpleData';
 import { ShareTab } from './ShareTab';
 import { useChatChrome } from './chatChrome';
+import { isMacPlatform, switchToolTabShortcut } from '../../chat/shortcuts';
 import { IconButton, Tooltip, TooltipTrigger } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
-import { panelFileItems, type PanelFileItem } from '../../chat/openItems';
+import { itemKey, panelFileItems, type PanelFileItem } from '../../chat/openItems';
 import { SpaceFileView } from './SpaceFileView';
+import { openFileWindow } from '../../chat/fileWindow';
+import { showBesideChat } from '../../pageComments/sendBatch';
 import { PanelFilesContext, type PanelFilesApi } from './panelFiles';
 import { glyphIconsOf, ProjectGlyph } from './ProjectGlyph';
 import type { PanelTab } from '../../chat/panelTabs';
 import { LP_THEME } from '../../launchpad/theme';
 import { PanelTabStrip, ToolLauncher, usePanelTabs, type AgentAsk } from './PanelTabs';
 import { PrTab } from './PrTab';
+import { AgentsTab } from './AgentsTab';
 import { ReviewPaneTab } from './ReviewPaneTab';
 import { useReviewsData } from './reviewsData';
 import { AgentTab } from './AgentTab';
@@ -69,8 +74,10 @@ import { automationSpace } from '../../chat/automationPlaces';
 import { matchesAutomation } from '../../chat/automationsView';
 import { AskTab } from './AskTab';
 import { askThreadOf } from '../../chat/askStore';
+import { PanelComposer } from './PanelComposer';
 
-const TAB_LABEL: Record<SidePanelTab, string> = { files: 'Files', terminal: 'Terminal', browser: 'Browser', share: 'Share', pr: 'Pull request', review: 'Review' };
+const TAB_LABEL: Record<SidePanelTab, string> = { files: 'Files', terminal: 'Terminal', browser: 'Browser', share: 'Share', pr: 'Pull request', agents: 'Agents', review: 'Review' };
+const MAC = typeof navigator !== 'undefined' && isMacPlatform(navigator.platform);
 
 /** What Files explores: an agent's space, a space (with the file or folder shown, if any), or an automation's (its page, by id). */
 export type SidePanelFiles = { agent: Project } | { space: string; path?: string; dir?: string } | { automation: string };
@@ -165,7 +172,11 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
     ? filesToolOpenItems(data.items.state.items).length > 0 || panelFileItems(data.items.state, chromePanel?.place).length > 0 : false;
   // Project files (project-files-enabled): beside a session of the person's own project, whatever its space.
   const projectFiles = useFlag(FLAGS.projectFiles, false) && filesTool && project?.role !== 'collaborator' && Boolean(project?.userProjectId);
-  const offer = { files: target != null || openFiles || projectFiles, session: project != null, share: project?.role !== 'collaborator', pr: refresh === true && !overlay, review: reviewsOn };
+  // Agents (AgentsTab.tsx): every ask the session sent and session it started, which the sidebar no longer lists.
+  // The refresh's, as the context card's rows it shares are (chrome.css, LaunchPad's theme on the refresh's root);
+  // on a phone's overlay too, where its rows open their chats (no agent tabs there).
+  const agentsTab = useFlag(FLAGS.chatAgentsPanel, false) && refresh === true && project?.role !== 'collaborator';
+  const offer = { files: target != null || openFiles || projectFiles, session: project != null, share: project?.role !== 'collaborator', pr: refresh === true && !overlay, agents: agentsTab, review: reviewsOn };
   // Files open here (project-files-enabled): this place's file tabs, and the one on screen over the tool, if one.
   const place = chromePanel?.place ?? null;
   const showFile = chromePanel?.showFile;
@@ -174,11 +185,15 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
   const panelFiles: PanelFilesApi | null = place && showFile && data
     ? { place, open: ref => showFile(data.items.openInPanel(ref, place)), show: showFile }
     : null;
-  // The full-width file page, a tab of the main panel (its own, if it has one), and this file tab closed.
+  // The full-width file page, a tab of the main panel (its own, if it has one). This file tab stays, and is the
+  // one shown here, so coming back (Close, Back, the sidebar) finds it where it was, on screen.
+  // Expand: the route shows the file in a main tab already showing it, else a new one; Back to panel closes only a
+  // new one (TabClose.tsx useBackToPanel), so a tab you had before Expand stays (Cursor Bugbot, #2846).
   const openInMain = (item: PanelFileItem) => {
-    if (item.id === shownFile) onFile?.(null);
-    data?.items.dismiss(item.id);
-    chromePanel?.openInMain?.({ space: item.space, path: item.path });
+    if (item.id !== shownFile) onFile?.(item.id);
+    const key = itemKey({ kind: 'file', space: item.space, path: item.path });
+    const reusesTab = data?.items.state.items.some(i => itemKey(i) === key) === true;
+    chromePanel?.openInMain?.({ space: item.space, path: item.path }, { reusesTab });
   };
   // Where a file tab's file lives, for its mark and tooltip: its project's files, the person's My files, another space.
   const whereOf = (space: string): { name: string; icon: React.ReactNode } => {
@@ -206,7 +221,11 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
         return {
           icon: where.icon,
           tip: `${t.file?.path ?? ''} · ${where.name}`,
-          actions: item ? [{ id: 'main', label: 'Open in main panel', onAction: () => openInMain(item) }] : [],
+          // The toolbar's Expand and Open in new window (SpaceFileView.tsx), the window not on a phone.
+          actions: item ? [
+            { id: 'main', label: 'Expand', onAction: () => openInMain(item) },
+            ...(overlay ? [] : [{ id: 'window', label: 'Open in new window', onAction: () => openFileWindow(item.space, item.path) }]),
+          ] : [],
         };
       },
       // The order is every place's (chat/panelTabs.ts orderPanelTabs); the Open list's file tabs follow it.
@@ -217,6 +236,12 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
   const agentShown = tabsOn && tabsUi.active.kind === 'agent' ? tabsUi.active.agent ?? null : null;
   // The file on screen: the strip's file tab, or (the phone's overlay, which has no strip) the place's.
   const fileShown = fileItemOf((tabsOn ? (tabsUi.active.kind === 'file' ? tabsUi.active.id : null) : shownFile) ?? '') ?? null;
+  // The file tab shown says so to the chat beside, which then lends the tab's composer its send (PanelComposer.tsx,
+  // CommentsCard.tsx useBesideChatHandle). Not the phone's overlay, which covers that chat and takes the file
+  // away when it closes (Devin, #2745): there, Expand has the file's own.
+  const besideId = !overlay ? project?.id ?? null : null;
+  useEffect(() => (besideId && fileShown ? showBesideChat(besideId, workstream, { space: fileShown.space, path: fileShown.path }) : undefined),
+    [besideId, workstream, fileShown?.space, fileShown?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   const activeKind = tabsUi.active.kind;
   // The phone's strip scrolls: the file tab shown is brought into it.
   const overlayTabs = useRef<HTMLDivElement>(null);
@@ -225,6 +250,33 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
     overlayTabs.current?.querySelector('.chat-side-file-tab.active')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [overlay, fileShown?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const shownTool: SidePanelTab = tabsOn && activeKind !== 'launcher' && activeKind !== 'agent' && activeKind !== 'file' ? activeKind : tab;
+  // Without the refresh's strip (the old chrome, a phone's overlay) the plain
+  // tablist gets the same switch: ⌘⇧[ / ⌘⇧] (Ctrl+Shift+[ / ]) moves between
+  // the tools it offers, from anywhere in the page. The strip handles its own
+  // (PanelTabs.tsx), so only one of the two is ever listening.
+  const plain = useRef({ tabs: sidePanelTabs(offer), tab, change: onChange, state });
+  plain.current = { tabs: sidePanelTabs(offer), tab, change: onChange, state };
+  useEffect(() => {
+    if (tabsOn) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const step = switchToolTabShortcut(e, MAC);
+      if (!step) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      const now = plain.current;
+      const at = now.tabs.indexOf(now.tab);
+      const next = now.tabs[(Math.max(at, 0) + step + now.tabs.length) % now.tabs.length];
+      if (!next || next === now.tab) return;
+      // Focus follows the tab only when it was in the strip; a switch from the composer leaves it there.
+      const hadFocus = overlayTabs.current?.contains(document.activeElement) === true;
+      now.change({ ...now.state, tab: next, file: null });
+      if (hadFocus) window.requestAnimationFrame(() => overlayTabs.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus());
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [tabsOn]);
 
   // What Files explores: the agents in no space, or a space's explorer.
   const explored = !target ? null : agentsOnly
@@ -250,11 +302,17 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
   }, [overlay]);
   const width = dockedSidePanelWidth(state.width, mainWidth);
   const drag = useRef<{ startX: number; startWidth: number; mainWidth: number } | null>(null);
+  const unlock = useRef<(() => void) | null>(null);
+  const unlockDrag = () => { unlock.current?.(); unlock.current = null; };
+  useEffect(() => unlockDrag, []); // unmounted mid-drag
+  useEffect(() => { if (overlay) { drag.current = null; unlockDrag(); } }, [overlay]); // the divider went away mid-drag
   const onDividerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     const panel = panelRef.current;
     const main = panel?.parentElement;
     if (!panel || !main) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    unlockDrag();
+    unlock.current = lockDrag();
     drag.current = { startX: e.clientX, startWidth: panel.getBoundingClientRect().width, mainWidth: main.getBoundingClientRect().width };
   };
   const onDividerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -263,7 +321,7 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
     // The panel's left edge follows the pointer: dragging left widens it.
     onChange({ ...state, width: clampSidePanelWidth(d.startWidth + (d.startX - e.clientX), d.mainWidth) });
   };
-  const onDividerUp = () => { drag.current = null; };
+  const onDividerUp = () => { drag.current = null; unlockDrag(); };
 
   return (
     <PanelFilesContext.Provider value={panelFiles}>
@@ -284,12 +342,31 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
           onPointerMove={onDividerMove}
           onPointerUp={onDividerUp}
           onPointerCancel={onDividerUp}
+          onLostPointerCapture={onDividerUp}
           title="Drag to resize"
         />
       )}
       <div className="chat-side-head">
         {tabsOn && <PanelTabStrip ui={tabsUi} />}
-        {!tabsOn && <div className="chat-side-tabs" role="tablist" ref={overlayTabs}>
+        {!tabsOn && <div className="chat-side-tabs" role="tablist" ref={overlayTabs}
+          // ←/→ (and ↑/↓) move between the tabs drawn, Home and End to its ends, showing each as it takes focus.
+          onKeyDown={e => {
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+            if (!(e.target instanceof Element)) return;
+            const from = e.target.closest<HTMLElement>('[role="tab"]');
+            if (!from) return;
+            const tabs = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]')];
+            const at = tabs.indexOf(from);
+            const next = e.key === 'Home' ? tabs[0]
+              : e.key === 'End' ? tabs[tabs.length - 1]
+              : e.key === 'ArrowRight' || e.key === 'ArrowDown' ? tabs[(Math.max(at, 0) + 1) % tabs.length]
+              : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? tabs[(Math.max(at, 0) - 1 + tabs.length) % tabs.length]
+              : undefined;
+            if (!next) return;
+            e.preventDefault();
+            next.focus();
+            next.click();
+          }}>
           {sidePanelTabs(offer).map(t => (
             <button
               key={t}
@@ -299,7 +376,8 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
               className={`chat-side-tab ${tab === t && !fileShown ? 'active' : ''}`}
               onClick={() => onChange({ ...state, tab: t, file: null })}
             >
-              {t === 'files' && agentsOnly && !filesTool ? 'Agents' : TAB_LABEL[t]}
+              {/* The agents in no space are Sessions beside the Agents tab, which is the session's asks and spawns. */}
+              {t === 'files' && agentsOnly && !filesTool ? (offer.agents ? 'Sessions' : 'Agents') : TAB_LABEL[t]}
             </button>
           ))}
           {/* The phone's file tabs: each its name and a close, as the strip's own tabs are. */}
@@ -327,7 +405,11 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
       </div>
       <div className="chat-side-body" role="tabpanel" data-tool={fileShown ? 'file' : tabsOn ? (launcherShown ? 'launcher' : agentShown ? 'agent' : shownTool) : undefined}>
         {fileShown && (
-          <SpaceFileView key={fileShown.id} file={{ space: fileShown.space, path: fileShown.path }} inPanel={{ openInMain: () => openInMain(fileShown) }} />
+          <div className="chat-side-file" key={fileShown.id}>
+            <SpaceFileView file={{ space: fileShown.space, path: fileShown.path }} inPanel={{ openInMain: () => openInMain(fileShown) }} />
+            {/* Its page comments go to the chat beside, from a composer under the file; not on a phone's overlay. */}
+            {besideId && <PanelComposer projectId={besideId} workstream={workstream} file={{ space: fileShown.space, path: fileShown.path }} />}
+          </div>
         )}
         {!fileShown && <>
         {/* An ask's tab is an agent tab whose id names its thread (chat/askStore.ts askTabId). */}
@@ -342,8 +424,12 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
           ? <FilesTool onPicked={onPicked} project={project} workstream={workstream} target={target} reveal={reveal}>{explored}</FilesTool>
           : explored)}
         {!launcherShown && !agentShown && shownTool === 'pr' && project && <PrTab project={project} workstream={workstream} />}
+        {!launcherShown && !agentShown && shownTool === 'agents' && project && (
+          // Agent tabs only where the strip shows them: the tabs on, and (usePanelTabs' offers) beside their own chat.
+          <AgentsTab key={`${project.id}|${workstream}`} project={project} workstream={workstream} openAgent={tabsOn && agentChat ? tabsUi.openAgent : undefined} />
+        )}
         {!launcherShown && !agentShown && shownTool === 'review' && project && <ReviewPaneTab key={`${project.id}|${workstream}`} project={project} workstream={workstream} />}
-        {!launcherShown && !agentShown && shownTool !== 'files' && shownTool !== 'pr' && shownTool !== 'review' && project && (
+        {!launcherShown && !agentShown && shownTool !== 'files' && shownTool !== 'pr' && shownTool !== 'agents' && shownTool !== 'review' && project && (
           <SessionTools project={project} workstream={workstream} tab={shownTool} showReset openShare={openShare} onOpenShareUsed={onOpenShareUsed} overlay={overlay} />
         )}
         </>}
@@ -355,7 +441,7 @@ export function SidePanel({ project, workstream, files, onPicked, carried = fals
 
 /** Terminal, Browser or Share for `project`'s session. */
 function SessionTools({ project, workstream, tab, showReset, openShare, onOpenShareUsed, overlay }: {
-  project: Project; workstream: string; tab: Exclude<SidePanelTab, 'files' | 'pr' | 'review'>; showReset: boolean;
+  project: Project; workstream: string; tab: Exclude<SidePanelTab, 'files' | 'pr' | 'agents' | 'review'>; showReset: boolean;
   openShare?: BrowserShareHandoff | null; onOpenShareUsed?: () => void;
   /** A phone's overlay: the Terminal has the key bar. */
   overlay: boolean;
@@ -384,6 +470,8 @@ function SessionTools({ project, workstream, tab, showReset, openShare, onOpenSh
         projectId={project.id}
         workstream={workstream}
         instanceId={project.instanceId}
+        boxOwner={project.ownerUsername}
+        collaborator={project.role === 'collaborator'}
         key={`${project.id}-${workstream}-ctrl`}
       />
     );
@@ -394,6 +482,8 @@ function SessionTools({ project, workstream, tab, showReset, openShare, onOpenSh
       projectId={project.id}
       workstream={workstream}
       instanceId={project.instanceId}
+      boxOwner={project.ownerUsername}
+      collaborator={project.role === 'collaborator'}
       active={true}
       key={`${project.id}-${workstream}-ctrl`}
     />

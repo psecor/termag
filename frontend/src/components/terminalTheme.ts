@@ -1,4 +1,4 @@
-import type { ITheme } from 'xterm';
+import type { ITheme } from '@xterm/xterm';
 import { withAlpha } from '../utils/cssColor';
 import type { ThemePalette } from '../theme/schema';
 
@@ -25,6 +25,9 @@ export function terminalTheme(css: TokenSource, palette: ThemePalette): ITheme {
     foreground: token('--text-primary', '#c9d1d9'),
     cursor: token('--accent', '#58a6ff'),
     selectionBackground: token('--terminal-selection', '#264f7880'),
+    // The border xterm draws beside the overview ruler, which terminalEngine.ts
+    // sets only to size the scrollbar.
+    overviewRulerBorder: 'transparent',
   };
 }
 

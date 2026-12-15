@@ -190,6 +190,7 @@ function MessageImageList({ images, projectId, workstream }: { images: ChatImage
  * with how much has gone, or to the box), waiting for the box to wake, or there: in the space, or on the box.
  */
 export function boxFileStatus(file: BoxFile): string {
+  if (file.status === 'pending') return 'uploads on send';
   if (file.status === 'waking') return 'waking the box…';
   if (file.status === 'kept') return file.space ? 'in space' : 'on the box';
   if (!file.space) return 'uploading…';

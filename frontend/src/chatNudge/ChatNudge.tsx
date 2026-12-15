@@ -1,15 +1,13 @@
-// Lab's nudge toward termag's chat, behind chat-ui-nudge-enabled.
-// A LaunchPad snackbar
+// Lab's nudge toward the chat view
 // recommends the chat to a person whose kept choice is Lab: its Switch to chat
-// makes the chat where termag opens and goes there; Not now (or its ×) closes
-// it and spotlights Lab's own switch, the sidebar's Open in termag, with a
+// opens the chat; Not now (or its ×) closes
+// it and spotlights Lab's own switch, the sidebar's Switch to the chat view, with a
 // LaunchPad popover, so they know where it is. Either answer is kept on the
 // user (`chatNudgeDismissed`), so the toast doesn't come back on any browser.
 import React, { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Button, ButtonGroup, Dialog, OverlayArrow, Popover, SnackbarRegion, Toast, snackbarQueue, toastRegionStyles } from '@launchpad-ui/components';
 import { useAuth } from '../contexts/AuthContext';
-import { FLAGS, useFlag } from '../flags';
 import { currentUiMode, recordUiMode } from '../chat/uiMode';
 import { LP_THEME } from '../launchpad/theme';
 import { ensureLaunchPadSprite } from '../launchpad/sprite';
@@ -28,13 +26,12 @@ export function resetChatNudgeForTests(): void { answeredInPage = false; }
 
 /** The toast, and the spotlight on `anchor` (Lab's switch to the chat) once it is dismissed. */
 export function ChatNudge({ anchor }: { anchor: RefObject<HTMLElement | null> }) {
-  const on = useFlag(FLAGS.chatUiNudge, false);
   const { user, updatePreferences } = useAuth();
   const navigate = useNavigate();
   const [answered, setAnswered] = useState(answeredInPage);
   const [spotlight, setSpotlight] = useState(false);
   const switched = useRef(false);
-  const show = !answered && shouldShowChatNudge({ on, dismissed: user?.chatNudgeDismissed, mode: currentUiMode() });
+  const show = !answered && shouldShowChatNudge({ dismissed: user?.chatNudgeDismissed, mode: currentUiMode(), startInLab: user?.startInLab });
 
   // Saved once, by whichever comes first: Switch to chat, or the toast closing.
   const answer = useCallback(() => {
@@ -73,7 +70,7 @@ export function ChatNudge({ anchor }: { anchor: RefObject<HTMLElement | null> })
     recordUiMode('simple');
     answer();
     snackbarQueue.close(key);
-    navigate('/chat');
+    navigate('/');
   };
 
   return (
@@ -100,7 +97,7 @@ export function ChatNudge({ anchor }: { anchor: RefObject<HTMLElement | null> })
           className={`${LP_THEME} chat-nudge-spotlight`}
         >
           <OverlayArrow />
-          <Dialog className="chat-nudge-coach" aria-label="Where to switch to termag's chat">
+          <Dialog className="chat-nudge-coach" aria-label="Where to switch to the chat view">
             <p className="chat-nudge-coach-text">{COPY.spotlight}</p>
             <Button variant="primary" size="small" onPress={() => setSpotlight(false)}>{COPY.spotlightDone}</Button>
           </Dialog>

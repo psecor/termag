@@ -76,13 +76,13 @@ describe('preview shares', () => {
 describe('environment port links (browserPortHref, loopbackUrl, handoffBrowserKey)', async () => {
   const { browserPortHref, loopbackUrl, handoffBrowserKey } = await import('./browserPaneConnection');
   it("link to the owner's own pane on the project, at a loopback URL only", () => {
-    expect(browserPortHref('p1', 'main', 'http://localhost:5174/termag/')).toBe('/?project=p1&ws=main&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A5174%2Ftermag%2F');
+    expect(browserPortHref('p1', 'main', 'http://localhost:5174/termag/')).toBe('/labs?project=p1&ws=main&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A5174%2Ftermag%2F');
     expect(browserHandoff('?browser=open&browserUrl=http%3A%2F%2F127.0.0.1%3A3040%2F')).toEqual({ open: true, share: null, url: 'http://127.0.0.1:3040/' });
     expect(loopbackUrl('http://localhost:80/x')).toBe('http://localhost/x');
     expect(loopbackUrl('https://example.com/')).toBeNull();
     expect(loopbackUrl('javascript:alert(1)')).toBeNull();
     expect(loopbackUrl('http://u:p@localhost:1/')).toBeNull();
-    expect(handoffBrowserKey('/termag/chat/p/abc', '?ws=fix')).toBe('abc/fix');
+    expect(handoffBrowserKey('/termag/p/abc', '?ws=fix')).toBe('abc/fix');
     expect(handoffBrowserKey('/termag/', '?project=abc')).toBe('abc/main');
     expect(handoffBrowserKey('/termag/', '')).toBeNull();
   });

@@ -205,7 +205,7 @@ describe('SdkChatView: costs from session totals', () => {
       ],
     });
     await render();
-    const metas = [...document.querySelectorAll('.sdk-reply-meta')].map(e => e.textContent);
+    const metas = [...document.querySelectorAll('.sdk-reply-meta .sdk-reply-cost')].map(e => e.textContent);
     expect(metas.map(m => m?.split(' ')[0])).toEqual(['$167.51', '$0.57', '$0.40']);
     expect(document.querySelector('.sdk-cost-total')?.textContent).toBe('$168.48 total');
     await act(async () => { (document.querySelector('button.chat-ring-btn') as HTMLButtonElement).click(); });

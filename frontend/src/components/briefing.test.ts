@@ -72,8 +72,8 @@ describe('window label', () => {
 describe('sessionHref / sessionLabel', () => {
   const projects = { p1: { name: 'termag', archived: false } };
   it('links known projects, main without a ws param', () => {
-    expect(sessionHref('p1', 'main', projects)).toBe('/?project=p1');
-    expect(sessionHref('p1', 'feat/x', projects)).toBe('/?project=p1&ws=feat%2Fx');
+    expect(sessionHref('p1', 'main', projects)).toBe('/labs?project=p1');
+    expect(sessionHref('p1', 'feat/x', projects)).toBe('/labs?project=p1&ws=feat%2Fx');
     expect(sessionHref('p1', null, projects, 'mobile')).toBe('/m/p/p1');
     expect(sessionHref('p1', 'feat/x', projects, 'mobile')).toBe('/m/p/p1?ws=feat%2Fx');
   });
@@ -95,6 +95,14 @@ describe('statTiles / openCount', () => {
     expect(t.map(x => x.id)).toEqual(['agent', 'human', 'sessions', 'waiting', 'prs', 'kept']);
     expect(t[0].value).toBe('1h5');
     expect(t[1].value).toBe('10m');
+    // Fully read: an exact count.
+    expect(t[4].value).toBe('3');
+  });
+  it('says the PR count is a floor when an attention lane was not read', () => {
+    const tiles = (n: number) => statTiles({ agentMs: 0, humanMs: 0, tokens: 0, sessionsTouched: 0, switches: 0, waitingNow: 0, prsNeedingAttention: n, prsIncomplete: ['review'], keptCheckouts: 0, offlineBoxes: 0 });
+    expect(tiles(3)[4].value).toBe('3+');
+    // Nothing counted, but the review search was unread: unknown, not zero.
+    expect(tiles(0)[4].value).toBe('?');
   });
   it('counts what the latest left open, less what was marked', () => {
     expect(openCount(null)).toBe(0);

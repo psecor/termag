@@ -217,30 +217,30 @@ describe('tabs', () => {
   });
 
   it('maps routes to what they show and back, with the tab they name', () => {
-    expect(itemForRoute('/chat/p/abc', '?ws=fix')).toEqual(chat('abc', 'fix'));
-    expect(itemForRoute('/chat/p/abc', '')).toEqual(chat('abc'));
-    expect(itemForRoute('/chat/files/my-notes', '')).toEqual(explorer('my-notes'));
-    expect(itemForRoute('/chat/files', '')).toBeNull();
-    expect(itemForRoute('/chat/f/notes/a%20b/c.md', '?tab=x1')).toEqual(file('notes', 'a b/c.md'));
-    expect(itemForRoute('/chat/f/notes/50%25.md', '')).toEqual(file('notes', '50%.md'));
-    expect(itemForRoute('/chat/f/notes/50%.md', '')).toEqual(file('notes', '50%.md'));
-    expect(itemForRoute('/chat/p/a%E0b', '')).toEqual(chat('a%E0b'));
-    expect(itemForRoute('/chat/new', '')).toBeNull();
-    expect(itemForRoute('/chat', '')).toBeNull();
-    expect(itemHref(file('notes', 'a b/c.md'))).toBe('/chat/f/notes/a%20b/c.md');
-    expect(itemHref(chat('abc', 'fix'))).toBe('/chat/p/abc?ws=fix');
-    expect(itemHref(explorer('my-notes'))).toBe('/chat/files/my-notes');
-    expect(itemHref(chat('abc', 'fix'), 'k2')).toBe('/chat/p/abc?ws=fix&tab=k2');
-    expect(itemHref(explorer('my-notes'), 'k2')).toBe('/chat/files/my-notes?tab=k2');
+    expect(itemForRoute('/p/abc', '?ws=fix')).toEqual(chat('abc', 'fix'));
+    expect(itemForRoute('/p/abc', '')).toEqual(chat('abc'));
+    expect(itemForRoute('/files/my-notes', '')).toEqual(explorer('my-notes'));
+    expect(itemForRoute('/files', '')).toBeNull();
+    expect(itemForRoute('/f/notes/a%20b/c.md', '?tab=x1')).toEqual(file('notes', 'a b/c.md'));
+    expect(itemForRoute('/f/notes/50%25.md', '')).toEqual(file('notes', '50%.md'));
+    expect(itemForRoute('/f/notes/50%.md', '')).toEqual(file('notes', '50%.md'));
+    expect(itemForRoute('/p/a%E0b', '')).toEqual(chat('a%E0b'));
+    expect(itemForRoute('/new', '')).toBeNull();
+    expect(itemForRoute('/', '/')).toBeNull();
+    expect(itemHref(file('notes', 'a b/c.md'))).toBe('/f/notes/a%20b/c.md');
+    expect(itemHref(chat('abc', 'fix'))).toBe('/p/abc?ws=fix');
+    expect(itemHref(explorer('my-notes'))).toBe('/files/my-notes');
+    expect(itemHref(chat('abc', 'fix'), 'k2')).toBe('/p/abc?ws=fix&tab=k2');
+    expect(itemHref(explorer('my-notes'), 'k2')).toBe('/files/my-notes?tab=k2');
     expect(tabForRoute('?ws=fix&tab=k2')).toBe('k2');
     expect(tabForRoute('?tab=<script>')).toBeNull();
     expect(tabForRoute('')).toBeNull();
   });
 
   it('names a folder to show in a space\'s explorer on its new tab\'s route', () => {
-    expect(folderHref('notes', 'docs/deep/')).toBe('/chat/files/notes?dir=docs%2Fdeep%2F');
-    expect(folderHref('notes', '', 'k2')).toBe('/chat/files/notes?tab=k2&dir=');
-    expect(itemForRoute('/chat/files/notes', '?tab=k2&dir=docs%2F')).toEqual(explorer('notes'));
+    expect(folderHref('notes', 'docs/deep/')).toBe('/files/notes?dir=docs%2Fdeep%2F');
+    expect(folderHref('notes', '', 'k2')).toBe('/files/notes?tab=k2&dir=');
+    expect(itemForRoute('/files/notes', '?tab=k2&dir=docs%2F')).toEqual(explorer('notes'));
     expect(folderForRoute('?tab=k2&dir=My%20Docs%2F')).toBe('My Docs/');
     expect(folderForRoute('?dir=')).toBe('');
     expect(folderForRoute('?tab=k2')).toBeNull();
@@ -258,7 +258,7 @@ describe('tabs', () => {
     expect(at('/termag/files/improve-termag/artifacts/file-workaround-bugs/'))
       .toEqual({ ref: explorer('improve-termag'), dir: 'artifacts/file-workaround-bugs/' });
     expect(at('/termag/files/notes/')).toEqual({ ref: explorer('notes'), dir: '' });
-    expect(at('/termag/chat/files/notes')).toBeNull();
+    expect(at('/termag/files/notes')).toBeNull();
     expect(spaceLinkTarget('https://elsewhere.example/termag/files/notes/a/', origin, '/termag/')).toBeNull();
   });
 

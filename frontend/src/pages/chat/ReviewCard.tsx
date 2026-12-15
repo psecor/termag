@@ -32,7 +32,8 @@ export interface ReviewCardSession {
   /** The PR's latest round posted from a card, as the server keeps it (pr_review_rounds); null for none. */
   posted?: PostedRound | null;
   /** Rendered for a follow-up card (FollowUpCard.tsx). */
-  followUp?: (fence: Extract<ReturnType<typeof readReviewFence>, { kind: 'followup' }>) => React.ReactNode;
+  /** `text`: the block's own text, which tells two cards of one round apart. */
+  followUp?: (fence: Extract<ReturnType<typeof readReviewFence>, { kind: 'followup' }>, text: string) => React.ReactNode;
 }
 export const ReviewCardContext = createContext<ReviewCardSession | null>(null);
 
@@ -71,7 +72,7 @@ function ReviewFenceView({ text }: { text: string }) {
   if (!fence) return null;
   // Without a review session to approve from (the PR list still loading, or the session not a review's), the
   // follow-up still shows what it found, read-only, as a findings card does.
-  if (fence.kind === 'followup') return session?.followUp ? <>{session.followUp(fence)}</> : <FollowUpReadOnly fence={fence} />;
+  if (fence.kind === 'followup') return session?.followUp ? <>{session.followUp(fence, text)}</> : <FollowUpReadOnly fence={fence} />;
   if (!session) return <FindingsCard review={fence} cardId={null} session={null} />;
   return <FindingsCard review={fence} cardId={cardKey(session.projectId, session.workstream, fence.round, text)} session={session} />;
 }

@@ -222,8 +222,16 @@ export class SessionPinsStore {
 
 const NO_EVENTS = { addEventListener: () => {}, removeEventListener: () => {} };
 
-/** The page's one store. */
-export const sessionPinsStore = new SessionPinsStore(sessionPinsApi, typeof window === 'undefined' ? NO_EVENTS : window);
+let pageStore: SessionPinsStore | null = null;
+/**
+ * The page's one store, made on first use rather than when this module loads,
+ * so a module that reads pins (chatChrome.tsx's sidebar counts) still loads in
+ * a test whose services/api mock has no sessionPinsApi.
+ */
+export function sessionPinsStore(): SessionPinsStore {
+  pageStore ??= new SessionPinsStore(sessionPinsApi, typeof window === 'undefined' ? NO_EVENTS : window);
+  return pageStore;
+}
 
 export interface SessionPins extends SessionPinsSnapshot {
   /** Pins are on: user-projects-enabled in the browser, signed in, and the server didn't say it's off. */
@@ -244,12 +252,18 @@ const OFF: SessionPins = {
  * out) it reads nothing: `enabled` false, `pins` null, and pin/unpin do
  * nothing and answer false.
  */
-export function useSessionPins(store: SessionPinsStore = sessionPinsStore): SessionPins {
+export function useSessionPins(given?: SessionPinsStore, wanted = true): SessionPins {
   const { user } = useAuth();
-  const on = useFlag(FLAGS.userProjects, false) && Boolean(user);
-  useEffect(() => (on ? store.acquire() : undefined), [on, store]);
-  const snap = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  return useMemo(() => (on
+  // `wanted` false: the caller has no use for pins right now, so this reads nothing and answers OFF.
+  const on = useFlag(FLAGS.userProjects, false) && Boolean(user) && wanted;
+  // The page's store is made only once pins are on, so a page (or a test) with them off never reads them.
+  const store = given ?? (on ? sessionPinsStore() : null);
+  useEffect(() => (on && store ? store.acquire() : undefined), [on, store]);
+  const snap = useSyncExternalStore(store?.subscribe ?? noSubscribe, store?.getSnapshot ?? initialSnapshot);
+  return useMemo(() => (on && store
     ? { ...snap, enabled: !snap.offOnServer, isPinned: store.isPinned, pin: store.pin, unpin: store.unpin, reload: store.reload }
     : OFF), [on, snap, store]);
 }
+
+const noSubscribe = () => () => {};
+const initialSnapshot = (): SessionPinsSnapshot => INITIAL;

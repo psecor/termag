@@ -1,5 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { lazy, Suspense } from 'react';
+import { Suspense } from 'react';
+import { lazyChunk } from './utils/staleChunk';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { contextLevel } from './utils/thresholds';
 import { SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth, effectiveSidebarWidth, readSidebarWidth, writeSidebarWidth } from './utils/sidebarWidth';
@@ -13,7 +14,7 @@ import { PrsOverlay } from './components/PrsOverlay';
 import { FLAGS, useFlag } from './flags';
 import { projectKindTraits } from './utils/projectKind';
 import { ProjectControl } from './components/ProjectControl';
-import { Terminal } from './components/Terminal';
+import { Terminal } from './components/terminalChunk';
 import { Hyperspace } from './components/Hyperspace';
 import { DailyThemeLayer } from './theme/daily/DailyThemeLayer';
 import { ConnectionOverlay } from './components/ConnectionOverlay';
@@ -31,30 +32,39 @@ import { BrowserDock } from './components/BrowserDock';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
 import { showStarfield } from './theme/apply';
 import { useEasedWarp } from './hooks/useEasedWarp';
+import { useFlowSample, useTypingBoost } from './hooks/useFlowSample';
 import { useStatusFavicon } from './hooks/useStatusFavicon';
 import { UsageMini } from './components/UsageMini';
+import { LabChatSpend } from './pages/chat/SessionSpend';
+import { SpendChip } from './usage/SpendSummary';
 import { useProjects } from './contexts/ProjectContext';
 import { useAuth as useAuthHook } from './contexts/AuthContext';
-import { computeWarpWithFallback } from './utils/warp';
+import { computeWarpWithFallback, workstreamStatuses } from './utils/warp';
 import { sessionName as buildSessionName } from './utils/sessionName';
 import { cloneHoldCopy, cloneTile } from './utils/cloneTile';
 import { useSetupContext } from './hooks/useSetupContext';
 import { statusKey } from './utils/statusKey';
 import { rateLimitLabel } from './utils/rateLimit';
 import { FOCUS_PANE_EVENT, retryUntil, type FocusPaneDetail } from './utils/workspaceTarget';
-import { activityApi, warpApi, authApi, AuthMode } from './services/api';
+import { activityApi, authApi, AuthMode } from './services/api';
 import { useReviewPanes } from './hooks/useReviewPanes';
 import { useTerminalTabs } from './hooks/useTerminalTabs';
 import { terminalSessionName } from './utils/sessionName';
 import { boxFeed } from './services/boxFeed';
 import { useStartParkedBoxOnOpen } from './hooks/useStartParkedBoxOnOpen';
 import { BriefingCard } from './components/BriefingCard';
-import { APP_START_LANDING, APP_START_PATH, appStartTarget, isAppStartLanding, useLaunchQueue } from './mobile/launch';
-import { currentUiMode, INITIAL_LOCATION_KEY, leavePageEntry, notePageLocation, pageEntry, recordUiMode, shouldOpenSimpleUi, simpleUiDeepLink, simpleUiShareHandoff } from './chat/uiMode';
+import { APP_START_LANDING, APP_START_PATH, isAppStartLanding, useLaunchQueue } from './mobile/launch';
+import { INITIAL_LOCATION_KEY, notePageLocation, recordUiMode } from './chat/uiMode';
+import { useAutomationCheckout } from './chat/useAutomationCheckout';
 import { sessionHasChat } from './chat/simpleChat';
-import { currentOptOut, installedAppMode, isStandalone, MOBILE_MEDIA_QUERY, phoneChatSession, phoneLandingHref, shouldRedirectToMobile, TOUCH_MEDIA_QUERY } from './mobile/redirect';
+import { isAskChatWorkstream, isAskChatWorkstreamWs } from './utils/askChatVisibility';
+import { AskChatNote } from './components/AskChatNote';
+import { currentOptOut, installedAppMode, MOBILE_MEDIA_QUERY, phoneChatSession, phoneLandingHref, shouldRedirectToMobile } from './mobile/redirect';
+import { START_IN_LAB_TARGET, startsInLab } from './chat/startInLab';
+import { recordLabOpened } from './chat/labOpened';
 import { readRefreshHint } from './onboarding/refreshHint';
 import { NoticeBanner } from './notice/NoticeBanner';
+import { isLegacyRouteLanding, LEGACY_ROUTE_LANDING, legacyRouteTarget } from './routeRedirects';
 
 const BROWSER_EXPANDED_KEY = 'termag.browserPane.expanded';
 function readBrowserExpanded(): Record<string, boolean> {
@@ -138,21 +148,20 @@ function MainLayout() {
     };
   }, [user]);
 
-  // The starfield shows when the kill-switch flag allows it (defaults
-  // on, so behavior is unchanged without flags) and the user's theme asks for it
-  // in the dark palette (its white stars on a dark fade don't belong in light).
-  // The flag can only take it away. Otherwise .app-layout paints --bg-backdrop,
-  // which the theme sets (theme/ThemeProvider.tsx): the palette's base colour,
-  // or the user's solid colour.
-  const hyperspaceAllowed = useFlag(FLAGS.hyperspaceBackground, true);
+  // The starfield shows when the user's theme asks for it in the dark palette
+  // (its white stars on a dark fade don't belong in light). Otherwise
+  // .app-layout paints --bg-backdrop, which the theme sets
+  // (theme/ThemeProvider.tsx): the palette's base colour, or the user's solid
+  // colour.
   const { theme } = useTheme();
-  const showHyperspace = hyperspaceAllowed && showStarfield(theme);
+  const showHyperspace = showStarfield(theme);
   // Thanksgiving: the user's turkeys, while the flag offers them.
   const turkeysAllowed = useFlag(FLAGS.thanksgivingTurkeys, false);
   const starfieldTurkeys = turkeysAllowed && theme.starfieldTurkeys === true;
 
-  const activeProject = projects.find(p => p.id === activeProjectId);
-  useStartParkedBoxOnOpen(activeProject, activeProject ? getActiveWorkstream(activeProject.id) : 'main');
+  const activeWorkstream = activeProjectId ? getActiveWorkstream(activeProjectId) : 'main';
+  const activeProject = useAutomationCheckout(activeProjectId, activeWorkstream, projects.find(p => p.id === activeProjectId));
+  useStartParkedBoxOnOpen(activeProject, activeWorkstream);
 
   const hasAgent = activeProject?.workflows.some(w => w.type === 'agent');
   const setupCtx = useSetupContext(activeProject);
@@ -162,7 +171,8 @@ function MainLayout() {
     : '';
   const username = user?.unixUsername ?? '';
   const sessionOwner = activeProject?.ownerUsername ?? username;
-  const activeWorkstream = activeProject ? getActiveWorkstream(activeProject.id) : 'main';
+  // An ask thread's chat has no pane: Lab shows a note that points to the chat view, not two terminals the socket refuses.
+  const askChatShown = Boolean(activeProject) && (isAskChatWorkstream(activeWorkstream) || Boolean(activeProject?.workstreams?.some(w => w.name === activeWorkstream && isAskChatWorkstreamWs(w))));
   // Hand off from the context card: owner only, behind agent-handoff-enabled.
   // The route takes the workstream's id.
   const handoffOn = useFlag(FLAGS.agentHandoff, false);
@@ -200,6 +210,14 @@ function MainLayout() {
   const agentSession = activeProject
     ? buildSessionName(sessionOwner, activeProject.name, 'agent', activeWorkstream)
     : '';
+  // The agent, backend and model the row records for this workstream (Switch
+  // agent and a handoff restart rewrite them, a backend- or model-only switch
+  // included). Only these, never the live status source, feed the agent
+  // Terminal's key below: the source also flips when the agent exits to a
+  // shell, which must not remount the pane.
+  const wsAgentRow = activeProject
+    ? activeProject.workflows.find(w => w.type === 'agent' && w.workstreamId === activeProject.workstreams.find(ws => ws.name === activeWorkstream)?.id) ?? null
+    : null;
   const ctrlSession = activeProject
     ? buildSessionName(sessionOwner, activeProject.name, 'ctrl', activeWorkstream)
     : '';
@@ -237,14 +255,8 @@ function MainLayout() {
     ? terminalSessionName(sessionOwner, activeProject.name, activeWorkstream, activeSlot)
     : ctrlSession;
 
-  // Typing boost — decays after 1.5s of no keystrokes
-  const [typing, setTyping] = useState(false);
-  const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onActivity = useCallback(() => {
-    setTyping(true);
-    if (typingTimer.current) clearTimeout(typingTimer.current);
-    typingTimer.current = setTimeout(() => setTyping(false), 1500);
-  }, []);
+  const typingBoost = useTypingBoost();
+  const { typing, onActivity } = typingBoost;
 
   // Heartbeat for human activity tracking — send every 30s while typing
   useEffect(() => {
@@ -258,47 +270,13 @@ function MainLayout() {
     return () => clearInterval(interval);
   }, [typing, activeProject]);
 
-  // Iterate every workstream on every project so warp sees parallel work in
-  // non-`main` workstreams too. buildSessionName collapses `main` to the
-  // historical 3-segment name so single-workstream projects are unchanged.
-  const projectAgentStatuses = Object.fromEntries(projects
-    .filter(p => p.workflows.some(w => w.type === 'agent'))
-    .flatMap(p => {
-      const owner = p.ownerUsername ?? username;
-      return p.workstreams
-        .filter(ws => !ws.archived)
-        .map(ws => {
-          const agentSession = buildSessionName(owner, p.name, 'agent', ws.name);
-          return [statusKey(p.instanceId, agentSession), statusMap[statusKey(p.instanceId, agentSession)]] as const;
-        });
-    })
-    .filter(([, status]) => Boolean(status)));
-
-  const warpModel = computeWarpWithFallback(projectAgentStatuses, typing);
+  const warpModel = computeWarpWithFallback(workstreamStatuses(projects, statusMap, username), typing);
   const activeCount = warpModel.workingCount + warpModel.waitingCount;
   // Sidebar speed readout, eased toward the target by a timer rather than by
   // the canvas, so it keeps moving when the starfield is off or frozen.
   const warpSpeed = useEasedWarp(warpModel.targetWarp);
 
-  // Per-5s sample of targetWarp posted to the backend, which rolls samples
-  // into per-minute buckets in warp_samples. Use a ref so the interval reads
-  // the current value without being torn down and rebuilt on every render.
-  const targetWarpRef = useRef(warpModel.targetWarp);
-  useEffect(() => { targetWarpRef.current = warpModel.targetWarp; });
-  // Skip samples while offline: they fail anyway (and the failures are
-  // already counted by the axios interceptor via the probe loop), and once
-  // reconnected a burst of queued values would record activity that never
-  // happened. Degraded still samples — that traffic doubles as evidence.
-  const connectionRef = useRef(connection.state);
-  useEffect(() => { connectionRef.current = connection.state; });
-  useEffect(() => {
-    if (!user) return;
-    const id = setInterval(() => {
-      if (connectionRef.current === 'offline') return;
-      warpApi.sample(targetWarpRef.current);
-    }, 5000);
-    return () => clearInterval(id);
-  }, [user]);
+  useFlowSample(warpModel.targetWarp, Boolean(user), typingBoost);
 
   const isActive = warpModel.isActive;
   const warpStr = warpSpeed < 10 ? warpSpeed.toFixed(1) : Math.floor(warpSpeed).toString();
@@ -492,11 +470,16 @@ function MainLayout() {
           </div>
         )}
         <div className="app-project-bar">
+          {/* A person's own spend, behind usage-spend-enabled: the month's headline, to Settings › Usage. */}
+          <SpendChip />
           {activeProject ? (
             activeWorkstream === 'main'
               ? activeProject.name
               : <>{activeProject.name} <span className="workstream-bar-badge">{activeWorkstream}</span></>
           ) : '—'}
+          {/* This chat's own spend (Per chat), behind session-spend-enabled: the chat header's
+              figure and tip (pages/chat/SessionSpend.tsx, T11a), beside its name; the person's month is the chip's. */}
+          {activeProject && <LabChatSpend workstreams={activeProject.workstreams} name={activeWorkstream} />}
           {activeProject && (() => {
             const st = statusMap[statusKey(activeProject.instanceId, agentSession)];
             if (st?.rateLimited) {
@@ -517,7 +500,7 @@ function MainLayout() {
               </span>
             );
           })()}
-          {isNarrow && activeProject && hasAgent && (
+          {isNarrow && activeProject && hasAgent && !askChatShown && (
             <div className="pane-tabs">
               <button
                 className={`pane-tab ${activePane === 'agent' ? 'active' : ''}`}
@@ -538,23 +521,31 @@ function MainLayout() {
               <BriefingCard variant="compact" />
             </div>
           )}
-          {activeProject && (!isNarrow || activePane === 'agent') && (
+          {activeProject && (!isNarrow || activePane === 'agent' || askChatShown) && (
             <div
               className="app-agent"
               id="terminal-agent"
-              style={(!isNarrow && activeProject && hasAgent) ? { flex: `0 0 ${agentPct}%` } : undefined}
+              style={(!isNarrow && activeProject && hasAgent && !askChatShown) ? { flex: `0 0 ${agentPct}%` } : undefined}
             >
-              {activeProject && hasAgent && !cloneHeld ? (
+              {askChatShown && activeProject ? (
+                <AskChatNote projectId={activeProject.id} workstream={activeWorkstream} />
+              ) : activeProject && hasAgent && !cloneHeld ? (
                 <>
                   <Terminal
                     sessionName={agentSession}
                     projectId={activeProject.id}
                     workstream={activeWorkstream}
                     instanceId={activeProject.instanceId}
+                    boxOwner={activeProject.ownerUsername}
+                    collaborator={activeProject.role === 'collaborator'}
                     active={true}
                     autoFocus={!isNarrow || activePane === 'agent'}
                     onActivity={onActivity}
-                    key={`${activeProject.id}-${activeWorkstream}-agent${isNarrow ? `-${activePane}` : ''}`}
+                    // The row's agent, backend and model in the key remount the
+                    // pane on any switch (a backend- or model-only one included),
+                    // so the new agent starts on a fresh buffer instead of
+                    // appending under the old agent's transcript.
+                    key={`${activeProject.id}-${activeWorkstream}-${wsAgentRow?.provider ?? ''}-${wsAgentRow?.backend ?? ''}-${wsAgentRow?.model ?? ''}-agent${isNarrow ? `-${activePane}` : ''}`}
                   />
                   {/* Overlay strip across the top of THIS pane (.app-agent is
                       position: relative): "PR opened" with Compact / Clear / Keep. */}
@@ -570,6 +561,7 @@ function MainLayout() {
                   <HandoffStrip
                     status={statusMap[statusKey(activeProject.instanceId, agentSession)]}
                     canAbort={activeProject.role !== 'collaborator'}
+                    instanceId={activeProject.instanceId}
                   />
                   {/* Lower-right overlay: start a Devin review of the PR being worked on. */}
                   <ReviewButton
@@ -588,7 +580,7 @@ function MainLayout() {
               )}
             </div>
           )}
-          {!isNarrow && activeProject && hasAgent && (
+          {!isNarrow && activeProject && hasAgent && !askChatShown && (
             <div
               className="pane-divider"
               onPointerDown={onDividerDown}
@@ -598,7 +590,7 @@ function MainLayout() {
               title="Drag to resize · double-click to reset"
             />
           )}
-          {activeProject && (!isNarrow || activePane === 'ctrl') && (
+          {activeProject && !askChatShown && (!isNarrow || activePane === 'ctrl') && (
             <div className={`app-ctrl ${isNarrow ? 'app-ctrl-full' : ''}`} id="terminal-ctrl">
               {activeProject && hasAgent && !cloneHeld ? (
                 <>
@@ -648,6 +640,8 @@ function MainLayout() {
                       projectId={activeProject.id}
                       workstream={activeWorkstream}
                       instanceId={activeProject.instanceId}
+                      boxOwner={activeProject.ownerUsername}
+                      collaborator={activeProject.role === 'collaborator'}
                       active={true}
                       autoFocus={isNarrow && activePane === 'ctrl'}
                       onActivity={onActivity}
@@ -661,6 +655,8 @@ function MainLayout() {
                       key={p.session}
                       projectId={activeProject.id}
                       instanceId={activeProject.instanceId}
+                      boxOwner={activeProject.ownerUsername}
+                      collaborator={activeProject.role === 'collaborator'}
                       workstream={activeWorkstream}
                       sessionName={p.session}
                       // The sweep owns the truth; a lost connection greys the status glyph
@@ -727,44 +723,35 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-const Dashboard = lazy(() => import('./pages/Dashboard'));
-const Settings = lazy(() => import('./pages/Settings'));
-const Admin = lazy(() => import('./pages/Admin'));
-const SpawnNetwork = lazy(() => import('./pages/SpawnNetwork'));
-const Automations = lazy(() => import('./pages/Automations'));
-const Environments = lazy(() => import('./pages/Environments'));
-const Welcome = lazy(() => import('./pages/Welcome'));
-const SignIn = lazy(() => import('./pages/welcome/SignIn'));
-const MobileApp = lazy(() => import('./pages/mobile/MobileApp'));
-const ChatApp = lazy(() => import('./pages/chat/ChatApp'));
 
-/**
- * Phone-sized viewports go to the mobile client unless
- * this browser has pressed "Lab". An app installed on a touch
- * device always does (§5.1) and its "Lab" lasts for that window only. Under
- * chat-phone-home-enabled a page loaded here goes to the chat instead, and a
- * link to a session to its chat once the project list shows it has one
- * (mobile/redirect.ts phoneLandingHref), as SimpleUiReturnGate waits for it;
- * in-app navigation here (the chat's Open Lab) still goes to /m. Sits
- * inside FeatureFlagsProvider (for the flags) and before MainLayout, so no
- * terminal socket is opened for a page that is about to leave.
- */
-function MobileRedirectGate({ children }: { children: React.ReactNode }) {
-  const location = useLocation();
-  const phoneHome = useFlag(FLAGS.chatPhoneHome, false);
-  const { projects, projectsLoaded, projectsLoadFailed } = useProjects();
+const Dashboard = lazyChunk(() => import('./pages/Dashboard'));
+const Settings = lazyChunk(() => import('./pages/Settings'));
+const Admin = lazyChunk(() => import('./pages/Admin'));
+const SpawnNetwork = lazyChunk(() => import('./pages/SpawnNetwork'));
+const Automations = lazyChunk(() => import('./pages/Automations'));
+const Environments = lazyChunk(() => import('./pages/Environments'));
+const Welcome = lazyChunk(() => import('./pages/Welcome'));
+const SignIn = lazyChunk(() => import('./pages/welcome/SignIn'));
+const MobileApp = lazyChunk(() => import('./pages/mobile/MobileApp'));
+const ChatApp = lazyChunk(() => import('./pages/chat/ChatApp'));
+
+/** Whether Lab sends this browser on to the phone client or the chat (MobileRedirectGate). */
+function labSendsToPhone(): boolean {
   const phoneLike = typeof window !== 'undefined' && window.matchMedia(MOBILE_MEDIA_QUERY).matches;
   const installed = typeof window !== 'undefined' && installedAppMode(window);
-  const optedOut = currentOptOut(installed);
-  const toPhone = shouldRedirectToMobile({ phoneLike, optedOut, installed });
-  // Decided once, from where the page was loaded: the project list can rewrite the URL while it loads.
-  // The app icon's start route (AppStart) sends a tab here as part of the same landing.
+  return shouldRedirectToMobile({ phoneLike, optedOut: currentOptOut(installed), installed });
+}
+
+/** Sends phones opening Lab to the phone client, or a chat-capable landing to chat. */
+function MobileRedirectGate({ children }: { children: React.ReactNode }) {
+  const location = useLocation();
+  const { projects, projectsLoaded, projectsLoadFailed } = useProjects();
+  const toPhone = labSendsToPhone();
+  // Keep the landing even if ProjectContext seeds the remembered project while the list loads.
   const [landing] = useState(() => {
     const loaded = location.key === INITIAL_LOCATION_KEY || isAppStartLanding(location.state);
-    const phoneChat = phoneHome && loaded;
-    return { search: location.search, phoneChat, session: toPhone && phoneChat ? phoneChatSession(location.search) : null };
+    return { search: location.search, loaded, session: toPhone && loaded ? phoneChatSession(location.search) : null };
   });
-  // Whether the chat can show the linked session: undefined until the list is read; a failed read is no.
   const [hasChat, setHasChat] = useState<boolean | undefined>(landing.session ? undefined : false);
   useEffect(() => {
     const session = landing.session;
@@ -774,79 +761,50 @@ function MobileRedirectGate({ children }: { children: React.ReactNode }) {
   }, [hasChat, landing.session, projects, projectsLoaded, projectsLoadFailed]);
   if (toPhone) {
     if (hasChat === undefined) return <div className="loading-screen">Loading…</div>;
-    return <GateRedirect to={phoneLandingHref({ search: landing.search, phoneChat: landing.phoneChat, hasChat })} />;
+    return <GateRedirect to={phoneLandingHref({ search: landing.search, loaded: landing.loaded, hasChat })} />;
   }
   return <>{children}</>;
 }
 
+/** Repeats a landing redirect when ProjectContext writes the URL in the same commit. */
+function GateRedirect({ to, state }: { to: string; state?: unknown }) {
+  const { key } = useLocation();
+  return <Navigate key={key} to={to} replace state={state} />;
+}
+
 /**
- * The workspace, or the simple UI when that is where this browser was last
- * and the page was loaded at the bare workspace URL (chat/uiMode.ts), or for
- * a share link its owner opened: its side panel's browser, not the dock.
- * Under chat-ui-nudge-enabled, a page loaded at a link to a project's session
- * opens its chat too, when the session has one there.
+ * Start in Lab (chat/startInLab.ts): a page load at the bare address, by a
+ * person who chose it, goes to Lab before the chat mounts. It decides once,
+ * from where the page was loaded, and stays a landing in Lab (APP_START_LANDING).
  */
-function SimpleUiReturnGate({ children }: { children: React.ReactNode }) {
+function StartInLabGate({ children }: { children: React.ReactNode }) {
   const location = useLocation();
-  // Under chat-ui-nudge-enabled only a switch changes where termag opens
-  // (chat/uiMode.ts), so a visit here, a deep link included, records nothing.
-  const switchesOnly = useFlag(FLAGS.chatUiNudge, false);
-  const { projects, projectsLoaded, projectsLoadFailed } = useProjects();
-  const [landing] = useState(() => {
-    const at = { mode: currentUiMode(), entry: pageEntry(), here: `${location.pathname}${location.search}`, locationKey: location.key };
-    const to = simpleUiShareHandoff({ mode: at.mode, search: location.search }) ?? (shouldOpenSimpleUi(at) ? '/chat' : null);
-    return { to, link: to == null && switchesOnly ? simpleUiDeepLink(at) : null };
-  });
-  // A link to a session opens its chat only if the project list shows it has
-  // one there (sessionHasChat: not an automation's main, nor MetaTerm). It
-  // waits for the list, decides once, and opens Lab otherwise, or when the
-  // list can't be read. undefined: not decided yet.
-  const [linkTo, setLinkTo] = useState<string | null | undefined>(landing.link ? undefined : null);
+  const { user } = useAuth();
+  const [toLab] = useState(() => startsInLab({
+    landing: location.key === INITIAL_LOCATION_KEY || isAppStartLanding(location.state),
+    legacyRoute: isLegacyRouteLanding(location.state),
+    pathname: location.pathname, search: location.search, hash: location.hash,
+    startInLab: user?.startInLab, toPhone: labSendsToPhone(),
+  }));
+  const recorded = useRef(false);
   useEffect(() => {
-    const link = landing.link;
-    if (linkTo !== undefined || !link) return;
-    if (projectsLoaded) setLinkTo(sessionHasChat(projects, link.projectId, link.workstream) ? link.href : null);
-    else if (projectsLoadFailed) setLinkTo(null);
-  }, [linkTo, landing.link, projects, projectsLoaded, projectsLoadFailed]);
-  const toSimple = landing.to ?? linkTo ?? null;
-  useEffect(() => {
-    leavePageEntry();
-    if (!toSimple && !switchesOnly) recordUiMode('full');
-  }, [toSimple, switchesOnly]);
-  if (toSimple) return <GateRedirect to={toSimple} />;
-  if (linkTo === undefined) return <div className="loading-screen">Loading…</div>;
+    if (!toLab || recorded.current) return;
+    recorded.current = true;
+    recordLabOpened('start-in-lab');
+  }, [toLab]);
+  if (toLab) return <GateRedirect to={START_IN_LAB_TARGET} state={APP_START_LANDING} />;
   return <>{children}</>;
 }
 
-/**
- * A landing gate's redirect (MobileRedirectGate, SimpleUiReturnGate). A
- * <Navigate> navigates only when it mounts, and the gates decide once, from
- * where the page was loaded. So when something above them writes the URL in
- * the same commit, the page lands back on the workspace URL under a gate that
- * renders only this, and stays blank until a refresh. ProjectContext does
- * that: on a bare `/` it seeds ?project=<last>, resolved against `/`, in an
- * effect that runs after the redirect's. Keyed by the location, it
- * navigates again while the page is still here. Every target is outside `/*`
- * (/chat…, /m…), so it can't loop.
- */
-function GateRedirect({ to }: { to: string }) {
-  const { key } = useLocation();
-  return <Navigate key={key} to={to} replace />;
-}
-
-/** Forgets where the page was loaded once it navigates anywhere (chat/uiMode.ts). */
 function PageEntryTracker() {
   const { key } = useLocation();
   useEffect(() => { notePageLocation(key); }, [key]);
   return null;
 }
 
-/** The installed app's start_url (mobile/launch.ts): on a touch device the phone client, or the chat under chat-phone-home-enabled; the simple UI on a desktop. */
+/** The installed app's start_url (mobile/launch.ts): the workspace URL, which lands in the chat on a phone and on a desktop alike, or in Lab on a desktop with Start in Lab on (StartInLabGate). */
 function AppStart() {
-  const phoneChat = useFlag(FLAGS.chatPhoneHome, false);
-  const touch = typeof window !== 'undefined' && window.matchMedia(TOUCH_MEDIA_QUERY).matches;
-  const standalone = typeof window !== 'undefined' && isStandalone(window);
-  return <Navigate to={appStartTarget({ touch, standalone, phoneChat })} replace state={APP_START_LANDING} />;
+  return <Navigate to="/" replace state={APP_START_LANDING} />;
 }
 
 /**
@@ -869,7 +827,19 @@ export default function App() {
             around every route so a crash anywhere shows a message, not a blank page. */}
         <AppErrorBoundary>
         <PageEntryTracker />
-        <Routes>
+        <AppRoutes />
+        </AppErrorBoundary>
+      </ThemeProvider>
+    </AuthProvider>
+  );
+}
+
+function AppRoutes() {
+  const location = useLocation();
+  const redirect = legacyRouteTarget(location);
+  // A compatibility redirect is still the page's landing, not an in-app Lab visit.
+  if (redirect) return <Navigate to={redirect} replace state={location.key === INITIAL_LOCATION_KEY ? LEGACY_ROUTE_LANDING : location.state} />;
+  return <Routes>
           <Route path="/login" element={<Login />} />
           {/* Dashboard: its own route, deliberately outside FeatureFlagsProvider /
               ProjectProvider / MainLayout — no status WebSocket, no terminals, no
@@ -937,7 +907,7 @@ export default function App() {
               with its runs. Mounted like the dashboard (no status socket, no
               heartbeat) but inside FeatureFlagsProvider, as /welcome is. */}
           <Route
-            path="/automations"
+            path="/labs/automations"
             element={
               <RequireAuth>
                 <FeatureFlagsProvider>
@@ -949,7 +919,7 @@ export default function App() {
             }
           />
           <Route
-            path="/automations/:id"
+            path="/labs/automations/:id"
             element={
               <RequireAuth>
                 <FeatureFlagsProvider>
@@ -962,7 +932,7 @@ export default function App() {
           />
           {/* Environments: shared, so every signed-in user
               sees and edits every one. Mounted like Automations. */}
-          {['/environments', '/environments/:id', '/environments/:id/history'].map(path => (
+          {['/labs/environments', '/labs/environments/:id', '/labs/environments/:id/history'].map(path => (
             <Route
               key={path}
               path={path}
@@ -1043,7 +1013,7 @@ export default function App() {
           {/* The simple UI (chat-first, terminals on request): same providers
               as the workspace, no MainLayout. */}
           <Route
-            path="/chat/*"
+            path="/*"
             element={
               <RequireAuth>
                 <FirstRunGate>
@@ -1051,7 +1021,9 @@ export default function App() {
                   <ConnectionProvider>
                     <ProjectProvider>
                       <Suspense fallback={<div className="loading-screen">Loading…</div>}>
-                        <ChatApp />
+                        <StartInLabGate>
+                          <ChatApp />
+                        </StartInLabGate>
                       </Suspense>
                     </ProjectProvider>
                   </ConnectionProvider>
@@ -1061,7 +1033,7 @@ export default function App() {
             }
           />
           <Route
-            path="/*"
+            path="/labs/*"
             element={
               <RequireAuth>
                 <FirstRunGate>
@@ -1069,9 +1041,7 @@ export default function App() {
                   <ConnectionProvider>
                     <ProjectProvider>
                       <MobileRedirectGate>
-                        <SimpleUiReturnGate>
-                          <MainLayout />
-                        </SimpleUiReturnGate>
+                        <MainLayout />
                       </MobileRedirectGate>
                     </ProjectProvider>
                   </ConnectionProvider>
@@ -1080,9 +1050,5 @@ export default function App() {
               </RequireAuth>
             }
           />
-        </Routes>
-        </AppErrorBoundary>
-      </ThemeProvider>
-    </AuthProvider>
-  );
+        </Routes>;
 }

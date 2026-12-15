@@ -29,7 +29,7 @@ afterEach(() => { act(() => root.unmount()); el.remove(); window.history.replace
 
 describe('useBrowserShareHandoff', () => {
   it('opens the dock once the project is known, drops the link\'s parameters, and keeps the share for one dial', () => {
-    window.history.replaceState(null, '', '/termag/?project=p1&ws=main&browser=open&browserShare=cshare0000000001&browserAt=%2Fflags');
+    window.history.replaceState(null, '', '/termag/labs?project=p1&ws=main&browser=open&browserShare=cshare0000000001&browserAt=%2Fflags');
     render('');
     expect(expandDock).not.toHaveBeenCalled();
     render('p1/main');
@@ -46,14 +46,14 @@ describe('useBrowserShareHandoff', () => {
   });
 
   it('brings the ctrl tab forward on a narrow viewport, where the dock lives', () => {
-    window.history.replaceState(null, '', '/termag/?project=p1&browser=open&browserShare=cshare0000000001');
+    window.history.replaceState(null, '', '/termag/labs?project=p1&browser=open&browserShare=cshare0000000001');
     render('p1/main', true);
     expect(showCtrl).toHaveBeenCalledTimes(1);
     expect(got!.openShare).toEqual({ shareId: 'cshare0000000001', at: null });
   });
 
   it('does nothing for a URL that asks for nothing', () => {
-    window.history.replaceState(null, '', '/termag/?project=p1');
+    window.history.replaceState(null, '', '/termag/labs?project=p1');
     render('p1/main', true);
     expect(expandDock).not.toHaveBeenCalled();
     expect(showCtrl).not.toHaveBeenCalled();
@@ -65,7 +65,7 @@ describe('useBrowserShareHandoff', () => {
 describe('useBrowserShareHandoff: an environment port link (browserUrl)', () => {
   it('sets the page the pane opens for the project in the link, before any pane mounts, then drops the parameter', () => {
     localStorage.removeItem('termag.browserPane.url.p1/main');
-    window.history.replaceState(null, '', '/termag/?project=p1&ws=main&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A5174%2Ftermag%2F');
+    window.history.replaceState(null, '', '/termag/labs?project=p1&ws=main&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A5174%2Ftermag%2F');
     render('');
     expect(localStorage.getItem('termag.browserPane.url.p1/main')).toBe('http://localhost:5174/termag/');
     render('p1/main');
@@ -76,11 +76,11 @@ describe('useBrowserShareHandoff: an environment port link (browserUrl)', () => 
 
   it("reads the simple UI's /chat/p/<id>?ws=, and ignores a URL off the box's loopback", () => {
     localStorage.removeItem('termag.browserPane.url.p2/fix');
-    window.history.replaceState(null, '', '/termag/chat/p/p2?ws=fix&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A3040%2F');
+    window.history.replaceState(null, '', '/termag/p/p2?ws=fix&browser=open&browserUrl=http%3A%2F%2Flocalhost%3A3040%2F');
     render('p2/fix');
     expect(localStorage.getItem('termag.browserPane.url.p2/fix')).toBe('http://localhost:3040/');
     localStorage.removeItem('termag.browserPane.url.p2/fix');
-    window.history.replaceState(null, '', '/termag/chat/p/p2?ws=fix&browser=open&browserUrl=https%3A%2F%2Fevil.example%2F');
+    window.history.replaceState(null, '', '/termag/p/p2?ws=fix&browser=open&browserUrl=https%3A%2F%2Fevil.example%2F');
     act(() => root.unmount()); root = createRoot(el);
     render('p2/fix');
     expect(localStorage.getItem('termag.browserPane.url.p2/fix')).toBeNull();

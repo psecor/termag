@@ -38,9 +38,9 @@ async function show(path: string) {
       <MemoryRouter initialEntries={[path]}>
         <Where />
         <Routes>
-          <Route path="/environments" element={<Environments />} />
-          <Route path="/environments/:id" element={<Environments />} />
-          <Route path="/environments/:id/history" element={<Environments history />} />
+          <Route path="/labs/environments" element={<Environments />} />
+          <Route path="/labs/environments/:id" element={<Environments />} />
+          <Route path="/labs/environments/:id/history" element={<Environments history />} />
         </Routes>
       </MemoryRouter>,
     );
@@ -76,9 +76,9 @@ afterEach(() => { act(() => root.unmount()); container.remove(); setFlagValues({
 describe('Environments (full UI) behind environment-selection-enabled', () => {
   it('sends every Environments route to the workspace while the flag is off, reading nothing', async () => {
     setFlagValues({ 'environment-selection-enabled': false });
-    for (const path of ['/environments', '/environments/e1', '/environments/e1/history']) {
+    for (const path of ['/labs/environments', '/labs/environments/e1', '/labs/environments/e1/history']) {
       await show(path);
-      expect(where).toBe('/');
+      expect(where).toBe('/labs');
     }
     expect(mocks.list).not.toHaveBeenCalled();
     expect(mocks.get).not.toHaveBeenCalled();
@@ -86,24 +86,24 @@ describe('Environments (full UI) behind environment-selection-enabled', () => {
 
   it('shows the page while it is on', async () => {
     setFlagValues({ 'environment-selection-enabled': true });
-    await show('/environments');
-    expect(where).toBe('/environments');
+    await show('/labs/environments');
+    expect(where).toBe('/labs/environments');
     expect(container.querySelector('a.auto-row')).not.toBeNull();
   });
 });
 
 describe('Environments (full UI)', () => {
   it("lists every environment and links each to its page, on the Automations page's classes", async () => {
-    await show('/environments');
+    await show('/labs/environments');
     const row = container.querySelector('a.auto-row')!;
-    expect(row.getAttribute('href')).toBe('/environments/e1');
+    expect(row.getAttribute('href')).toBe('/labs/environments/e1');
     expect(row.textContent).toContain('example-org/webapp : default branch : .termag/environment.json');
-    expect(container.querySelector('a[href="/environments/audit"]')).toBeNull();
+    expect(container.querySelector('a[href="/labs/environments/audit"]')).toBeNull();
   });
 
   it('checks the JSON on blur, not while typing, and creates the environment', async () => {
     mocks.create.mockResolvedValue({ ...FULL_STACK, id: 'e2' });
-    await show('/environments/new');
+    await show('/labs/environments/new');
     await type('#env-name', 'web');
     await type('#env-definition', '{ nope');
     expect(container.textContent).not.toMatch(/Not valid JSON/);
@@ -115,12 +115,12 @@ describe('Environments (full UI)', () => {
     expect(container.textContent).not.toMatch(/Not valid JSON/);
     await click(button('Create environment'));
     expect(mocks.create).toHaveBeenCalledWith({ name: 'web', kind: 'inline', definition: '{"repos":["acme/web"]}' }, 'personal');
-    expect(where).toBe('/environments/e2');
+    expect(where).toBe('/labs/environments/e2');
   });
 
   it('shows the pointer, what it resolves to with its warning, and edits with the version it was made from', async () => {
     mocks.update.mockResolvedValue(FULL_STACK);
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     expect(container.textContent).toContain('is not there');
     expect(container.querySelector('.auto-table')).toBeNull();
     expect(container.textContent).toContain('termag project create <box>/<name> --agent claude --environment full-stack');
@@ -131,11 +131,11 @@ describe('Environments (full UI)', () => {
   });
 
   it("links to that environment's own history, and shows only its events", async () => {
-    await show('/environments/e1');
-    expect(container.querySelector('a[href="/environments/e1/history"]')).not.toBeNull();
+    await show('/labs/environments/e1');
+    expect(container.querySelector('a[href="/labs/environments/e1/history"]')).not.toBeNull();
     act(() => root.unmount());
     root = createRoot(container);
-    await show('/environments/e1/history');
+    await show('/labs/environments/e1/history');
     expect(mocks.events).toHaveBeenCalledWith('e1');
     expect(container.querySelector('.auto-table tbody')?.textContent).toContain('Created');
   });
@@ -144,7 +144,7 @@ describe('Environments (full UI)', () => {
     let checked: (errors: string[]) => void = () => {};
     mocks.validate.mockImplementation(() => new Promise<string[]>(r => { checked = r; }));
     mocks.create.mockResolvedValue({ ...FULL_STACK, id: 'e2' });
-    await show('/environments/new');
+    await show('/labs/environments/new');
     await type('#env-name', 'web');
     await type('#env-definition', '{"repos":["acme/web"]}');
     const create = button('Create environment');
@@ -160,7 +160,7 @@ describe('Environments (full UI)', () => {
     const inline = { ...FULL_STACK, kind: 'inline', file: undefined, definition: { repos: ['acme/web'] } };
     mocks.get.mockResolvedValue(inline);
     mocks.update.mockResolvedValue(inline);
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     await click(button('Edit'));
     await type('#env-name', 'stack');
     const save = button('Save');
@@ -175,13 +175,13 @@ describe('Environments (full UI)', () => {
   it('lists the personal ones first, then the shared ones', async () => {
     const SAM = { id: 'u2', email: 'sam@example.com', name: 'Sam' };
     mocks.list.mockResolvedValue([{ ...FULL_STACK, id: 'e2', name: 'ours', visibility: 'shared', owner: SAM }, FULL_STACK]);
-    await show('/environments');
+    await show('/labs/environments');
     expect([...container.querySelectorAll('section[aria-label]')].map(g => [g.getAttribute('aria-label'), g.querySelector('.auto-name')?.textContent]))
       .toEqual([['Personal', 'full-stack'], ['Shared', 'ours']]);
   });
 
   it('says the rule for sharing an inline environment on New environment, and sends nothing', async () => {
-    await show('/environments/new');
+    await show('/labs/environments/new');
     expect(container.querySelector<HTMLInputElement>('input[name="env-visibility"]')!.checked).toBe(true);
     await type('#env-name', 'web');
     await click(container.querySelectorAll<HTMLInputElement>('input[name="env-visibility"]')[1]);
@@ -192,7 +192,7 @@ describe('Environments (full UI)', () => {
 
   it("lets its owner share it and make it personal again, showing the server's refusal", async () => {
     mocks.setVisibility.mockRejectedValueOnce({ response: { data: { error: "a shared environment runs from a file on example-org/webapp's default branch; point it at .termag/environment.json on main" } } });
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     await click(button('Share with everyone'));
     expect(mocks.setVisibility).toHaveBeenCalledWith('e1', 'shared', FULL_STACK.updatedAt);
     expect([...container.querySelectorAll('.error-text')].map(e => e.textContent).join(' ')).toContain('point it at .termag/environment.json on main');
@@ -206,7 +206,7 @@ describe('Environments (full UI)', () => {
     const sams = { ...FULL_STACK, visibility: 'shared', owner: { id: 'u2', email: 'sam@example.com', name: 'Sam' } };
     mocks.get.mockResolvedValue(sams);
     mocks.setVisibility.mockResolvedValueOnce({ ...sams, visibility: 'personal' });
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     await click(button('Make personal'));
     expect(mocks.setVisibility).toHaveBeenCalledWith('e1', 'personal', FULL_STACK.updatedAt);
     expect(button('Edit')).toBeUndefined();
@@ -216,7 +216,7 @@ describe('Environments (full UI)', () => {
 
   it("lets an admin make someone else's shared environment personal", async () => {
     mocks.get.mockResolvedValue({ ...FULL_STACK, visibility: 'shared', owner: { id: 'u2', email: 'sam@example.com', name: 'Sam' } });
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     expect(container.textContent).toContain("shared, Sam's");
     expect(button('Make personal')).toBeTruthy();
   });
@@ -224,7 +224,7 @@ describe('Environments (full UI)', () => {
   it("shows a non-admin a shared environment's Edit and Delete disabled, no switch, and says why", async () => {
     auth.user = { id: 'u1', role: 'member' };
     mocks.get.mockResolvedValue({ ...FULL_STACK, visibility: 'shared', owner: { id: 'u2', email: 'sam@example.com', name: 'Sam' } });
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     expect(container.textContent).toContain('Only admins can change shared environments; make a personal one.');
     expect(button('Edit').disabled).toBe(true);
     expect(button('Delete').disabled).toBe(true);
@@ -233,12 +233,12 @@ describe('Environments (full UI)', () => {
 
   it('offers a non-admin no Shared choice on New environment, and no share on their own', async () => {
     auth.user = { id: 'u1', role: 'member' };
-    await show('/environments/new');
+    await show('/labs/environments/new');
     expect(container.querySelectorAll<HTMLInputElement>('input[name="env-visibility"]')[1].disabled).toBe(true);
     expect(container.textContent).toContain('Only admins make shared environments; yours is personal');
     act(() => root.unmount());
     root = createRoot(container);
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     expect(button('Share with everyone')).toBeUndefined();
     expect(button('Edit').disabled).toBe(false);
   });
@@ -246,10 +246,10 @@ describe('Environments (full UI)', () => {
   it('deletes after a confirm', async () => {
     mocks.remove.mockResolvedValue(undefined);
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    await show('/environments/e1');
+    await show('/labs/environments/e1');
     await click(button('Delete'));
     expect(confirm).toHaveBeenCalled();
     expect(mocks.remove).toHaveBeenCalledWith('e1', FULL_STACK.updatedAt);
-    expect(where).toBe('/environments');
+    expect(where).toBe('/labs/environments');
   });
 });

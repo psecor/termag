@@ -1,0 +1,161 @@
+/* The comment layer around a page (PageComments.tsx): termag's theme and UI font; the page's own look is its own. */
+.pc-root { flex: 1; min-height: 0; display: flex; flex-direction: column; font-family: var(--font-ui); color: var(--text-primary); }
+.pc-bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--bg-base); }
+/* The Comment and Comments toggles say when they're on (react-aria sets data-selected). */
+.pc-bar [data-selected] { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.pc-kbd { margin-left: 6px; font: 600 10.5px/1 var(--font-ui); padding: 2px 4px; border-radius: 4px; border: 1px solid var(--border); color: var(--text-secondary); }
+.pc-count { margin-left: 6px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.pc-hint { font-size: 12px; color: var(--text-secondary); }
+.pc-body-row { flex: 1; min-height: 0; display: flex; }
+.pc-stage { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.pc-stage > iframe { flex: 1; min-height: 0; }
+
+.pc-panel { width: 340px; flex: none; display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--border); background: var(--bg-base); }
+.pc-panel-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px 4px 14px; }
+.pc-panel-title { font-weight: 600; font-size: 13px; }
+.pc-tabs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pc-tablist { padding: 0 10px; }
+.pc-list { flex: 1; min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.pc-empty { margin: 16px 8px; text-align: center; font-size: 12.5px; color: var(--text-secondary); }
+.pc-error { margin: 4px 10px; font-size: 12.5px; color: var(--danger, #f84f6e); display: flex; align-items: center; gap: 6px; }
+.pc-gone-head { margin: 10px 4px 2px; font-size: 11px; font-weight: 600; color: var(--text-secondary); }
+
+.pc-thread { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: var(--bg-base);
+  transition: border-color 120ms ease-out, background-color 120ms ease-out; }
+.pc-thread[data-active] { border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 6%, var(--bg-base)); }
+.pc-thread[data-resolved] .pc-body { color: var(--text-secondary); }
+.pc-thread-anchor { justify-content: flex-start; min-width: 0; max-width: 100%; padding-left: 0; font-size: 11.5px; color: var(--text-secondary); }
+.pc-quote { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }
+.pc-resolved-tag { margin-right: 6px; font-style: normal; font-weight: 600; color: var(--success, #1ecb6a); }
+.pc-comment-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.pc-remove { opacity: 0; }
+.pc-comment:is(:hover, :focus-within) .pc-remove { opacity: 1; }
+@media (hover: none) { .pc-remove { opacity: 1; } }
+.pc-who { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; flex-wrap: wrap; }
+.pc-avatar { width: 20px; height: 20px; flex: none; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 9px; font-weight: 700; color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.pc-avatar[data-agent] { border-radius: 5px; color: var(--text-primary); background: var(--bg-active, color-mix(in srgb, var(--text-primary) 12%, transparent)); }
+.pc-name { font-weight: 600; }
+.pc-agent { font-size: 10.5px; font-weight: 600; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; }
+.pc-when { color: var(--text-secondary); font-size: 11.5px; }
+.pc-body { margin: 2px 0 0 26px; font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pc-more { align-self: flex-start; margin-left: 20px; font-size: 11.5px; color: var(--text-secondary); }
+.pc-resolved-by { margin-left: 26px; font-size: 11.5px; color: var(--text-secondary); }
+.pc-reply { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.pc-field { width: 100%; }
+.pc-field textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--font-ui); font-size: 13px; }
+.pc-actions { justify-content: flex-end; }
+
+/* The composer's place over the page, and the selection's chip: fixed to termag's viewport, where the page said. */
+.pc-anchor-box { position: fixed; pointer-events: none; }
+.pc-composer-pop { width: 320px; }
+.pc-composer { display: flex; flex-direction: column; gap: 8px; padding: 10px; font-family: var(--font-ui); }
+.pc-composer-on { font-size: 11.5px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+/* The selection's chip, a pill: the drop overlay's surface (translucent base, accent) with a solid edge, never dashed.
+   Its box (CHIP_W x CHIP_H in PageComments, its width set there) is placed with left/top, which glide to a new
+   selection; the pill in it pops in from its bottom-right corner, so the scale never moves the place. No filter on
+   the box: it would stop the pill's backdrop blur. The box's empty part lets presses through to the page (Bugbot). */
+.pc-chip { position: fixed; z-index: 30; height: 34px; display: flex; justify-content: flex-end; align-items: center;
+  pointer-events: none; transition: left 160ms cubic-bezier(.2, .7, .2, 1), top 160ms cubic-bezier(.2, .7, .2, 1); }
+.pc-chip-pill { pointer-events: auto; display: inline-flex; align-items: center; padding: 2px; border-radius: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--bg-base) 80%, transparent); backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); transform-origin: 100% 100%;
+  animation: pc-chip-in 140ms cubic-bezier(.2, .7, .2, 1) both; }
+.pc-chip-btn { color: var(--accent); font-weight: 600; gap: 6px; }
+.pc-chip-btn svg { color: inherit; fill: currentColor; }
+.pc-chip .pc-kbd { margin-left: 4px; }
+@keyframes pc-chip-in { from { opacity: 0; scale: 0.92; } }
+@keyframes pc-chip-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .pc-chip { transition: none; }
+  .pc-chip-pill { animation: pc-chip-fade 80ms linear both; }
+}
+/* No keyboard on a touch screen: no shortcut to show. */
+@media (pointer: coarse) { .pc-chip .pc-kbd { display: none; } }
+.pc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.pc-toasts { z-index: 40; }
+
+/* A narrow pane (a Tools tab): the panel opens over the page instead of beside it. */
+.pc-root { position: relative; }
+.pc-root[data-narrow] .pc-panel { position: absolute; top: 41px; right: 0; bottom: 0; width: min(340px, 100%); z-index: 6;
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35); }
+.pc-composer-error { margin: 0; }
+
+/* Presenting (PageComments present): the layer fills the browser's viewport over termag's chrome, the page fills it,
+   a floating bar on top. No browser full screen. */
+.pc-panel[hidden] { display: none; }
+.pc-root[data-present] { position: fixed; inset: 0; z-index: 200; background: var(--bg-base); }
+.pc-root[data-present] > .pc-bar { display: none; }
+.pc-root[data-present] .pc-body-row { padding-top: calc(var(--pc-present-bar-h, 40px) + 16px); }
+.pc-root[data-present] .pc-panel { position: absolute; top: calc(var(--pc-present-bar-h, 40px) + 24px); right: 16px; bottom: 16px;
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45); }
+.pc-composer-pop, .pc-toasts { z-index: 300; }
+/* Another open file's, while one presents: under the presentation, off the shared screen. */
+.pc-composer-pop.pc-under, .pc-toasts.pc-under { z-index: 100; }
+.pc-chip { z-index: 300; }
+.pc-present-bar { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 7; display: flex; align-items: center; gap: 10px;
+  white-space: nowrap; padding: 6px 8px 6px 14px; border-radius: 22px; border: 1px solid var(--border); font-size: 12.5px; color: var(--text-secondary);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4); backdrop-filter: blur(8px); }
+.pc-present-link code { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-primary); }
+/* Never wider than the screen: a long link gives way (Copy still copies it whole), and on a phone the controls take
+   a row of their own, so Comment and Exit stay in reach (Devin). */
+.pc-present-bar { max-width: calc(100vw - 24px); box-sizing: border-box; }
+/* Focus rests on the bar itself while presenting (PageComments): it's a container, not a control to ring. */
+.pc-present-bar:focus { outline: none; }
+.pc-present-link { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 640px) {
+  .pc-present-bar { flex-wrap: wrap; justify-content: center; row-gap: 6px; border-radius: 14px; padding: 6px 8px; }
+  .pc-present-link { flex: 1 1 100%; text-align: center; }
+  .pc-root[data-present] .pc-panel { left: 8px; right: 8px; bottom: 8px; width: auto; }
+  .pc-present-bar > .pc-hint, .pc-present-bar > .pc-kbd, .pc-present-bar > .pc-sep { display: none; }
+}
+.pc-sep { width: 1px; height: 18px; background: var(--border); }
+.pc-live { display: inline-flex; align-items: center; gap: 6px; }
+.pc-live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--success, #1ecb6a);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #1ecb6a) 25%, transparent); }
+
+/* Sending threads to an agent (page-comments-send-enabled). */
+.pc-panel-head-end { display: inline-flex; align-items: center; gap: 4px; }
+.pc-thread-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pc-thread-top .pc-thread-anchor { flex: 1; }
+/* Sending to an agent: Add on an open thread nobody has sent, or its card's number once it's in the message
+   (the composer's quote stack numbers it the same). */
+.pc-thread-top .pc-add { flex: none; }
+.pc-thread-top .pc-in-message { flex: none; margin-right: 4px; }
+.pc-sent { display: flex; align-items: center; gap: 6px; margin-left: 26px; padding: 1px 4px; width: fit-content; font-size: 11.5px; color: var(--text-secondary); }
+.pc-sent .sdk-spinner { margin-right: 0; }
+.pc-sent[data-tone='reply'] { color: var(--accent); }
+
+/* A Markdown file (MarkdownSurface.tsx): termag draws it, so its pins and marks are termag's. The text column keeps a
+   margin on its right for the pins, level with each block's first line. */
+.pc-stage > .pc-md-scroll { flex: 1; min-height: 0; overflow: auto; }
+.pc-md-doc { position: relative; padding-right: 40px; }
+.pc-md-pins { position: absolute; top: 0; right: 0; width: 0; height: 0; }
+/* The bridge's pin, on termag's background. */
+.pc-md-pin { all: unset; position: absolute; right: calc(6px + var(--pc-nth, 0) * 28px); cursor: pointer; display: inline-flex;
+  align-items: center; justify-content: center; min-width: 24px; height: 24px; padding: 0 7px; box-sizing: border-box;
+  border-radius: 12px 12px 12px 3px; border: 2px solid var(--bg-base); background: var(--accent); color: #fff;
+  font: 700 11.5px/1 var(--font-ui); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35); transform-origin: 4px 100%;
+  transition: scale 120ms ease-out; user-select: none; }
+.pc-md-pin:hover { scale: 1.08; }
+.pc-md-pin:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pc-md-pin[data-resolved] { background: var(--text-muted, #6b7079); }
+.pc-md-pin[data-active] { background: var(--text-primary); color: var(--bg-base); }
+.pc-md-pin[data-working] { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), 0 2px 8px rgba(0, 0, 0, 0.35); }
+.pc-md-pin[data-fresh] { animation: pc-md-pulse 900ms ease-out 2; }
+@keyframes pc-md-pulse { 50% { scale: 1.18; } }
+@media (prefers-reduced-motion: reduce) { .pc-md-pin { transition: none; } .pc-md-pin[data-fresh] { animation: none; } }
+/* The commented words (the CSS Custom Highlight API: no element is added to the file). */
+::highlight(pc-md) { background-color: color-mix(in srgb, var(--accent) 18%, transparent); }
+::highlight(pc-md-active) { background-color: color-mix(in srgb, var(--accent) 34%, transparent); }
+::highlight(pc-md-resolved) { text-decoration: underline dotted color-mix(in srgb, var(--text-muted, #8a8f98) 80%, transparent); }
+::highlight(pc-md-pick) { background-color: color-mix(in srgb, var(--accent) 38%, transparent); }
+.pc-edited { color: var(--text-secondary); }
+.pc-select-hint .pc-kbd { margin-left: 6px; }
+
+/* The file view's thread opened from the inbox: where the comments that are new start. */
+.pc-new-line { display: flex; align-items: center; gap: 6px; margin: 7px 0 1px; color: var(--accent); font-size: 10.5px; font-weight: 600; }
+.pc-new-line::before, .pc-new-line::after { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--accent) 50%, transparent); }

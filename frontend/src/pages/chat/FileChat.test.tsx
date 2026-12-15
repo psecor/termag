@@ -9,6 +9,7 @@ import { LAST_CHAT_KEY } from '../../chat/fileChat';
 import { chatModelOptions } from '../../chat/composer';
 import { requestComposeFill } from '../../chat/fileChat';
 import { resetStripsForTests } from '../../chat/fileStrip';
+import { forgetSnapshots } from '../../chat/chatSnapshot';
 
 const SPACE = 'improve-termag';
 const project = (id: string, provider = 'claude-chat') => ({
@@ -31,21 +32,56 @@ const mocks = vi.hoisted(() => ({
   noBoxes: [] as unknown[],
   start: vi.fn(async () => ({ ok: true, status: 'starting' })),
   fileText: '# PR outbox\n\n- #755',
+  pcSend: vi.fn(),
+  pcUnsend: vi.fn(async () => ({ threads: [] })),
+  flags: {} as Record<string, unknown>,
+  /** The signed-in user, when a test needs one (its send mode): else the context's own, none. */
+  user: null as null | Record<string, unknown>,
+  // New session: the start's calls, the person's projects, and the tabs it opens.
+  openTab: vi.fn(),
+  userProjects: null as null | unknown[],
+  userProjectsFailed: false,
+  index: new Map<string, string[]>(),
+  placement: vi.fn(),
+  createBox: vi.fn(),
+  addBox: vi.fn(async () => ({ box: { id: 'b', name: 'b' } })),
+  createProject: vi.fn(),
+  createWorkstream: vi.fn(),
 }));
+vi.mock('../../contexts/AuthContext', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../contexts/AuthContext')>();
+  return { ...actual, useAuth: () => { const real = actual.useAuth(); return mocks.user ? { ...real, user: mocks.user as never } : real; } };
+});
+vi.mock('../../flags', async () => {
+  const actual = await vi.importActual<typeof import('../../flags')>('../../flags');
+  return { ...actual, useFlag: (key: string, fallback: unknown) => (key in mocks.flags ? mocks.flags[key] : fallback) };
+});
 vi.mock('./simpleData', () => {
   const data = () => ({
-    items: { pick: vi.fn(), noteSent: mocks.noteSent, state: { items: mocks.tabs } }, rows: mocks.rows, live: new Map(), setupOf: new Map(), links: [], activeTab: 'f1', itemsShown: true,
-    spaces: { loaded: true, current: true, spaces: mocks.spaces, index: new Map([['box-1', [SPACE]]]) },
+    items: { pick: vi.fn(), noteSent: mocks.noteSent, open: mocks.openTab, state: { items: mocks.tabs } }, rows: mocks.rows, live: new Map(), setupOf: new Map(), links: [], activeTab: 'f1', itemsShown: true,
+    spaces: { loaded: true, current: true, spaces: mocks.spaces, index: mocks.index },
+    userProjects: { list: mocks.userProjects, failed: mocks.userProjectsFailed, settled: true, reload: async () => {} },
   });
   return { WithSimpleData: ({ children }: { children: React.ReactNode }) => children, useSimpleData: data, useSimpleDataIfAny: data };
 });
 vi.mock('../../contexts/ProjectContext', () => ({ useProjects: () => ({ projects: mocks.projects, reloadProjects: async () => {} }) }));
-vi.mock('../../chat/useChatModelOptions', () => ({ useChatModelOptions: () => chatModelOptions([]) }));
+vi.mock('../../chat/useChatModelOptions', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../chat/useChatModelOptions')>()),
+  useChatModelOptions: () => chatModelOptions([]),
+}));
 vi.mock('../../services/api', () => ({
-  spacesApi: { view: mocks.view },
+  // useSdkChat matches the Resource Timing entry of a load by this URL.
+  chatHistoryUrl: (p: string, w: string) => `/api/projects/${encodeURIComponent(p)}/chat?workstream=${encodeURIComponent(w)}`,
+  spacesApi: { view: mocks.view, addBox: mocks.addBox },
+  boxesApi: { placement: mocks.placement },
+  projectsApi: { create: mocks.createProject },
+  workstreamsApi: { create: mocks.createWorkstream },
   chatApi: { history: mocks.history, send: mocks.send, interrupt: mocks.interrupt, reclaim: vi.fn(), openInTerminal: vi.fn(), trust: vi.fn(), context: mocks.context },
   activityApi: { heartbeat: vi.fn(async () => ({})) },
-  instancesApi: { start: mocks.start },
+  instancesApi: { start: mocks.start, create: mocks.createBox },
+  pageCommentsApi: { send: mocks.pcSend, unsend: mocks.pcUnsend },
+  // The ring's price rows (SdkComposer, for an engine-unpriced turn): none here, so the note stays.
+  usageSpendApi: { prices: async () => ({ unit: 'usd-per-million', rows: [] }) },
 }));
 // jsdom draws no images: a picked file comes back prepared as it would in a browser.
 vi.mock('../../chat/chatImageData', async importOriginal => ({
@@ -56,12 +92,13 @@ vi.mock('../../chat/chatImageData', async importOriginal => ({
 }));
 // The conversation's composer, as SdkChatView's tests mount it: no box feed, no sign-in card.
 vi.mock('../../services/boxFeed', () => ({
-  boxFeed: { subscribe: () => () => {}, getSnapshot: () => mocks.noBoxes, hasLoaded: () => true, isGone: () => false, lookFor: () => {}, reload: () => Promise.resolve() },
+  boxFeed: { subscribe: () => () => {}, getSnapshot: () => mocks.noBoxes, hasLoaded: () => true, isGone: () => false, lookFor: () => {}, reload: () => Promise.resolve(), upsert: () => {} },
 }));
 vi.mock('../../chat/ClaudeLoginCard', () => ({ ClaudeLoginCard: () => null }));
 vi.mock('../../services/spaceTransfer', () => ({ downloadFile: vi.fn(), errorMessage: (_e: unknown, f: string) => f }));
 
 import { SpaceFileView } from './SpaceFileView';
+import { addToBatch, resetBatches } from '../../pageComments/sendBatch';
 
 const history = (over: Partial<ChatHistory> = {}): ChatHistory => ({
   chatKey: 'k', workstream: 'main', sessionId: 's', running: false, queued: 0, checkoutReady: true, entries: [], model: 'opus', ...over,
@@ -69,6 +106,10 @@ const history = (over: Partial<ChatHistory> = {}): ChatHistory => ({
 
 let root: Root;
 let host: HTMLDivElement;
+// The comment cards in the composer's quote stack (QuoteReply.tsx CommentCards), and the line saying why a send didn't go.
+const cards = () => [...host.querySelectorAll<HTMLElement>('.chat-quote-comment')];
+const cardText = () => cards().map(c => c.textContent).join(' | ');
+const alert = () => host.querySelector<HTMLElement>('form.chat-composer .chat-composer-note[role="alert"]');
 let location = '';
 function Probe() {
   const l = useLocation();
@@ -77,12 +118,17 @@ function Probe() {
 }
 
 beforeEach(() => {
+  forgetSnapshots();
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   // React Aria (LaunchPad's menu and popovers) escapes ids with CSS.escape, which jsdom lacks.
   const css = (globalThis as { CSS?: { escape?: (s: string) => string } }).CSS;
   if (!css?.escape) (globalThis as { CSS?: unknown }).CSS = { ...css, escape: (v: string) => v.replace(/[^\w-]/g, c => `\\${c}`) };
   sessionStorage.clear();
   mocks.spaces = [{ name: SPACE, role: 'owner' }, { name: 'other', role: 'editor' }];
+  mocks.index = new Map([['box-1', [SPACE]]]);
+  mocks.userProjects = null;
+  mocks.userProjectsFailed = false;
+  mocks.noBoxes = [];
   resetStripsForTests();
   localStorage.clear();
   mocks.projects = [project('docs'), project('termag-5'), project('pane', 'claude')];
@@ -107,6 +153,8 @@ afterEach(() => {
   host.remove();
   mocks.fileText = '# PR outbox\n\n- #755';
   vi.unstubAllGlobals();
+  mocks.flags = {}; mocks.pcSend.mockReset(); mocks.pcUnsend.mockClear();
+  act(() => resetBatches());
   mocks.view.mockReset(); mocks.history.mockReset(); mocks.send.mockReset(); mocks.noteSent.mockReset(); mocks.interrupt.mockClear();
 });
 
@@ -117,8 +165,8 @@ async function settle() {
 async function open(path = 'pr-outbox.md') {
   await act(async () => {
     root.render(
-      <MemoryRouter initialEntries={[`/chat/f/${SPACE}/${path}`]}>
-        <Routes><Route path="/chat/f/:space/*" element={<SpaceFileView />} /><Route path="*" element={null} /></Routes>
+      <MemoryRouter initialEntries={[`/f/${SPACE}/${path}`]}>
+        <Routes><Route path="/f/:space/*" element={<SpaceFileView />} /><Route path="*" element={null} /></Routes>
         <Probe />
       </MemoryRouter>,
     );
@@ -189,8 +237,7 @@ describe('FileChat under a space file', () => {
     await type('mark 755 ready');
     await enter();
     const message = 'mark 755 ready\n\n(viewing improve-termag:pr-outbox.md)';
-    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', message, [], null);
-    expect(mocks.noteSent).toHaveBeenCalledWith({ projectId: 'termag-5', workstream: 'main' });
+    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', message, [], null, undefined, expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});    expect(mocks.noteSent).toHaveBeenCalledWith({ projectId: 'termag-5', workstream: 'main' });
     expect(input().value).toBe('');
     const status = () => lineText();
     // Sent; the box hasn't started it yet.
@@ -204,10 +251,10 @@ describe('FileChat under a space file', () => {
     // One line: the reply's first line, as plain text; the reply itself is in the conversation (Open).
     expect(status()).toBe('termag-5 replied: Marked #755 ready for review.');
     // Still on the file.
-    expect(location).toBe(`/chat/f/${SPACE}/pr-outbox.md`);
+    expect(location).toBe(`/f/${SPACE}/pr-outbox.md`);
     expect(host.querySelector('.fv-md')?.textContent).toContain('PR outbox');
     expect(host.querySelector('.fv-chat-open')?.textContent).toBe('Open');
-    expect(host.querySelector('.fv-chat-open')?.getAttribute('href')).toBe('/chat/p/termag-5?tab=t5');
+    expect(host.querySelector('.fv-chat-open')?.getAttribute('href')).toBe('/p/termag-5?tab=t5');
   });
 
   it('shows a session\'s last reply again when the target comes back to it, until dismissed', async () => {
@@ -365,8 +412,7 @@ describe('the conversation\'s composer under the file', () => {
     await open();
     await type('merge #748');
     await enter();
-    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'merge #748\n\n(viewing improve-termag:pr-outbox.md)', [], null, 'high');
-  });
+    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'merge #748\n\n(viewing improve-termag:pr-outbox.md)', [], null, 'high', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});  });
 
   it('does not take the cursor when the file opens, and Escape stops a turn only from the composer', async () => {
     mocks.history.mockResolvedValue(history({ running: true }));
@@ -407,8 +453,7 @@ describe('the target, as Bugbot found it', () => {
     await open();
     await type('mark 755 ready');
     await enter();
-    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'mark 755 ready\n\n(viewing improve-termag:pr-outbox.md)', [], null);
-    await pick('docs');
+    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'mark 755 ready\n\n(viewing improve-termag:pr-outbox.md)', [], null, undefined, expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});    await pick('docs');
     await type('a draft for docs');
     await act(async () => { finish({ queued: false }); });
     await settle();
@@ -446,8 +491,7 @@ describe('compose links in the file', () => {
     await click('merge');
     expect(input().value).toBe('merge #748');
     await enter();
-    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'merge #748\n\n(viewing improve-termag:pr-outbox.md)', [], null);
-  });
+    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', 'merge #748\n\n(viewing improve-termag:pr-outbox.md)', [], null, undefined, expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});  });
 
   it('keep what the person typed, adding the text on a new line', async () => {
     mocks.fileText = OUTBOX;
@@ -802,3 +846,371 @@ describe('above the box: one line, never more', () => {
   });
 });
 
+
+describe('a batch of page comments in the composer', () => {
+  const MESSAGE = 'Comments sent from the page `improve-termag:pr-outbox.md` ...';
+  const batchOf = (writerBox: string | null = 'box-2') => addToBatch({
+    space: SPACE, path: 'pr-outbox.md', writerBox, threads: [
+      { id: 'a', label: 'Phase 1', who: 'Hal Brook', body: 'EU first is risky', replies: 2, heading: 'Rollout', lines: '7-8', kind: 'list item' },
+      { id: 'b', label: 'Risks', who: 'Maya Chen', body: 'Add the timeout', replies: 0, heading: null },
+    ],
+  });
+  beforeEach(() => {
+    mocks.flags = { 'page-comments-send-enabled': true };
+    // termag-5 runs on the box that wrote the page; the person last used docs.
+    mocks.projects = [project('docs'), { ...project('termag-5'), instanceId: 'box-2' }, project('pane', 'claude')];
+    sessionStorage.setItem(LAST_CHAT_KEY, JSON.stringify({ projectId: 'docs', workstream: 'main' }));
+    mocks.pcSend.mockResolvedValue({ batch: '0b6f8c1e-6a4e-4c2e-9d8e-1f2a3b4c5d6e', threads: [], skipped: [], message: MESSAGE });
+  });
+
+  it('carries the threads as one card, goes to the session that wrote the page, and says so on the control', async () => {
+    await open();
+    expect(cards()).toHaveLength(0);
+    expect(host.querySelector('.fv-chat-agent-label')).toBeNull();
+    await act(async () => { batchOf(); });
+    expect(cards()).toHaveLength(2);
+    expect(cardText()).toContain('EU first is risky');
+    expect(cardText()).toContain('+2 replies');
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: termag-5');
+    expect(input().placeholder).toBe('Anything else…');
+    await act(async () => { toChip()!.click(); });
+    const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].map(i => i.textContent);
+    expect(items.find(i => i?.includes('termag-5'))).toContain(' · wrote this page');
+  });
+
+  it('keeps the person\'s own pick in To over the writer', async () => {
+    await open();
+    await act(async () => { batchOf(); });
+    await act(async () => { toChip()!.click(); });
+    await act(async () => { [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(i => i.textContent?.includes('docs'))!.click(); });
+    await settle();
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: docs');
+    await act(async () => { batchOf(); });
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: docs');
+  });
+
+  it('leaves a thread out with ×, and sends the rest with the note first, then clears the card', async () => {
+    await open();
+    await act(async () => { batchOf(); });
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="Remove comment 2"]')!.click(); });
+    expect(cards()).toHaveLength(1);
+    await type('Swap the phases');
+    await enter();
+    // A Markdown file's threads carry their block's source lines and kind, for the agent's message.
+    expect(mocks.pcSend).toHaveBeenCalledWith(SPACE, 'pr-outbox.md', ['a'], { projectId: 'termag-5', workstream: 'main', name: 'termag-5' }, { a: 'Rollout' }, { a: '7-8' }, { a: 'list item' });
+    // With the batch's id as the send's own: the orchestrator settles that batch at the end of the turn that took it.
+    expect(mocks.send).toHaveBeenCalledWith('termag-5', 'main', `Swap the phases\n\n${MESSAGE}\n\n(viewing improve-termag:pr-outbox.md)`, [], null, undefined, '0b6f8c1e-6a4e-4c2e-9d8e-1f2a3b4c5d6e', {});
+    expect(cards()).toHaveLength(0);
+    expect(input().value).toBe('');
+    expect(mocks.pcUnsend).not.toHaveBeenCalled();
+  });
+
+  it('takes the mark back when the message doesn\'t go, and keeps the card and the note', async () => {
+    await open();
+    await act(async () => { batchOf(); });
+    mocks.send.mockRejectedValueOnce({ response: { data: { error: 'The box is offline' } } });
+    await type('Swap the phases');
+    await enter();
+    expect(mocks.pcUnsend).toHaveBeenCalledWith(SPACE, '0b6f8c1e-6a4e-4c2e-9d8e-1f2a3b4c5d6e');
+    expect(cards()).toHaveLength(2);
+    expect(input().value).toBe('Swap the phases');
+  });
+
+  it('sends nothing when the server says some threads were taken meanwhile: leaves those out, keeps the note (Devin, Bugbot, #2613)', async () => {
+    await open();
+    await act(async () => { batchOf(); });
+    mocks.pcSend.mockRejectedValueOnce({ response: { status: 409, data: { error: 'Some of those threads were sent, resolved or removed meanwhile', code: 'partly_taken', skipped: ['b'] } } });
+    await type('Swap the phases');
+    await enter();
+    expect(mocks.send).not.toHaveBeenCalled();
+    // The server took its marks back itself: nothing for the browser to undo.
+    expect(mocks.pcUnsend).not.toHaveBeenCalled();
+    expect(cards()).toHaveLength(1);
+    expect(alert()?.textContent).toBe('1 of these was sent, resolved or removed meanwhile, so it\'s left out. Send again for the rest.');
+    expect(input().value).toBe('Swap the phases');
+  });
+
+  it('says why a send was refused, in words, and sends nothing', async () => {
+    await open();
+    await act(async () => { batchOf(); });
+    mocks.pcSend.mockRejectedValueOnce({ response: { status: 409, data: { error: 'None of those threads is open on the page any more', code: 'nothing_to_send' } } });
+    await enter();
+    expect(alert()?.textContent).toContain('resolved or sent meanwhile');
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('sends no batch into a running turn, Queue or Steer: nothing is marked, and it says why (Devin, #2613)', async () => {
+    mocks.user = { id: 'u1', chatSendMode: 'queue' };
+    mocks.history.mockResolvedValue(history({ running: true }));
+    try {
+      await open();
+      await act(async () => { batchOf(); });
+      await type('Swap the phases');
+      await enter();
+      expect(mocks.pcSend).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(alert()?.textContent).toBe('termag-5 is still working. Send these once it\'s done.');
+      expect(input().value).toBe('Swap the phases');
+      mocks.user = { id: 'u1', chatSendMode: 'steer' };
+      await enter();
+      expect(mocks.pcSend).not.toHaveBeenCalled();
+    } finally {
+      mocks.user = null;
+    }
+  });
+
+  it('sends no batch before the session is ready, or behind a message waiting in its queue: nothing is marked, and it says why (Devin, #2614)', async () => {
+    mocks.history.mockReturnValue(new Promise<ChatHistory>(() => {}));
+    await open();
+    await type('Review the plan');
+    await enter();
+    expect(lineText()).toBe('docs · sent as soon as Claude is ready');
+    await act(async () => { batchOf(null); });
+    await type('Swap the phases');
+    await enter();
+    expect(mocks.pcSend).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(alert()?.textContent).toBe("docs isn't ready for these yet. Send them once it's ready.");
+    expect(input().value).toBe('Swap the phases');
+  });
+
+  it('sends no batch while the target\'s box is stopped, where a send waits in the queue: nothing is marked (Bugbot, #2614)', async () => {
+    mocks.noBoxes = [{ id: 'box-1', name: 'box-1', kind: 'ec2', ec2InstanceId: 'i-1', status: 'stopped' }];
+    mocks.history.mockResolvedValue(history({ stored: true, entries: [{ type: 'user', message: { role: 'user', content: 'earlier' } }] }));
+    try {
+      await open();
+      await act(async () => { batchOf(null); });
+      await type('Swap the phases');
+      await enter();
+      expect(mocks.pcSend).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(alert()?.textContent).toContain("isn't ready for these yet");
+    } finally {
+      mocks.noBoxes = [];
+    }
+  });
+
+  it('sends a batch to a stopped box the orchestrator holds and starts, as its own message (Bugbot, Devin, #2614)', async () => {
+    mocks.noBoxes = [{ id: 'box-1', name: 'box-1', kind: 'ec2', ec2InstanceId: 'i-1', status: 'stopped' }];
+    mocks.history.mockResolvedValue(history({ stored: true, continuation: { takesSends: true }, entries: [{ type: 'user', message: { role: 'user', content: 'earlier' } }] }));
+    mocks.send.mockResolvedValue({ queued: true, held: true, position: 1, phase: 'starting' });
+    try {
+      await open();
+      await act(async () => { batchOf(null); });
+      await type('Swap the phases');
+      await enter();
+      expect(mocks.pcSend).toHaveBeenCalledTimes(1);
+      expect(mocks.send).toHaveBeenCalledTimes(1);
+      // Held with its batch id, which its delivery hands the box: a refusal takes back that batch (Devin, #2614).
+      expect(mocks.send.mock.calls[0][6]).toBe('0b6f8c1e-6a4e-4c2e-9d8e-1f2a3b4c5d6e');
+    } finally {
+      mocks.noBoxes = [];
+    }
+  });
+
+  it('follows the page\'s writer once per batch, so a later change doesn\'t take the note (Bugbot, #2613)', async () => {
+    mocks.projects = [{ ...project('docs'), instanceId: 'box-3' }, { ...project('termag-5'), instanceId: 'box-2' }, project('pane', 'claude')];
+    await open();
+    await act(async () => { batchOf('box-2'); });
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: termag-5');
+    await type('Swap the phases');
+    // The same page's batch, now naming another box as its writer: the composer stays where it went, note and all.
+    await act(async () => { batchOf('box-3'); });
+    await settle();
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: termag-5');
+    expect(input().value).toBe('Swap the phases');
+  });
+
+  it('shows no card and no label with the flag off', async () => {
+    mocks.flags = {};
+    await open();
+    await act(async () => { batchOf(); });
+    expect(cards()).toHaveLength(0);
+    expect(host.querySelector('.fv-chat-agent-label')).toBeNull();
+    expect(toChip()?.getAttribute('aria-label')).toBe('To: docs');
+  });
+});
+
+describe('New session in the file composer', () => {
+  const BATCH = '0b6f8c1e-6a4e-4c2e-9d8e-1f2a3b4c5d6e';
+  const MESSAGE = 'Comments sent from the page `improve-termag:pr-outbox.md` ...';
+  const box = (id: string, name: string, status = 'ready') => ({ id, name, status, kind: 'ec2', ec2InstanceId: `i-${id}` });
+  const menu = () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].map(i => i.textContent);
+  const onlyTheFile = () => { mocks.tabs = [{ kind: 'file', space: SPACE, path: 'pr-outbox.md', id: 'f1', openedAt: 1 }]; };
+  const batchOf = () => addToBatch({
+    space: SPACE, path: 'pr-outbox.md', writerBox: null, threads: [{ id: 'a', label: 'Phase 1', who: 'Hal Brook', body: 'EU first is risky', replies: 0, heading: 'Rollout', lines: '9-9', kind: 'paragraph' }],
+  });
+  beforeEach(() => {
+    mocks.flags = { 'page-comments-send-enabled': true, 'box-placement-enabled': true };
+    sessionStorage.setItem(LAST_CHAT_KEY, JSON.stringify({ projectId: 'termag-5', workstream: 'main' }));
+    mocks.noBoxes = [box('box-1', 'dev'), box('box-2', 'build')];
+    mocks.placement.mockReset().mockResolvedValue({ recommended: { kind: 'box', instanceId: 'box-2', reason: [] }, boxes: [] });
+    mocks.createProject.mockReset().mockImplementation(async (body: { name: string }) => ({ id: 'new-1', name: body.name }));
+    mocks.createWorkstream.mockReset();
+    mocks.createBox.mockReset();
+    mocks.addBox.mockClear();
+    mocks.openTab.mockReset();
+    mocks.pcSend.mockResolvedValue({ batch: BATCH, threads: [], skipped: [], message: MESSAGE });
+  });
+
+  it('ends the To: menu with New session, after the space\'s sessions, and New session for these comments with a batch', async () => {
+    await open();
+    await act(async () => { toChip()!.click(); });
+    expect(menu().map(i => i?.split(' · ')[0])).toEqual(['✓ termag-5', 'docs', 'New session']);
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    await act(async () => { batchOf(); });
+    await act(async () => { toChip()!.click(); });
+    expect(menu().at(-1)).toBe('New session for these comments');
+    // Picked: the composer's target is a new session, said on the control.
+    await act(async () => { [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].at(-1)!.click(); });
+    await settle();
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: New session');
+    expect(cards()).toHaveLength(1);
+    expect(input().disabled).toBe(false);
+  });
+
+  it('is a live composer with no session in the space: To: New session, and the person can type and carry a batch', async () => {
+    onlyTheFile();
+    await open();
+    expect(toChip()?.getAttribute('aria-label')).toBe('To: New session');
+    expect(host.querySelector('.fv-chat-agent-label')?.textContent).toBe('To: New session');
+    expect(input().disabled).toBe(false);
+    expect(input().placeholder).toBe('Message an agent about this file…');
+    expect(lineText()).toBe(`New session · starts in ${SPACE} when you send`);
+    await type('summarise this');
+    expect(input().value).toBe('summarise this');
+    await act(async () => { batchOf(); });
+    expect(cards().length).toBeGreaterThan(0);
+    expect(input().placeholder).toBe('Anything else…');
+    expect(mocks.history).not.toHaveBeenCalled();
+  });
+
+  it('starts the sender\'s own session in the space on a box already there, and hands it the message as its first turn', async () => {
+    onlyTheFile();
+    await open();
+    await type('summarise this');
+    await enter();
+    // box-1 reaches the space already: no grant, and no placement asked.
+    expect(mocks.placement).not.toHaveBeenCalled();
+    expect(mocks.addBox).not.toHaveBeenCalled();
+    expect(mocks.createProject).toHaveBeenCalledWith(expect.objectContaining({ name: SPACE, instanceId: 'box-1', chatSpace: SPACE, chatTrusted: true }));
+    expect(mocks.createProject.mock.calls[0][0]).not.toHaveProperty('userProjectId');
+    expect(mocks.openTab).toHaveBeenCalledWith({ kind: 'chat', projectId: 'new-1', workstream: 'main' }, null);
+    // Held on the orchestrator until the chat is up, as New session's first message is.
+    expect(mocks.send).toHaveBeenCalledWith('new-1', 'main', `summarise this\n\n(viewing ${SPACE}:pr-outbox.md)`, [], null, null, expect.any(String), { holdUntilReady: true });
+    expect(input().value).toBe('');
+  });
+
+  it('gives a box the space doesn\'t reach the space first, on the box Auto picks', async () => {
+    onlyTheFile();
+    mocks.index = new Map();
+    await open();
+    await type('summarise this');
+    await enter();
+    expect(mocks.placement).toHaveBeenCalledWith([], null, null);
+    expect(mocks.addBox).toHaveBeenCalledWith(SPACE, 'box-2');
+    expect(mocks.createProject).toHaveBeenCalledWith(expect.objectContaining({ instanceId: 'box-2', chatSpace: SPACE }));
+  });
+
+  it('sends a batch to the new session with the batch\'s id as the send\'s, so its turn settles it', async () => {
+    onlyTheFile();
+    await open();
+    await act(async () => { batchOf(); });
+    await type('Swap the phases');
+    await enter();
+    // With a Markdown thread's lines and kind, as a send to a session already there carries them (Devin, #2703).
+    expect(mocks.pcSend).toHaveBeenCalledWith(SPACE, 'pr-outbox.md', ['a'], { projectId: 'new-1', workstream: 'main', name: SPACE }, { a: 'Rollout' }, { a: '9-9' }, { a: 'paragraph' });
+    expect(mocks.send).toHaveBeenCalledWith('new-1', 'main', `Swap the phases\n\n${MESSAGE}\n\n(viewing ${SPACE}:pr-outbox.md)`, [], null, null, BATCH, { holdUntilReady: true });
+    expect(cards()).toHaveLength(0);
+    expect(mocks.pcUnsend).not.toHaveBeenCalled();
+  });
+
+  it('starts it in the project whose Project files the space is, as New session does: an explicit no chatSpace, no grant', async () => {
+    onlyTheFile();
+    mocks.flags = { ...mocks.flags, 'user-projects-enabled': true, 'project-files-enabled': true };
+    mocks.index = new Map();
+    mocks.userProjects = [{
+      id: 'up-1', name: 'Termag', archived: false, filesSpace: { name: SPACE }, lastActiveAt: '', checkouts: [],
+      repos: [{ repoKey: 'example-org/termag', name: 'termag', url: 'https://github.com/example-org/termag.git', defaultBranch: 'main' }],
+    }];
+    await open();
+    await type('summarise this');
+    await enter();
+    expect(mocks.placement).toHaveBeenCalledWith(['example-org/termag'], null, 'up-1');
+    expect(mocks.addBox).not.toHaveBeenCalled();
+    const body = mocks.createProject.mock.calls[0][0];
+    // No owner starts trusted by default (simpleChat.ts COMPANY_GITHUB_OWNERS).
+    expect(body).toEqual(expect.objectContaining({ instanceId: 'box-2', userProjectId: 'up-1', repoUrl: 'https://github.com/example-org/termag.git', chatTrusted: false }));
+    expect(body.chatSpace).toBeNull();
+  });
+
+  it('treats a project\'s saved files as a plain space while project-files-enabled is off', async () => {
+    onlyTheFile();
+    mocks.flags = { ...mocks.flags, 'user-projects-enabled': true };
+    mocks.userProjects = [{ id: 'up-1', name: 'Termag', archived: false, filesSpace: { name: SPACE }, lastActiveAt: '', checkouts: [], repos: [] }];
+    await open();
+    await type('summarise this');
+    await enter();
+    const body = mocks.createProject.mock.calls[0][0];
+    expect(body.chatSpace).toBe(SPACE);
+    expect(body).not.toHaveProperty('userProjectId');
+  });
+
+  it('doesn\'t wait on a projects read it doesn\'t need: with project-files-enabled off, a failed one leaves Send live', async () => {
+    onlyTheFile();
+    mocks.flags = { ...mocks.flags, 'user-projects-enabled': true };
+    mocks.userProjectsFailed = true;
+    await open();
+    expect(lineText()).toBe(`New session · starts in ${SPACE} when you send`);
+    await type('summarise this');
+    await enter();
+    expect(mocks.createProject).toHaveBeenCalled();
+  });
+
+  it('never brings back an archived checkout of the space\'s name in its place', async () => {
+    onlyTheFile();
+    await open();
+    await type('summarise this');
+    await enter();
+    expect(mocks.createProject).toHaveBeenCalledWith(expect.objectContaining({ chatSpace: SPACE, archivedName: 'rename-aside' }));
+  });
+
+  it('passes over a parked box the space reaches when Runs on: Auto is off, which the create would refuse', async () => {
+    onlyTheFile();
+    mocks.flags = { 'page-comments-send-enabled': true };
+    mocks.noBoxes = [box('box-1', 'dev', 'stopped')];
+    mocks.createBox.mockResolvedValue({ instance: box('box-9', 'long') });
+    await open();
+    await type('summarise this');
+    await enter();
+    expect(mocks.placement).not.toHaveBeenCalled();
+    expect(mocks.createBox).toHaveBeenCalled();
+    expect(mocks.createProject).toHaveBeenCalledWith(expect.objectContaining({ instanceId: 'box-9' }));
+  });
+
+  it('takes the marks back when the note and the batch are too long for one message, and keeps both', async () => {
+    onlyTheFile();
+    mocks.pcSend.mockResolvedValue({ batch: BATCH, threads: [], skipped: [], message: 'x'.repeat(99_990) });
+    await open();
+    await act(async () => { batchOf(); });
+    await type('Swap the phases');
+    await enter();
+    expect(mocks.pcUnsend).toHaveBeenCalledWith(SPACE, BATCH);
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(cards()).toHaveLength(1);
+  });
+
+  it('keeps today\'s composer with the flag off: no New session entry, and a disabled box with no session', async () => {
+    mocks.flags = {};
+    await open();
+    await act(async () => { toChip()!.click(); });
+    expect(menu().map(i => i?.split(' · ')[0])).toEqual(['✓ termag-5', 'docs']);
+    act(() => root.unmount());
+    root = createRoot(host);
+    onlyTheFile();
+    await open();
+    expect(toChip()).toBeNull();
+    expect(input().disabled).toBe(true);
+    expect(input().placeholder).toBe(`No agent session in ${SPACE} to message`);
+  });
+});

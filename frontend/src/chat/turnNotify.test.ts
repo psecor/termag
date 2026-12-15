@@ -35,6 +35,11 @@ describe('stepTurn', () => {
     expect(run([{ type: 'turn-start' }, { type: 'turn-end', exitCode: null, signal: 'SIGTERM' }])).toEqual([false, false]);
   });
 
+  it("does not take a usage-only verdict from a stopped Codex turn for an answer", () => {
+    // The stop writes this result so the chat can price the turn (codex-app.js writeResult); the person knows.
+    expect(run([{ type: 'turn-start' }, { type: 'result', result: 'Interrupted', is_error: true, usageOnly: true }])).toEqual([false, false]);
+  });
+
   it('ignores tool results and an old prompt replayed without isReplay', () => {
     expect(run([
       { type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } },
@@ -65,7 +70,7 @@ describe('turnPreview and turnNotificationText', () => {
     expect(turnNotificationText('Fix the login test', null)).toEqual({ title: 'Fix the login test', body: 'Idle · your turn' });
     expect(turnNotificationText('p', 'x'.repeat(400)).body).toHaveLength('Idle · '.length + 180);
     expect(chatTurnTag('p1', 'main')).toBe('chat-turn:p1:main');
-    expect(chatTurnUrl('p1', 'feat')).toBe('/termag/chat/p/p1?ws=feat');
+    expect(chatTurnUrl('p1', 'feat')).toBe('/termag/p/p1?ws=feat');
   });
 });
 

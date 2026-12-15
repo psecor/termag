@@ -26,7 +26,7 @@ function Where() {
 
 function render(list: readonly EnvironmentView[], value: string | null, menuEpoch = 0) {
   act(() => root.render(
-    <MemoryRouter initialEntries={['/chat/new']}>
+    <MemoryRouter initialEntries={['/new']}>
       <EnvironmentSelect environments={list} value={value} menuEpoch={menuEpoch} onChange={n => picked.push(n)} />
       <Where />
     </MemoryRouter>,
@@ -130,14 +130,14 @@ describe('EnvironmentSelect', () => {
     render([], null);
     open();
     act(() => { row('New environment').click(); });
-    expect(path).toBe('/chat/environments/new');
+    expect(path).toBe('/environments/new');
     expect(dialog()).toBeNull();
     expect(picked).toEqual([]);
     render(environments, null);
     open();
     const manage = [...dialog()!.querySelectorAll('button')].find(b => b.textContent === 'Manage environments')!;
     act(() => { manage.click(); });
-    expect(path).toBe('/chat/environments');
+    expect(path).toBe('/environments');
     expect(dialog()).toBeNull();
   });
 

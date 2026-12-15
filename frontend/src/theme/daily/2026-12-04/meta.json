@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-04",
+  "title": "Crescent over Oakland",
+  "blurb": "Oakland's forecast calls for a clear Friday night, with a waning crescent due before dawn. Moonlit lavender and a few quiet stars bring that sky to termag.",
+  "sources": [
+    {
+      "label": "National Weather Service: Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

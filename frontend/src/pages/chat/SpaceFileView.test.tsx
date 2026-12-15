@@ -2,9 +2,10 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SpaceTree, SpaceViewUrl } from '../../services/api';
 import { SpaceFileView } from './SpaceFileView';
+import { expandedFrom } from './TabClose';
 import { ExplorerPanel } from './FileExplorer';
 import { ChatChromeProvider, type ChatChrome } from './chatChrome';
 
@@ -28,19 +29,37 @@ const mocks = vi.hoisted(() => ({
   sharedView: vi.fn<(space: string, path: string) => Promise<SpaceViewUrl>>(),
   tree: vi.fn(async (_space: string, _prefix: string, _cursor?: string | null, _recursive?: boolean): Promise<SpaceTree> => ({ prefix: '', dirs: [], files: [], nextCursor: null })),
   pick: vi.fn((_ref: unknown, _current: string | null) => 'p7'),
+  dismiss: vi.fn(),
   tabs: [] as Array<{ id: string; kind: string }>,
   get: vi.fn(),
   spacesLoaded: true,
   spaceNames: ['beside', 'root', 'pick', 'search'],
+  /** Flags on for the test (everything else reads its fallback). */
+  flagsOn: new Set<string>(),
 }));
+vi.mock('../../flags', async importOriginal => {
+  const real = await importOriginal<typeof import('../../flags')>();
+  // The real hook is always called, so a flag turned on between renders keeps React's hook order.
+  return { ...real, useFlag: (key: string, fallback: boolean) => { const v = real.useFlag(key as never, fallback as never); return mocks.flagsOn.has(key) ? true : v; } };
+});
 vi.mock('./simpleData', () => {
   const data = () => ({
-    items: { pick: mocks.pick, state: { items: mocks.tabs } }, rows: [], live: new Map(), setupOf: new Map(), links: [], activeTab: 't1', itemsShown: true,
+    items: { pick: mocks.pick, dismiss: mocks.dismiss, state: { items: mocks.tabs } }, rows: [], live: new Map(), setupOf: new Map(), links: [], activeTab: 't1', itemsShown: true,
     spaces: { loaded: mocks.spacesLoaded, spaces: mocks.spacesLoaded ? mocks.spaceNames.map(name => ({ name })) : [], index: new Map() },
   });
   return { WithSimpleData: ({ children }: { children: React.ReactNode }) => children, useSimpleData: data, useSimpleDataIfAny: data };
 });
-vi.mock('../../services/api', () => ({ spacesApi: { view: mocks.view, sharedView: mocks.sharedView, tree: mocks.tree, get: mocks.get } }));
+vi.mock('../../services/api', () => ({
+  spacesApi: { view: mocks.view, sharedView: mocks.sharedView, tree: mocks.tree, get: mocks.get },
+  // An HTML page's comments under page-comments-enabled (pageComments/PageComments.tsx): none here.
+  pageCommentsApi: { list: async () => ({ threads: [], canComment: true, canModerate: false }) },
+}));
+// Generative UI in a dashboard file or a Markdown file's ```spec fence (space-dashboards-enabled).
+vi.mock('../../launchpad/sprite', () => ({ ensureLaunchPadSprite: () => Promise.resolve() }));
+// A .bpmn file's diagram (agent-processes-enabled): bpmn-js itself is chat/bpmnView.test.tsx's; here only which branch draws.
+vi.mock('../../chat/bpmnView', () => ({
+  BpmnBlock: ({ xml, name, file }: { xml: string; name?: string; file?: boolean }) => <div className="bpmn-stub" data-file={String(!!file)} data-name={name}>{xml.length}</div>,
+}));
 vi.mock('../../services/spaceTransfer', () => ({ downloadFile: vi.fn(), errorMessage: (_e: unknown, f: string) => f }));
 
 const signed = (view: SpaceViewUrl['view'], size = 10): SpaceViewUrl => ({
@@ -59,6 +78,7 @@ function Probe() {
 }
 
 beforeEach(() => {
+  mocks.flagsOn.clear();
   mocks.get.mockReset().mockRejectedValue({ response: { status: 404, data: { error: 'Not found' } } });
   mocks.spacesLoaded = true;
   mocks.spaceNames = ['beside', 'root', 'pick', 'search'];
@@ -84,8 +104,8 @@ function touchScreen() {
 
 async function open(path: string, space = 'notes', chrome?: Partial<ChatChrome>) {
   const page = (
-    <MemoryRouter initialEntries={[`/chat/f/${space}/${path}`]}>
-      <Routes><Route path="/chat/f/:space/*" element={<SpaceFileView />} /></Routes>
+    <MemoryRouter initialEntries={[`/f/${space}/${path}`]}>
+      <Routes><Route path="/f/:space/*" element={<SpaceFileView />} /></Routes>
       <Probe />
     </MemoryRouter>
   );
@@ -157,6 +177,75 @@ describe('SpaceFileView', () => {
     expect(frame.hasAttribute('src')).toBe(false);
   });
 
+  it('runs an HTML page\'s own scripts in the two sandboxed frames under page-comments-enabled, never by URL', async () => {
+    mocks.flagsOn.add('page-comments-enabled');
+    const html = '<!doctype html><h1>Demo</h1><script>document.title = "ran"</script>';
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'html' }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(html)));
+    await open('demo/page.html');
+    const frame = host.querySelector('iframe.fv-frame')!;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(frame.getAttribute('allow')).toBe("clipboard-write 'none'; clipboard-read 'none'");
+    expect(frame.hasAttribute('data-page-frame')).toBe(true);
+    expect(frame.hasAttribute('src')).toBe(false);
+    const outer = frame.getAttribute('srcdoc')!;
+    expect(outer).toContain("frame-src 'none'");
+    expect(outer).toContain('<iframe sandbox="allow-scripts"');
+    expect(outer).not.toContain('allow-same-origin');
+    expect(outer).toContain('&lt;h1&gt;Demo&lt;/h1&gt;');
+  });
+
+  it('reads a commented page whole, up to its link\'s 10 MiB, under page-comments-enabled (Devin)', async () => {
+    mocks.flagsOn.add('page-comments-enabled');
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'html' }, 1024 * 1024));
+    const fetched = vi.fn(async () => new Response('<p>all of it</p>'));
+    vi.stubGlobal('fetch', fetched);
+    await open('demo/big.html');
+    expect(fetched).toHaveBeenCalledWith('https://bucket.s3.test/get/x?sig=1', {});
+    expect(host.querySelector('.fv-note')).toBeNull();
+  });
+
+  it('reads an open page again, whole, when page comments turn on while it shows (Devin)', async () => {
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'html' }, 1024 * 1024));
+    const fetched = vi.fn(async () => new Response('<p>start', { status: 206 }));
+    vi.stubGlobal('fetch', fetched);
+    await open('demo/big.html');
+    expect(fetched).toHaveBeenLastCalledWith('https://bucket.s3.test/get/x?sig=1', { headers: { Range: 'bytes=0-262143' } });
+    fetched.mockClear();
+    mocks.flagsOn.add('page-comments-enabled');
+    // Rendered again, as the flag's change re-renders it: the same file, now read whole (the icon sprite is fetched too).
+    await open('demo/big.html');
+    expect(fetched).toHaveBeenCalledWith('https://bucket.s3.test/get/x?sig=1', {});
+  });
+
+  it('reads a page again, whole, when page comments turn on while its first read is still on the way (Bugbot)', async () => {
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'html' }, 1024 * 1024));
+    let land: (r: Response) => void = () => {};
+    let reads = 0;
+    const fetched = vi.fn((url: string) => (url.includes('bucket') && ++reads === 1
+      ? new Promise<Response>(r => { land = r; })
+      : Promise.resolve(new Response('<p>all of it</p>'))));
+    vi.stubGlobal('fetch', fetched);
+    await open('demo/big.html');
+    expect(fetched).toHaveBeenCalledWith('https://bucket.s3.test/get/x?sig=1', { headers: { Range: 'bytes=0-262143' } });
+    mocks.flagsOn.add('page-comments-enabled');
+    await open('demo/big.html');
+    // The first read lands, cut at the old cap: it is read again, whole.
+    await act(async () => { land(new Response('<p>start', { status: 206 })); await new Promise(r => setTimeout(r, 0)); });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(fetched).toHaveBeenCalledWith('https://bucket.s3.test/get/x?sig=1', {});
+    expect(reads).toBe(2);
+    expect(host.querySelector('.fv-note')).toBeNull();
+  });
+
+  it('leaves a playing audio or video file alone when page comments turn on (Devin)', async () => {
+    mocks.view.mockReset().mockResolvedValue(signed({ contentType: 'audio/mpeg', render: 'frame' }));
+    await open('demo/song.mp3');
+    mocks.flagsOn.add('page-comments-enabled');
+    await open('demo/song.mp3');
+    expect(mocks.view).toHaveBeenCalledTimes(1);
+  });
+
   it('says when an HTML preview is cut at the cap', async () => {
     mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'html' }, 1024 * 1024));
     vi.stubGlobal('fetch', vi.fn(async () => new Response('<p>start', { status: 206 })));
@@ -178,14 +267,14 @@ describe('SpaceFileView', () => {
     await open('docs/deep');
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(mocks.tree).toHaveBeenCalledWith('notes', 'docs/deep/');
-    expect(location).toBe('/chat/files/notes?tab=t1&dir=docs%2Fdeep%2F');
+    expect(location).toBe('/files/notes?tab=t1&dir=docs%2Fdeep%2F');
   });
 
   it('keeps the tab the route names when it names one', async () => {
     mocks.view.mockRejectedValue({ response: { status: 404, data: { code: 'file_not_found' } } });
     await open('docs/deep?tab=k9');
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
-    expect(location).toBe('/chat/files/notes?tab=k9&dir=docs%2Fdeep%2F');
+    expect(location).toBe('/files/notes?tab=k9&dir=docs%2Fdeep%2F');
   });
 
   it('keeps a missing file a missing file when no folder has its name', async () => {
@@ -193,7 +282,7 @@ describe('SpaceFileView', () => {
     mocks.tree.mockImplementation(async (_s, prefix) => ({ prefix, dirs: [], files: [], nextCursor: null }));
     await open('docs/gone.md');
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
-    expect(location).toBe('/chat/f/notes/docs/gone.md');
+    expect(location).toBe('/f/notes/docs/gone.md');
     expect(host.textContent).toContain('Close its tab from the ⋮ menu.');
   });
 
@@ -214,6 +303,39 @@ describe('SpaceFileView', () => {
     expect(host.querySelector('iframe')).toBeNull();
     expect(host.querySelector('.fv-md')?.textContent).toContain('Title');
     expect(host.querySelector('.fv-md')?.textContent).not.toContain('#');
+  });
+
+  it('puts a member\'s Markdown file under the comment layer under page-comments-enabled, each block marked', async () => {
+    mocks.flagsOn.add('page-comments-enabled');
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'markdown' }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('# Title\n\nbody')));
+    await open('README.md');
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('.pc-root .pc-md-doc .fv-md')?.textContent).toContain('body');
+    expect(host.querySelector('.fv-md p')?.getAttribute('data-md-lines')).toBe('3-3');
+    // Selection-first: no Comment mode.
+    expect(host.querySelector('.pc-mode')).toBeNull();
+    expect(host.querySelector('.pc-select-hint')).not.toBeNull();
+  });
+
+  it('draws a Markdown file with a ```spec fence as without space-dashboards-enabled: the fence is code, no Formatted / Source bar', async () => {
+    const md = '# Notes\n\n```spec\n' + JSON.stringify({ root: 's', elements: { s: { type: 'Stat', props: { label: 'Open PRs', value: 3 } } } }) + '\n```\n';
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'markdown' }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(md)));
+    const drawn = async () => {
+      await open('notes.md');
+      for (let i = 0; i < 25; i++) await act(async () => { await new Promise(r => setTimeout(r, 20)); });
+      return host.querySelector('.fv-md')!.outerHTML;
+    };
+    const off = await drawn();
+    act(() => root.unmount());
+    root = createRoot(host);
+    mocks.flagsOn.add('space-dashboards-enabled');
+    const on = await drawn();
+    expect(on).toBe(off);
+    expect(host.querySelector('.fv-md .md-pre')?.textContent).toContain('"Open PRs"');
+    expect(host.querySelector('.genui-surface')).toBeNull();
+    expect(host.querySelector('.fv-dash-head')).toBeNull();
   });
 
   it('shows code with line numbers and highlighting, not a frame', async () => {
@@ -328,6 +450,27 @@ describe('SpaceFileView', () => {
     }
   });
 
+  it('keeps room for Close, which stays out of the ⋮ layout', async () => {
+    // As above, with exactly 160px left for the path, until Close takes 32px of it.
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('fv-wide-group')) return { width: 247 } as DOMRect;
+      if (this.classList.contains('chat-page-close')) return { width: 32 } as DOMRect;
+      return { width: (this.textContent ?? '').length * 10 } as DOMRect;
+    });
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('fv-header') ? 407 : this.classList.contains('fv-crumbs') ? 100 : 0;
+    });
+    try {
+      mocks.view.mockResolvedValue(signed(null));
+      await open('docs/deep/plan.md', 'notes', { sidePanel: { open: true, toggle: () => {}, revealDir: () => {} } });
+      expect(host.querySelector('.chat-page-close')).not.toBeNull();
+      expect(host.querySelector('.fv-header')!.hasAttribute('data-compact')).toBe(true); // 160 - 32 = 128 < 160
+    } finally {
+      rect.mockRestore();
+      width.mockRestore();
+    }
+  });
+
   it('puts its actions under ⋮ on a phone', async () => {
     mocks.view.mockResolvedValue(signed(null));
     await open('README.md', 'phone', { mode: 'drawer' });
@@ -389,12 +532,13 @@ describe('SpaceFileView Copy link', () => {
 });
 
 describe('SpaceFileView in a side panel\'s file tab', () => {
-  it('shows the file it is given, without the page\'s back, Tools or chat, and leads with Open in main panel', async () => {
+  it('shows the file it is given, without the page\'s Back, Tools, Close or chat, and ends in Expand and Open in new window', async () => {
     mocks.view.mockResolvedValue(signed(null));
     const openInMain = vi.fn();
+    const opened = vi.spyOn(window, 'open').mockReturnValue(null);
     await act(async () => {
       root.render(
-        <MemoryRouter initialEntries={['/chat/p/p1']}>
+        <MemoryRouter initialEntries={['/p/p1']}>
           <ChatChromeProvider value={{ mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, sidePanel: { open: true, toggle: () => {}, revealDir: () => {} } }}>
             <SpaceFileView file={{ space: 'notes', path: 'docs/deep/plan.md' }} inPanel={{ openInMain }} />
           </ChatChromeProvider>
@@ -404,13 +548,96 @@ describe('SpaceFileView in a side panel\'s file tab', () => {
     });
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(mocks.view).toHaveBeenCalledWith('notes', 'docs/deep/plan.md');
-    expect(host.querySelector('.chat-page-back, .fv-tools')).toBeNull();
+    expect(host.querySelector('.chat-page-close, .fv-tools, .fv-back-panel, .fv-bring-back')).toBeNull();
     expect(host.querySelector('.fv-crumb-link')).toBeNull();
-    const main = host.querySelector<HTMLButtonElement>('.fv-open-main')!;
-    expect(main.getAttribute('aria-label')).toBe('Open in main panel');
-    act(() => { main.click(); });
+    // The shared buttons, outside the group ⋮ folds, in the mock's order, then ⋮.
+    const actions = host.querySelector('.chat-header-actions')!;
+    const shared = actions.querySelector(':scope > .fv-shared')!;
+    expect([...shared.querySelectorAll('button')].map(b => b.getAttribute('aria-label'))).toEqual(['Expand', 'Open in new window']);
+    expect(shared.compareDocumentPosition(actions.querySelector('.fv-wide-group')!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(shared.compareDocumentPosition(actions.querySelector('.fv-more')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => { shared.querySelector<HTMLButtonElement>('.fv-expand')!.click(); });
     expect(openInMain).toHaveBeenCalledTimes(1);
-    expect(location).toBe('/chat/p/p1');
+    expect(location).toBe('/p/p1');
+    act(() => { shared.querySelector<HTMLButtonElement>('.fv-pop-out')!.click(); });
+    expect(opened).toHaveBeenCalledWith(expect.stringMatching(/\/f\/notes\/docs\/deep\/plan\.md\?window$/), '_blank', expect.stringContaining('popup'));
+    expect(location).toBe('/p/p1');
+    opened.mockRestore();
+  });
+});
+
+describe('SpaceFileView after Expand', () => {
+  const panel = { sidePanel: { open: true, toggle: () => {}, revealDir: () => {} } };
+  const render = async (entry: string | { pathname: string; state: unknown }) => {
+    await act(async () => {
+      root.render(
+        <ChatChromeProvider value={{ mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, ...panel }}>
+          <MemoryRouter initialEntries={[entry]}>
+            <Routes><Route path="/f/:space/*" element={<SpaceFileView />} /><Route path="*" element={null} /></Routes>
+            <Probe />
+          </MemoryRouter>
+        </ChatChromeProvider>,
+      );
+    });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  };
+
+  it('has Back to panel in Expand\'s place, which closes this tab and goes back to where Expand was pressed', async () => {
+    mocks.view.mockResolvedValue(signed(null));
+    mocks.dismiss.mockReset();
+    await render({ pathname: '/f/notes/plan.md', state: expandedFrom('/p/p1?tab=t0') });
+    const shared = host.querySelector('.chat-header-actions > .fv-shared')!;
+    expect([...shared.querySelectorAll('button')].map(b => b.getAttribute('aria-label'))).toEqual(['Back to panel', 'Open in new window']);
+    // The page's own controls stay: Tools and Close.
+    expect(host.querySelector('.fv-tools')).not.toBeNull();
+    expect(host.querySelector('.chat-page-close')).not.toBeNull();
+    await act(async () => { shared.querySelector<HTMLButtonElement>('.fv-back-panel')!.click(); });
+    expect(mocks.dismiss).toHaveBeenCalledWith(['t1']);
+    expect(location).toBe('/p/p1?tab=t0');
+  });
+
+  it('keeps a tab that showed the file before Expand, and still goes back', async () => {
+    mocks.view.mockResolvedValue(signed(null));
+    mocks.dismiss.mockReset();
+    await render({ pathname: '/f/notes/plan.md', state: expandedFrom('/p/p1', false) });
+    await act(async () => { host.querySelector<HTMLButtonElement>('.fv-back-panel')!.click(); });
+    expect(mocks.dismiss).not.toHaveBeenCalled();
+    expect(location).toBe('/p/p1');
+  });
+
+  it('has no Back to panel on a file page opened any other way', async () => {
+    mocks.view.mockResolvedValue(signed(null));
+    await render('/f/notes/plan.md');
+    expect(host.querySelector('.fv-back-panel, .fv-expand')).toBeNull();
+    expect([...host.querySelectorAll('.fv-shared button')].map(b => b.getAttribute('aria-label'))).toEqual(['Open in new window']);
+  });
+});
+
+describe('SpaceFileView in its own window', () => {
+  it('is just the file and its own actions, with Bring it back and no tab controls', async () => {
+    mocks.view.mockResolvedValue(signed(null));
+    await open('plan.md?window', 'notes', { sidePanel: { open: true, toggle: () => {}, revealDir: () => {} } });
+    expect(mocks.view).toHaveBeenCalledWith('notes', 'plan.md');
+    expect(host.querySelector('.fv-reload')).not.toBeNull();
+    expect(host.querySelector('.chat-nav-btn, .chat-history-toggle, .fv-tools, .chat-page-close, .fv-shared')).toBeNull();
+    expect(host.querySelector('.fv-bring-back')?.textContent).toBe('Bring it back');
+  });
+
+  it('closes itself with Bring it back, and becomes the file\'s page where it can\'t', async () => {
+    mocks.view.mockResolvedValue(signed(null));
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    await open('plan.md?window', 'notes', { sidePanel: { open: true, toggle: () => {}, revealDir: () => {} } });
+    vi.useFakeTimers();
+    try {
+      act(() => { host.querySelector<HTMLButtonElement>('.fv-bring-back')!.click(); });
+      expect(close).toHaveBeenCalledTimes(1);
+      // jsdom's window never closes, as one its person opened from a link can't.
+      act(() => { vi.advanceTimersByTime(200); });
+      expect(location).toBe('/f/notes/plan.md');
+    } finally {
+      vi.useRealTimers();
+      close.mockRestore();
+    }
   });
 });
 
@@ -457,7 +684,7 @@ describe('SpaceFileView through a share', () => {
     await open('README.md', 'notes', panel);
     expect(host.querySelector('.fv-share-main')).not.toBeNull();
     mocks.view.mockReturnValueOnce(new Promise(() => {}));
-    await act(async () => { navigate('/chat/f/notes/docs/deep/plan.md'); });
+    await act(async () => { navigate('/f/notes/docs/deep/plan.md'); });
     expect(host.querySelector('[aria-current=page]')?.textContent).toBe('plan.md');
     expect(host.querySelector('.fv-share-main')).toBeNull();
     expect(host.querySelector('.fv-tools')).not.toBeNull();
@@ -469,13 +696,13 @@ describe('SpaceFileView through a share', () => {
     await act(async () => { host.querySelector<HTMLButtonElement>('.fv-share-main')!.click(); });
     expect(document.querySelector('.fv-share-dialog')).not.toBeNull();
     mocks.view.mockResolvedValueOnce({ ...signed(null), share: { shared: false, canShare: true } as SpaceViewUrl['share'] });
-    await act(async () => { navigate('/chat/f/notes/docs/deep/plan.md'); });
+    await act(async () => { navigate('/f/notes/docs/deep/plan.md'); });
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(host.querySelector('[aria-current=page]')?.textContent).toBe('plan.md');
     expect(document.querySelector('.fv-share-dialog')).toBeNull();
     // Nor does it come back with the first file.
     mocks.view.mockResolvedValueOnce({ ...signed(null), share: { shared: false, canShare: true } as SpaceViewUrl['share'] });
-    await act(async () => { navigate('/chat/f/notes/README.md'); });
+    await act(async () => { navigate('/f/notes/README.md'); });
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(host.querySelector('[aria-current=page]')?.textContent).toBe('README.md');
     expect(document.querySelector('.fv-share-dialog')).toBeNull();
@@ -486,8 +713,8 @@ describe('the explorer (the side panel\'s Files) on a file', () => {
   async function explorer(path: string, space: string) {
     await act(async () => {
       root.render(
-        <MemoryRouter initialEntries={[`/chat/f/${space}/${path}`]}>
-          <Routes><Route path="/chat/f/:space/*" element={<ExplorerPanel space={space} activePath={path} />} /></Routes>
+        <MemoryRouter initialEntries={[`/f/${space}/${path}`]}>
+          <Routes><Route path="/f/:space/*" element={<ExplorerPanel space={space} activePath={path} />} /></Routes>
           <Probe />
         </MemoryRouter>,
       );
@@ -599,13 +826,13 @@ describe('the explorer (the side panel\'s Files) on a file', () => {
   it('shows a file picked in it in the tab the store picks', async () => {
     await explorer('README.md', 'pick');
     const main = [...host.querySelectorAll<HTMLAnchorElement>('.fx-panel a.fx-row')].find(a => a.textContent === 'README.md')!;
-    expect(main.getAttribute('href')).toBe('/chat/f/pick/README.md');
+    expect(main.getAttribute('href')).toBe('/f/pick/README.md');
     act(() => { [...host.querySelectorAll<HTMLButtonElement>('.fx-dir')][1].click(); });
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     const ts = [...host.querySelectorAll<HTMLAnchorElement>('.fx-panel a.fx-row')].find(a => a.textContent === 'main.ts')!;
     await act(async () => { ts.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
     expect(mocks.pick).toHaveBeenCalledWith({ kind: 'file', space: 'pick', path: 'src/main.ts' }, 't1', undefined, 'pick');
-    expect(location).toBe('/chat/f/pick/src/main.ts?tab=p7');
+    expect(location).toBe('/f/pick/src/main.ts?tab=p7');
   });
 
   it('searches file names at every depth, highlighting the match', async () => {
@@ -636,5 +863,169 @@ describe('SpaceFileView with the side panel', () => {
     const item = [...document.querySelectorAll('[role="menuitem"]')].find(b => b.textContent === 'Show tools') as HTMLButtonElement;
     act(() => item.click());
     expect(toggle).toHaveBeenCalled();
+  });
+});
+
+describe('SpaceFileView: dashboards (space-dashboards-enabled)', () => {
+  const BOARD = JSON.stringify({
+    root: 'main',
+    elements: {
+      main: { type: 'Stack', props: {}, children: ['title', 'kpi', 'tabs', 'go'] },
+      title: { type: 'Heading', props: { text: 'Build board', level: 2 } },
+      kpi: { type: 'Stat', props: { label: 'Running', value: { $state: '/running' } } },
+      tabs: { type: 'Tabs', props: { tabs: [{ id: 'a', label: 'Board' }, { id: 'b', label: 'Table' }] }, children: ['pa', 'pb'] },
+      pa: { type: 'Text', props: { text: 'lane A' } },
+      pb: { type: 'Text', props: { text: 'lane B' } },
+      go: { type: 'Button', props: { label: 'Approve' }, on: { press: { action: 'approve' } } },
+    },
+    state: { running: 2 },
+  }, null, 1);
+  /** Lets the lazy genui chunk load and draw. */
+  const settle = async () => { for (let i = 0; i < 25; i++) await act(async () => { await new Promise(r => setTimeout(r, 20)); }); };
+  const asText = (body: string) => {
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'frame' }, body.length));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+  };
+  beforeAll(() => {
+    // React Aria reads a CSP nonce through CSS.escape, which jsdom lacks.
+    const css = globalThis as { CSS?: { escape?: (s: string) => string } };
+    css.CSS ??= {};
+    css.CSS.escape ??= (v: string) => v.replace(/[^a-zA-Z0-9_-]/g, c => `\\${c}`);
+  });
+
+  it('flag off: a .ui.json file is code, as before', async () => {
+    asText(BOARD);
+    await open('dashboard.ui.json');
+    await settle();
+    expect(host.querySelector('.genui-surface')).toBeNull();
+    expect(host.querySelector('.cv')).not.toBeNull();
+  });
+
+  it('draws a .ui.json file from the catalog, with its state, and sends nothing', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText(BOARD);
+    await open('dashboard.ui.json');
+    await settle();
+    const surface = host.querySelector('.fv-dash .genui-surface')!;
+    expect(surface).not.toBeNull();
+    expect(surface.textContent).toContain('Build board');
+    expect(surface.textContent).toContain('Running');
+    expect(surface.textContent).toContain('2');
+    // The tabs are local: they switch.
+    expect(surface.textContent).toContain('lane A');
+    const tab = [...surface.querySelectorAll('[role="tab"]')].find(t => t.textContent === 'Table') as HTMLElement;
+    await act(async () => { tab.click(); });
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    // A button that would send is disabled.
+    const approve = [...surface.querySelectorAll('button')].find(b => b.textContent === 'Approve')!;
+    expect(approve.disabled || approve.getAttribute('aria-disabled') === 'true' || approve.hasAttribute('data-disabled')).toBe(true);
+  });
+
+  it('Source shows the raw file', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText(BOARD);
+    await open('dashboard.ui.json');
+    await settle();
+    const toggle = [...host.querySelectorAll('.fv-dash-head button')].find(b => b.textContent === 'Source') as HTMLButtonElement;
+    await act(async () => { toggle.click(); });
+    // Hidden under Source, not unmounted (it keeps its state).
+    expect(host.querySelector('.genui-surface')!.closest('[hidden]')).not.toBeNull();
+    expect(host.querySelector('.cv')?.textContent).toContain('"Build board"');
+  });
+
+  it('a file that does not parse says why and shows its text', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText('{ "root": "main", "elements": { oops');
+    await open('broken.ui.json');
+    await settle();
+    expect(host.querySelector('.genui-fallback .genui-note')?.textContent).toMatch(/^Could not draw this UI: /);
+    expect(host.querySelector('.genui-fallback pre')?.textContent).toContain('oops');
+  });
+
+  it('an unknown component at the root says so; elsewhere it is left out with a note', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText(JSON.stringify({ root: 'm', elements: { m: { type: 'Marquee', props: {} } } }));
+    await open('unknown.ui.json');
+    await settle();
+    expect(host.querySelector('.genui-fallback .genui-note')?.textContent).toContain('unknown type "Marquee"');
+    expect(host.querySelector('.genui-fallback pre')?.textContent).toContain('Marquee');
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    asText(JSON.stringify({ root: 'm', elements: { m: { type: 'Stack', props: {}, children: ['t', 'x'] }, t: { type: 'Text', props: { text: 'kept' } }, x: { type: 'Marquee', props: {} } } }));
+    await open('partly.ui.json');
+    await settle();
+    expect(host.querySelector('.genui-surface')?.textContent).toContain('kept');
+    expect(host.querySelector('.genui-left-out')?.textContent).toContain('unknown type "Marquee"');
+  });
+
+  it('draws markup in a file as text, never as HTML', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText(JSON.stringify({ root: 't', elements: { t: { type: 'Text', props: { text: '<img src=x onerror="alert(1)"><script>alert(2)</script>' } } } }));
+    await open('xss.ui.json');
+    await settle();
+    const surface = host.querySelector('.genui-surface')!;
+    expect(surface.textContent).toContain('<script>');
+    expect(surface.querySelector('img, script')).toBeNull();
+  });
+
+  it('reads a .ui.jsonl file of patches the same way', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText([
+      { op: 'add', path: '/root', value: 't' },
+      { op: 'add', path: '/elements/t', value: { type: 'Text', props: { text: 'from patches' } } },
+    ].map(l => JSON.stringify(l)).join('\n'));
+    await open('board.ui.jsonl');
+    await settle();
+    expect(host.querySelector('.genui-surface')?.textContent).toContain('from patches');
+  });
+
+  it('draws the new file when it is read again (a live change reloads it in place)', async () => {
+    mocks.flagsOn.add('space-dashboards-enabled');
+    asText(BOARD);
+    await open('dashboard.ui.json');
+    await settle();
+    expect(host.querySelector('.genui-surface')?.textContent).toContain('Running2');
+    const next = BOARD.replace('"running": 2', '"running": 7').replace('Build board', 'Build board v2');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(next)));
+    await act(async () => { host.querySelector<HTMLButtonElement>('.fv-reload')!.click(); });
+    await settle();
+    expect(host.querySelector('.genui-surface')?.textContent).toContain('Build board v2');
+    expect(host.querySelector('.genui-surface')?.textContent).toContain('Running7');
+  });
+
+});
+
+describe('SpaceFileView: a .bpmn file', () => {
+  const XML = '<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"><bpmn:process id="p" /></bpmn:definitions>';
+  const asText = (body: string) => {
+    mocks.view.mockResolvedValue(signed({ contentType: 'text/plain; charset=utf-8', render: 'frame' }, body.length));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+  };
+
+  it('flag off: is code, as before', async () => {
+    asText(XML);
+    await open('.termag/processes/review/drafts/process.bpmn');
+    expect(host.querySelector('.bpmn-stub')).toBeNull();
+    expect(host.querySelector('.cv')?.textContent).toContain('bpmn:process');
+  });
+
+  it('under agent-processes-enabled: is its diagram, filling the view', async () => {
+    mocks.flagsOn.add('agent-processes-enabled');
+    asText(XML);
+    await open('.termag/processes/review/drafts/process.bpmn');
+    const stub = host.querySelector('.fv-code .bpmn-stub')!;
+    expect(stub).not.toBeNull();
+    expect(stub.getAttribute('data-file')).toBe('true');
+    expect(stub.getAttribute('data-name')).toBe('process.bpmn');
+    expect(stub.textContent).toBe(String(XML.length));
+  });
+
+  it('under agent-processes-enabled: leaves an .xml file as code', async () => {
+    mocks.flagsOn.add('agent-processes-enabled');
+    asText(XML);
+    await open('notes/other.xml');
+    expect(host.querySelector('.bpmn-stub')).toBeNull();
+    expect(host.querySelector('.cv')).not.toBeNull();
   });
 });

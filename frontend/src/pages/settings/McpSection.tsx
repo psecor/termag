@@ -126,7 +126,7 @@ export function ConnectorRow({ c, focused, signIn, returnTo, onLink, onChanged, 
   }
 
   return (
-    <li ref={ref} className={`settings-row mcp-row${focused ? ' mcp-row-focused' : ''}`}>
+    <li ref={ref} className={`settings-row mcp-row${focused ? ' mcp-row-focused' : ''}`} data-connector-row={c.id}>
       <div className="settings-row-text">
         <span className="mcp-row-head">
           <ServerName display={c.displayName ?? c.name} name={c.name} kind={c.kind} />
@@ -139,6 +139,8 @@ export function ConnectorRow({ c, focused, signIn, returnTo, onLink, onChanged, 
           <McpPermissions granted={!!c.oauth?.grantedScopes} labels={permissions.map(s => s.label)} />
         )}
         {c.blocked && <span className="credentials-error">{c.blocked}</span>}
+        {!c.blocked && c.toolPolicy === 'limited' && <span className="settings-row-meta">Some tools are limited by termag's policy</span>}
+        {!c.blocked && c.toolPolicy === 'blocked' && <span className="settings-row-meta">This server's tools are blocked by termag's policy</span>}
         {!c.blocked && c.authType === 'oauth' && !linked && c.linkError && <span className="credentials-error">{c.linkError}</span>}
         {!c.blocked && <McpPasteLink c={c} signIn={signIn} returnTo={returnTo} />}
         {editing && (
@@ -172,7 +174,7 @@ export function ConnectorRow({ c, focused, signIn, returnTo, onLink, onChanged, 
   );
 }
 
-function AddForm({ initialUpstream, storeAvailable, onLink, onAdded, onReload, onError }: {
+export function AddForm({ initialUpstream, storeAvailable, onLink, onAdded, onReload, onError }: {
   initialUpstream: string | null;
   storeAvailable: boolean;
   onLink: BeginLink;

@@ -80,7 +80,9 @@ describe('chrome.css', () => {
     // LaunchPad's overlays sit outside the root, so the palette reaches them only while a refreshed chat is on screen.
     expect(selectors.filter(s => !s.startsWith(R) && !s.startsWith('.lp-theme') && !s.startsWith(`:root:has(${R}) .lp-theme`)
       // The light palette's copies of the two, still keyed on the refresh's root.
-      && !s.startsWith(`html[data-palette='light'] ${R}`) && !s.startsWith(`html[data-palette='light']:has(${R}) .lp-theme`))).toEqual([]);
+      && !s.startsWith(`html[data-palette='light'] ${R}`) && !s.startsWith(`html[data-palette='light']:has(${R}) .lp-theme`)
+      // The redesigned Settings page takes the two palettes too (settings-redesign-enabled), keyed on its own root.
+      && !/^(html\[data-palette='light'\] ?)?(:root)?(:has\()?\.settings-shell(\) \.lp-theme:not\(\.chat-ctx-popover\))?$/.test(s))).toEqual([]);
   });
 
   it("gives the refresh LaunchPad's dark greys and Inter, on its root and on LaunchPad's overlays alike", async () => {
@@ -221,4 +223,12 @@ describe("a session's agents as a tree under the chrome refresh", () => {
     expect(value(decls(all, `${R} .chat-items :is(.chat-item, .chat-item-top):has(> .chat-item-folded) > .chat-item-name`), 'flex')).toBe('0 1 auto');
   });
 
+});
+
+describe('the agents that wait on you, above the composer (AgentsNeedYou.tsx)', () => {
+  it("scrolls a tall strip in itself, as the composer's footer doesn't scroll, so Send and the composer stay on screen", async () => {
+    const strip = decls(rules(await sheet()), `${R} .agent-needs-you`);
+    expect(value(strip, 'max-height')).toBe('40vh');
+    expect(value(strip, 'overflow-y')).toBe('auto');
+  });
 });

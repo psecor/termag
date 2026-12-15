@@ -24,6 +24,7 @@ import { useSimpleDataIfAny } from './simpleData';
 import { boxFeed } from '../../services/boxFeed';
 import { announceChatsChanged, applyRunningBoxes, archiveSettling, archivedBoxLabel, archivedLoadRetries, archivedRetryDelayMs, canReopen, reopenTitle, CHATS_CHANGED_EVENT, chatsAfterPermanentDelete, clearRunningBox, deleteLeavesOpenChat, offerRunningBox, permanentDeleteDetail, reopenCatchUp, reopenOpensChat, runningBoxSnapshot, settleRunningBoxes, subscribeRunningBoxes } from '../../chat/archive';
 import { chatHref, repoSlug } from '../../chat/simpleChat';
+import { saveReopenWake, wakeOpensAtOnce } from '../../chat/reopenWake';
 import { ArchivedDeleteConfirm, ArchivedSection } from './ArchivedRows';
 import { useChatChrome } from './chatChrome';
 
@@ -47,7 +48,7 @@ export function ArchivedChats({ dock }: { dock?: ArchivedDock } = {}) {
   const navigate = useNavigate();
   // The sidebar sits beside the conversation route, so this match is the
   // chat on screen. useParams would not see :projectId from here.
-  const openId = useMatch('/chat/p/:projectId')?.params.projectId ?? null;
+  const openId = useMatch('/p/:projectId')?.params.projectId ?? null;
   const { reloadProjects } = useProjects();
   const [open, setOpen] = useState(false);
   const [chats, setChats] = useState<ArchivedChat[] | null>(null);
@@ -149,7 +150,16 @@ export function ArchivedChats({ dock }: { dock?: ArchivedDock } = {}) {
     announceChatsChanged();
   }, [navigate, reloadProjects]);
 
+  const wakeOn = useFlag(FLAGS.boxWakeOnAction, false);
   const reopen = async (chat: ArchivedChat) => {
+    // A sleeping box (box-wake-on-action-enabled): the chat opens now, read only, and wakes the box there
+    // (useReopenWakes asks the reopen until it takes), rather than leaving the person on this row while it boots.
+    if (wakeOpensAtOnce(wakeOn, chat.box?.status)) {
+      setError('');
+      saveReopenWake(chat.id, { name: chat.sessionTitle || chat.name, boxId: chat.box?.id ?? null, boxName: chat.box?.name || 'the box' });
+      navigate(chatHref(chat.id, 'main'));
+      return;
+    }
     setBusy(chat.id); setError('');
     try {
       const res = await chatsApi.reopen(chat.id);
@@ -206,7 +216,7 @@ export function ArchivedChats({ dock }: { dock?: ArchivedDock } = {}) {
       // dropping its recovery. Clearing first, while this page is still the
       // open chat, is the missing-conversation error. Another open
       // conversation stays put.
-      if (deleteLeavesOpenChat(openId, chat.id)) navigate('/chat');
+      if (deleteLeavesOpenChat(openId, chat.id)) navigate('/');
       clearRunningBox(chat.id);
     } catch (err) {
       setError(apiError(err, 'Could not delete the session'));

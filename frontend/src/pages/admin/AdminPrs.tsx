@@ -70,7 +70,7 @@ export function AdminPrs({ now }: { now: number }) {
   const [group, setGroup] = useState<string>('');
   const [view, setView] = useState<PrView>('credited');
   const [basis, setBasis] = useState<PrBasis>('merged');
-  const [win, setWin] = useState<PrWindow>(30);
+  const [win, setWin] = useState<PrWindow>(7);
   const [rwin, setRwin] = useState<PrWindow>(30);
   const [err, setErr] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ slug: string; name: string; text: string; isNew: boolean } | null>(null);
@@ -133,10 +133,12 @@ export function AdminPrs({ now }: { now: number }) {
     { id: 'days', label: 'window', value: r => r.days, render: r => `${r.days} day${r.days === 1 ? '' : 's'}` },
     { id: 'prs', label: `PRs ${basisWord}`, value: r => r.prs, align: 'right', title: `in this view (${VIEW_LABEL[view]})` },
     { id: 'contributors', label: 'contributors', value: r => r.distribution.contributors, align: 'right' },
-    { id: 'p50', label: 'p50', value: r => r.distribution.p50, align: 'right', title: 'PRs per contributor' },
-    { id: 'p95', label: 'p95', value: r => r.distribution.p95, align: 'right' },
-    { id: 'mean', label: 'mean', value: r => r.distribution.mean, align: 'right' },
-    { id: 'max', label: 'max', value: r => r.distribution.max, align: 'right' },
+    { id: 'core', label: 'core', value: r => r.concentration.core, align: 'right', title: 'the fewest people with 80% of the PRs, and their PRs',
+      render: r => r.concentration.core ? `${r.concentration.core} · ${r.concentration.corePrs} PRs` : '0' },
+    { id: 'occasional', label: 'occasional', value: r => r.concentration.occasional, align: 'right', title: 'everyone else with a PR, and their PRs',
+      render: r => r.concentration.occasional ? `${r.concentration.occasional} · ${r.concentration.occasionalPrs} PRs` : '0' },
+    { id: 'effective', label: 'effective', value: r => r.concentration.effective, align: 'right', title: '(Σ PRs)² / Σ PRs²: how many equally busy people this output is worth' },
+    { id: 'top2', label: 'top-2 share', value: r => r.concentration.top2Share, align: 'right', render: r => fmtPct(r.concentration.top2Share), title: 'the share of PRs by the two busiest people' },
     { id: 'human', label: 'by humans', value: r => r.byClass.human, align: 'right', title: `every author, ${basisWord}` },
     { id: 'agent', label: 'by agents', value: r => r.byClass.agent, align: 'right' },
     { id: 'automation', label: 'by bots', value: r => r.byClass.automation, align: 'right' },
@@ -147,7 +149,7 @@ export function AdminPrs({ now }: { now: number }) {
   ];
   const contribCols: Column<PrContributor & { rank: number }>[] = [
     { id: 'rank', label: '#', value: r => r.rank, align: 'right' },
-    { id: 'login', label: 'contributor', value: r => r.login, render: r => <span>{r.login}{r.termag ? <span className="workstream-bar-badge" title={`termag user ${r.termag.unixUsername}`}>termag</span> : null}</span> },
+    { id: 'login', label: 'contributor', value: r => r.login, render: r => <span>{r.login}{r.core ? <span className="workstream-bar-badge" title="core: among the fewest people with 80% of this window's PRs">core</span> : null}{r.termag ? <span className="workstream-bar-badge" title={`termag user ${r.termag.unixUsername}`}>termag</span> : null}</span> },
     { id: 'prs', label: `PRs ${basisWord}`, value: r => r.prs, align: 'right' },
     { id: 'share', label: 'share', value: r => r.share, align: 'right', render: r => fmtPct(r.share) },
     { id: 'agentPrs', label: 'via agents', value: r => r.agentPrs, align: 'right', title: 'agent-authored PRs credited to this person' },
@@ -240,6 +242,12 @@ export function AdminPrs({ now }: { now: number }) {
       <ChartCard title={inTeam ? `${teamName} in ${g?.name ?? group}: PRs and members` : g ? `${g.name}: PRs and contributors` : 'PRs and contributors'}
         subtitle={s ? `${inTeam && group === ALL_REPOS ? 'all repos' : `${s.repos} repos`} · ${inTeam ? 'the team roster (sub-teams included)' : VIEW_HELP[view]} · rolling windows ending now` : pendingText(summary)} stale={summary.loading}>
         <DataTable rows={s?.windows ?? []} columns={sumCols} rowKey={r => String(r.days)} defaultSort="days" defaultDesc={false} dense empty={s ? 'no PRs yet' : pendingText(summary)} />
+        <div className="usage-dim dash-card-note">
+          <b>Core</b> is the fewest people who together have 80% of the PRs; <b>occasional</b> is everyone else.{' '}
+          <b>Effective</b> is (Σ PRs)² / Σ PRs²: how many equally busy people this output amounts to. Four people with 10 PRs each score 4;
+          17, 14 and six 1s score 2.8, because two people do most of the work. It lies between 1 and the number of contributors,
+          and people with a PR or two barely move it. (It is the inverse of the Herfindahl–Hirschman concentration index.)
+        </div>
       </ChartCard>
 
       <ChartCard title={inTeam ? 'Members' : 'Top contributors'} subtitle={c ? (inTeam ? `${c.contributors} on the team, ${c.total} PRs ${basisWord} in ${c.days} day${c.days === 1 ? '' : 's'} (zeros included)` : `${c.contributors} contributors, ${c.total} PRs ${basisWord} in ${c.days} day${c.days === 1 ? '' : 's'}`) : pendingText(contrib)} stale={contrib.loading}>
@@ -247,7 +255,7 @@ export function AdminPrs({ now }: { now: number }) {
         <DataTable rows={(c?.top ?? []).map((r, i) => ({ ...r, rank: i + 1 }))} columns={contribCols} rowKey={r => r.login} defaultSort="rank" defaultDesc={false} dense search="filter people" storageKey="prs-contributors" empty={c ? 'no PRs in this window' : pendingText(contrib)} />
       </ChartCard>
 
-      <ChartCard title="Weekly trend" subtitle={t ? `PRs ${basisWord} per week (Monday, UTC) by author class, and contributors in this view` : pendingText(trend)} stale={trend.loading}
+      <ChartCard title="Weekly trend" subtitle={t ? `PRs ${basisWord} and contributors per local week, starting Monday` : pendingText(trend)} stale={trend.loading}
         table={t ? { columns: ['week', 'humans', 'agents', 'bots', 'in view', 'contributors'], rows: t.rows.map(r => [r.week, r.human, r.agent, r.automation, r.prs, r.contributors]) } : undefined}>
         <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
           <ComposedChart data={(t?.rows ?? []).map(r => ({ ...r, label: shortDate(r.week) }))} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">
@@ -296,7 +304,7 @@ export function AdminPrs({ now }: { now: number }) {
           <DataTable rows={(rrs?.top ?? []).map((r, i) => ({ ...r, rank: i + 1 }))} columns={teamReviewerCols} rowKey={r => r.login} defaultSort="rank" defaultDesc={false} dense search="filter people" empty={rrs ? 'no reviews in this window' : pendingText(reviewersReceived)} />
         </ChartCard>
 
-        <ChartCard title="Weekly reviews (given / received)" subtitle={rtt ? 'reviews the team gave (by its members) and received (on its PRs) per week (Monday, UTC), and the reviewers on each side' : pendingText(teamRtrend)} stale={teamRtrend.loading}
+        <ChartCard title="Weekly reviews (given / received)" subtitle={rtt ? 'reviews given and received, and reviewers, per local week starting Monday' : pendingText(teamRtrend)} stale={teamRtrend.loading}
           table={rtt ? { columns: ['week', 'given', 'received', 'reviewers given', 'reviewers received'], rows: rtt.rows.map(r => [r.week, r.given, r.received, r.reviewersGiven, r.reviewersReceived]) } : undefined}>
           <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
             <ComposedChart data={(rtt?.rows ?? []).map(r => ({ ...r, label: shortDate(r.week) }))} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">
@@ -329,7 +337,7 @@ export function AdminPrs({ now }: { now: number }) {
         <DataTable rows={rv?.windows ?? []} columns={agentCols} rowKey={r => String(r.days)} defaultSort="days" defaultDesc={false} dense empty={rv ? 'no merged PRs yet' : pendingText(reviews)} />
       </ChartCard>
 
-      <ChartCard title="Weekly reviews" subtitle={rt ? 'merged PRs per week (Monday, UTC) by approval, in the agent\'s repos, and reviewers in the group' : pendingText(rtrend)} stale={rtrend.loading}
+      <ChartCard title="Weekly reviews" subtitle={rt ? 'merged PRs by approval in the agent’s repos and reviewers in the group, per local week starting Monday' : pendingText(rtrend)} stale={rtrend.loading}
         table={rt ? { columns: ['week', 'agent only', 'human-approved', 'unapproved', 'reviews', 'reviewers'], rows: rt.rows.map(r => [r.week, r.agentOnly, r.humanApproved, r.unapproved, r.reviews, r.reviewers]) } : undefined}>
         <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
           <ComposedChart data={(rt?.rows ?? []).map(r => ({ ...r, label: shortDate(r.week) }))} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%">

@@ -11,6 +11,7 @@ import { isAskChatWorkstream } from '../utils/askChatVisibility';
 import { LAB_PARAM } from './uiMode';
 import { asDetail, DONE_YOUR_TURN, rowStatusText, statusText } from './statusWords';
 import { sessionTitle } from './sessionTitle';
+import { modelMarkOfWorkflow } from './modelMark';
 
 /**
  * GitHub owners whose new simple-UI sessions start trusted. Empty: every
@@ -170,8 +171,17 @@ export function sidebarLine(row: InboxRow, live: ChatLiveStatus | undefined, set
       glyph: live.tone === 'working' || live.tone === 'setup' ? 'working' : live.tone === 'off' ? 'not_running' : 'idle',
     };
   }
+  // Setup that failed for good never finishes (and a message held for it is refused): not working, so no spinner.
+  if (row.status === 'not_running' && setupStatus === 'failed') {
+    return { state: statusText('Not running', 'setup failed'), message: row.message, glyph: 'not_running' };
+  }
   if (row.status === 'not_running' && (setupStatus === 'pending' || setupStatus === 'cloning')) {
     return { state: statusText('Working', 'setting up'), message: null, glyph: 'working' };
+  }
+  // A message waits on the orchestrator for it (a new session's first, once its clone is done and before its first
+  // turn): it's starting, so it's listed with what's working rather than hidden as Not running.
+  if (row.status === 'not_running' && (row.heldWaiting ?? 0) > 0) {
+    return { state: statusText('Working', 'starting'), message: null, glyph: 'working' };
   }
   return { state: statusLabel(row), message: row.message, glyph: row.status };
 }
@@ -221,6 +231,20 @@ export interface StatusLineInput {
   setupLabel?: string | null;
   /** The box's agent is offline: what is shown is the last capture. */
   offline?: boolean;
+  /**
+   * The chat waits for its box to come back (offline, or waking): the composer still takes a
+   * message, held until the agent is up, and the line says so. Before setupLabel and offline.
+   */
+  waitingFor?: { box: string; agent: string } | null;
+  /**
+   * The box is up but the agent isn't at its prompt in the pane yet; `stuck` once that has lasted
+   * (newChat.ts STUCK_AFTER_MS) and the chat shows the pane's last lines. Before setupLabel.
+   */
+  startingAgent?: { agent: string; stuck: boolean } | null;
+  /** The agent's input box is on screen: with no status of its own yet (a fresh or restarted Claude), it's idle. */
+  promptShown?: boolean;
+  /** Offline, on a box (named) that is waking: said instead of offline. */
+  waking?: string | null;
 }
 
 /**
@@ -228,8 +252,12 @@ export interface StatusLineInput {
  * leading with one of the four status words (chat/statusWords.ts).
  */
 export function statusLine(i: StatusLineInput): StatusLine {
+  if (i.waitingFor) return { tone: 'setup', text: statusText('Working', `waiting for ${i.waitingFor.box}… your message sends when ${i.waitingFor.agent} is up`) };
+  if (i.startingAgent?.stuck) return { tone: 'waiting', text: statusText('Needs you', `${i.startingAgent.agent} isn't at its prompt yet`) };
   if (i.setupLabel) return { tone: 'setup', text: statusText('Working', `setting up · ${i.setupLabel}`) };
+  if (i.offline && i.waking) return { tone: 'setup', text: statusText('Working', `waking ${i.waking}…`) };
   if (i.offline) return { tone: 'offline', text: statusText('Not running', 'box offline, showing the last capture') };
+  if (i.startingAgent) return { tone: 'setup', text: statusText('Working', `starting ${i.startingAgent.agent}`) };
   const message = i.message?.trim() || null;
   switch (i.status) {
     case 'working': {
@@ -241,7 +269,7 @@ export function statusLine(i: StatusLineInput): StatusLine {
     case 'idle':
       return { tone: 'idle', text: DONE_YOUR_TURN };
     default:
-      return { tone: 'off', text: statusText('Not running') };
+      return i.status === undefined && i.promptShown ? { tone: 'idle', text: DONE_YOUR_TURN } : { tone: 'off', text: statusText('Not running') };
   }
 }
 
@@ -256,7 +284,7 @@ export function showAnswerKeys(status: AgentStatusValue | undefined, dialogOptio
 
 /** The conversation's own URL under /chat. */
 export function chatHref(projectId: string, workstream: string): string {
-  const base = `/chat/p/${encodeURIComponent(projectId)}`;
+  const base = `/p/${encodeURIComponent(projectId)}`;
   return workstream === 'main' ? base : `${base}?ws=${encodeURIComponent(workstream)}`;
 }
 
@@ -266,11 +294,11 @@ export function chatHref(projectId: string, workstream: string): string {
  * reload of it stays in Lab rather than going back to the chat.
  */
 export function fullUiHref(projectId: string | null | undefined, workstream = 'main'): string {
-  if (!projectId) return '/';
+  if (!projectId) return '/labs';
   const q = new URLSearchParams({ project: projectId });
   if (workstream !== 'main') q.set('ws', workstream);
   q.set(LAB_PARAM, '1');
-  return `/?${q.toString()}`;
+  return `/labs?${q.toString()}`;
 }
 
 /** Where an automation run's conversation opens: the simple UI. */
@@ -323,28 +351,49 @@ export function isSdkChat(project: Pick<Project, 'workflows' | 'workstreams'>, w
 /**
  * Who a chat's agent is, by its provider's engine: Claude Code, with its model picker, effort and the rest; or
  * another engine's agent (a Cursor or Devin review chat), named as the registry names it, which takes none of those.
+ * Codex is one other engine with a model picker (`picksModel`): its GPT models and effort, and a Claude pick
+ * takes the chat back to Claude Code. Pi (a Self-hosted chat) keeps the picker too,
+ * so a session sent on GLM can switch back: without it the picker is gone once the workflow is saved as
+ * pi-chat, and switching away is one-way (Devin). Only where that workflow's backend is Self-hosted: an
+ * older Self-hosted automation's run chat is saved as pi-chat with no backend (it runs Claude's default),
+ * and must not show a picker offering a model it doesn't run (#2271).
  */
-export function chatAgentOf(project: Pick<Project, 'workflows' | 'workstreams'>, workstream: string): { name: string; claudeCode: boolean; readTier: string } {
-  const provider = chatProvider(project, workstream);
-  const config = provider ? PROVIDERS[provider] : undefined;
-  if (!config || !config.chatEngine || config.chatEngine === 'claude') return { name: 'Claude', claudeCode: true, readTier: READ_TIERS.claude };
-  return { name: config.displayName.replace(/\s*\(chat\)$/, ''), claudeCode: false, readTier: READ_TIERS[config.chatEngine] };
+export function chatAgentOf(project: Pick<Project, 'workflows' | 'workstreams'>, workstream: string): { name: string; claudeCode: boolean; picksModel: boolean; readTier: string } {
+  const workflow = chatAgentWorkflow(project, workstream);
+  const config = workflow?.provider ? PROVIDERS[workflow.provider] : undefined;
+  if (!config || !config.chatEngine || config.chatEngine === 'claude') {
+    // A chat on another backend's model (Kimi on Fireworks) runs in Claude Code too, but is not Claude: before its
+    // history reports the model (a chat waiting for its box), the agent workflow's own backend and model name it.
+    const mark = modelMarkOfWorkflow(workflow, null);
+    const other = workflow?.backend && mark.maker !== 'claude' && mark.maker !== 'other' && mark.maker !== 'fireworks';
+    return { name: other ? mark.label.split(' ')[0] : 'Claude', claudeCode: true, picksModel: true, readTier: READ_TIERS.claude };
+  }
+  const picksModel = config.chatEngine === 'codex' || (config.chatEngine === 'pi' && workflow?.backend === 'selfhost');
+  return { name: config.displayName.replace(/\s*\(chat\)$/, ''), claudeCode: false, picksModel, readTier: READ_TIERS[config.chatEngine] };
 }
 
-/** What each engine's read-only turn can do (agent chat-runner.js: confinedTools, PI_READ_ONLY_TOOLS, cursorTurnArgs' plan mode, devinTurnArgs' ask mode). */
-const READ_TIERS: Record<'claude' | 'pi' | 'cursor' | 'devin', string> = {
+/** What each engine's read-only turn can do (agent chat-runner.js: confinedTools, PI_READ_ONLY_TOOLS, cursorTurnArgs' plan mode, devinTurnArgs' ask mode; Codex has none, codexReadRefusal). */
+const READ_TIERS: Record<'claude' | 'pi' | 'cursor' | 'devin' | 'codex', string> = {
   claude: 'only Read, Grep and Glob this turn: no shell, no edits, no MCP servers',
   pi: 'only read, grep, find and ls this turn: no shell, no edits, no MCP servers',
   cursor: 'only its plan mode this turn: it reads the code, and runs no shell, makes no edits and loads no MCP servers',
   devin: 'only its ask mode this turn: it reads the code, and runs no shell, makes no edits and loads no MCP servers',
+  // No read tier (agent chat-runner.js codexReadRefusal): its read-only sandbox reads outside the checkout, so a Codex turn
+  // without Full access is refused. This reads for a turn from before that, which ran read-only.
+  codex: 'no read-only mode: termag runs Codex only with Full access, so a turn without it is refused (pick a Claude model, or give this chat Full access)',
 };
 
-/** The provider of a workstream's agent workflow, else the project's main one. */
-export function chatProvider(project: Pick<Project, 'workflows' | 'workstreams'>, workstream: string): string | null | undefined {
+/** A workstream's agent workflow, else the project's main one. */
+export function chatAgentWorkflow(project: Pick<Project, 'workflows' | 'workstreams'>, workstream: string): Project['workflows'][number] | undefined {
   const ws = project.workstreams.find(w => w.name === workstream);
   const agents = project.workflows.filter(w => w.type === 'agent');
   const own = ws ? agents.find(w => w.workstreamId === ws.id) : undefined;
   const main = project.workstreams.find(w => w.name === 'main');
   const fallback = agents.find(w => main && w.workstreamId === main.id) ?? agents[0];
-  return (own ?? fallback)?.provider;
+  return own ?? fallback;
+}
+
+/** The provider of a workstream's agent workflow, else the project's main one. */
+export function chatProvider(project: Pick<Project, 'workflows' | 'workstreams'>, workstream: string): string | null | undefined {
+  return chatAgentWorkflow(project, workstream)?.provider;
 }

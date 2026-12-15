@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SpaceBoxGrant, SpaceView } from '../services/api';
 import {
-  boxSpaceIndex, canStartChatIn, chatHeaderSpace, chatHomeSpace, COLLAPSED_SPACES_KEY, ensureSpace, grantBox, groupBySpace, groupKey, initialSpaceChoice, pickableSpaces, readCollapsedSpaces, slugifySpaceName,
+  boxHasLiveGrant, boxSpaceIndex, canStartChatIn, chatHeaderSpace, chatHomeSpace, COLLAPSED_SPACES_KEY, ensureSpace, grantBox, groupBySpace, groupKey, initialSpaceChoice, pickableSpaces, readCollapsedSpaces, slugifySpaceName,
   spaceChoiceError, spaceTriggerLabel, toggleCollapsedSpace, type SpaceGrantApi,
 } from './chatSpaces';
 import { SPACE_NAME_RE } from '../utils/spaces';
@@ -262,5 +262,21 @@ describe('collapsed space groups', () => {
   it('keeps the fold for the page when storage throws', () => {
     const broken = { setItem: () => { throw new Error('quota'); } };
     expect([...toggleCollapsedSpace(new Set(), 'mine', broken)]).toEqual(['mine']);
+  });
+});
+
+describe('boxHasLiveGrant', () => {
+  it('is true for a box granted the space, and for a child of a granted box', () => {
+    const list = { boxes: [grant('parent', ['child'])], listed: [] };
+    expect(boxHasLiveGrant('team', list, 'parent')).toBe(true);
+    expect(boxHasLiveGrant('team', list, 'child')).toBe(true);
+  });
+  it('is false for a live child of a terminated parent that is only listed, and for a terminated box', () => {
+    const list = { boxes: [grant('other')], listed: [{ id: 'child' }, { id: 'gone' }] };
+    expect(boxHasLiveGrant('team', list, 'child')).toBe(false);
+    expect(boxHasLiveGrant('team', list, 'gone')).toBe(false);
+  });
+  it('is false for a box the space does not mention', () => {
+    expect(boxHasLiveGrant('team', { boxes: [grant('other')] }, 'b1')).toBe(false);
   });
 });

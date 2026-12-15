@@ -54,7 +54,7 @@ const mocks = vi.hoisted(() => {
 
 import { resetEnvironmentsForTests } from '../hooks/useEnvironments';
 vi.mock('../flags', () => ({
-  FLAGS: { multiRepo: 'multi-repo-projects-enabled', environmentSelection: 'environment-selection-enabled' },
+  FLAGS: { multiRepo: 'multi-repo-projects-enabled', environmentSelection: 'environment-selection-enabled', automationsRework: 'automations-rework-enabled', automationAlerts: 'automation-alerts-enabled' },
   useFlag: (key: string, fallback: boolean) => (key in mocks.flags ? mocks.flags[key] : fallback),
 }));
 vi.mock('../contexts/AuthContext', () => ({ useAuth: () => ({ user: mocks.user }) }));
@@ -128,11 +128,11 @@ async function settle() {
   for (let i = 0; i < 15; i++) await act(async () => { await Promise.resolve(); });
 }
 
-async function renderForm(props: Partial<React.ComponentProps<typeof NewProjectForm>> = {}) {
+async function renderForm(props: Partial<React.ComponentProps<typeof NewProjectForm>> = {}, path = '/') {
   const onCreated = props.onCreated ?? vi.fn(async () => {});
   await act(async () => {
     root.render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[path]}>
         <NewProjectForm submitLabel="Create and open" {...props} onCreated={onCreated} />
       </MemoryRouter>,
     );
@@ -362,6 +362,14 @@ describe('simplified new project form', () => {
     await clickSubmit();
     expect(mocks.api.createBox).not.toHaveBeenCalled();
   });
+
+  for (const path of ['/labs', '/labs/environments/e', '/welcome']) {
+    it(`keeps the correct origin on the GitHub Settings link from ${path}`, async () => {
+      mocks.api.credentials.mockResolvedValue({ github: { boxGate: 'blocked' } });
+      await renderForm({}, path);
+      expect(document.querySelector('a[href^="/settings"]')?.getAttribute('href')).toBe(path.startsWith('/labs') ? '/settings?from=labs' : '/settings');
+    });
+  }
 
   it('shows the GitHub gate on the collapsed form', async () => {
     mocks.api.credentials.mockResolvedValue({ github: { boxGate: 'blocked' } });
@@ -694,6 +702,21 @@ describe('new project form: an environment', () => {
     expect(document.getElementById('npf-environment')).toBeNull();
   });
 
+  // a new automation wakes its box by default under the rework, in Lab as in New session (Devin, #2312).
+  it("starts a new automation's Box switch on under automations-rework-enabled, and leaves wake off without it", async () => {
+    mocks.flags = { 'automations-rework-enabled': true };
+    await renderForm({ mode: 'automation' });
+    const on = document.querySelector<HTMLInputElement>('.af-box input[role="switch"]');
+    expect(on?.checked).toBe(true);
+    act(() => root.unmount());
+    root = createRoot(container);
+    mocks.flags = {};
+    await renderForm({ mode: 'automation' });
+    expect(document.querySelector('.af-box')).toBeNull();
+    const wake = [...document.querySelectorAll('label')].find(l => l.textContent?.includes('Start the box for a run'));
+    expect(wake?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  });
+
   it('offers none to an automation, even after this tab has read the list', async () => {
     await renderForm();
     expect(document.getElementById('npf-environment')).not.toBeNull();
@@ -727,9 +750,14 @@ describe('the new box\'s disk (GET /api/instances/sizes disk)', () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
   };
-  const newBox = async () => {
+  // Picks a new box and waits for its disk field, which renders once the sizes answer: a fixed count of microtask
+  // flushes wasn't always enough on a loaded CI runner ('missing #npf-box-disk').
+  const newBox = async (disk = true) => {
     await act(async () => { choose('npf-box', '__new__'); });
     await settle();
+    for (let i = 0; disk && !document.getElementById('npf-box-disk') && i < 50; i++) {
+      await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    }
   };
 
   it('shows 120 with the range, sends nothing until typed, and the typed disk once it is', async () => {
@@ -775,7 +803,14 @@ describe('the new box\'s disk (GET /api/instances/sizes disk)', () => {
 
   it('shows no disk field for an orchestrator from before disks', async () => {
     await renderForm();
-    await newBox();
+    await newBox(false);
+    // Only once the sizes have answered (useBoxSizes reads them on a timer): an absence before that tests nothing (Devin, #2349).
+    for (let i = 0; mocks.api.sizes.mock.calls.length === 0 && i < 50; i++) {
+      await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    }
+    expect(mocks.api.sizes).toHaveBeenCalled();
+    await act(async () => { await mocks.api.sizes.mock.results.at(-1)?.value; });
+    await settle();
     expect(document.getElementById('npf-box-disk')).toBeNull();
   });
 });

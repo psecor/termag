@@ -4,7 +4,8 @@
 // double-click for the default). The width is kept per browser
 // (chat/sidebarWidth.ts). Hand-rolled: neither LaunchPad nor React Aria has a
 // splitter, and this is a window separator (role="separator"), not a slider.
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { lockDrag } from '../../chat/dragLock';
 import {
   readSidebarWidth, sidebarWidthForKey, writeSidebarWidth,
   SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN,
@@ -28,6 +29,16 @@ export function useSidebarWidth(): SidebarWidth {
 
 export function SidebarResize({ width, setWidth, keep }: SidebarWidth) {
   const drag = useRef<{ x: number; width: number; last: number } | null>(null);
+  const unlock = useRef<(() => void) | null>(null);
+  const unlockDrag = () => { unlock.current?.(); unlock.current = null; };
+  useEffect(() => unlockDrag, []); // unmounted mid-drag
+  // The end of a drag: pointerup, or capture lost without one (the pointer released outside the window).
+  const finish = () => {
+    const d = drag.current;
+    drag.current = null;
+    unlockDrag();
+    if (d && d.last !== d.width) keep(d.last);
+  };
   const set = (w: number) => { setWidth(w); keep(w); };
   return (
     <div
@@ -46,6 +57,8 @@ export function SidebarResize({ width, setWidth, keep }: SidebarWidth) {
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
         drag.current = { x: e.clientX, width, last: width };
+        unlockDrag();
+        unlock.current = lockDrag();
       }}
       onPointerMove={e => {
         const d = drag.current;
@@ -53,14 +66,12 @@ export function SidebarResize({ width, setWidth, keep }: SidebarWidth) {
         d.last = Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, d.width + e.clientX - d.x)));
         setWidth(d.last);
       }}
-      onPointerUp={() => {
-        const d = drag.current;
-        drag.current = null;
-        if (d && d.last !== d.width) keep(d.last);
-      }}
+      onPointerUp={finish}
+      onLostPointerCapture={finish}
       onPointerCancel={() => {
         const d = drag.current;
         drag.current = null;
+        unlockDrag();
         if (d) setWidth(d.width);
       }}
       onDoubleClick={() => set(SIDEBAR_DEFAULT)}

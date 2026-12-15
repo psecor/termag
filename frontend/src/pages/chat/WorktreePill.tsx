@@ -1,4 +1,4 @@
-// Which code a New session gets, as a pill in its bar (chat-session-permissions-enabled):
+// Which code a New session gets, as a pill at the left of its drawer:
 // "Worktree of
 // termag-22", a new branch of a checkout already on the box, or "New checkout",
 // a fresh clone. A press switches between the two; which checkout, and where the

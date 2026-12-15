@@ -1,4 +1,4 @@
-// Phone-sized viewport → /m, or under chat-phone-home-enabled the chat
+// Phone-sized viewport → /m, or the chat
 // (§5.1). Pure so the heuristic is unit-testable; the gate
 // component in App.tsx feeds it the live values.
 import { LAB_PARAM, withoutLoginParams } from '../chat/uiMode';
@@ -88,23 +88,23 @@ export function phoneChatSession(search: string): { projectId: string; workstrea
 
 /**
  * Where a phone sent off the workspace URL lands (shouldRedirectToMobile).
- * With `phoneChat` (chat-phone-home-enabled, for a page loaded here): the
- * bare workspace URL opens the chat, `/chat`, and a link to a session that
- * session's chat (`/chat/p/<id>[?ws=<name>]`, chatHref) when `hasChat` says
+ * With `loaded` (the page was loaded here, not navigated to): the
+ * bare workspace URL opens the chat, `/`, and a link to a session that
+ * session's chat (`/p/<id>[?ws=<name>]`, chatHref) when `hasChat` says
  * the project list shows it has one (chat/simpleChat.ts sessionHasChat).
- * Anything else, the flag off included, is today's /m route
- * (mobileHrefFromWorkspaceSearch): a link with a parameter the chat has no
- * equivalent for (Lab's `?prs=<view>`, say) isn't the chat's to open.
+ * Anything else is the /m route (mobileHrefFromWorkspaceSearch): a link
+ * with a parameter the chat has no equivalent for (Lab's `?prs=<view>`,
+ * say) isn't the chat's to open.
  */
-export function phoneLandingHref(i: { search: string; phoneChat: boolean; hasChat: boolean }): string {
+export function phoneLandingHref(i: { search: string; loaded: boolean; hasChat: boolean }): string {
   const mobile = mobileHrefFromWorkspaceSearch(i.search);
-  if (!i.phoneChat) return mobile;
+  if (!i.loaded) return mobile;
   const sp = new URLSearchParams(withoutLoginParams(i.search));
   if (sp.has(LAB_PARAM)) return mobile;
-  if (!sp.get('project')) return [...sp.keys()].length === 0 ? '/chat' : mobile;
+  if (!sp.get('project')) return [...sp.keys()].length === 0 ? '/' : mobile;
   const session = phoneChatSession(i.search);
   if (!session || !i.hasChat) return mobile;
-  const base = `/chat/p/${encodeURIComponent(session.projectId)}`;
+  const base = `/p/${encodeURIComponent(session.projectId)}`;
   return session.workstream === 'main' ? base : `${base}?ws=${encodeURIComponent(session.workstream)}`;
 }
 

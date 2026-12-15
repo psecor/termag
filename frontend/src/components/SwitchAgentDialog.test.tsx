@@ -94,4 +94,39 @@ describe('SwitchAgentDialog: inference and model', () => {
     await act(async () => { submit().click(); });
     expect(onSwitch).toHaveBeenCalledWith('cursor', null, null);
   });
+
+  it('searches the Vercel catalog by provider ID and switches to the selected model', async () => {
+    menus.providers = {
+      ...MENUS,
+      claude: [...MENUS.claude, { id: 'vercel', label: 'Vercel AI Gateway', models: [
+        { id: 'google/gemini-flash', label: 'Gemini Flash' },
+        { id: 'meta/muse-ember', label: 'Muse Ember', context: 1_048_576 },
+        { id: 'meta/no-zdr', label: 'Unavailable', vercel: { unavailableReason: 'no-zdr' } },
+      ] }],
+    };
+    const onSwitch = await render();
+    await choose('switch-agent-select', 'claude');
+    await choose('switch-backend', 'vercel');
+    const input = document.querySelector<HTMLInputElement>('input[role="combobox"]')!;
+    expect(input.value).toBe('Default');
+    await act(async () => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'meta/');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const filter = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(filter.checked).toBe(true);
+    expect(document.querySelectorAll('[role="option"]')).toHaveLength(1);
+    await act(async () => { filter.click(); });
+    const rows = [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('Muse Embermeta/muse-ember1M context');
+    expect(rows[1].getAttribute('aria-disabled')).toBe('true');
+    await act(async () => { rows[1].click(); });
+    expect(input.value).toBe('meta/');
+    await act(async () => { rows[0].click(); });
+    expect(input.value).toBe('Muse Ember');
+    await act(async () => { submit().click(); });
+    expect(onSwitch).toHaveBeenCalledWith('claude', 'vercel', 'meta/muse-ember');
+  });
 });

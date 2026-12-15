@@ -1,7 +1,7 @@
 // A notification tapped while the installed app was alive, on Apple's WebKit,
 // which sends no notificationclick for a live Home Screen app
 // (shownNotifications.ts). Used by the phone client, and
-// by the chat under chat-phone-home-enabled (phoneNotifications.tsx).
+// by the chat (phoneNotifications.tsx).
 import { useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useProjects } from '../contexts/ProjectContext';

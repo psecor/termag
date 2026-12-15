@@ -7,6 +7,7 @@
 // reports what it got here, and the open waits for that answer.
 import type { Instance } from '../types';
 import { canStartBox } from '../utils/boxPower';
+import { asDetail, statusText } from './statusWords';
 
 /** What the open chat's history load found: its stored transcript, or anything else (the box answered, nothing stored, an error). */
 export type StoredOpenAnswer = 'stored' | 'none';
@@ -65,6 +66,15 @@ export function boxDownText(status: Instance['status']): string {
     case 'hibernating': return 'Box is hibernating';
     default: return 'Box is stopped';
   }
+}
+
+/**
+ * The status line of a chat whose box is down (boxIsDown): "Not running · box is stopped, sending a message starts it".
+ * The open chat says it (pages/chat/useSdkChat.ts), and the redesigned sidebar says the same of a session on that box
+ * that isn't open (chat/rowState.ts chatRowState), so opening one never changes what its card says.
+ */
+export function boxDownLine(status: Instance['status']): string {
+  return statusText('Not running', `${asDetail(boxDownText(status))}, sending a message starts it`);
 }
 
 /** Whether the start asked for can go now; a box still stopping or hibernating is started once it has settled. */

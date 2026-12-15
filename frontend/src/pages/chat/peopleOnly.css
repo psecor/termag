@@ -1,0 +1,54 @@
+/* People-only messages in a shared chat (PeopleOnly.tsx). The look: flat (no
+   border, no shadow), the neighbours' radius (the model button's pill), no dotted or dashed outlines, quick motion. */
+
+/* The input with the chip in its first line: the chip sits where the text starts, and SdkComposer indents the first
+   line by its width, so the text (and the placeholder) runs on after it and wraps under it. */
+.pom-field { position: relative; }
+.chat-composer .pom-chip.pom-chip {
+  position: absolute; top: 10px; left: 12px; z-index: 1;
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; min-height: 0; padding: 0 7px 0 9px;
+  border: 0; border-radius: 999px; box-shadow: none;
+  font: 500 12.5px/1 var(--font-ui); color: var(--text-secondary); background: var(--bg-active);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.chat-composer .pom-chip.pom-chip[data-hovered],
+.chat-composer .pom-chip.pom-chip[data-pressed],
+.chat-composer .pom-chip.pom-chip[aria-expanded='true'] {
+  color: var(--text-primary); background: color-mix(in srgb, var(--bg-active) 70%, var(--text-muted));
+}
+.chat-composer .pom-chip.pom-chip[data-people] { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.chat-composer .pom-chip.pom-chip[data-people][data-hovered],
+.chat-composer .pom-chip.pom-chip[data-people][aria-expanded='true'] { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.chat-composer .pom-chip.pom-chip[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chat-composer .pom-chip svg { width: 14px; height: 14px; flex: none; fill: currentColor; }
+.chat-composer .pom-chip .pom-chip-chev { width: 12px; height: 12px; opacity: 0.8; }
+
+.lp-theme.pom-menu { width: 300px; }
+/* chrome.css lays out icon, label and description for [role='menuitem']; a selectable Menu's items are menuitemradio. */
+.lp-theme.chat-menu-popover.pom-menu [role='menuitemradio'] { border-radius: 8px; padding: 7px 10px; }
+.lp-theme.chat-menu-popover.pom-menu [role='menuitemradio'] > :has(> [slot='label']) {
+  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-areas: none;
+  column-gap: 10px;
+  row-gap: 1px;
+}
+.lp-theme.chat-menu-popover.pom-menu [role='menuitemradio'] > :has(> [slot='label']) > svg { grid-column: 1; grid-row: 1 / span 2; align-self: start; fill: var(--text-secondary); }
+.lp-theme.chat-menu-popover.pom-menu [role='menuitemradio'] [slot='label'] { grid-column: 2; grid-row: 1; font-weight: 500; line-height: 20px; }
+.lp-theme.chat-menu-popover.pom-menu [role='menuitemradio'] [slot='description'] { grid-column: 2; grid-row: 2; color: var(--text-secondary); font-size: 12px; }
+
+/* A people-only message: a neutral fill for everyone (theirs and the viewer's), its tag in the head. */
+.sdk-user.mpc-user[data-people-only] .sdk-user-bubble {
+  background: var(--bg-elevated); color: var(--text-primary); box-shadow: none;
+}
+.pom-tag { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-family: var(--font-ui); }
+.pom-tag svg { width: 12px; height: 12px; fill: currentColor; }
+
+/* Under the next message to the agent: it read them too. */
+.pom-also-read {
+  display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin: 4px 4px 0;
+  font-family: var(--font-ui); font-size: 12px; color: var(--text-secondary);
+}
+.pom-also-read svg { width: 12px; height: 12px; fill: currentColor; }
+
+/* Send on People only: neutral, since nothing starts. */
+.chat-composer[data-people-only] .chat-send-btn { background: var(--bg-active); color: var(--text-primary); }

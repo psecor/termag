@@ -9,10 +9,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AutomationFields, type ScheduleCheck } from '../../components/AutomationFields';
+import { AutomationBoxSelect } from '../../components/AutomationBoxSelect';
+import type { Instance } from '../../types';
 import { draftCron, type AutomationDraft } from '../../utils/automationDraft';
 import { Dialog } from '../../components/Dialog';
 import { Tooltip } from '../../components/Tooltip';
+import { ensureLaunchPadSprite } from '../../launchpad/sprite';
+import { LP_THEME } from '../../launchpad/theme';
 import { describeSchedule } from '../../utils/automationSchedule';
+import { chatAutomationControls } from './automations/ChatAutomationFieldControls';
 
 function ClockIcon() {
   return (
@@ -32,7 +37,7 @@ export function scheduleLabel(scheduled: boolean, draft: AutomationDraft): strin
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftChange, check, tierElsewhere, disabled, onOpen }: {
+export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftChange, check, tierElsewhere, boxes, boxName = null, projectName, disabled, onOpen }: {
   scheduled: boolean;
   onScheduledChange: (scheduled: boolean) => void;
   /** The automation's draft, its tier the permission pill's when tierElsewhere. */
@@ -41,6 +46,11 @@ export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftCha
   /** The page's useScheduleCheck, which keeps up while the dialog is closed. */
   check: ScheduleCheck;
   tierElsewhere: boolean;
+  boxes?: readonly Instance[];
+  /** The box the drawer picked, for the Box section's words (components/AutomationFields.tsx); null for Auto. */
+  boxName?: string | null;
+  /** The drawer's project, for Where it lives: null for none; absent without the rework. */
+  projectName?: string | null;
   disabled?: boolean;
   /** The dialog is opening, so the page can close the repository and model menus. */
   onOpen?: () => void;
@@ -56,6 +66,7 @@ export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftCha
 
   function show() {
     if (disabled) return;
+    void ensureLaunchPadSprite();
     onOpen?.();
     setOpen(true);
   }
@@ -86,7 +97,7 @@ export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftCha
       {open && createPortal(
         <Dialog title="Schedule" onClose={close} className="chat-launch-dialog chat-schedule-dialog">
           <p className="chat-launch-dialog-note">
-            On a schedule, the message is an automation's prompt: a fresh Claude runs it on a cadence, each run on its own branch and in its own conversation.
+            The selected agent runs your prompt on this schedule. Each run gets its own branch and conversation.
           </p>
           <div className="chat-launch-boxes" role="radiogroup" aria-label="Schedule">
             <button
@@ -112,7 +123,9 @@ export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftCha
                 <small>An automation that runs this prompt again and again</small>
               </button>
               {scheduled && (
-                <div className="chat-launch-new-name chat-schedule-fields">
+                <div className={`chat-launch-new-name chat-schedule-fields ${LP_THEME}`}>
+                  {boxes && <AutomationBoxSelect boxes={boxes} value={draft.runBox} onChange={runBox => onDraftChange({ ...draft, runBox })}
+                    homeLabel={boxName ? `Project box · ${boxName}` : 'Project box'} controls={chatAutomationControls} />}
                   <AutomationFields
                     draft={draft}
                     onChange={onDraftChange}
@@ -121,6 +134,9 @@ export function SchedulePicker({ scheduled, onScheduledChange, draft, onDraftCha
                     tierElsewhere={tierElsewhere}
                     showEnabled
                     idPrefix="nc-af"
+                    boxName={draft.runBox === 'auto' ? null : boxes?.find(box => box.id === draft.runBox)?.name ?? boxName}
+                    projectName={projectName}
+                    controls={chatAutomationControls}
                   />
                 </div>
               )}

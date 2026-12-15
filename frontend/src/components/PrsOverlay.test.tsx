@@ -73,6 +73,14 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+for (const path of ['/labs', '/dashboard']) {
+  it(`keeps the correct Settings origin when GitHub is disconnected on ${path}`, () => {
+    mocks.data = { ...RES, connected: false };
+    render(`${path}?prs=checks`);
+    expect(document.querySelector('.prso-empty a')?.getAttribute('href')).toBe(path === '/labs' ? '/settings?from=labs' : '/settings');
+  });
+}
+
 describe('PrsOverlay repositories', () => {
   // Reviews asked of you, by name and by team only, in two repos: what the Needs you number counts.
   beforeEach(() => {
@@ -84,7 +92,7 @@ describe('PrsOverlay repositories', () => {
   });
 
   it('shows every repository, with no repo picker', () => {
-    render('/?prs=checks');
+    render('/labs?prs=checks');
     expect(document.querySelector('select')).toBeNull();
     expect(chip()).toBeNull();
     expect(titles()).toEqual(['termag one', 'webapp two', 'termag three']);
@@ -94,7 +102,7 @@ describe('PrsOverlay repositories', () => {
   });
 
   it('a link naming a repository narrows rows and counts, and says so in a chip', () => {
-    render('/?prs=checks&prs_repo=example-org%2Ftermag');
+    render('/labs?prs=checks&prs_repo=example-org%2Ftermag');
     expect(chip()?.textContent).toContain('only termag');
     expect(titles()).toEqual(['termag one', 'termag three']);
     expect(tabCount('Checks')).toBe('2');
@@ -102,7 +110,7 @@ describe('PrsOverlay repositories', () => {
   });
 
   it("the chip's ✕ goes back to every repository, keeping the page's own parameters", () => {
-    render('/?project=p1&prs=checks&prs_repo=example-org%2Fwebapp');
+    render('/labs?project=p1&prs=checks&prs_repo=example-org%2Fwebapp');
     expect(titles()).toEqual(['webapp two']);
     act(() => chip()!.querySelector('button')!.click());
     const q = new URLSearchParams(search);
@@ -113,7 +121,7 @@ describe('PrsOverlay repositories', () => {
   });
 
   it('says the filtered view is empty', () => {
-    render('/?prs=checks&prs_repo=example-org%2Fgone');
+    render('/labs?prs=checks&prs_repo=example-org%2Fgone');
     expect(titles()).toEqual([]);
     expect(document.querySelector('.prso-empty')?.textContent).toContain('Nothing from example-org/gone in checks.');
   });
@@ -126,14 +134,14 @@ describe('PrsOverlay search', () => {
   afterEach(() => { window.removeEventListener(OPEN_PALETTE_EVENT, onOpen); });
 
   it('has one search, the ⌘K palette: no find box of its own', () => {
-    render('/?prs=checks');
+    render('/labs?prs=checks');
     expect(document.querySelector('input[type="search"]')).toBeNull();
     act(() => document.querySelector<HTMLButtonElement>('.prso-search')!.click());
     expect(opened).toEqual([{ via: 'prs-overlay' }]);
   });
 
   it('/ opens the palette too', () => {
-    render('/?prs=checks');
+    render('/labs?prs=checks');
     act(() => { document.querySelector<HTMLElement>('.prso')!.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true })); });
     expect(opened).toEqual([{ via: 'prs-overlay' }]);
   });
@@ -145,7 +153,7 @@ describe('PrsOverlay search', () => {
       lanes: [...(RES as { lanes: PrLane[] }).lanes, lane('needs_my_review', [row({ lane: 'needs_my_review', repo: 'example-org/terraform', number: 28280, title: 'Envoy route', failingChecks: [] })])],
       deferred: [{ key, until: new Date(Date.now() + 3_600_000).toISOString() }],
     };
-    const url = `/?prs=needs_my_review&pr=${encodeURIComponent(key)}`;
+    const url = `/labs?prs=needs_my_review&pr=${encodeURIComponent(key)}`;
     render(url);
     const toggle = () => document.querySelector<HTMLButtonElement>('.prso-deferred-toggle')!;
     act(() => toggle().click());
@@ -161,7 +169,7 @@ describe('PrsOverlay search', () => {
       lanes: [...(RES as { lanes: PrLane[] }).lanes, lane('needs_my_review', [row({ lane: 'needs_my_review', repo: 'example-org/terraform', number: 28280, title: 'Envoy route', failingChecks: [] })])],
       deferred: [{ key: 'example-org/terraform#28280', until: new Date(Date.now() + 3_600_000).toISOString() }],
     };
-    render('/?prs=needs_my_review&pr=example-org%2Fterraform%2328280');
+    render('/labs?prs=needs_my_review&pr=example-org%2Fterraform%2328280');
     expect(document.querySelector('.prso-deferred-toggle')?.getAttribute('aria-expanded')).toBe('true');
     expect(document.querySelector('.prso-row.active .prso-row-title')?.textContent).toBe('Envoy route');
   });

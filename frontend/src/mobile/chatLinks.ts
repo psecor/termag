@@ -5,7 +5,7 @@ import type { Project } from '../types';
 import { installedAppMode, MOBILE_MEDIA_QUERY, TOUCH_MEDIA_QUERY } from './redirect';
 
 /** The tab bar's Chat tab: the simple UI's home. */
-export const CHAT_HOME_HREF = '/chat';
+export const CHAT_HOME_HREF = '/';
 
 /**
  * Whether a session has a conversation in the simple UI, so "Open in Chat"

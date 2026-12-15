@@ -11,6 +11,8 @@ import { prsApi, type PrFilePatch, type PrFiles, type PrThread } from '../../ser
 import { apiErrorText } from '../../utils/prPipeline';
 import { parsePatch } from '../../chat/diff';
 import { initials, withCode } from './reviewText';
+import { PersonAvatar } from '../../components/PersonAvatar';
+import { useAuth } from '../../contexts/AuthContext';
 import { Markdown } from '../../chat/Markdown';
 import { prDescription } from '../../utils/prDescription';
 
@@ -44,7 +46,8 @@ export function Thread({ t }: { t: PrThread }) {
       </button>
       {open && t.comments.map(c => (
         <div key={c.id} className="rv-comment">
-          <span className="rv-comment-av" aria-hidden="true">{initials(c.author)}</span>
+          {/* A bot's GraphQL login has no [bot] suffix, so it could match a person's own GitHub account: initials only. */}
+          <PersonAvatar githubLogin={c.bot ? null : c.author} look="plain" className="rv-comment-av" initials={initials(c.author)} />
           <div className="rv-comment-body">
             <div className="rv-comment-head">
               <span className="rv-comment-who">{c.author ?? 'someone'}</span>
@@ -64,10 +67,12 @@ export function Thread({ t }: { t: PrThread }) {
 }
 
 function Draft({ d }: { d: DraftComment }) {
+  const { user } = useAuth();
   return (
     <div className="rv-draft" role="note" aria-label={`Draft comment on line ${d.line}`}>
       <div className="rv-draft-head">
-        <span className="rv-comment-av" aria-hidden="true">{initials(d.who)}</span>
+        {/* A draft posts as the viewer, so it's their own photo, connected GitHub or not. */}
+        <PersonAvatar userId={user?.id} look="plain" className="rv-comment-av" initials={initials(d.who)} />
         <span>Draft · posts as {d.who}</span>
         {d.onRemove && <span className="rv-draft-acts"><Button variant="minimal" size="small" onPress={d.onRemove}>Leave it out</Button></span>}
       </div>

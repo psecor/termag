@@ -39,6 +39,11 @@ function render(el: React.ReactElement) {
   root = createRoot(host);
   act(() => root!.render(el));
 }
+/** Render and wait for the dock's terminal chunk (terminalChunk) to resolve. */
+async function renderSettled(el: React.ReactElement) {
+  root = createRoot(host);
+  await act(async () => { root!.render(el); await Promise.resolve(); await Promise.resolve(); });
+}
 const button = (text: string | RegExp) => [...document.querySelectorAll('button')].find(b => (typeof text === 'string' ? b.textContent?.trim() === text : text.test(b.textContent ?? '')));
 
 describe('ReviewDock', () => {
@@ -51,8 +56,8 @@ describe('ReviewDock', () => {
     render(dock(pane(2, 28576, { url: 'https://github.com/example-org/terraform/pull/28576' })));
     expect(host.querySelector('.review-dock-pr')?.textContent).toBe('terraform#28576');
   });
-  it('attaches its own session and marks that pane seen when its finished review is read', () => {
-    render(dock(pane(3, 648, { state: 'done', doneAt: '2026-10-27T00:00:00Z' }), { expanded: true }));
+  it('attaches its own session and marks that pane seen when its finished review is read', async () => {
+    await renderSettled(dock(pane(3, 648, { state: 'done', doneAt: '2026-10-27T00:00:00Z' }), { expanded: true }));
     const term = host.querySelector<HTMLElement>('[data-testid="terminal"]')!;
     expect(term.textContent).toBe('ada-termag-review-3');
     act(() => term.click());

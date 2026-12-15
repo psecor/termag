@@ -68,6 +68,7 @@ export function RepoStep({ title, catalog, onRetryCatalog, picked, onPicked, max
   }
 
   function onKeyDownCapture(e: React.KeyboardEvent) {
+    if (!e.currentTarget.contains(e.target as Node)) return;
     // Esc is Back here (the menu keeps the draft), not the popover's close nor the search's clear.
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onBack(); return; }
     // ↵ on an empty search is the step's action; with text, it picks the highlighted repository.

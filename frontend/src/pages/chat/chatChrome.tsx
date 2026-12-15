@@ -12,8 +12,17 @@ import type { ChatHistoryMode } from '../../chat/chatLayout';
 import type { SidePanelTab } from '../../chat/sidePanel';
 import type { AgentTabRef } from '../../chat/panelTabs';
 import { chatLiveKey } from '../../chat/chatLiveStatus';
-import { chatRowState } from '../../chat/rowState';
+import { chatRowState, sidebarLive } from '../../chat/rowState';
+import { useRowBox } from '../../chat/useRowBox';
+import { FLAGS, useFlag } from '../../flags';
 import { needsYouCount } from '../../chat/sidebarGroups';
+import { asAgent, foldAgentsOut, withAgents } from '../../chat/agentsOutOfSidebar';
+import { useSessionPins } from '../../chat/sessionPins';
+import { boxIsDown } from '../../chat/storedOpen';
+import { useSidebarView } from '../../chat/sidebarView';
+import { UNSAFE_LocationContext } from 'react-router-dom';
+import { itemForRoute } from '../../chat/openItems';
+import { rowKey as inboxRowKey } from '../../mobile/inbox';
 import { useSimpleDataIfAny } from './simpleData';
 
 export interface ChatChrome {
@@ -31,7 +40,7 @@ export interface ChatChrome {
    */
   sidePanel?: {
     open: boolean; toggle: () => void; show?: (tab: SidePanelTab) => void; revealDir?: (dir: string) => void; showAgent?: (agent: AgentTabRef) => void;
-    place?: string | null; showFile?: (id: string) => void; openInMain?: (file: { space: string; path: string }) => void;
+    place?: string | null; showFile?: (id: string) => void; openInMain?: (file: { space: string; path: string }, opts?: { reusesTab?: boolean }) => void;
   };
   /** The chrome refresh (simple-ui-chrome-refresh-enabled); off or absent, the chrome is as it was. */
   refresh?: boolean;
@@ -60,10 +69,58 @@ export function useNeedsYouCount(): number {
   const data = useSimpleDataIfAny();
   // The redesign's review sessions that are your call sit in Needs you too (reviewsData.tsx useYourCallReviews).
   const yourCall = useYourCallReviews();
+  // Under the redesign, as its list reads a session (ProjectsList.tsx): a session whose box is down is Not running, so
+  // what its open chat says of the box being down ("the box's agent is offline") doesn't count here either.
+  const redesign = useFlag(FLAGS.userProjects, false);
+  const boxOf = useRowBox(redesign);
   // Read loosely: a page's tests hand it only the parts of the data they use.
-  return useMemo(() => (data?.rows ? needsYouCount(data.rows, r => reviewCallKind(chatRowState(
-    r, data.live?.get(chatLiveKey(r.projectId, r.workstream)), data.setupOf?.get(r.projectId), data.unseen?.has(r.key) ?? false,
-  ).kind, yourCall.has(r.key))) : 0), [data, yourCall]);
+  // Under chat-agents-panel-enabled, as the list draws them (chat/agentsOutOfSidebar.ts): a session's agents are on its
+  // card, so an ask that needs you counts its session once.
+  const agentsOut = useFlag(FLAGS.chatAgentsPanel, false);
+  const keep = useAgentsKeptListed();
+  return useMemo(() => {
+    if (!data?.rows) return 0;
+    const own = (r: (typeof data.rows)[number]) => {
+      const live = data.live?.get(chatLiveKey(r.projectId, r.workstream));
+      const box = boxOf(r);
+      const st = chatRowState(r, redesign ? sidebarLive(r, live, box) : live, data.setupOf?.get(r.projectId), data.unseen?.has(r.key) ?? false, box);
+      return { ...st, kind: reviewCallKind(st.kind, yourCall.has(r.key)) };
+    };
+    // What keeps a quiet automation ask listed here: a row this count reads as working, needing you or setting up.
+    const needsKeys = new Set(data.rows.filter(r => {
+      const k = own(r).kind;
+      return k !== 'done' && k !== 'off';
+    }).map(r => r.key));
+    const fold = agentsOut ? foldAgentsOut(data.rows, data.links ?? [], keep, data.rows, needsKeys) : null;
+    return needsYouCount(fold ? fold.rows : data.rows, r => {
+      const agents = fold?.agentsOf.get(r.key);
+      return agents ? withAgents(own(r), agents.map(a => asAgent(own(a), a, boxIsDown(boxOf(a))))).kind : own(r).kind;
+    });
+  }, [data, yourCall, redesign, boxOf, agentsOut, keep]);
+}
+
+/**
+ * Under chat-agents-panel-enabled, which agents the list keeps as rows of their own, under their session
+ * (agentsOutOfSidebar.ts foldAgentsOut's `keep`): the open chat, and in the Projects view a pinned one, as the list keeps them. The
+ * rail and the phone's Sessions count fold with it, so they count what the list draws: an open or pinned ask that
+ * failed still needs you. The route is read from the router's context, which a page's tests may not have: no chat is
+ * open there.
+ */
+export function useAgentsKeptListed(): (r: { key: string; workstreamId?: string | null }) => boolean {
+  const location = useContext(UNSAFE_LocationContext)?.location;
+  const route = location ? itemForRoute(location.pathname, location.search) : null;
+  const openKey = route?.kind === 'chat' ? inboxRowKey(route.projectId, route.workstream) : null;
+  // Pins are the Projects view's (ChatSidebar.tsx showProjects); the tabs view keeps the open tab alone (OpenItems.tsx).
+  const { show } = useSidebarView();
+  const { refresh } = useChatChrome();
+  const projectsView = show === 'projects' && refresh === true;
+  // They count only with the agents out of the sidebar, in the Projects view: read them only then.
+  const agentsOut = useFlag(FLAGS.chatAgentsPanel, false);
+  const { pins } = useSessionPins(undefined, projectsView && agentsOut);
+  return useMemo(() => {
+    const pinned = new Set(projectsView ? (pins ?? []).map(p => p.workstreamId) : []);
+    return r => r.key === openKey || (r.workstreamId != null && pinned.has(r.workstreamId));
+  }, [openKey, pins, projectsView]);
 }
 
 /** "2 sessions need you", "1 session needs you". */

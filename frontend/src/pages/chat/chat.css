@@ -296,18 +296,7 @@
   background: var(--bg-elevated); border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--border)); box-shadow: 0 4px 14px rgba(var(--shadow-rgb), calc(0.3 * var(--shadow-strength)));
 }
 .chat-group.drop-denied:not(:has(.chat-item-li)) .chat-drop-note { position: static; transform: none; display: inline-block; margin: 2px 8px 6px; }
-/* Tooltips (Tooltips.tsx): a soft, rounded bubble like the menus, instead of the browser's box. One for a dialog
-   portalled out of .chat-root (data-tips: New session's box picker) goes over its backdrop (z-index 300). */
-.chat-tip[data-over] { z-index: 320; }
-.chat-tip {
-  position: fixed; z-index: 60; max-width: 300px; pointer-events: none; white-space: pre-line; overflow-wrap: anywhere;
-  padding: 5px 9px; border-radius: 8px; font-size: 12px; line-height: 1.4; color: var(--text-primary);
-  background: var(--bg-elevated); border: 1px solid var(--border); box-shadow: var(--shadow-popover);
-  font-family: var(--font-ui);
-  animation: chat-tip-in 0.12s ease-out;
-}
-@keyframes chat-tip-in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { .chat-tip { animation: none; } }
+/* Tooltips' bubble (.chat-tip) is in tooltips.css, beside Tooltips.tsx, which Lab mounts too. */
 
 /* The side panel's Files tool under the sidebar redesign (FilesTool.tsx): this browser's open file tabs over the
    explorer. The Open head's title lines up with the explorer's (14px in), its rows' icons under it; a row's close
@@ -342,14 +331,26 @@
 .ft .fx-panel-head .ft-switch:has(+ .ft-other-title) { margin-right: 4px; }
 .ft-empty { padding: 24px 12px; text-align: center; }
 .ft-empty p { color: var(--text-muted); font-size: 13px; margin: 6px 0 0; }
+/* Project files' pointer to the project's earlier files, among Other spaces: over the listing. */
+.fx-note.ft-earlier { flex-shrink: 0; margin: 0 0 2px; padding: 6px 12px; color: var(--text-secondary); font: 12.5px/1.45 var(--font-ui); }
+.lp-theme .ft-earlier .ft-earlier-link { font: inherit; color: var(--accent); cursor: pointer; }
+/* Over an earlier place, explored: what it is, and Use as Project files. */
+.ft-earlier-bar { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 0 12px 8px 0; }
+.ft-earlier-bar .fx-note.ft-earlier { flex: 1 0 100%; min-width: 0; margin: 0; }
+.ft-earlier-bar .ft-earlier-action { margin-left: 12px; }
+.ft-earlier-bar .ft-earlier-action + .ft-earlier-action { margin-left: 0; }
+.copy-project-files-progress { display: flex; align-items: center; gap: 8px; }
+.ft-earlier-bar .ft-earlier-action { flex-shrink: 0; }
+.use-project-files-who { margin-top: 4px; }
+/* Move the project's sessions along: the checkbox, then what stays and what its memory copy does, under it. */
+.move-sessions-option { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-family: var(--font-ui); }
+.lp-theme .move-sessions-option .move-sessions-check { font: 500 13px/1.4 var(--font-ui); color: var(--text); align-items: flex-start; }
+.lp-theme .move-sessions-option .move-sessions-note { font-size: 12.5px; line-height: 1.45; padding-left: 26px; }
 .ft-other { border-bottom: none; border-top: 1px solid var(--border); padding-bottom: 4px; max-height: 30%; }
 .ft-other .ft-row { width: 100%; }
 .fx-note .ft-retry { margin-left: 4px; vertical-align: baseline; }
 /* A move's outcome, under the explorer: "Moved run.png to My files.", or why it stayed. */
 .fx-note.ft-note { flex-shrink: 0; margin: 0; padding: 8px 14px; border-top: 1px solid var(--border); font-size: 12.5px; line-height: 1.4; }
-/* Home has no side panel: its open files are a card under the hint. */
-.ft.ft-home { flex: none; width: min(420px, 100%); box-sizing: border-box; margin: 20px auto 0; text-align: left; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-.ft.ft-home .ft-open { max-height: 320px; border-bottom: none; }
 /* Other spaces' rows are LaunchPad's Button, so its centring, radius and fill give way to the row's. */
 .lp-theme .fx-row.ft-pick { justify-content: flex-start; border-radius: 6px; background: none; color: var(--text-primary); font-weight: inherit; }
 .lp-theme .fx-row.ft-pick[data-hovered] { background: var(--bg-elevated); }
@@ -486,6 +487,10 @@
 .fv-header[data-compact] .fv-wide-group { position: absolute; top: 0; right: 0; width: max-content; visibility: hidden; pointer-events: none; }
 .fv-header[data-compact] .fv-more { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-width: 32px; }
 .fv-tools { display: contents; }
+/* Expand (or Back to panel) and Open in new window: never folded into ⋮ (SpaceFileView.tsx). */
+.fv-shared { display: flex; align-items: stretch; gap: 6px; flex-shrink: 0; }
+/* A file's own window (Open in new window): its way back, at the header's right. */
+.fv-bring-back { flex-shrink: 0; }
 /* A new tab's recents, when Files is in the side panel. */
 .nt-head { margin: 4px 0 10px; font-size: 13px; font-weight: 600; color: var(--text-muted); }
 .nt-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -548,7 +553,7 @@
   .fv-crumb-link { min-height: 44px; padding: 0 6px; }
   /* 44px to land on, overlapping the (inert) separator after it, so the "…" sits as close to it as on a desktop. */
   .fv-crumb-more { min-width: 44px; margin-right: -13px; position: relative; z-index: 1; }
-  .fv-icon-btn, .fv-share .btn-ghost, .fv-tools .chat-side-toggle, .fv-header[data-compact] .fv-more { min-height: 44px; min-width: 44px; }
+  .fv-icon-btn, .fv-share .btn-ghost, .fv-tools .chat-side-toggle, .fv-header[data-compact] .fv-more, .chat-page-close { min-height: 44px; min-width: 44px; }
   .fv-share-skip { min-height: 44px; font-size: 14px; }
   .fv-share-skip input { width: 20px; height: 20px; }
 }
@@ -564,6 +569,23 @@
    each a gutter number and the line. Without wrap the lines scroll sideways
    and the gutter stays put. */
 .fv-code { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg-base); }
+
+/* A *.ui.json or *.ui.jsonl dashboard (SpaceDashboard.tsx): a bar with Formatted / Source, then the file. */
+.fv-dash { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.fv-dash-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  padding: 4px 8px 4px 12px; border-bottom: 1px solid var(--border); background: var(--bg-surface);
+  font-family: var(--font-ui);
+}
+.fv-dash-kind { color: var(--text-secondary); font-size: 12px; }
+/* What a dashboard's sources left out, or why its live data can't be had (chat/dashboardData.ts). */
+.fv-dash-note { flex: 1; min-width: 0; color: var(--text-secondary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fv-dash-formatted { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.fv-dash-formatted[hidden] { display: none; }
+.fv-dash-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 20px; }
+/* A dashboard's popovers, menus and tooltips (FormattedOrSource): on the page; Source hides them. */
+.fv-dash-layers[hidden] { display: none; }
+.fv-dash-body > .genui-surface, .fv-dash-body > .genui-fallback { max-width: 1200px; margin: 0 auto; }
 .cv { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .cv-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
@@ -789,6 +811,21 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-status-row > .chat-status { flex: 1; min-width: 0; padding: 2px 0 2px 16px; }
 /* One line is always kept for those notes (11px at 1.45, plus the note's 4px top padding). */
 .chat-composer-notes { min-height: 20px; }
+.chat-goal { display: flex; justify-content: flex-end; padding: 3px 10px 0; }
+.chat-goal .chat-goal-chip { color: var(--accent); font-size: 12px; min-width: 0; max-width: 100%; }
+.chat-goal .chat-goal-chip[data-status="blocked"] { color: var(--warning); }
+.chat-goal-objective { color: var(--text-secondary); min-width: 0; max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-goal-panel {
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(60vh, 320px);
+  overflow: auto;
+  padding: 0;
+  font-size: 13px;
+}
+.chat-goal-panel [role="dialog"] { padding: 12px; }
+.chat-goal-panel textarea { width: 100%; resize: vertical; }
+.chat-goal-panel p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-goal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 /* Working (thinking, running a tool, writing) keeps the base grey, the same as "Idle · your turn":
    green read as too bright. The spinner in front of it (.sdk-spinner, currentColor) takes the same grey. */
 .chat-status[data-tone="waiting"] { color: var(--warning); }
@@ -797,12 +834,14 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-keys { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 6px; }
 /* The composer is one borderless surface: images, the text, then a bar of
    controls. Focus shows as a lift in the surface and the caret, not a ring. */
+/* The composer's corners, which the card above it matches (chat/tips/tips.css). */
+:root { --chat-composer-radius: 20px; }
 .chat-composer {
   display: flex;
   flex-direction: column;
   min-width: 0;
   background: var(--bg-surface);
-  border-radius: 20px;
+  border-radius: var(--chat-composer-radius);
   transition: background-color 0.15s ease;
 }
 .chat-composer:focus-within { background: color-mix(in srgb, var(--bg-surface) 65%, var(--bg-elevated)); }
@@ -846,6 +885,7 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-icon-btn:disabled { opacity: 0.4; cursor: default; }
 .chat-send-btn { background: var(--accent-dim); color: var(--text-on-fill); animation: chat-send-in 0.14s ease-out; }
 .chat-send-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent-dim) 82%, var(--text-on-fill)); }
+.chat-compose-end .chat-delivery-btn { width: auto; padding-inline: 8px; font-size: 12px; }
 .chat-send-btn:disabled { opacity: 0.45; cursor: default; }
 .chat-stop-btn { background: var(--text-primary); color: var(--bg-base); }
 .chat-stop-btn:hover { background: color-mix(in srgb, var(--text-primary) 80%, var(--text-on-fill)); }
@@ -857,7 +897,8 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
    inner one for the fullest plan window, each in its own colour (the popover's bars share
    it) until it turns amber, then red, as it fills; and a popover with the numbers. Both
    colours clear 3:1 on the composer and the popover. */
-.chat-ring { position: relative; display: flex; flex-shrink: 0; --ring-context: var(--accent); }
+.chat-ring, .chat-ring-pop { --ring-context: var(--accent); }
+.chat-ring { position: relative; display: flex; flex-shrink: 0; }
 .chat-ring-btn svg { display: block; }
 .chat-ring-track { stroke: var(--bg-active); }
 /* A plan window near or at its limit with no number to fill (an Enterprise seat's extra usage). */
@@ -869,22 +910,26 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-ring-arc[data-kind="plan"] { stroke: var(--ring-plan); }
 .chat-ring-arc[data-tone="warn"] { stroke: var(--warning); }
 .chat-ring-arc[data-tone="danger"] { stroke: var(--danger); }
+/* LaunchPad's Popover (ContextRing.tsx), anchored above the ring with its arrow; React Aria places it and keeps it
+   8px inside the viewport. A fixed width, so it never grows with its numbers, and never wider than a phone. */
 .chat-ring-pop {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
-  z-index: 20;
-  width: 272px;
+  width: min(272px, calc(100vw - 16px));
   box-sizing: border-box;
-  padding: 12px 14px;
-  background: var(--bg-elevated);
   color: var(--text-primary);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  box-shadow: 0 8px 24px rgba(var(--shadow-rgb), calc(0.28 * var(--shadow-strength)));
+  /* Portaled to the body, so out of .chat-root's font. */
+  font-family: var(--font-ui);
   font-size: 12px;
   text-align: left;
+  /* It doesn't scroll, so LaunchPad's arrow, outside its box, isn't clipped: its dialog does, as a flex child held
+     to the height React Aria allows the popover (its inline max-height). */
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
 }
+/* The arrow is the popover's colour, which is the composer's too: termag's border draws its edges in every palette. */
+.lp-theme.chat-ring-pop > [data-placement] svg { stroke: var(--border); }
+/* LaunchPad pads a dialog's popover 8px: with this, the content is 12px by 14px in, as before. */
+.chat-ring-pop .chat-ring-dialog { padding: 4px 6px; outline: none; min-height: 0; flex: 1 1 auto; overflow-y: auto; }
 .chat-ring-head { font-size: 13px; font-weight: 600; color: var(--text-primary); }
 .chat-ring-sub { color: var(--text-secondary); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-ring-row { display: flex; justify-content: space-between; gap: 10px; color: var(--text-secondary); margin-top: 6px; white-space: nowrap; }
@@ -893,7 +938,32 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-ring-row b { color: var(--text-primary); font-weight: 500; flex-shrink: 0; }
 .chat-ring-row b[data-tone="warn"] { color: var(--warning); }
 .chat-ring-row b[data-tone="danger"] { color: var(--danger); }
+/* Claude's breakdown (ContextRing.tsx): a row for what its total doesn't count (deferred tools, free space) reads quieter. */
+.chat-ring-part[data-muted] b { color: var(--text-secondary); font-weight: 400; }
 .chat-ring-note { font-size: 11px; color: var(--text-secondary); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* When Claude compacts by itself (ContextRing.tsx): a sentence, so it may wrap rather than lose its figure to an ellipsis. */
+.chat-ring-autocompact, .chat-ring-handoff-when { white-space: normal; }
+/* The Usage section's numbers (ContextRing.tsx UsageRows): two columns, each cell one line. */
+.chat-ring-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 16px; }
+.chat-ring-cell { display: flex; justify-content: space-between; gap: 8px; color: var(--text-secondary); margin-top: 6px; white-space: nowrap; min-width: 0; }
+.chat-ring-cell b { color: var(--text-primary); font-weight: 500; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+/* Claude's breakdown after each reply (ContextRing.tsx ReadingRows): the window as one stacked bar, each category in
+   its colour, the autocompact buffer hatched and free space the bare track; each row's swatch matches its segment. */
+.chat-ring-stack { display: flex; height: 8px; border-radius: 4px; background: var(--bg-active); overflow: hidden; margin: 8px 0 2px; gap: 1px; }
+.chat-ring-stack i { display: block; height: 100%; min-width: 0; flex-shrink: 0; }
+.chat-ring-stack i[data-tone="free"] { background: transparent; }
+.chat-ring-swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; align-self: center; margin-right: -4px; }
+.chat-ring-part .chat-ring-row-label { flex: 1; }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="messages"] { background: var(--ring-context); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="system"] { background: var(--ring-plan); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="tools"] { background: color-mix(in srgb, var(--ring-plan) 60%, var(--bg-elevated)); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="mcp"] { background: var(--success); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="agents"] { background: color-mix(in srgb, var(--success) 55%, var(--bg-elevated)); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="memory"] { background: var(--warning); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="skills"] { background: color-mix(in srgb, var(--warning) 55%, var(--bg-elevated)); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="other"] { background: var(--text-secondary); }
+:is(.chat-ring-stack i, .chat-ring-swatch)[data-tone="buffer"] { background: repeating-linear-gradient(135deg, var(--text-muted) 0 2px, transparent 2px 4px); }
+.chat-ring-swatch[data-tone="free"] { background: var(--bg-active); }
 .chat-ring-sep { border: none; border-top: 1px solid var(--border); margin: 10px 0 8px; }
 .chat-ring-window + .chat-ring-window { margin-top: 4px; }
 .chat-ring-meter { height: 6px; border-radius: 3px; background: var(--bg-active); overflow: hidden; margin-top: 6px; }
@@ -901,13 +971,13 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-ring-meter[data-kind="plan"] i { background: var(--ring-plan); }
 .chat-ring-meter[data-tone="warn"] i { background: var(--warning); }
 .chat-ring-meter[data-tone="danger"] i { background: var(--danger); }
-/* The popover's actions: the app's btn-tiny buttons in one row. */
+/* The popover's actions: LaunchPad's small buttons in one row (ContextRing.tsx ContextActions). */
 .chat-ring-actions { display: flex; gap: 6px; }
-/* Two looks only (contextRingCss.test.ts): an enabled context button wears btn-tiny's own
+/* Two looks only (contextRingCss.test.ts): the divider's Resume wears btn-tiny's own
    hover look at rest, so hovering changes nothing; disabled is btn-tiny:disabled. */
-.chat-ring-actions .btn-tiny:not(:disabled), .sdk-divider .btn-tiny:not(:disabled) { color: var(--text-primary); border-color: var(--text-secondary); }
+.sdk-divider .btn-tiny:not(:disabled) { color: var(--text-primary); border-color: var(--text-secondary); }
 /* And a disabled one keeps btn-tiny's resting colours under the pointer too (btn-tiny:hover would brighten it). */
-.chat-ring-actions .btn-tiny:disabled, .sdk-divider .btn-tiny:disabled { color: var(--text-muted); border-color: var(--border); }
+.sdk-divider .btn-tiny:disabled { color: var(--text-muted); border-color: var(--border); }
 .chat-icon-btn:focus-visible, .chat-send-btn:focus-visible, .chat-stop-btn:focus-visible, .chat-stop-caret:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -962,6 +1032,28 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-stop-menu-hint { font-size: 11px; color: var(--text-muted); }
 .chat-composer-note { font-size: 11px; color: var(--text-muted); padding-top: 4px; }
 .chat-composer-note[data-error] { color: var(--danger); }
+/* Queue's held messages (HeldMessages.tsx): a card above the composer, a row each. */
+.chat-held {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border-radius: 14px;
+  padding: 8px 10px 8px 14px;
+  margin-bottom: 6px;
+}
+.chat-held-head { display: flex; align-items: center; gap: 8px; }
+.chat-held-title { flex: 1 1 auto; min-width: 0; color: var(--text-muted); font-size: 12px; }
+.chat-held-list { list-style: none; margin: 4px 0 0; padding: 0; }
+.chat-held-row { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+.chat-held-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-held-note { flex: 0 0 auto; color: var(--text-muted); font-size: 11px; }
+.chat-held-edit, .chat-held-delete { flex: 0 0 auto; }
+/* The row whose message is back in the composer (its pencil): one step off the surface, so it reads as the one open. */
+.chat-held-row[data-editing] { padding: 0 6px; border-radius: 8px; background: var(--bg-surface); }
+.chat-held-row[data-editing] .chat-held-text { font-style: italic; }
+.chat-held-hint { margin-top: 2px; color: var(--text-muted); font-size: 11px; }
+.chat-held-hint a { color: var(--accent); }
 .chat-composer-bar { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 2px 8px 8px; }
 .chat-composer-bar .chat-composer-note { padding-top: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-composer-bar .chat-compose-actions { margin-left: auto; }
@@ -969,12 +1061,13 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
    viewer's narrow chat. Below 480px, where the model, the note that a change applies from the
    next message and the actions no longer share a line, the note takes a line of its own above
    the controls rather than an ellipsis between them, and the model takes what the actions
-   leave, from a basis of 0, so the actions never wrap. */
+   leave, from a basis of 0. */
 .chat-composer { container: composer / inline-size; }
 @container composer (max-width: 479px) {
   .chat-composer-bar { flex-wrap: wrap; row-gap: 0; }
   .chat-composer-bar > .chat-composer-note { order: -1; flex: 1 0 100%; padding: 0 10px 2px; }
   .chat-composer-bar > .chat-compose-model { flex: 1 1 0; }
+  .chat-compose-actions:has(> .chat-goal-icon) { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
 }
 /* A 320 or 360px phone: the round buttons keep their size, without the gaps between them. */
 @container composer (max-width: 359px) {
@@ -1022,6 +1115,9 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
   padding: 32px 20px;
 }
 /* Desktop: the Chats button is absent, so the composer stays the page's flex item. */
+@media (min-width: 768px) {
+  .chat-new-page[data-composer-resize] { align-items: safe center; }
+}
 .chat-new-stack { display: contents; }
 .chat-new-card { width: 100%; max-width: 640px; display: flex; flex-direction: column; gap: 14px; }
 /* Holds New session's drop overlay (.chat-drop-overlay) over the card. */
@@ -1104,6 +1200,38 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 }
 .chat-compose-menu { left: 0; right: 0; top: calc(100% + 6px); padding: 8px; }
 .chat-compose-model-menu { left: 0; bottom: calc(100% + 6px); min-width: 240px; max-height: min(70vh, 560px); padding: 6px; }
+.chat-model-pinned {
+  /* The model list scrolls and everything under it (Effort, the switch note) stays put: nothing scrolls out of reach.
+     Only the model picker's menu: the permissions menu shares .chat-compose-model-menu and scrolls whole. */
+  display: flex;
+  flex-direction: column;
+}
+.chat-model-pinned > * { flex: none; }
+.chat-model-pinned > .chat-model-results { flex: 0 1 auto; min-height: 88px; }
+/* In a window too short for the list's 88px plus the pinned parts, the menu scrolls whole and Effort sticks to its
+   bottom (opaque, so nothing shows through it). */
+.chat-model-pinned > .chat-effort { position: sticky; bottom: 0; background: var(--bg-elevated); }
+.chat-model-results { overflow: auto; overscroll-behavior: contain; }
+/* A fade only toward more to scroll (chat/ModelPicker.tsx sets the attributes). */
+.chat-model-results[data-more-above] { mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
+.chat-model-results[data-more-below] { mask-image: linear-gradient(to top, transparent 0, #000 14px); }
+.chat-model-results[data-more-above][data-more-below] { mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%); }
+.chat-compose-model-searchable {
+  width: min(720px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: none;
+  container-type: inline-size;
+}
+.chat-model-toolbar {
+  display: flex; align-items: center; flex: none; gap: 10px; padding: 4px 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.chat-model-search { flex: 1; min-width: 0; }
+@container (max-width: 440px) {
+  .chat-model-toolbar { flex-direction: column; align-items: stretch; gap: 5px; }
+}
+.chat-model-search-group { display: flex; align-items: center; color: var(--text-secondary); }
+.chat-model-search input { flex: 1; min-width: 0; }
 /* No room above the pill (chat/ModelPicker.tsx modelMenuPlacement): the menu opens below it. */
 .chat-compose-model-menu[data-below] { bottom: auto; top: calc(100% + 6px); }
 .chat-compose-search, .chat-compose-paste input {
@@ -1136,6 +1264,9 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
   overflow-wrap: anywhere;
 }
 .chat-compose-option:hover, .chat-compose-option[aria-selected="true"] { background: var(--bg-active); }
+/* Fireworks Auto's row: the mode's name, then what it does. */
+.chat-model-auto-row { display: grid; gap: 2px; min-width: 0; }
+.chat-model-auto-description { color: var(--text-secondary); font-size: 12px; line-height: 1.35; white-space: normal; }
 /* The repository multi-select (RepoPicker with onToggle): LaunchPad's ListBox,
    its rows' check boxes and its section headers, in termag's colours and the
    UI font. Only the tokens they read are mapped, here and nowhere else. */
@@ -1160,10 +1291,12 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
   max-height: none;
 }
 .chat-repo-option { overflow-wrap: anywhere; }
-.chat-compose-option-group { color: var(--text-secondary); font-size: 12px; padding: 8px 8px 4px; border-top: 1px solid var(--border); margin-top: 4px; }
+/* A model section's heading (chat/ModelPicker.tsx): LaunchPad's section+section border is the one divider. */
+.chat-compose-option-group { color: var(--text-secondary); font-size: 12px; padding: 4px 8px; }
+/* What a switch between Claude and GPT means, under the model list. */
+.chat-compose-switch-note { color: var(--text-muted); font-size: 12px; padding: 6px 10px 8px; border-top: 1px solid var(--border); }
 /* The model menu's Model and Effort sections (chat/ModelPicker.tsx). */
 .chat-compose-option-heading { color: var(--text-muted); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; padding: 6px 8px 4px; }
-.chat-compose-option-check { margin-left: auto; flex-shrink: 0; color: var(--accent); }
 
 /* Effort (chat/EffortSlider.tsx): LaunchPad's Slider, its stylesheet cut to the
    Slider's rules (src/launchpad/launchpadCss.ts), in termag's colours. Only the
@@ -1201,17 +1334,21 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-effort-thumb { z-index: 1; cursor: grab; }
 .chat-effort-thumb[data-dragging] { cursor: grabbing; }
 .chat-effort-track { cursor: pointer; }
+.chat-effort-slider { padding-bottom: 14px; }
+/* One mark per level the model takes, in a row under the track, at the stop's own share of the track (the thumb's);
+   the chosen level's mark is taller and in the text colour, those below it a step lighter. */
 .chat-effort-tick {
   position: absolute;
-  top: 50%;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
+  top: calc(50% + 8px);
+  width: 2px;
+  height: 6px;
+  border-radius: 1px;
   background: var(--text-muted);
-  transform: translate(-50%, -50%);
+  transform: translateX(-50%);
   pointer-events: none;
 }
-.chat-effort-tick[data-reached] { background: var(--text-on-fill); opacity: 0.7; }
+.chat-effort-tick[data-reached] { background: var(--text-secondary); }
+.chat-effort-tick[data-selected] { height: 9px; width: 3px; background: var(--text-primary); }
 /* Default: no level, so nothing filled; the thumb waits hollow mid-track. */
 .chat-effort[data-default] .chat-effort-fill { visibility: hidden; }
 .chat-effort[data-default] .chat-effort-thumb { background: var(--bg-elevated); border: 2px solid var(--text-muted); box-shadow: none; }
@@ -1299,8 +1436,12 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 }
 /* ── SDK chat (pages/chat/SdkChatView.tsx) ──────────────── */
 .sdk-transcript { gap: 14px; }
-.sdk-user { align-self: flex-end; max-width: 75%; display: flex; flex-direction: column; align-items: flex-end; }
+.sdk-user { align-self: flex-end; max-width: 75%; display: flex; flex-direction: column; align-items: flex-end; position: relative; }
 .sdk-user-bubble {
+  /* Never wider than the column it sits in: a one-line quote (nowrap) would otherwise size the bubble to its whole
+     text and spill left of the transcript. */
+  max-width: 100%;
+  box-sizing: border-box;
   background: var(--accent-dim);
   color: var(--text-on-fill);
   padding: 8px 12px;
@@ -1308,7 +1449,209 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.sdk-user[data-pending] .sdk-user-bubble { opacity: 0.7; }
+.sdk-user[data-pending] .sdk-user-bubble,
+.sdk-user[data-pending] .sdk-session-message { opacity: 0.7; }
+/* Inline quote-replies: a sent message's `>` quotes (chat/BubbleQuote.tsx), one
+   line each with a muted rule until clicked open, the reply under each. Drawn from currentColor so they read on the
+   blue bubble and the refresh's quiet one alike. */
+.sdk-quote {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; column-gap: 8px; align-items: start; min-width: 0;
+  /* An inset block a step off the bubble's own colour, whichever colour that is. */
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border-radius: 8px;
+  padding: 4px 4px 4px 8px;
+}
+.sdk-quote[data-expandable]:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
+/* The composer card's badge (.chat-quote-n), lined up with the quote's first line. On the blue bubble (no refresh) the accent badge
+   would vanish into it, so it takes a light fill there. */
+.sdk-quote-n { margin-top: 2px; }
+.sdk-user-bubble:not(.genui-action-bubble) .sdk-quote-n { background: color-mix(in srgb, currentColor 22%, transparent); color: inherit; }
+.chat-root[data-chrome='refresh'] .sdk-quote-n { background: var(--accent-dim); color: var(--text-on-fill, #fff); }
+.sdk-quote-text {
+  all: unset;
+  box-sizing: border-box;
+  min-width: 0;
+  font-size: 0.92em;
+  line-height: 20px;
+  opacity: 0.8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sdk-quote[data-open] .sdk-quote-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sdk-quote[data-code] .sdk-quote-text { font-family: var(--font-mono); font-size: 0.85em; }
+.sdk-quote-text code { font-family: var(--font-mono); font-size: 0.9em; }
+.sdk-quote[data-expandable] .sdk-quote-text { cursor: pointer; }
+.sdk-quote[data-expandable]:hover .sdk-quote-text { opacity: 1; }
+.sdk-quote-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.sdk-quote-jump { flex: none; margin: -2px 0; }
+/* A quote that fits its line has no toggle, so its jump shows only while it's hovered or has focus, and is always there on
+   touch, which has no hover. A quote that opens has the jump only once it's open; the button keeps its place in the grid either way. */
+.sdk-quote:not([data-open]) .sdk-quote-jump { opacity: 0; }
+.sdk-quote[data-expandable]:not([data-open]) .sdk-quote-jump { visibility: hidden; }
+.sdk-quote:not([data-open]):is(:hover, :focus-within) .sdk-quote-jump { opacity: 1; }
+@media (hover: none) { .sdk-quote:not([data-open]) .sdk-quote-jump { opacity: 1; } }
+.sdk-quote-reply { white-space: pre-wrap; }
+/* Tight inside a quote/reply pair, clear between pairs. */
+.sdk-quote + .sdk-quote-reply { margin-top: 4px; }
+.sdk-quote-reply + .sdk-quote { margin-top: 12px; }
+.sdk-quote + .sdk-quote { margin-top: 6px; }
+/* A quote's source, lit for a moment by a jump (chat/useQuoteJump.ts). */
+::highlight(quote-jump) { background-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.chat-quote-note { padding: 0 16px 6px; text-align: center; font-size: 13px; color: var(--text-secondary); }
+/* A parked box's Start box above the composer (components/StartBoxNotice.tsx). */
+.chat-start-box { justify-content: center; padding: 0 16px 8px; font-size: 13px; color: var(--text-secondary); }
+.chat-claude-login-start { font-size: 13px; color: var(--text-secondary); }
+/* The composer's quotes (pages/chat/QuoteReply.tsx): one line each, × on it, the reply under it. About four fit
+   before the stack scrolls inside itself, so the transcript stays in view. */
+.chat-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 232px;
+  overflow-y: auto;
+  /* Inside the composer's rounded box: the scroll box starts below its corner, and the scrollbar (the chat's thin
+     one, on a clear track) sits in a gutter that is always kept, so the cards' right edge and × line up with the
+     composer's content edge, 12px in, whether or not it shows. */
+  margin: 8px 6px 0 0;
+  padding: 2px 0 2px 12px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  scroll-padding-block: 16px;
+}
+.chat-quotes::-webkit-scrollbar-track { background: transparent; }
+/* Two stacks in one composer (quotes waiting beside page comments): each scrolls at half the height, so the
+   two together never take more than one does, and Send stays on screen (Devin, #2803). */
+.chat-quotes:has(~ .chat-quotes), .chat-quotes ~ .chat-quotes { max-height: 116px; }
+/* More above or below: the stack's edge fades out. */
+.chat-quotes[data-more-above] { mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
+.chat-quotes[data-more-below] { mask-image: linear-gradient(to top, transparent 0, #000 14px); }
+.chat-quotes[data-more-above][data-more-below] { mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%); }
+.chat-quote { background: color-mix(in srgb, var(--bg-base) 70%, transparent); border-radius: 10px; padding: 4px 4px 2px 10px; flex: none; }
+/* Inset, so the scrolling stack never clips it: first, last or scrolled. */
+.chat-quote:focus-within { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+/* A card is a grid: the number badge is the quote's only marker, inline before its text, and the reply box sits under
+   the text in the same column, so the card reads as a quote with its reply beneath. × ends the quote's line. The line
+   wrapper adds no box of its own (display: contents), so the badge's width, one digit or two, sets the column. */
+.chat-quote { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; column-gap: 8px; align-items: center; }
+.chat-quote-line { display: contents; }
+.chat-quote-text {
+  all: unset;
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-quote[data-code] .chat-quote-text { font-family: var(--font-mono); font-size: 12px; white-space: pre; }
+/* A quote of a page beside the chat: its words whole, wrapped, as they'll go; nothing to click (QuoteCards). */
+.chat-quote-text[data-whole] { cursor: auto; white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; }
+.chat-quote-text code { font-family: var(--font-mono); font-size: 0.9em; }
+.chat-quote-text:hover { color: var(--text-primary); }
+.chat-quote-text:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.chat-quote-remove { flex: none; }
+.chat-quote-reply {
+  display: block;
+  grid-column: 2 / -1;
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  overflow: hidden;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-family: var(--font-ui);
+  font-size: 15px;
+  line-height: 1.45;
+  padding: 2px 6px 4px 0;
+}
+.chat-quote-reply::placeholder { color: var(--text-muted); }
+/* A page comment thread in the stack (QuoteReply.tsx CommentCards): shaped like a quote, its top line the words
+   on the page it's on, after the comment mark, and the comment itself under it where a quote has its reply. One line
+   each: the writer and the reply count stay, the comment's words are cut. */
+.chat-quote-comment { padding-bottom: 4px; }
+.chat-quote-comment .chat-quote-text { display: flex; align-items: center; gap: 6px; }
+/* A flex row clips but draws no ellipsis itself, so the words do (Bugbot, #2803). */
+.chat-quote-words { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-quote-kind { flex: none; color: var(--text-muted); }
+.chat-quote-said { grid-column: 2 / -1; display: flex; align-items: baseline; gap: 6px; min-width: 0; padding: 2px 6px 0 0; font-size: 13px; line-height: 1.45; color: var(--text-primary); }
+.chat-quote-who { flex: none; font-weight: 600; white-space: nowrap; }
+.chat-quote-body { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.chat-quote-more { flex: none; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+/* The composer's "Add N" (QuoteReply.tsx CommentOffer): the file's open threads not in the message yet, one line above
+   the stack, next to the Send they go with. */
+.chat-comment-offer { display: flex; align-items: center; gap: 8px; margin: 6px 12px 0; font-size: 12.5px; color: var(--text-secondary); }
+.chat-comment-offer-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* The Reply chip a transcript selection offers (QuoteChip): floating above the selection, or docked above the
+   composer on a phone. Its key is drawn beside the label. */
+.chat-quote-chip { position: fixed; z-index: 40; transform: translateX(-50%); filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.35)); }
+.chat-quote-chip[data-docked] { position: static; transform: none; display: flex; justify-content: center; padding: 0 16px 8px; filter: none; }
+.chat-quote-kbd { margin-left: 6px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-active); color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; line-height: 16px; }
+/* While a quote is in the composer, its source reads as an inline comment (chat/useQuoteMarks.ts): a soft accent tint
+   with an accent underline, which the browser's selection colour never has, and a numbered pin at its end matching its
+   card. Hovering a card or its span lights both; a click on either moves the cursor to its reply. */
+::highlight(quote-reply) {
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  text-decoration: underline 2px color-mix(in srgb, var(--accent) 65%, transparent);
+  text-underline-offset: 4px;
+}
+::highlight(quote-reply-hot) {
+  background-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  text-decoration: underline 2px var(--accent);
+  text-underline-offset: 4px;
+}
+.chat-transcript[data-quote-over] { cursor: pointer; }
+.sdk-transcript[data-quote-marks] { position: relative; }
+.chat-quote-marks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.chat-quote-mark, .chat-quote-n {
+  box-sizing: border-box;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent-dim);
+  color: var(--text-on-fill, #fff);
+  font: 600 10px/16px var(--font-ui);
+  text-align: center;
+}
+.chat-quote-mark { position: absolute; pointer-events: auto; cursor: pointer; box-shadow: 0 0 0 2px var(--bg-primary); transition: transform 0.12s ease, background-color 0.12s ease; }
+.chat-quote-mark:hover, .chat-quote-mark[data-hot] { background: var(--accent); transform: scale(1.15); }
+.chat-quote-mark:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chat-quote-n { flex: none; }
+.chat-quote[data-hot] { background: color-mix(in srgb, var(--accent) 9%, var(--bg-base)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.chat-quote[data-hot] .chat-quote-n { background: var(--accent); }
+/* The card that just took the cursor (a click on its span or marker, or a new quote): a brief inset pulse. */
+@keyframes chat-quote-pulse {
+  0% { background: color-mix(in srgb, var(--accent) 24%, var(--bg-base)); box-shadow: inset 0 0 0 2px var(--accent); }
+  100% { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+}
+.chat-quote[data-pulse] { animation: chat-quote-pulse 0.9s ease-out; }
+@media (prefers-reduced-motion: reduce) { .chat-quote[data-pulse] { animation: none; } .chat-quote-mark { transition: none; } }
+/* A `termag send` message (SessionMessageBubble.tsx): another session talking, not a typed prompt. */
+.sdk-session-message {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 14px 14px 4px 14px;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  max-width: 100%;
+}
+.sdk-session-message-head { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; font-size: 0.82em; color: var(--text-muted); margin-bottom: 4px; }
+.sdk-session-message-from { font-weight: 600; color: var(--accent); }
+.sdk-session-message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sdk-session-message-foot { margin-top: 6px; font-size: 0.82em; color: var(--text-muted); overflow-wrap: anywhere; }
+.sdk-session-message-foot code { font-family: var(--font-mono); color: var(--text-secondary); }
 /* An existing chat's transcript while its history loads (TranscriptSkeleton):
    prompt and reply shapes at the transcript's own sizes, quietly pulsing. */
 .chat-skeleton { display: contents; }
@@ -1324,7 +1667,13 @@ button.chat-foot-link { background: none; border: none; padding: 0; font: inheri
 .chat-earlier { align-self: center; }
 .chat-earlier[data-fallback]:not(:focus-visible) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; border: 0; }
 .chat-earlier-error { align-self: center; margin: 0; font-size: 12px; color: var(--text-muted); }
+/* A pane chat's earlier messages (PaneEarlier.tsx): the transcript's turns, then a seam where the screen's take over. */
+.chat-pane-earlier { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.chat-pane-earlier-seam { display: flex; align-items: center; gap: 10px; font: 12px var(--font-ui); color: var(--text-muted); }
+.chat-pane-earlier-seam::before, .chat-pane-earlier-seam::after { content: ''; flex: 1; border-top: 1px solid var(--border); }
 .sdk-user-note { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+/* A queued bubble's edit and delete (chat-queue-edit-v1): under its note, beside each other at the bubble's end. */
+.sdk-user-queued-acts { display: flex; align-items: center; gap: 2px; margin-top: 2px; }
 .sdk-images { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-bottom: 4px; }
 .sdk-image {
   display: flex; align-items: center; justify-content: center;
@@ -1436,11 +1785,46 @@ a.sdk-image { cursor: zoom-in; }
 .sdk-error { color: var(--danger); font-size: 13px; border-left: 2px solid var(--danger); padding-left: 8px; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .sdk-error-hint { color: var(--text-primary); }
 .sdk-error-raw { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+/* A command or path in an error (ChatError): code; the sentence around it stays in the UI font. */
+.sdk-error code { font-family: var(--font-mono); font-size: 0.92em; overflow-wrap: anywhere; }
+/* What a review turn's agent asks before it runs something (ApprovalCard): the UI font, the command as code, LaunchPad's buttons. */
+.sdk-approval { align-self: stretch; font-family: var(--font-ui); font-size: 13px; color: var(--text-primary); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; background: var(--bg-elevated); }
+.sdk-question { align-self: stretch; font-family: var(--font-ui); font-size: 13px; color: var(--text-primary); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--bg-elevated); }
+.sdk-question[data-state="answered"] { border-left-color: var(--border); opacity: 0.85; }
+.sdk-question-head { font-weight: 600; }
+.sdk-question-one { display: flex; flex-direction: column; gap: 4px; }
+.sdk-question-header { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
+.sdk-question-q { overflow-wrap: anywhere; }
+.sdk-question-options { display: flex; flex-direction: column; gap: 4px; }
+.sdk-question-option { align-items: flex-start; }
+.sdk-question-label { font-weight: 500; }
+.sdk-question-desc { display: block; color: var(--text-secondary); font-size: 12px; }
+.sdk-question-text { max-width: 420px; }
+.sdk-question-answer { color: var(--text-secondary); overflow-wrap: anywhere; }
+.sdk-question-outcome, .sdk-question-note { color: var(--text-secondary); font-size: 12px; }
+.sdk-question-error, .sdk-question-limit { color: var(--danger); font-size: 12px; }
+.sdk-approval[data-state="allowed"], .sdk-approval[data-state="denied"] { border-left-color: var(--border); opacity: 0.85; }
+.sdk-approval-head { font-weight: 600; }
+.sdk-approval-title { color: var(--text-secondary); overflow-wrap: anywhere; }
+/* All of it in view, wrapped, never a scroller: an Allow runs exactly these bytes, so none may sit below a fold. */
+.sdk-approval-code { margin: 0; padding: 6px 8px; border-radius: 6px; background: var(--bg-base); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sdk-approval-label { color: var(--text-muted); font-size: 12px; }
+.sdk-approval-actions { margin-top: 2px; }
+.sdk-approval-note, .sdk-approval-outcome { color: var(--text-muted); font-size: 12px; }
+.sdk-approval-error { color: var(--danger); font-size: 12px; }
+.sdk-approval-hidden { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); border-radius: 3px; padding: 0 2px; }
+.sdk-approval-warning { color: var(--danger); font-size: 12px; }
+/* A review chat's No prompts (ReviewBypassControl): LaunchPad's Switch, its hint and any refusal, in the UI font. */
+.chat-review-bypass { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-family: var(--font-ui); }
+.chat-review-bypass-hint { color: var(--text-muted); font-size: 12px; }
+.chat-review-bypass[data-on] .chat-review-bypass-hint { color: var(--warning, var(--text-secondary)); }
+.chat-review-bypass-error { flex-basis: 100%; color: var(--danger); font-size: 12px; }
 .sdk-note { align-self: center; font-size: 12px; color: var(--text-muted); }
-/* A read-only turn's reason and fix (ReadOnlyTurnNotice): the transcript's width, in the UI font; only the commands are code. */
-.sdk-readonly { align-self: stretch; font-family: var(--font-ui); font-size: 13px; }
-.sdk-readonly p { margin: 2px 0 0; }
-.sdk-readonly code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+/* The line where a session's turns go read-only (ReadOnlyTurnNotice.tsx ReadOnlyTurnLine): one quiet line, a
+   lock before it, in the UI font; only the branch and the fix's commands are code. The rest is the composer's chip. */
+.sdk-readonly { align-self: stretch; display: flex; align-items: flex-start; gap: 6px; font-family: var(--font-ui); font-size: 12px; line-height: 18px; color: var(--text-secondary); }
+.sdk-readonly > svg { flex: none; margin-top: 1px; color: var(--text-muted); }
+.sdk-readonly code, .chat-readonly-pop code { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
 /* Background tasks that ended (Claude Code's task notifications): one muted line, clipped. */
 .sdk-tasks { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sdk-tasks[data-warn] { color: var(--warning); }
@@ -1450,6 +1834,41 @@ a.sdk-image { cursor: zoom-in; }
 .sdk-divider::before, .sdk-divider::after { content: ''; flex: 1; border-top: 1px solid var(--border); }
 /* A clear Resume took back: the rule fades and the words say so. */
 .sdk-divider[data-undone]::before, .sdk-divider[data-undone]::after { border-top-style: dashed; opacity: 0.6; }
+/* Hand off: the write turn's line and the handed-off clear read in the accent, as one move. */
+.sdk-divider[data-variant="handoff"], .sdk-divider[data-handoff] { color: var(--accent); }
+.sdk-divider[data-variant="handoff"]::before, .sdk-divider[data-variant="handoff"]::after { border-top-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+/* The handoff the write turn answered with: its card, opened in full in a modal. */
+.chat-handoff-card { align-self: stretch; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated)); border-radius: 10px; padding: 10px 12px; margin: 4px 0 10px; font-size: 13px; }
+.chat-handoff-card[data-streaming] { opacity: 0.75; }
+.chat-handoff-card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.chat-handoff-card-title { flex: 1; font-weight: 600; color: var(--text-primary); }
+.chat-handoff-card-rows { display: grid; grid-template-columns: 56px 1fr; gap: 3px 10px; margin: 0; }
+.chat-handoff-card-rows dt { color: var(--text-muted); }
+.chat-handoff-card-rows dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.chat-handoff-card-note { margin-top: 8px; padding-left: 8px; border-left: 2px solid var(--border); color: var(--text-secondary); font-size: 12px; }
+.chat-handoff-dialog, .chat-handoff-full-dialog { font-family: var(--font-ui); color: var(--text-primary); }
+.chat-handoff-sub { color: var(--text-secondary); margin: 4px 0 12px; }
+.chat-handoff-note { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.chat-handoff-note textarea { resize: vertical; min-height: 64px; font-family: var(--font-ui); }
+.chat-handoff-optional { color: var(--text-muted); font-weight: 400; }
+.chat-handoff-will { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; }
+.chat-handoff-will-head { font-weight: 600; margin-bottom: 4px; }
+.chat-handoff-will ol { margin: 0; padding-left: 18px; color: var(--text-secondary); }
+.chat-handoff-will li { margin: 3px 0; }
+.chat-handoff-will b { color: var(--text-primary); font-weight: 600; }
+.chat-handoff-error { margin-bottom: 12px; }
+.chat-handoff-buttons { justify-content: flex-end; margin-top: 4px; }
+.chat-handoff-modes { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.chat-handoff-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.chat-handoff-pick-label { font-size: 12px; font-weight: 600; }
+.chat-handoff-from-link { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+/* A Restart's source: its composer's place, saying where the work went (HandoffTranscript.tsx HandedOffNote). */
+.chat-handed-off { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 auto 14px; max-width: 760px; width: 100%; box-sizing: border-box; border: 1px solid var(--border); background: var(--bg-elevated); border-radius: 12px; padding: 12px 14px; font-size: 13px; }
+.chat-handed-off-text { flex: 1; min-width: 200px; }
+.chat-handed-off-text div { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
+.chat-handoff-ready { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 auto 10px; max-width: 760px; width: 100%; box-sizing: border-box; border: 1px solid var(--border); background: var(--bg-elevated); border-radius: 12px; padding: 10px 14px; font-size: 13px; font-family: var(--font-ui); }
+.chat-handed-off-picker { display: flex; justify-content: flex-start; margin: -6px auto 14px; max-width: 760px; width: 100%; box-sizing: border-box; }
+.chat-handoff-full-body { max-height: 60vh; overflow-y: auto; margin: 8px 0 12px; font-size: 13px; }
 .sdk-divider[data-undone] .sdk-divider-label { text-decoration: line-through; }
 .sdk-unsent-actions { display: flex; gap: 6px; margin-top: 4px; }
 .sdk-spinner {
@@ -1493,6 +1912,8 @@ a.sdk-image { cursor: zoom-in; }
 .sdk-tool-result { color: var(--text-secondary); }
 .sdk-tool[data-state="error"] .sdk-tool-result { color: var(--danger); }
 .sdk-tool-note { font-size: 12px; color: var(--text-muted); }
+/* The rest of a result a history page carried only the start of (ToolCards.tsx ToolResult). */
+.sdk-tool-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 /* A run of tool calls folded into one row (pages/chat/ToolCards.tsx). Failures
    and the call running now stay listed under it while it is closed. */
 .sdk-run { align-self: stretch; display: flex; flex-direction: column; gap: 6px; }
@@ -1594,6 +2015,14 @@ a.sdk-image { cursor: zoom-in; }
 
 /* Cost: the chat's running total in the header, each reply's on hover. */
 .sdk-cost-total { align-self: center; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; padding: 0 6px; }
+/* The ledger's month to date for the chat, its dates beside it (SessionSpend.tsx, session-spend-enabled): quieter
+   still when nothing in it is priced. */
+.chat-session-spend { align-self: center; flex-shrink: 0; white-space: nowrap; font-family: var(--font-ui); font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 6px; }
+.chat-session-spend[data-quiet] { opacity: 0.6; }
+.chat-session-spend:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* A sidebar row's own figure (SessionSpend.tsx RowSpend, T11b): the age's size and colour, faint for "–"; its dates are in its tip. */
+.chat-row-spend { flex-shrink: 0; white-space: nowrap; font-family: var(--font-ui); font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--text-secondary); margin: 0 6px 0 4px; }
+.chat-row-spend[data-quiet] { opacity: 0.6; }
 .sdk-reply { align-self: stretch; display: flex; flex-direction: column; gap: 14px; position: relative; }
 .sdk-reply-meta {
   align-self: flex-end; margin-top: -8px;
@@ -1601,6 +2030,50 @@ a.sdk-image { cursor: zoom-in; }
   opacity: 0; transition: opacity 120ms ease-in;
 }
 .sdk-reply:hover .sdk-reply-meta, .sdk-reply:focus-within .sdk-reply-meta { opacity: 1; }
+
+/* A message's and a reply's stamp (ChatTimes.tsx MessageStamp): "Nov 24, 6:31 PM",
+   quiet and shown only for the message under the pointer, else the focused one. It is placed absolutely, or in the
+   reply's footnote, which is always laid out, so showing it moves nothing. --text-muted is too faint for 11 px, so
+   the stamp's grey sits between it and --text-secondary, from the theme's own colours. */
+.sdk-transcript { --sdk-stamp-color: color-mix(in srgb, var(--text-secondary) 78%, var(--bg-base)); }
+.sdk-reply-meta { color: var(--sdk-stamp-color, var(--text-muted)); }
+.sdk-stamp {
+  font-size: 11px; line-height: 16px; color: var(--sdk-stamp-color, var(--text-muted)); white-space: nowrap;
+  font-variant-numeric: tabular-nums; border-radius: 4px; padding: 0 4px; margin: 0 -4px; outline: none;
+}
+.sdk-stamp:focus-visible { box-shadow: 0 0 0 1px var(--bg-base), 0 0 0 2px var(--accent); }
+/* The person's message: left of the bubble, level with its last line, as a phone's messages app has it. */
+.sdk-user > .sdk-stamp {
+  position: absolute; right: calc(100% + 10px); bottom: 8px; text-align: right;
+  opacity: 0; pointer-events: none; transition: opacity 120ms ease-in;
+}
+.sdk-user:hover > .sdk-stamp, .sdk-user:focus-within > .sdk-stamp { opacity: 1; pointer-events: auto; }
+/* A reply's opens its footnote ("Nov 24, 6:31 PM · $0.14 · 9s"), which fades in with it; with room beside the
+   column, it goes out to the reply's right, level with its first line, and the footnote keeps the cost. While hidden
+   there it takes no pointer, so only the reply itself, never the empty gutter, wakes it. */
+.sdk-transcript[data-stamps='gutter'] .sdk-reply-meta .sdk-stamp { position: absolute; left: calc(100% + 16px); top: 4px; pointer-events: none; }
+.sdk-transcript[data-stamps='gutter'] .sdk-reply:is(:hover, :focus-within) .sdk-reply-meta .sdk-stamp { pointer-events: auto; }
+/* The stamp's own separator goes with it; the footnote's (a Fireworks Auto reply's model, then its cost) stays. */
+.sdk-transcript[data-stamps='gutter'] .sdk-reply-meta .sdk-stamp + .sdk-reply-meta-sep { display: none; }
+/* A narrow pane: beside a bubble, the date over the time. */
+.sdk-transcript[data-stamps='narrow'] .sdk-user > .sdk-stamp { right: calc(100% + 8px); bottom: 6px; line-height: 14px; }
+.sdk-transcript[data-stamps='narrow'] .sdk-user > .sdk-stamp .sdk-stamp-date { display: block; }
+.sdk-transcript[data-stamps='narrow'] .sdk-user > .sdk-stamp .sdk-stamp-sep { display: none; }
+/* Reachable by pointer: a stamp sits outside its row (left of a message, in the gutter right of a reply), so a
+   transparent extension of the stamp bridges the gap back to the row. It belongs to the stamp, so it keeps the
+   stamp's pointer-events: none while hidden, and hovering it keeps the row's :hover (it is a descendant). */
+.sdk-user > .sdk-stamp::before,
+.sdk-transcript[data-stamps='gutter'] .sdk-reply-meta .sdk-stamp::before {
+  content: ''; position: absolute; top: -2px; bottom: -2px;
+}
+.sdk-user > .sdk-stamp::before { left: 100%; width: 10px; }
+.sdk-transcript[data-stamps='gutter'] .sdk-reply-meta .sdk-stamp::before { right: 100%; width: 16px; }
+.sdk-transcript[data-stamps='narrow'] .sdk-user > .sdk-stamp::before { width: 8px; }
+/* One at a time: while the pointer is on a message, a focused one elsewhere hides its stamp and footnote. */
+.sdk-transcript:has(> :is(.sdk-user, .sdk-reply):hover) > :is(.sdk-user, .sdk-reply):not(:hover) :is(.sdk-stamp, .sdk-reply-meta) {
+  opacity: 0; pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) { .sdk-user > .sdk-stamp, .sdk-reply-meta { transition: none; } }
 
 /* Repository trust (backend services/chatTrust.ts). */
 .chat-new-trust { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--text-secondary); padding: 8px 10px; border: 1px solid var(--warning); border-radius: 8px; }
@@ -1749,10 +2222,7 @@ a.sdk-image { cursor: zoom-in; }
   /* 16px stops iOS Safari from zooming the page when the composer focuses.
      (Every other field on a phone: the html[data-simple-ui] rule below.) */
   .chat-bottom .chat-input { font-size: 16px; }
-  /* The ring's popover spans the composer: anchored to the ring it would run off the left edge. */
   .chat-composer { position: relative; }
-  .chat-ring { position: static; }
-  .chat-ring-pop { left: 0; right: 0; width: auto; }
   /* Bigger touch targets for the composer's round buttons. */
   .chat-icon-btn, .chat-send-btn, .chat-stop-btn, .chat-stop-caret { height: 40px; }
   .chat-icon-btn, .chat-send-btn, .chat-stop-btn:not(.chat-stop-wide) { width: 40px; }
@@ -1762,6 +2232,37 @@ a.sdk-image { cursor: zoom-in; }
 
   .chat-transcript .m-block-you,
   .sdk-user { max-width: 92%; }
+  /* A message's stamp sits beside its bubble, and here a long one may take 92%: always leave the strip for it, and
+     stack its date over its time so a locale's longer date and time still fit (as the narrow layout does below 560 px).
+     Reserved whether or not the stamp is mounted: a pending message has none yet, and mounting one when the send
+     attaches its time must not narrow the bubble under it. Mac threads draw no stamps, so their bubbles keep 92%. */
+  .sdk-transcript:not(.mt-transcript) > .sdk-user { max-width: calc(92% - 7rem); }
+  .sdk-user > .sdk-stamp { right: calc(100% + 8px); line-height: 14px; }
+  .sdk-user > .sdk-stamp .sdk-stamp-date { display: block; }
+  .sdk-user > .sdk-stamp .sdk-stamp-sep { display: none; }
+  .sdk-user > .sdk-stamp::before { width: 8px; }
+  /* A message whose attachments stand alone (an image-only message has no text bubble) needs its preview's full size
+     rather than a narrower bubble: it keeps 92%, and its stamp drops under the preview, into a strip reserved even
+     before the stamp mounts (so a send that attaches its time neither narrows the row nor moves it). The strip is the
+     stacked date and time, two 14 px lines. A captioned attachment still has a bubble for the stamp to sit beside, so
+     the rule leaves any message that also renders one (a typed caption, or a `termag send` message's own bubble) to
+     the beside-bubble rule above. */
+  .sdk-transcript:not(.mt-transcript) > .sdk-user:has(> .sdk-images, > .sdk-files):not(:has(> .sdk-user-bubble, > .sdk-session-message)) { max-width: 92%; padding-bottom: 28px; }
+  .sdk-transcript:not(.mt-transcript) > .sdk-user:has(> .sdk-images, > .sdk-files):not(:has(> .sdk-user-bubble, > .sdk-session-message)) > .sdk-stamp { right: 0; bottom: 0; text-align: right; }
+  /* A captioned attachment keeps the beside-stamp column, and on a phone that column can be narrower than an image's
+     own 240 px cap (or a file chip's 280 px): let the preview take the row's width instead of overflowing left, over
+     the stamp. A lone message's row is 92% wide, so its previews still show at full size (and shrink only if the
+     phone is narrower still). min() keeps the existing caps, so a wider row never grows a thumbnail or chip.
+     A stacked pair stays 176 px wide (its cards are absolute, so a percentage width would contribute nothing to the
+     row during intrinsic sizing and collapse it), and only its max-width is capped to the row less its fan margins. */
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-images:not(.sdk-image-stack),
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-files { width: 100%; max-width: 100%; min-width: 0; }
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-images:not(.sdk-image-stack) .sdk-image,
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-images:not(.sdk-image-stack) .sdk-image img { max-width: min(240px, 100%); }
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-images:not(.sdk-image-stack) .sdk-image,
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-files .sdk-file { min-width: 0; }
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-files .sdk-file { max-width: min(280px, 100%); }
+  .sdk-transcript:not(.mt-transcript) > .sdk-user > .sdk-images.sdk-image-stack { width: 176px; max-width: calc(100% - 52px); height: auto; aspect-ratio: 176 / 216; }
   .sdk-tool-head { flex-wrap: wrap; row-gap: 2px; }
   .sdk-tool-title { min-width: 0; overflow-wrap: anywhere; }
   .sdk-tool-intent { flex: 1; white-space: normal; overflow-wrap: anywhere; }
@@ -1897,6 +2398,17 @@ a.sdk-image { cursor: zoom-in; }
 .chat-side-close { padding: 2px 8px; flex-shrink: 0; }
 .chat-side-body { position: relative; flex: 1 1 0; min-height: 0; display: flex; background: var(--bg-base); }
 .chat-side-body > * { flex: 1 1 0; min-width: 0; }
+/* A file tab: the file over its composer (PanelComposer.tsx), docked at the bottom. */
+.chat-side-file { display: flex; flex-direction: column; min-height: 0; }
+.chat-side-file > :first-child { flex: 1 1 0; min-height: 0; }
+.chat-panel-composer { flex: none; border-top: 1px solid var(--border); padding: 0 8px 8px; max-height: 55%; overflow-y: auto; }
+.chat-panel-composer > .chat-comment-offer { margin: 7px 4px 0; }
+.chat-panel-composer > .chat-composer { margin-top: 8px; }
+.chat-panel-composer-to { padding: 0 10px; font-size: 12.5px; color: var(--text-secondary); white-space: nowrap; }
+.chat-panel-composer-to b { font-weight: 600; color: var(--text-primary); }
+/* With other sessions to pick: To: is LaunchPad's minimal Button opening its Menu (5/7). */
+button.chat-panel-composer-to { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 60%; margin-left: 4px; padding: 0 6px; font-family: var(--font-ui); }
+button.chat-panel-composer-to b { overflow: hidden; text-overflow: ellipsis; }
 .chat-side-empty { margin: auto; padding: 24px; color: var(--text-muted); text-align: center; }
 /* Share (ShareTab.tsx): the share dialog's body (App.css .share-dialog-*), scrolling in the panel. */
 .chat-side-share { overflow-y: auto; padding: 14px 16px 16px; font-size: 13px; }
@@ -2017,6 +2529,13 @@ a.sdk-image { cursor: zoom-in; }
 .chat-launch-ask .chat-compose-repo-btn:hover .chat-compose-repo-name,
 .chat-launch-ask .chat-compose-repo-btn[aria-expanded="true"] .chat-compose-repo-name { text-decoration-color: var(--text-primary); }
 .chat-launch-ask .chat-compose-repo-btn[data-empty] { color: var(--text-secondary); font-weight: 500; }
+/* The project pill (ProjectPicker.tsx): its icon before the name, which alone is underlined. Its baseline is the
+   name's, so the sentence and its "?" stay on one line. A little padding gives the focus ring room; no negative
+   margin, which would leave the wrapper narrower than the button and cut the name short. */
+.chat-launch-ask .chat-project-trigger { align-items: baseline; gap: 6px; padding: 1px 2px; }
+.chat-launch-ask .chat-project-trigger-glyph { align-self: center; display: inline-flex; position: relative; top: 1px; flex-shrink: 0; }
+.chat-launch-ask .chat-compose-repo-btn:focus { outline: none; }
+.chat-launch-ask .chat-compose-repo-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .chat-launch-ask .chat-compose-menu { right: auto; width: min(440px, 90vw); font-size: 14px; font-weight: 400; line-height: normal; letter-spacing: normal; white-space: normal; text-wrap: wrap; }
 /* Ticking more repositories widens the pill: the menu keeps its own width, so its rows stay where they were. */
 .chat-launch-ask .chat-compose-menu[aria-multiselectable="true"] { max-width: none; width: min(360px, 90vw); }
@@ -2050,14 +2569,36 @@ a.sdk-image { cursor: zoom-in; }
 .lp-theme.chat-project-popover .chat-project-option[data-selected]::before {
   content: ''; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent);
 }
-.lp-theme.chat-project-popover .chat-project-create [slot='label'] { color: var(--accent); }
 .lp-theme.chat-project-popover .chat-project-add-repo [slot='label'] { color: var(--text-secondary); font-weight: 400; }
 .chat-project-actions { display: flex; gap: 6px; border-top: 1px solid var(--border); margin-top: 4px; padding: 6px 2px 2px; }
 .chat-project-key { margin-left: 6px; color: var(--text-muted); font-size: 11px; }
-/* A row whose create, unarchive or add was refused or failed says so in its description (↵ retries). */
+/* A row whose restore or add was refused or failed says so in its description (↵ retries). */
 .lp-theme.chat-project-popover .chat-project-option[data-failed] [slot='description'] { color: var(--danger); }
-.lp-theme.chat-project-popover .chat-project-unarchive [slot='label'] { color: var(--warning, #f5c26b); }
 .chat-project-section-head { padding: 8px 10px 2px; color: var(--text-muted); font-size: 11.5px; font-weight: 500; }
+/* The picker only picks: each row has its project's icon; archived ones, searched for, are quieter. */
+.chat-project-glyph { display: inline-flex; flex-shrink: 0; align-self: center; }
+/* Its icon keeps its own size: `.chat-project-option > span` (flex: 1) is for the label and description. */
+.lp-theme.chat-project-popover .chat-project-option > .chat-project-glyph { flex: 0 0 auto; }
+.lp-theme.chat-project-popover .chat-project-archived [slot='label'] { color: var(--text-secondary); }
+.lp-theme.chat-project-popover .chat-project-archived .chat-project-glyph { opacity: 0.6; }
+/* Nothing matched: it says so and offers New project “…”, which opens the dialog on that name (never makes it here). */
+.chat-project-nomatch { padding: 16px 12px 12px; text-align: center; font-family: var(--font-ui); }
+.chat-project-nomatch-title { margin: 0 0 2px; font-weight: 600; font-size: 13.5px; color: var(--text-primary); }
+.chat-project-nomatch-note { margin: 0 0 10px; color: var(--text-muted); font-size: 12.5px; line-height: 18px; }
+.chat-project-keys { margin-left: auto; display: inline-flex; gap: 4px; align-items: center; padding-right: 4px; color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
+.chat-project-keys kbd { font: 11px/16px var(--font-ui); color: var(--text-muted); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; min-width: 16px; text-align: center; }
+/* Touch: no keyboard hints. */
+@media (hover: none) { .chat-project-keys, .chat-project-key { display: none; } }
+/* Phones: the menu is a bottom sheet, its rows tall enough for a thumb, New project… full width at the foot. */
+@media (max-width: 767px) {
+  .lp-theme.chat-menu-popover.chat-project-popover {
+    position: fixed !important; inset: auto 0 0 0 !important; width: 100% !important; max-width: none !important;
+    max-height: 80vh !important; max-height: 80dvh !important; border-radius: 16px 16px 0 0; padding: 10px 8px calc(12px + env(safe-area-inset-bottom));
+  }
+  .chat-project-list { max-height: none; }
+  .lp-theme.chat-project-popover .chat-project-option { min-height: 44px; font-size: 15px; }
+  .chat-project-actions .chat-project-action { flex: 1; height: 40px; }
+}
 /* The repositories step (RepoStep.tsx): the whole popover, one scroll (the list), its action pinned at the foot. */
 .chat-repo-step { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; min-height: 0; font-family: var(--font-ui); }
 .chat-repo-step-head { display: flex; align-items: center; gap: 8px; padding: 2px 2px 4px; flex-shrink: 0; }
@@ -2086,13 +2627,6 @@ a.sdk-image { cursor: zoom-in; }
   .chat-compose-bar > .chat-compose-pills { display: contents; }
   .chat-compose-pills > .chat-compose-extras { order: -1; flex: 1 0 100%; }
   .chat-compose-pills > .chat-compose-model { flex: 1 1 0; }
-}
-/* With the worktree pill (chat-session-permissions-enabled) the extras have longer names (the worktree,
-   "Full access · from termag-22"): they take their own row sooner, rather than all being cut short. */
-@container compose-bar (max-width: 780px) {
-  .chat-compose-bar[data-extras='wide'] > .chat-compose-pills { display: contents; }
-  .chat-compose-bar[data-extras='wide'] .chat-compose-pills > .chat-compose-extras { order: -1; flex: 1 0 100%; }
-  .chat-compose-bar[data-extras='wide'] .chat-compose-pills > .chat-compose-model { flex: 1 1 0; }
 }
 .chat-menu-heading { padding: 4px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-muted); }
 
@@ -2136,6 +2670,10 @@ a.sdk-image { cursor: zoom-in; }
 .chat-permission-option { display: flex; align-items: flex-start; gap: 10px; text-align: left; }
 .chat-permission-icon { padding-top: 2px; color: var(--text-secondary); flex-shrink: 0; }
 .chat-permission-option[aria-selected="true"] .chat-permission-icon { color: var(--accent); }
+/* A worktree of a checkout nobody trusted: Full access is trusted from the session, not picked here. */
+.chat-permission-option[aria-disabled="true"] { cursor: default; }
+.chat-permission-option[aria-disabled="true"] > span:not(.chat-permission-text), .chat-permission-option[aria-disabled="true"] .chat-permission-text > span { opacity: 0.5; }
+.chat-permission-option[aria-disabled="true"]:hover { background: none; }
 .chat-permission-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .chat-permission-text small { font-size: 11.5px; color: var(--text-secondary); line-height: 1.35; }
 
@@ -2153,8 +2691,12 @@ a.sdk-image { cursor: zoom-in; }
   /* What New box's "+" is ringed in, so it reads as over the box (LaunchDrawer.tsx NewBoxMark). */
   --chat-launch-mark-ring: color-mix(in srgb, var(--bg-surface) 55%, var(--bg-base));
 }
-/* The visible strip, below the composer: its triggers sit in its middle. */
+/* The visible strip, below the composer: its triggers sit in its middle, the box at its far right
+   (Runs on), the rest from the left. Wrapped on a phone, the box stays right on the last row. */
 .chat-launch-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; min-height: 40px; padding: 4px 0; }
+.chat-launch-strip > .chat-launch-box-trigger { margin-left: auto; }
+/* The worktree pill (WorktreePill.tsx), a bar pill moved here: the strip's triggers' size, so the row lines up. */
+.chat-launch-strip > .chat-worktree-btn { height: 28px; padding: 0 10px; font-size: 12.5px; }
 .chat-launch-trigger {
   display: inline-flex;
   align-items: center;
@@ -2399,6 +2941,9 @@ a.sdk-image { cursor: zoom-in; }
 .chat-share-inherited .chat-share-name { color: var(--text-secondary); }
 .chat-share-foot { display: flex; justify-content: flex-end; border-top: 1px solid var(--border); padding-top: 12px; }
 .chat-share-link { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+/* Scratch's Share files…: what it shares, said first (ProjectMenu.tsx ProjectShareDialog), in the UI font. */
+.chat-share-warning { margin: 0 0 12px; font-family: var(--font-ui); }
+.chat-share-warning p { margin: 0; }
 .chat-share-link input {
   flex: 1; min-width: 0; box-sizing: border-box; padding: 6px 9px; font: inherit; font-size: 12.5px;
   background: var(--bg-surface); color: var(--text-secondary); border: 1px solid var(--border); border-radius: 7px;
@@ -2422,7 +2967,12 @@ a.sdk-image { cursor: zoom-in; }
 /* The dialog is titled Schedule: the fieldset loses its frame, and its labels read on the picked card. */
 .chat-schedule-fields .npf-fieldset { margin: 0; padding: 0; border: none; }
 .chat-schedule-fields .npf-fieldset legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.chat-schedule-fields .npf-field label { color: var(--text-secondary); }
+.chat-auto-edit-entry, .chat-auto-edit-settings-panel { display: flex; flex-direction: column; gap: 8px; }
+.chat-auto-edit-entry .chat-auto-edit-select { width: 100%; justify-content: space-between; }
+/* The select menus open over the edit dialog: the legacy schedule dialog's backdrop sits at 300,
+   and LaunchPad's ModalOverlay at var(--lp-z-index-500), so sit above both. */
+.chat-auto-edit-popover { z-index: var(--lp-z-index-600, 600); width: var(--trigger-width); max-width: calc(100vw - 32px); }
+.chat-auto-edit-settings[aria-expanded="true"] svg { transform: rotate(90deg); }
 
 /* Box size… (BoxResizeLaunchPad.tsx): LaunchPad's Modal in the UI font, the
    size Select as the New box dialog draws it, the warning in the warning
@@ -2430,6 +2980,8 @@ a.sdk-image { cursor: zoom-in; }
 .chat-resize-modal { font-family: var(--font-ui); color: var(--text-primary); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 12px; }
 .chat-resize-dialog { display: flex; flex-direction: column; gap: 12px; padding: 20px; outline: none; font-size: 13px; }
 .chat-resize-dialog p { margin: 0; }
+.chat-desktop-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; line-height: 1.45; }
+.chat-desktop-steps a { color: var(--accent); text-decoration: underline; }
 .chat-resize-now, .chat-resize-note { color: var(--text-secondary); }
 .chat-resize-warning { padding: 8px 10px; border: 1px solid var(--warning); border-radius: 8px; color: var(--warning); line-height: 1.45; }
 .chat-resize-select .box-size-select-button { flex: 1; }
@@ -2505,6 +3057,27 @@ a.sdk-image { cursor: zoom-in; }
 .chat-session-repos .chat-compose-repo-btn[aria-expanded="true"] { color: var(--text-primary); background: var(--bg-elevated); }
 .chat-session-repos .chat-compose-caret { border-top-color: currentColor; opacity: 0.7; }
 .chat-session-repos .chat-compose-menu[data-above] { left: auto; right: 0; max-width: none; width: min(400px, calc(100vw - 32px)); font-size: 13px; }
+/* The Read-only chip before it (ReadOnlyTurnNotice.tsx ReadOnlyChip), while the newest turn ran read-only: a
+   LaunchPad button drawn as the repo pill is, a lock and the word; it opens why, and the fix, in a popover. */
+.chat-readonly-chip { display: flex; flex: none; padding-right: 10px; font-family: var(--font-ui); }
+.chat-readonly-chip:has(+ .chat-session-repos) { padding-right: 0; }
+.chat-readonly-chip .chat-readonly-btn {
+  gap: 4px;
+  height: auto;
+  min-height: 0;
+  padding: 2px 9px 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+.chat-readonly-chip .chat-readonly-btn:is([data-hovered], [data-pressed], [aria-expanded='true']) { color: var(--text-primary); background: var(--bg-elevated); }
+.chat-readonly-pop { max-width: min(380px, calc(100vw - 24px)); font-family: var(--font-ui); font-size: 13px; }
+.chat-readonly-pop [role='dialog'] { padding: 12px 14px; outline: none; }
+.chat-readonly-pop h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.chat-readonly-pop p { margin: 4px 0 0; line-height: 1.45; }
 .chat-compose-repo-state { color: var(--text-muted); }
 .chat-compose-repo-state[data-state="failed"] { color: var(--danger); }
 .chat-compose-menu[data-above] { top: auto; bottom: calc(100% + 6px); right: auto; width: min(400px, 90vw); max-height: min(60vh, 420px); }
@@ -2534,3 +3107,105 @@ a.sdk-image { cursor: zoom-in; }
     select
   ) { font-size: 16px !important; }
 }
+
+/* A session follow's update in the transcript (chat/followUpdate.tsx): termag's event line with an eye, and what
+   the agent was told folded under it, in the UI font (it's prose and quoted comments, not code). */
+.follow-update { margin: 18px 0; }
+.follow-update .follow-update-line { margin: 0; gap: 8px; }
+.follow-update .follow-update-line > svg { flex: none; color: var(--text-secondary); }
+.follow-update .follow-update-head { margin: 4px 0 0; display: flex; justify-content: center; font: inherit; }
+.follow-update .follow-update-trigger { font-family: var(--font-ui); font-size: 12px; color: var(--text-secondary); }
+.follow-update .follow-update-body {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 360px;
+  overflow: auto;
+}
+
+/* A resize handle is being dragged (chat/dragLock.ts): no text is selected however fast the pointer moves,
+   and the cursor stays the resize cursor over everything. */
+html[data-resizing], html[data-resizing] * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  cursor: col-resize !important;
+}
+
+/* Needs-you (AgentsNeedYou.tsx) in the classic chrome; chrome.css styles it in the refresh. This file's
+   surfaces and its 8px cards, in the composer's column (.chat-bottom > *), with the reply box inline. The
+   Agents tab and an ask's tab are the refresh chrome's side-panel tabs (SidePanel.tsx tabsOn), so they have no classic
+   rules. */
+.chat-root:not([data-chrome='refresh']) .agent-needs-you { display: flex; flex-direction: column; gap: 8px; width: 100%; box-sizing: border-box; margin: 0 auto 8px; font-family: var(--font-ui); max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-surface); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-head [data-icon] { fill: var(--warning, currentColor); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-why { color: var(--text-secondary); white-space: nowrap; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-open { margin-left: auto; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-words, .chat-root:not([data-chrome='refresh']) .agent-needs-you-note { margin: 0; font-size: 12.5px; color: var(--text-secondary); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item .ask-composer { display: flex; flex-direction: column; gap: 6px; font-family: var(--font-ui); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item .ask-composer-label { font-size: 12px; color: var(--text-secondary); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item .ask-composer textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--font-ui); }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item .ask-composer-foot { display: flex; align-items: center; gap: 8px; }
+.chat-root:not([data-chrome='refresh']) .agent-needs-you-item .ask-composer-note { flex: 1; font-size: 12px; color: var(--text-secondary); }
+
+/* An archived chat reopened on a sleeping box (ReopeningChatView): its stored transcript, read only, and the
+   box's status where the composer goes. */
+.chat-reopening-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 auto;
+  width: 100%;
+  max-width: 820px;
+  padding: 12px 20px 16px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.chat-reopening-status[data-failed] { color: var(--danger); }
+.chat-reopening-hint { color: var(--text-muted); }
+.chat-reopening-empty {
+  padding: 24px 0;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.sdk-ask-completion {
+  margin-block: 12px;
+  padding: 8px 12px;
+  border-inline-start: 2px solid var(--border);
+  font-size: 13px;
+}
+.sdk-ask-completion-turn {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+/* A file chip under a reply (ReplyFileChips.tsx): a space page it links to, with its open comments. */
+.chat-file-chips { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 6px 0 2px; }
+.chat-file-chips:empty { display: none; }
+.chat-file-chip {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; max-width: 100%;
+  padding: 4px 4px 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated);
+  font-family: var(--font-ui); font-size: 13px; line-height: 1.4;
+}
+.chat-file-chip > * { white-space: nowrap; }
+.chat-file-chip-icon { color: var(--text-muted); flex: none; }
+.chat-file-chip-name { font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* The space's name is a key, so it's in the code font, as a path is. */
+.chat-file-chip-space { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+.chat-file-chip-open { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--warning); }
+.chat-file-chip-btn { margin-left: 2px; }

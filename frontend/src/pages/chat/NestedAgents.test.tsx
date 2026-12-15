@@ -29,7 +29,7 @@ const nestedState = [
   { type: 'turn-start', text: 'go' },
   { type: 'assistant', message: { id: 'm1', content: [call('outer', 'Outer')] } },
   { type: 'assistant', parent_tool_use_id: 'outer', message: { id: 's1', content: [{ type: 'tool_use', id: 'inner', name: 'Agent', input: { description: 'Inner', prompt: 'go' } }] } },
-].reduce(applyEvent, emptyChat);
+].reduce((s, e) => applyEvent(s, e), emptyChat);
 const outer: SubagentView = {
   id: 'outer', call: outerCall, description: 'Outer', agentType: null, prompt: null, background: false, status: 'running', step: null,
   tokens: null, toolUses: null, durationMs: null, model: null, report: null, agentId: null,
@@ -97,7 +97,7 @@ describe('what an ask\'s own session runs', () => {
 
   it('sits under its row: its subagents, then the asks it sent, and a row opens that session', async () => {
     act(() => root.render(
-      <MemoryRouter initialEntries={['/chat/x']}>
+      <MemoryRouter initialEntries={['/x']}>
         <Routes><Route path="*" element={<><AsksCardSection list={[ask()]} ui={asksUi([ask()])} /><Where /></>} /></Routes>
       </MemoryRouter>,
     ));

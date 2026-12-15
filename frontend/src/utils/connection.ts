@@ -231,3 +231,47 @@ export const STATUS_RECONNECT_MS = 3000;
 export function statusReconnectDelayMs(code: number, random: () => number = Math.random): number {
   return code === DRAIN_CLOSE_CODE ? 250 + Math.floor(random() * 500) : STATUS_RECONNECT_MS;
 }
+
+/**
+ * How many redials after a drain close stay quick (250-750 ms) before the
+ * socket falls back to STATUS_RECONNECT_MS. At an average of 500 ms that is a
+ * 6 to 18 s window, which covers the warm-up's 10 s per-task bound plus slack
+ * for the process starting.
+ */
+export const DRAIN_QUICK_REDIALS = 24;
+
+/**
+ * The redial delay for the redials after a drain close; `attempt` counts
+ * redials since that close (the drain's own redial is attempt 1).
+ *
+ * Why: a deploying process closes every tab's socket with DRAIN_CLOSE_CODE but
+ * does not listen again until its start-up warm-up is done
+ * (services/startupWarmup.ts, before server.listen), so the redials before
+ * then are refused (close 1006). Paying STATUS_RECONNECT_MS after a refusal
+ * put the socket — and the reconnect refetch it triggers — up to 3 s past the
+ * warm-up, on top of the jitter. Keeping the redials quick for the warm-up's
+ * own bound brings the socket back within a second of the new process
+ * listening; a process that stays down still settles to one dial per 3 s.
+ */
+export function drainRecoveryDelayMs(attempt: number, random: () => number = Math.random): number {
+  return attempt <= DRAIN_QUICK_REDIALS ? statusReconnectDelayMs(DRAIN_CLOSE_CODE, random) : STATUS_RECONNECT_MS;
+}
+
+/** The longest a reconnect's history refetch waits; see reconnectRefetchDelayMs. */
+export const RECONNECT_REFETCH_MAX_MS = 5000;
+
+/**
+ * How long a status-socket reconnect's history refetch waits before it runs.
+ *
+ * Every open tab reconnects at once when the orchestrator restarts (a deploy,
+ * about 45 a week), and each then refetches its whole chat. Landing that on a
+ * cold process is what made the post-deploy burst 4 to 20 s a request (p50
+ * 6.3 s, some 502s): cold Prisma connections and cold KMS data keys. Spread
+ * over 0 to 5 s, the burst arrives as a trickle the pool and the key cache
+ * keep up with instead of a wall of concurrent first queries.
+ *
+ * Taking the random as an argument keeps it testable.
+ */
+export function reconnectRefetchDelayMs(random: () => number = Math.random): number {
+  return Math.floor(random() * RECONNECT_REFETCH_MAX_MS);
+}

@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { PrPipelineResponse, PrRow } from '../services/api';
+import type { InboxRow } from '../mobile/inbox';
+import { chatRowState } from './rowState';
 import {
   approvedSince, filterOptions, filterQueue, filtersFromSearch, filtersToSearch, githubListUrl, hasFilters, isBotAuthor, matchesFilters, NO_FILTERS,
-  filtersOnOpen, postedAt, leftToReview, parsePrRef, prPath, queueNote, readRememberedFilters, reviewQueue, reviewStateOf, sectionCounts, sidebarItems, writeRememberedFilters,
+  filtersOnOpen, postedAt, leftToReview, parsePrRef, prPath, prsPartial, queueNote, readRememberedFilters, reviewCallKind, reviewQueue, reviewStateOf, reviewsShort, sectionCounts, sidebarItems, writeRememberedFilters,
+  yourCallSessions,
   type AgentReview, type PostedRound, type QueueFilters, type SessionState,
 } from './reviews';
 
@@ -41,6 +44,22 @@ describe('reviewQueue', () => {
     const q = reviewQueue({ prs: prs([linked(1), linked(2)]), now: NOW, sessionState: state });
     expect(q.items.map(i => [i.number, i.section])).toEqual([[2, 'your-call'], [1, 'reviewing']]);
     expect(q.needYou).toBe(1);
+  });
+
+  // a review that's genuinely your call reads Needs you, open or not; opening its chat doesn't hide it, and
+  // leaving it doesn't move it there.
+  it("files a finished review session in Your call, and its card in Needs you, whether its chat is open or not", () => {
+    const ws = { projectId: 'p', projectName: 'termag', workstream: 'termag-pr4' };
+    const session = { status: 'idle', waitingReason: null, band: 'other', ring: null, review: null, message: 'Reviewed' } as unknown as InboxRow;
+    const idle = { tone: 'idle' as const, text: 'Idle · your turn', preview: 'Reviewed' };
+    for (const live of [idle, undefined]) {
+      // As reviewsData.tsx reads a session: its card's state, from its open chat when there is one.
+      const kind = chatRowState(session, live, null).kind;
+      const q = reviewQueue({ prs: prs([row(4, { workstream: ws, linkedBy: 'manual' })]), now: NOW, sessionState: () => (kind === 'done' ? 'done' : 'working') });
+      expect(q.items[0], live ? 'open' : 'closed').toMatchObject({ section: 'your-call', why: ['e2e-fabian', 'reviewed', 'nothing posted yet'] });
+      const yourCall = yourCallSessions(q, (projectId, workstream) => `${projectId}|${workstream}`);
+      expect(reviewCallKind(kind, yourCall.has('p|termag-pr4')), live ? 'open' : 'closed').toBe('approval');
+    }
   });
 
   it('says a review session that stopped on an error needs you for that, not that it reviewed the PR', () => {
@@ -234,12 +253,12 @@ describe('PR references', () => {
   it('reads a GitHub URL, owner/name#N and the GitHub-shaped termag path', () => {
     expect(parsePrRef('https://github.com/example-org/termag/pull/804/files')).toEqual({ repo: 'example-org/termag', number: 804 });
     expect(parsePrRef('example-org/webapp#76240')).toEqual({ repo: 'example-org/webapp', number: 76240 });
-    expect(parsePrRef('https://example.test/termag/chat/gh/example-org/termag/pull/12')).toEqual({ repo: 'example-org/termag', number: 12 });
+    expect(parsePrRef('https://example.test/termag/gh/example-org/termag/pull/12')).toEqual({ repo: 'example-org/termag', number: 12 });
     expect(parsePrRef('termag#12')).toBeNull();
   });
 
   it('builds the page path and the same list on GitHub', () => {
-    expect(prPath('example-org/termag', 804)).toBe('/chat/pr/example-org/termag/804');
+    expect(prPath('example-org/termag', 804)).toBe('/pr/example-org/termag/804');
     expect(decodeURIComponent(githubListUrl('to-review')!)).toContain('user-review-requested:@me');
     expect(githubListUrl('your-call')).toBeNull();
   });
@@ -341,6 +360,30 @@ describe('review filters', () => {
     for (const s of [{ ...state, loading: true }, { ...state, failed: true }, { ...state, disconnected: true }]) {
       expect(queueNote(empty, empty, f({ q: 'zzz' }), s)).toBe(null);
     }
+    // The review search didn't answer: an empty queue isn't "nothing to review".
+    expect(queueNote(empty, empty, NO_FILTERS, { ...state, short: true })).toBe(null);
+    expect(queueNote(some, filterQueue(some, f({ q: 'zzz' })), f({ q: 'zzz' }), { ...state, short: true })).toBe('no-match');
+  });
+
+  it('knows when GitHub left the review requests unread (GET /api/prs incomplete)', () => {
+    const base = prs([]);
+    expect(reviewsShort(base)).toBe(false);
+    expect(reviewsShort(null)).toBe(false);
+    expect(reviewsShort({ connected: false })).toBe(false);
+    expect(reviewsShort({ ...base, incomplete: [] } as PrPipelineResponse)).toBe(false);
+    expect(reviewsShort({ ...base, incomplete: ['merged', 'branches'] } as PrPipelineResponse)).toBe(false);
+    expect(reviewsShort({ ...base, incomplete: ['review'] } as PrPipelineResponse)).toBe(true);
+  });
+
+  it('knows when any part of the list may be short, to ask GitHub again on the next read', () => {
+    const base = prs([]);
+    expect(prsPartial(base)).toBe(false);
+    expect(prsPartial(null)).toBe(false);
+    expect(prsPartial({ connected: false })).toBe(false);
+    expect(prsPartial({ ...base, incomplete: [] } as PrPipelineResponse)).toBe(false);
+    for (const part of ['authored', 'review', 'merged', 'branches'] as const) {
+      expect(prsPartial({ ...base, incomplete: [part] } as PrPipelineResponse)).toBe(true);
+    }
   });
 
   it("reads a group member's own GitHub decision, whatever lane its row is from", () => {
@@ -411,30 +454,30 @@ describe('review filters', () => {
 
 describe('the sidebar redesign\'s reviews', () => {
   const item = (o: Partial<import('./reviews').QueueItem>) => ({
-    key: 'a/b#1', repo: 'a/b', number: 1, title: 't', author: 'peter-secor', url: null, section: 'to-review', why: [], at: null,
+    key: 'a/b#1', repo: 'a/b', number: 1, title: 't', author: 'ada-lovelace', url: null, section: 'to-review', why: [], at: null,
     row: null, session: null, agent: null, round: null, deferredUntil: null, ...o,
   }) as import('./reviews').QueueItem;
 
   it('counts only asks you haven\'t started, with each requester once', async () => {
     const { reviewAsks } = await import('./reviews');
     const items = [
-      item({ key: '1', author: 'peter-secor' }),
-      item({ key: '2', author: 'henry' }),
-      item({ key: '3', author: 'peter-secor' }),
+      item({ key: '1', author: 'ada-lovelace' }),
+      item({ key: '2', author: 'hal' }),
+      item({ key: '3', author: 'ada-lovelace' }),
       item({ key: '4', author: 'zane', session: { projectId: 'p', workstream: 'review-4' } as never }),
       item({ key: '5', author: 'ann', section: 'team' }),
       item({ key: '6', author: 'bo', section: 'your-call' }),
     ];
-    expect(reviewAsks({ items, grouped: [] })).toEqual({ count: 3, requesters: ['peter-secor', 'henry'] });
+    expect(reviewAsks({ items, grouped: [] })).toEqual({ count: 3, requesters: ['ada-lovelace', 'hal'] });
     expect(reviewAsks({ items: [], grouped: [] })).toEqual({ count: 0, requesters: [] });
   });
 
   it('counts a request folded into a group, and not one an agent review (read or not) has started', async () => {
     const { reviewAsks } = await import('./reviews');
     const grouped = [item({ key: 'g', number: 7, author: 'cy' })];
-    const items = [item({ key: '1', number: 1, url: 'https://github.com/a/b/pull/1' }), item({ key: '2', number: 2, author: 'henry' })];
+    const items = [item({ key: '1', number: 1, url: 'https://github.com/a/b/pull/1' }), item({ key: '2', number: 2, author: 'hal' })];
     expect(reviewAsks({ items, grouped }).count).toBe(3);
-    expect(reviewAsks({ items, grouped }, [{ repo: 'A/B', number: 1 }])).toEqual({ count: 2, requesters: ['henry', 'cy'] });
+    expect(reviewAsks({ items, grouped }, [{ repo: 'A/B', number: 1 }])).toEqual({ count: 2, requesters: ['hal', 'cy'] });
     // Another repository's #1, or one whose repository isn't known, started nothing here.
     expect(reviewAsks({ items, grouped }, [{ repo: 'other/repo', number: 1 }, { repo: null, number: 2 }]).count).toBe(3);
   });
@@ -458,6 +501,23 @@ describe('the sidebar redesign\'s reviews', () => {
     expect([...yourCallSessions({ items }, (p, w) => `${p}|${w}`)]).toEqual(['p|review-1', 'p|review-2']);
   });
 
+  it('leaves an archived review session out of Needs you, so its archive takes it out of the list', async () => {
+    const { yourCallSessions } = await import('./reviews');
+    const { archivedOutKeys } = await import('./archivedSessions');
+    const items = [
+      item({ section: 'your-call', session: { projectId: 'p', workstream: 'review-1' } as never }),
+      item({ section: 'pushed', session: { projectId: 'p', workstream: 'review-2' } as never }),
+    ];
+    const yourCall = yourCallSessions({ items }, (p, w) => `${p}|${w}`, new Set(['p|review-1']));
+    expect([...yourCall]).toEqual(['p|review-2']);
+    // The list keeps an archived session that needs you; with the review's own call gone, a resting one leaves.
+    const rows = [
+      { key: 'p|review-1', projectId: 'p', workstream: 'review-1', explorerArchived: true, shared: false },
+      { key: 'p|review-2', projectId: 'p', workstream: 'review-2', shared: false },
+    ];
+    expect([...archivedOutKeys(rows, [], r => yourCall.has(r.key))]).toEqual(['p|review-1']);
+  });
+
   it('gives a your-call review session Needs you\'s mark, unless it already needs you', async () => {
     const { reviewCallKind } = await import('./reviews');
     expect(reviewCallKind('done', true)).toBe('approval');
@@ -468,8 +528,8 @@ describe('the sidebar redesign\'s reviews', () => {
 
   it('draws two initials for a requester', async () => {
     const { loginInitials } = await import('./reviews');
-    expect(loginInitials('peter-secor')).toBe('PS');
-    expect(loginInitials('henry')).toBe('HE');
+    expect(loginInitials('ada-lovelace')).toBe('AL');
+    expect(loginInitials('hal')).toBe('HA');
     expect(loginInitials('a')).toBe('A');
   });
 });

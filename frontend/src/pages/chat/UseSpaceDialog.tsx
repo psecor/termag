@@ -65,7 +65,8 @@ export function UseSpaceDialog({ title, note, current, onUse, onClose }: {
           {loadError ? (
             <Alert status="error"><AlertText>Couldn't list your spaces. Close this and try again.</AlertText></Alert>
           ) : names && names.length === 0 ? (
-            <Text elementType="p" className="chat-project-dialog-note">You don't own another space to use.</Text>
+            // A plain paragraph: in LaunchPad's Dialog a Text without slot="subtitle" throws.
+            <p className="chat-project-dialog-note">You don't own another space to use.</p>
           ) : (
             <Select className={`${LP_THEME} box-size-select use-space-select`} selectedKey={picked} placeholder={names ? 'Pick one' : 'Loading…'}
               onSelectionChange={key => { setPicked(key == null ? null : String(key)); setError(''); }} isDisabled={busy || !names}>

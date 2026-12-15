@@ -3,6 +3,10 @@ import { AgentProvider, User } from '../types';
 import { authApi, PreferencesPatch } from '../services/api';
 import { adoptUiMode, onUiModeRecorded, type UiMode } from '../chat/uiMode';
 import { edgeCheckpoint, markEdgeSignedIn } from '../utils/edgeSession';
+import { forgetAllHeld } from '../chat/heldMessages';
+import { forgetAllQueued } from '../chat/newChat';
+import { forgetPanelDrafts } from '../chat/panelDrafts';
+import { pendingSendsInThisBrowser } from '../chat/navigateAwayGuard';
 
 interface AuthContextValue {
   user: User | null;
@@ -16,6 +20,8 @@ interface AuthContextValue {
   setOnboarded: (done: boolean) => Promise<void>;
   /** My files was just made (POST /auth/me/my-files, the side panel's Files): the user says so at once. */
   noteMyFiles: (space: string) => void;
+  /** Try early: the opt-ins a switch just saved, so the user's flag context carries them. */
+  noteEarlyAccess: (lists: { earlyAccess: string[]; earlyAccessOff: string[] }) => void;
 }
 
 const AuthContext = createContext<AuthContextValue>({
@@ -26,6 +32,7 @@ const AuthContext = createContext<AuthContextValue>({
   updateDefaultAgentProvider: async () => {},
   updateDotfilesRepoUrl: async () => {},
   noteMyFiles: () => {},
+  noteEarlyAccess: () => {},
   setOnboarded: async () => {},
 });
 
@@ -35,6 +42,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const current = useRef<User | null>(null);
   current.current = user;
+  // The opt-ins a Try early switch saved last. A whole user
+  // from a save that was in flight across that switch carries the lists from
+  // before it, so every whole user laid on afterwards keeps these instead
+  // (Bugbot on #1896): the flag context is built from the user.
+  const early = useRef<Pick<User, 'earlyAccess' | 'earlyAccessOff'> | null>(null);
+  const withEarly = useCallback((u: User): User => (early.current ? { ...u, ...early.current } : u), []);
 
   useEffect(() => {
     const sent = edgeCheckpoint();
@@ -61,8 +74,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const save = useCallback((patch: PreferencesPatch): Promise<User> => {
     const run = saves.current.then(() => authApi.updatePreferences(patch));
     saves.current = run.catch(() => {});
-    return run.then(updated => { setUser(updated); return updated; });
-  }, []);
+    return run.then(updated => { const u = withEarly(updated); setUser(u); return u; });
+  }, [withEarly]);
 
   // Keep a new choice on the user, once per change. The server reports
   // `uiMode` only while onboarding-refresh-enabled is on for this user;
@@ -77,7 +90,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }), [save]);
 
   const logout = async () => {
+    // What still waits in this browser — a message queued for a chat that wasn't up, a chat's held
+    // list — goes with the session (forgetAllHeld, forgetAllQueued below) and cannot come back, and
+    // the keys name chats, not people. Ask before it is dropped; on cancel, the session and the
+    // messages both stay as they are.
+    if (pendingSendsInThisBrowser()
+      && !window.confirm('Messages are still waiting in this browser to go to their chats, and signing out forgets them. Sign out anyway?')) return;
     await authApi.logout();
+    // The chat composer's queued messages are this person's (chat/heldMessages.ts), and so is what
+    // waits in the browser's queue for a chat that wasn't up (chat/newChat.ts).
+    forgetAllHeld();
+    forgetAllQueued();
+    // So is what's typed in a side panel's composer (chat/panelDrafts.ts).
+    forgetPanelDrafts();
     setUser(null);
     window.location.href = '/termag/login';
   };
@@ -92,15 +117,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const updated = await authApi.setOnboarded(done);
     // Re-offering (done: false) takes effect on the next sign-in or an explicit
     // visit to /welcome; don't bounce the user out of Settings right now.
-    setUser(prev => ({ ...updated, needsOnboarding: done ? false : prev?.needsOnboarding ?? false }));
-  }, []);
+    setUser(prev => ({ ...withEarly(updated), needsOnboarding: done ? false : prev?.needsOnboarding ?? false }));
+  }, [withEarly]);
 
   const noteMyFiles = useCallback((space: string) => {
     setUser(prev => (prev && prev.myFilesSpace !== space ? { ...prev, myFilesSpace: space } : prev));
   }, []);
 
+  const noteEarlyAccess = useCallback(({ earlyAccess, earlyAccessOff }: { earlyAccess: string[]; earlyAccessOff: string[] }) => {
+    early.current = { earlyAccess, earlyAccessOff };
+    setUser(prev => (prev ? { ...prev, earlyAccess, earlyAccessOff } : prev));
+  }, []);
+
   return (
-    <AuthContext.Provider value={{ user, loading, logout, updatePreferences, updateDefaultAgentProvider, updateDotfilesRepoUrl, setOnboarded, noteMyFiles }}>
+    <AuthContext.Provider value={{ user, loading, logout, updatePreferences, updateDefaultAgentProvider, updateDotfilesRepoUrl, setOnboarded, noteMyFiles, noteEarlyAccess }}>
       {children}
     </AuthContext.Provider>
   );

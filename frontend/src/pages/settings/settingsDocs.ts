@@ -14,6 +14,7 @@ export const SETTINGS_DOCS_ANCHORS = [
   'dotfiles',
   'cli-sign-ins',
   'notifications',
+  'chat',
   'where-new-sessions-run',
   'box-notices',
   'telemetry',

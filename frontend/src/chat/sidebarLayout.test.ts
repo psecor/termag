@@ -1,7 +1,7 @@
 // Pinned and Older (chat/sidebarLayout.ts).
 import { describe, expect, it } from 'vitest';
 import type { RowStateKind } from './rowState';
-import { splitSidebar, type LayoutRow, type SplitInput } from './sidebarLayout';
+import { sectionsByStatus, splitSidebar, type LayoutRow, type SplitInput } from './sidebarLayout';
 
 const NOW = Date.parse('2026-11-13T20:00:00Z');
 const DAY = 86_400_000;
@@ -73,6 +73,40 @@ describe('sectionsByStatus', () => {
     expect(out.map(s => [s.key, s.name, s.tone, s.rows.map(r => r.workstream)])).toEqual([
       ['status:working', 'Working', 'working', ['b']],
       ['status:recent', 'Idle', 'idle', ['c', 'a']],
+    ]);
+  });
+
+  // filed one by one, a working ask sat alone at the top of Working, cut off from its idle parent.
+  const link = (child: string, parent: string) => ({ projectId: 'p', workstream: child, parentProjectId: 'p', parentWorkstream: parent });
+  const sections = (rows: Row[], links: ReturnType<typeof link>[]) => sectionsByStatus(rows, r => r.state, r => r.touched, links)
+    .map(s => [s.key, s.rows.map(r => r.workstream)]);
+
+  it('keeps a session and what it started in one section, the most active one any of them is in', () => {
+    // An orchestrator (idle) sent two asks: one works, one is done. Its own ask (grandchild) has stopped.
+    const rows = [row('lead', 'done', 1), row('ask-1', 'working', 0), row('ask-2', 'done', 0), row('ask-1a', 'off', 0), row('solo', 'done', 2)];
+    const links = [link('ask-1', 'lead'), link('ask-2', 'lead'), link('ask-1a', 'ask-1')];
+    expect(sections(rows, links)).toEqual([
+      ['status:working', ['ask-1', 'ask-2', 'ask-1a', 'lead']],
+      ['status:recent', ['solo']],
+    ]);
+    // Once the working one is done, the whole tree is Idle; once every one has stopped, Not running.
+    const idle = rows.map(r => (r.workstream === 'ask-1' ? { ...r, state: 'done' as const } : r));
+    expect(sections(idle, links)[0]).toEqual(['status:recent', ['ask-1', 'ask-2', 'ask-1a', 'lead', 'solo']]);
+    const off = rows.filter(r => r.workstream !== 'solo').map(r => ({ ...r, state: 'off' as const }));
+    expect(sections(off, links)).toEqual([['status:off', ['ask-1', 'ask-2', 'ask-1a', 'lead']]]);
+  });
+
+  it("keeps an idle parent with its working ask even when the parent's box has parked", () => {
+    const rows = [row('lead', 'off', 1), row('ask-1', 'working', 0)];
+    expect(sections(rows, [link('ask-1', 'lead')])).toEqual([['status:working', ['ask-1', 'lead']]]);
+  });
+
+  it('files a child whose parent is not listed (up in Needs you, Pinned or Older) by its own status, and leaves a link loop alone', () => {
+    expect(sections([row('ask-1', 'working', 0), row('b', 'done', 1)], [link('ask-1', 'gone')])).toEqual([
+      ['status:working', ['ask-1']], ['status:recent', ['b']],
+    ]);
+    expect(sections([row('x', 'working', 0), row('y', 'done', 1)], [link('x', 'y'), link('y', 'x')])).toEqual([
+      ['status:working', ['x']], ['status:recent', ['y']],
     ]);
   });
 });

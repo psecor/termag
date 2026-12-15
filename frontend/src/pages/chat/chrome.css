@@ -23,9 +23,13 @@
    green-300, yellow-400 and red-400 all clear it on the window, a card and
    gray-900 (the composer, menus); gray-400 is 3.9:1 on gray-800, so text on
    --bg-active is --text-secondary or brighter. Inter is bundled by
-   @launchpad-ui/tokens/fonts.css (imported beside this file in ChatApp.tsx). */
+   @launchpad-ui/tokens/fonts.css (imported beside this file in ChatApp.tsx).
+   The redesigned Settings page (.settings-shell, pages/settings/redesign/)
+   takes the same two palettes, so it reads as the simple UI does. */
 .chat-root[data-chrome='refresh'],
-:root:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover) {
+:root:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+.settings-shell,
+:root:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
   --bg-base: #181a1f;              /* gray-950: a card */
   --bg-surface: #23252a;           /* gray-900: the composer, a raised row */
   --bg-elevated: #23252a;          /* gray-900: menus, popovers */
@@ -56,7 +60,9 @@
    composer); on gray-100 (--bg-active) --text-muted is 3.9:1, so text there is
    --text-secondary or darker, as in dark (chromePaletteCss.test.ts checks). */
 html[data-palette='light'] .chat-root[data-chrome='refresh'],
-html[data-palette='light']:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover) {
+html[data-palette='light']:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-palette='light'] .settings-shell,
+html[data-palette='light']:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
   --bg-base: #ffffff;              /* white: a card */
   --bg-surface: #f7f9fb;           /* gray-0: the composer, a raised row */
   --bg-elevated: #ffffff;          /* white: menus, popovers */
@@ -83,6 +89,9 @@ html[data-palette='light']:has(.chat-root[data-chrome='refresh']) .lp-theme:not(
   --chrome-card-border: color-mix(in srgb, var(--border) 70%, transparent);
   --chrome-card-radius: 12px;
   --chrome-gap: 8px;
+  /* Where a card's header row starts: the gap above the card and its 1px border. The sidebar's
+     head and its rail start there too, so all three rows line up. */
+  --chrome-card-top: calc(var(--chrome-gap) + 1px);
 }
 html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: #eceff2; /* gray-50 */ }
 .chat-root[data-chrome='refresh'][data-pane='docked'] { background: var(--chrome-window); }
@@ -134,6 +143,8 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
   padding: var(--chrome-gap) var(--chrome-gap) var(--chrome-gap) 0;
   gap: var(--chrome-gap);
 }
+/* A file's own window (Open in new window) has no sidebar: its card is the gap in from both sides. */
+.chat-root[data-chrome='refresh'][data-pane='docked'][data-window] .chat-main { padding-left: var(--chrome-gap); }
 /* The notice banner sits on the window above both cards, the same gap from each. */
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-pane-notice { padding: var(--chrome-gap) var(--chrome-gap) 0 0; }
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-main > :not(.chat-side-panel) {
@@ -173,13 +184,17 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-side-divider {
   left: calc(var(--chrome-gap) * -1 - 1px);
   width: var(--chrome-gap);
+  /* The card's full outer height (over its 1px border), as the sidebar's handle spans the window: the line
+     below then runs the card's length, the same as the sidebar's. */
+  top: -1px;
+  bottom: -1px;
 }
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-side-divider:hover { background: none; opacity: 1; }
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-side-divider::after {
   content: '';
   position: absolute;
-  top: var(--chrome-gap);
-  bottom: var(--chrome-gap);
+  top: 0;
+  bottom: 0;
   left: 3px;
   width: 2px;
   border-radius: 1px;
@@ -206,6 +221,9 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
   padding: env(safe-area-inset-top, 0px) 12px 0 14px;
   border-bottom: none;
 }
+/* Docked beside the cards, the head starts where their headers do, so the brand and its buttons
+   share the headers' row (the window above it is the gap the cards have). */
+.chat-root[data-chrome='refresh'][data-pane='docked'] .chat-sidebar-head { margin-top: var(--chrome-card-top); }
 .chat-root[data-chrome='refresh'] .chat-brand {
   display: inline-flex;
   align-items: center;
@@ -213,21 +231,10 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
   font-size: 14px;
   letter-spacing: -0.01em;
 }
-/* How it works, at the end of the brand row: the docs site, in the UI font. */
-.chat-root[data-chrome='refresh'] .chat-sidebar-head .chat-docs-link {
-  flex-shrink: 0;
-  margin-left: auto;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--accent);
-  text-decoration: none;
-  white-space: nowrap;
-}
-.chat-root[data-chrome='refresh'] .chat-sidebar-head .chat-docs-link:is(:hover, [data-hovered]) {
-  color: var(--accent);
-  text-decoration: underline;
-}
+/* What's new and How it works, icon buttons after the brand; the collapse button follows. */
+.chat-root[data-chrome='refresh'] .chat-sidebar-head .chat-head-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; flex-shrink: 0; }
+.chat-root[data-chrome='refresh'] .chat-sidebar-head :is(.chat-docs-link, .chat-head-button) { flex-shrink: 0; border-radius: 8px; }
+.chat-root[data-chrome='refresh'] .chat-sidebar-head :is(.chat-docs-link, .chat-head-button) [data-icon] { fill: var(--text-secondary); }
 
 /* New session: a full-width row at the top, its shortcut at the end; Search under it. */
 .chat-root[data-chrome='refresh'] .chat-sidebar-actions { display: flex; flex-direction: column; gap: 6px; padding: 0 8px 8px; }
@@ -298,9 +305,7 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] :is(.chat-account-name, .chat-account-sub) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-root[data-chrome='refresh'] .chat-account-name { font-size: 13px; font-weight: 500; }
 .chat-root[data-chrome='refresh'] .chat-account-sub { font-size: 11.5px; color: var(--text-secondary); }
-.chat-root[data-chrome='refresh'] .chat-account-caret { margin-left: auto; flex-shrink: 0; }
-.chat-root[data-chrome='refresh'] :is(.chat-account-caret, .chat-settings-button) [data-icon],
-.chat-root[data-chrome='refresh'] .chat-account-caret[data-icon] { fill: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .chat-settings-button [data-icon] { fill: var(--text-secondary); }
 .chat-root[data-chrome='refresh'] .chat-settings-button { flex-shrink: 0; border-radius: 8px; }
 
 /* ── Menus the refresh opens (portaled to the body, so keyed on their own classes) ──
@@ -316,6 +321,7 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 }
 .lp-theme.chat-menu-popover [role='menuitem'] > :has(> [slot='label']) > svg { grid-column: 1; grid-row: 1 / span 2; align-self: start; fill: var(--text-secondary); }
 .lp-theme.chat-menu-popover [role='menuitem'] [slot='label'] { grid-column: 2; grid-row: 1; font-weight: 500; line-height: 20px; }
+.lp-theme.chat-menu-popover [role='menuitem'] kbd { grid-column: 2; grid-row: 1; justify-self: end; font-family: var(--font-ui); font-size: 12px; color: var(--text-secondary); }
 .lp-theme.chat-menu-popover [role='menuitem'] [slot='description'] { grid-column: 2; grid-row: 2; color: var(--text-secondary); font-size: 12px; }
 
 /* ── Sidebar rows (OpenItems.tsx): one line, the state's mark, the title, the age ──
@@ -535,6 +541,12 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .chat-items .chat-tree-li > .chat-projects-twisty[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chat-root[data-chrome='refresh'] .chat-projects-alert { flex-shrink: 0; margin: 4px 8px 6px; font-family: var(--font-ui); }
 .chat-root[data-chrome='refresh'] .chat-projects-alert p { margin: 0; }
+/* Invites to someone else's project, above the list (ShareInvites.tsx): one Alert each, the note muted under the line.
+   At most 40% of the sidebar, scrolling past that, so many invites never push the sessions out of reach (Devin, #2095). */
+.chat-root[data-chrome='refresh'] .chat-share-invites { flex-shrink: 0; max-height: 40%; overflow-y: auto; list-style: none; margin: 4px 8px 6px; padding: 0; display: flex; flex-direction: column; gap: 6px; font-family: var(--font-ui); }
+.chat-root[data-chrome='refresh'] .chat-share-invites p { margin: 0; }
+.chat-root[data-chrome='refresh'] .chat-share-invite-line { font-weight: 600; }
+.chat-root[data-chrome='refresh'] .chat-share-invite-note { color: var(--text-secondary); font-size: 12px; }
 .chat-root[data-chrome='refresh'] .chat-projects-empty { list-style: none; padding: 16px 8px; font-family: var(--font-ui); }
 .chat-root[data-chrome='refresh'] .chat-projects-empty h5 { margin: 0 0 4px; color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .chat-projects-filtered { font-family: var(--font-ui); line-height: 20px; }
@@ -691,7 +703,8 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 /* project ▸ title (user-projects-enabled, SessionHeader.tsx ProjectCrumb): the project's name, a
    LaunchPad Link in the title's colour, muted, truncating before the title does. */
 .chat-root[data-chrome='refresh'] .chat-header .chat-title-crumb { font-size: 14px; font-weight: 500; }
-.chat-root[data-chrome='refresh'] .chat-header .chat-title-pr {
+/* An automation's run names its automation: the chip as a link to its page, sized as the PR's button. */
+.chat-root[data-chrome='refresh'] .chat-header :is(.chat-title-pr, .chat-title-automation) {
   min-height: 0;
   height: auto;
   padding: 2px 8px;
@@ -702,6 +715,24 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 }
 .chat-root[data-chrome='refresh'] .chat-header .chat-title-pr:is([data-hovered], [data-pressed]) { color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .chat-header .chat-title-pr[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chat-root[data-chrome='refresh'] .chat-header .chat-title-automation { padding: 2px 8px 2px 4px; text-decoration: none; }
+.chat-root[data-chrome='refresh'] .chat-header .chat-title-automation:hover { color: var(--text-primary); }
+.chat-root[data-chrome='refresh'] .chat-header .chat-title-automation:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* A session's Following chips (FollowChips.tsx, session-follow-enabled): sized as the PR's button, an eye before
+   the number; "Follow #n", the offer, is dashed until it's taken. */
+.chat-root[data-chrome='refresh'] .chat-header .chat-follow-chip {
+  min-height: 0;
+  height: auto;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  line-height: inherit;
+  font-family: var(--font-ui);
+  font-weight: 400;
+  cursor: pointer;
+}
+.chat-root[data-chrome='refresh'] .chat-header .chat-follow-chip[data-follow='offer'] { border-style: dashed; color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .chat-header .chat-follow-chip:is([data-hovered], [data-pressed]) { color: var(--text-primary); }
+.chat-root[data-chrome='refresh'] .chat-header .chat-follow-chip[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* The breadcrumb's slash only follows a space. */
 .chat-root[data-chrome='refresh'] .chat-crumb-sep { display: none; color: var(--text-secondary); }
 .chat-root[data-chrome='refresh'] .chat-title-space + .chat-crumb-sep { display: inline; }
@@ -735,9 +766,16 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .chat-title-state [role='progressbar'] { --fill-color: var(--accent); }
 .chat-root[data-chrome='refresh'] .chat-header .chat-header-actions { gap: 2px; align-items: center; }
 .chat-root[data-chrome='refresh'] .chat-header-sep { width: 1px; height: 18px; margin: 0 4px; background: var(--border); }
-.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close) { width: 32px; height: 32px; border-radius: 8px; }
-.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close) [data-icon] { fill: var(--text-secondary); }
-.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close):hover [data-icon] { fill: var(--text-primary); }
+.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close, .chat-page-close) { width: 32px; height: 32px; border-radius: 8px; }
+/* Back and Forward at the title's left (ChatNavButtons.tsx): two small minimal icons, tucked toward the edge when first. */
+.chat-root[data-chrome='refresh'] .chat-nav { display: flex; align-items: center; gap: 2px; flex: none; }
+.chat-root[data-chrome='refresh'] .chat-nav:first-child { margin-left: -6px; }
+.chat-root[data-chrome='refresh'] .chat-nav-btn { width: 28px; height: 28px; border-radius: 8px; }
+.chat-root[data-chrome='refresh'] .chat-nav-btn [data-icon] { fill: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .chat-nav-btn:hover:not([data-disabled]) [data-icon] { fill: var(--text-primary); }
+.chat-root[data-chrome='refresh'] .chat-nav-btn[data-disabled] [data-icon] { fill: var(--text-muted); }
+.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close, .chat-page-close) [data-icon] { fill: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] :is(.chat-session-more, .chat-side-toggle, .chat-side-close, .chat-page-close):hover [data-icon] { fill: var(--text-primary); }
 
 /* The side panel's head lines up with the header, its collapse button where the toggle was. */
 .chat-root[data-chrome='refresh'][data-pane='docked'] .chat-side-head {
@@ -755,8 +793,9 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 }
 
 /* ── The side panel's tabs (PanelTabs.tsx): as many as you like, each closable, + for a new one ──
-   They shrink as they multiply, then turn to icons, then the rest go in "N more", so + and the
-   collapse button stay in view. The sizes are chat/panelTabs.ts PANEL_TAB_SIZES': change both. */
+   They shrink in proportion as they multiply, then, from the right, the ones too narrow for a useful
+   label turn to icons, then the rest go in "N more", so + and the collapse button stay in view. The
+   sizes are chat/panelTabs.ts PANEL_TAB_SIZES': change both. */
 .chat-root[data-chrome='refresh'] .chat-side-head { gap: 4px; }
 .chat-root[data-chrome='refresh'] .chat-side-tabs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow: hidden; }
 .chat-root[data-chrome='refresh'] .chat-side-tab {
@@ -790,6 +829,12 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 }
 /* A tab that is only its icon: its label stays its name, read aloud and in its tooltip. */
 .chat-root[data-chrome='refresh'] .chat-side-tabs[data-fit] > .chat-side-tab[data-compact] { flex: 0 0 32px; min-width: 32px; }
+/* Short of room (fitPanelTabs' shrink): each labeled tab shrinks from its width with room to spare (its flex-basis,
+   set by PanelTabStrip), in proportion, to 80 px, its icon and three or four characters. The tab on screen keeps its ×
+   and shrinks to 104 px, or its own width if less (its min-width, set by PanelTabStrip too). The others float their
+   ×, as a file tab does (below). */
+.chat-root[data-chrome='refresh'] .chat-side-tabs[data-shrink] > .chat-side-tab:not([data-compact]) { flex-grow: 0; flex-shrink: 1; min-width: 80px; max-width: none; }
+.chat-root[data-chrome='refresh'] .chat-side-tabs[data-shrink] > .chat-side-tab[data-selected] { max-width: min(176px, 50%); }
 .chat-root[data-chrome='refresh'] .chat-side-tab[data-compact] .chat-side-tab-main { justify-content: center; width: 100%; padding: 0; }
 .chat-root[data-chrome='refresh'] .chat-side-tab[data-compact] .chat-side-tab-label {
   position: absolute;
@@ -824,11 +869,12 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .chat-side-tab:not([data-selected]) .chat-side-tab-close [data-icon] { opacity: 0.55; }
 .chat-root[data-chrome='refresh'] .chat-side-tab:is(:hover, :focus-within) .chat-side-tab-close [data-icon] { opacity: 1; }
 /* A file tab (project-files-enabled): its mark is where the file lives, and its × floats over its right end
-   on hover or focus, on the tab's own colour over the panel's, so the name has the tab's whole width until then. */
+   on hover or focus, on the tab's own colour over the panel's, so the name has the tab's whole width until then.
+   A shrunk tab that isn't on screen (data-tight) floats its × the same way. */
 .chat-root[data-chrome='refresh'] .chat-side-tab-mark { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; flex-shrink: 0; }
 .chat-root[data-chrome='refresh'] .chat-side-tab-mark [data-icon] { fill: currentColor; }
-.chat-root[data-chrome='refresh'] .chat-side-tab[data-file] .chat-side-tab-main { padding-right: 8px; }
-.chat-root[data-chrome='refresh'] .chat-side-tab[data-file] .chat-side-tab-close {
+.chat-root[data-chrome='refresh'] .chat-side-tab:is([data-file], [data-tight]) .chat-side-tab-main { padding-right: 8px; }
+.chat-root[data-chrome='refresh'] .chat-side-tab:is([data-file], [data-tight]) .chat-side-tab-close {
   position: absolute;
   top: 5px;
   right: 4px;
@@ -840,9 +886,9 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .chat-side-tab[data-file][data-selected] .chat-side-tab-close {
   background: linear-gradient(var(--chrome-row-active), var(--chrome-row-active)), var(--chrome-card);
 }
-.chat-root[data-chrome='refresh'] .chat-side-tab[data-file]:is(:hover, :focus-within) .chat-side-tab-close { opacity: 1; pointer-events: auto; }
+.chat-root[data-chrome='refresh'] .chat-side-tab:is([data-file], [data-tight]):is(:hover, :focus-within) .chat-side-tab-close { opacity: 1; pointer-events: auto; }
 @media (hover: none) {
-  .chat-root[data-chrome='refresh'] .chat-side-tab[data-file] .chat-side-tab-close { opacity: 1; pointer-events: auto; }
+  .chat-root[data-chrome='refresh'] .chat-side-tab:is([data-file], [data-tight]) .chat-side-tab-close { opacity: 1; pointer-events: auto; }
 }
 /* Dragging a tab (project-files-enabled, PanelTabStrip): a line where it will land, and the tab dragged faded. */
 .chat-root[data-chrome='refresh'] .chat-side-tabs[data-fit] { position: relative; }
@@ -998,6 +1044,8 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .ctx-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12.5px; color: var(--text-secondary); }
 .chat-root[data-chrome='refresh'] .ctx-row > [data-icon] { fill: var(--text-secondary); flex-shrink: 0; }
 .chat-root[data-chrome='refresh'] .ctx-row > :is(span, code) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A multi-repo session's other branch labels (chat/checkoutLabel.ts): a count in the UI font, never clipped. */
+.chat-root[data-chrome='refresh'] .ctx-row > .ctx-branch-more { flex: none; overflow: visible; color: var(--text-muted); }
 .chat-root[data-chrome='refresh'] .ctx-row code { font-family: var(--font-mono); font-size: 11.5px; }
 .chat-root[data-chrome='refresh'] .ctx-row-space .chat-title-space { gap: 8px; padding: 0 0 0 5px; border: none; background: none; color: var(--text-secondary); font-size: 12.5px; max-width: none; }
 .chat-root[data-chrome='refresh'] .ctx-pill {
@@ -1260,6 +1308,8 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
 .chat-root[data-chrome='refresh'] .agent-row-name { font-size: 12.5px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-root[data-chrome='refresh'] .agent-row-sub { font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-root[data-chrome='refresh'] .agent-row-time { flex-shrink: 0; margin-top: 1px; font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+/* Its dollars (an ask, a spawned session) or tokens (a subagent): beside the time, in the UI font. */
+.chat-root[data-chrome='refresh'] .agent-row-cost { flex-shrink: 0; margin-top: 1px; font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* The agents a row's agent runs (chat-nested-agents-enabled), under it: indented, with a rule down their left. */
 .chat-root[data-chrome='refresh'] .agent-row-children { display: flex; flex-direction: column; margin-left: 14px; padding-left: 6px; border-left: 1px solid var(--chrome-card-border); }
 
@@ -1291,6 +1341,11 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
   font-weight: 400;
 }
 .chat-root[data-chrome='refresh'] .agent-drawer-head:hover { color: var(--text-primary); }
+/* Where the head is a link to the Agents panel (the asks drawer's), the fold is its own control beside it. */
+.chat-root[data-chrome='refresh'] .agent-drawer-bar { display: flex; align-items: stretch; height: 30px; }
+.chat-root[data-chrome='refresh'] .agent-drawer-bar .agent-drawer-head { flex: 1; width: auto; }
+.chat-root[data-chrome='refresh'] .agent-drawer-fold { flex-shrink: 0; width: 30px; border-radius: 0; background: transparent; color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .agent-drawer-fold:hover { color: var(--text-primary); }
 .chat-root[data-chrome='refresh'] .agent-drawer-marks { display: inline-flex; gap: 3px; flex-shrink: 0; }
 .chat-root[data-chrome='refresh'] .agent-drawer-lead { flex-shrink: 0; color: var(--text-primary); font-weight: 500; }
 .chat-root[data-chrome='refresh'] .agent-drawer[data-done] .agent-drawer-lead { color: var(--text-secondary); font-weight: 400; }
@@ -1599,3 +1654,56 @@ html[data-palette='light'] .chat-root[data-chrome='refresh'] { --chrome-window: 
   .lp-theme.chat-palette-layer .chat-palette-forget { min-width: 44px; min-height: 44px; margin: -6px -10px -6px 0; }
   .lp-theme.chat-palette-layer .chat-palette-clear { min-width: 44px; min-height: 44px; margin-right: -10px; }
 }
+
+/* The side panel's Agents tab (AgentsTab.tsx): the card's rows, every one, a page at a time.
+   The refresh's only (SidePanel.tsx offers it under the refresh), as the rows are. */
+.chat-root[data-chrome='refresh'] .agents-tab { display: flex; flex-direction: column; gap: 16px; padding: 12px 14px; overflow-y: auto; height: 100%; box-sizing: border-box; font-family: var(--font-ui); }
+.chat-root[data-chrome='refresh'] .agents-tab-section { display: flex; flex-direction: column; gap: 6px; }
+.chat-root[data-chrome='refresh'] .agents-tab-empty { padding: 16px 14px; font-family: var(--font-ui); font-size: 13px; color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .agents-tab .ctx-heading { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; padding: 0 6px; }
+.chat-root[data-chrome='refresh'] :is(.agents-tab-more, .ctx-agents-all) { align-self: flex-start; font-family: var(--font-ui); font-size: 12.5px; }
+/* The tab's status groups (chat/agentGroups.ts): a foldable head per group, its grip the reorder's drag handle; the
+   group under the drag gets the accent line where a drop lands, above it or below. */
+.chat-root[data-chrome='refresh'] .agents-tab-group { display: flex; flex-direction: column; gap: 6px; border-radius: 6px; }
+.chat-root[data-chrome='refresh'] .agents-tab-group[data-dragging] { opacity: 0.5; }
+.chat-root[data-chrome='refresh'] .agents-tab-group[data-over='before'] { box-shadow: inset 0 2px 0 var(--accent); }
+.chat-root[data-chrome='refresh'] .agents-tab-group[data-over='after'] { box-shadow: inset 0 -2px 0 var(--accent); }
+.chat-root[data-chrome='refresh'] .agents-tab-group-head { display: flex; align-items: center; gap: 2px; }
+.chat-root[data-chrome='refresh'] .agents-tab-group-toggle { flex: 1; min-width: 0; justify-content: flex-start; gap: 6px; font-family: var(--font-ui); font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .agents-tab-group-count { font-weight: 400; color: var(--text-muted); }
+.chat-root[data-chrome='refresh'] .agents-tab-group-grip { display: inline-flex; align-items: center; padding: 2px; border-radius: 4px; color: var(--text-muted); cursor: grab; }
+.chat-root[data-chrome='refresh'] .agents-tab-group-grip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) {
+  .chat-root[data-chrome='refresh'] .agents-tab-group-grip { opacity: 0; }
+  .chat-root[data-chrome='refresh'] .agents-tab-group-head:hover .agents-tab-group-grip, .chat-root[data-chrome='refresh'] .agents-tab-group-head:focus-within .agents-tab-group-grip { opacity: 1; }
+}
+/* Keep as a session (KeepAsSession.tsx) beside each row. With a pointer it shows over the row's dollars on its
+   hover or focus, so the rows keep their full width; on touch it sits after the row. */
+.chat-root[data-chrome='refresh'] .agents-tab-row { position: relative; display: flex; align-items: center; gap: 4px; }
+.chat-root[data-chrome='refresh'] .agents-tab-row > .agent-row { flex: 1; min-width: 0; }
+.chat-root[data-chrome='refresh'] .agents-tab-keep { flex: none; font-family: var(--font-ui); font-size: 12px; }
+.chat-root[data-chrome='refresh'] .agents-tab-keep [data-icon] { fill: currentColor; }
+@media (hover: hover) {
+  .chat-root[data-chrome='refresh'] .agents-tab-row .agents-tab-keep { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: none; background: var(--chrome-card); }
+  .chat-root[data-chrome='refresh'] .agents-tab-row:hover .agents-tab-keep, .chat-root[data-chrome='refresh'] .agents-tab-row:focus-within .agents-tab-keep { opacity: 1; pointer-events: auto; }
+}
+.chat-root[data-chrome='refresh'] .keep-session-error { font-family: var(--font-ui); font-size: 12px; color: var(--danger); align-self: center; }
+
+/* An ask's tab's composer (AskComposer.tsx): on the tab's bottom edge while its turns scroll. */
+.chat-root[data-chrome='refresh'] .ask-composer { position: sticky; bottom: 0; margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding: 10px 16px 12px; border-top: 1px solid var(--chrome-card-border); background: var(--chrome-card); font-family: var(--font-ui); }
+.chat-root[data-chrome='refresh'] .ask-composer-label { font-size: 12px; color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .ask-composer textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--font-ui); }
+.chat-root[data-chrome='refresh'] .ask-composer-foot { display: flex; align-items: center; gap: 8px; }
+.chat-root[data-chrome='refresh'] .ask-composer-note { flex: 1; font-size: 12px; color: var(--text-secondary); }
+
+/* A session's agents that wait on you, above its composer (AgentsNeedYou.tsx). The composer's
+   footer doesn't scroll, so a tall prompt (several questions) scrolls in the strip, and Send and the composer stay on screen. */
+.chat-root[data-chrome='refresh'] .agent-needs-you { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; font-family: var(--font-ui); max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-item { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--chrome-card-border); border-radius: 10px; background: var(--chrome-card); }
+.chat-root[data-chrome='refresh'] .agent-needs-you-item .ask-composer { position: static; padding: 0; border-top: 0; background: none; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-head [data-icon] { fill: var(--color-warning, currentColor); }
+.chat-root[data-chrome='refresh'] .agent-needs-you-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-why { color: var(--text-secondary); white-space: nowrap; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-open { margin-left: auto; }
+.chat-root[data-chrome='refresh'] .agent-needs-you-words, .chat-root[data-chrome='refresh'] .agent-needs-you-note { margin: 0; font-size: 12.5px; color: var(--text-secondary); }

@@ -9,7 +9,9 @@
 // branch when it isn't the default and the session's PR; the box stays on the
 // right. No space, checkout or repo chip: the project says it, and the context
 // card still lists the repositories. One without a project yet reads as before.
-// The cost is not here: the composer's usage ring has it. The phone's one-row
+// The chat's own cost per turn is not here: the composer's usage ring has it.
+// Under session-spend-enabled the ledger's month to date for the session sits
+// before the box, its dates beside it (SessionSpend.tsx). The phone's one-row
 // header is SdkChatView's own; it shows ProjectCrumb too.
 import React from 'react';
 import { Button, IconButton, Link as LpLink, Menu, MenuItem, MenuTrigger, Popover, ProgressBar, Text } from '@launchpad-ui/components';
@@ -17,12 +19,13 @@ import { Icon } from '@launchpad-ui/icons';
 import type { Instance, Project } from '../../types';
 import { LP_THEME } from '../../launchpad/theme';
 import { ChatBoxTag } from './ChatBoxTag';
+import { SessionSpend } from './SessionSpend';
 import { SidePanelButton, useChatChrome } from './chatChrome';
 import { ChatSpaceChip } from './SpaceSwatch';
 import { Link } from 'react-router-dom';
 import { prShort } from '../../chat/reviews';
 import { useReviewOf } from './reviewsData';
-import { desktopSessionHref } from '../../chat/desktopLinks';
+import { desktopSessionHref, expectDesktopOpen } from '../../chat/desktopLinks';
 import { branchChip, workstreamTitle } from '../../chat/sessionTitle';
 import { revealProject } from '../../chat/revealProject';
 import { setSidebarView, useSidebarView } from '../../chat/sidebarView';
@@ -30,6 +33,11 @@ import { FLAGS, useFlag } from '../../flags';
 import { showProjectFiles } from './FilesTool';
 import { useSimpleDataIfAny, type OwnProject } from './simpleData';
 import { useSessionPrRow } from './useSessionPr';
+import { FollowChips } from './FollowChips';
+import { useAutomationsEnabled } from '../../chat/useAutomations';
+import { automationHref as automationPageHref } from '../../chat/automationsView';
+import { automationHref } from '../../utils/automationRuns';
+import { PaneInboxBell } from './InboxBell';
 
 /**
  * The checkout's project, under user-projects-enabled, once the page has read
@@ -73,6 +81,7 @@ export interface SessionHeaderProps {
   repo: string | null;
   box: Pick<Instance, 'name'> | null;
   working: boolean;
+  agentName?: string;
   /** Open in Lab: busy while it opens. */
   opening: boolean;
   onOpenFull: () => void;
@@ -80,9 +89,15 @@ export interface SessionHeaderProps {
   archive: null | { label: string; disabled: boolean; hint: string; onArchive: () => void };
   /** Resize box, on the owner's own EC2 box, its hint the current size: the dialog is BoxResizeLaunchPad, opened by SdkChatView. */
   resize?: null | { hint: string; onOpen: () => void };
+  /** Hand off… (chat-handoff-ui-enabled): the dialog is SdkChatView's (HandoffDialog), as the ring's popover opens it. */
+  handoff?: null | { disabled: boolean; hint: string; onOpen: () => void };
+  /** Multiplayer chat's facepile and Invite (ChatPeople.tsx), ahead of the box; null without chat-multiplayer-enabled. */
+  people?: React.ReactNode;
+  /** In place of the box pill: multiplayer chat's "on Jo's termag-12" (ChatTranscriptPeople.tsx ChatOnBox). */
+  boxTag?: React.ReactNode;
 }
 
-export function SessionHeader({ project, workstream, repo, box, working, opening, onOpenFull, archive, resize }: SessionHeaderProps) {
+export function SessionHeader({ project, workstream, repo, box, working, agentName = 'Agent', opening, onOpenFull, archive, resize, handoff, people, boxTag }: SessionHeaderProps) {
   const desktopHref = desktopSessionHref({ projectId: project.id, workstream, shared: project.role === 'collaborator' });
   const { sidePanel, refresh } = useChatChrome();
   // The session's one title, the sidebar row's too.
@@ -96,11 +111,24 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
   // Only where Files is the Files tool (SidePanel.tsx): under the chrome refresh, which the project crumb needs anyway.
   const projectFilesOn = useFlag(FLAGS.projectFiles, false) && refresh === true;
   const pr = useSessionPrRow(project.id, workstream, own != null && !review);
+  // An automation's run names its automation, which opens the automation's page: its runs, Run now, Pause.
+  // Under the sidebar redesign, whose Automations lists automations; its simple-UI page where there is one.
+  const automationPages = useAutomationsEnabled();
+  const automationLink = useFlag(FLAGS.userProjects, false) && project.kind === 'automation'
+    ? (automationPages ? automationPageHref(project.id) : automationHref(project.id))
+    : null;
+  // A router link, as the Reviews crumb is: it's a place to go, and LaunchPad's Link has no router to go through here.
+  const automationChip = automationLink ? (
+    <Link to={automationLink} className="chat-title-project chat-title-automation" data-tip="Open its automation: its runs and schedule"
+      aria-label={`Open the automation ${project.name}`}>
+      <Icon name="calendar-schedule" size="medium" aria-hidden="true" />{project.name}
+    </Link>
+  ) : null;
   return (
     <>
       {review ? (
         <div className="chat-title">
-          <Link to="/chat/reviews" className="rv-crumb">Reviews</Link>
+          <Link to="/reviews" className="rv-crumb">Reviews</Link>
           <span className="chat-crumb-sep rv-sep" aria-hidden="true">/</span>
           <span className="chat-title-name" title={review.title}>
             {prShort(review.repo, review.number)}
@@ -112,6 +140,8 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
               <Icon name="arrow-merge" size="medium" aria-hidden="true" />{review.row.headRefName}
             </span>
           )}
+          {/* A review chat follows its PR too: the one No prompts can run its updates in (Bugbot, #2041). */}
+          <FollowChips projectId={project.id} workstream={workstream} pr={{ repo: review.repo, number: review.number, mergedAt: review.row?.mergedAt ?? null }} />
           {working && (
             <span className="chat-title-state" data-status="working">
               <ProgressBar variant="spinner" size="small" isIndeterminate aria-label="Claude is reviewing" />
@@ -121,7 +151,8 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
         </div>
       ) : own ? (
         <div className="chat-title" data-crumb="project">
-          <ProjectCrumb project={own} />
+          {/* A run's project's group doesn't list its runs (Automations does), so its crumb is its automation (Bugbot, #1966). */}
+          {automationChip ?? <ProjectCrumb project={own} />}
           <span className="chat-title-name" title={title}>{title}</span>
           {branch && (
             <span className="chat-title-project chat-title-branch" title="Branch">
@@ -145,9 +176,10 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
               {prShort(pr.repo, pr.number)}
             </Button>
           )}
+          <FollowChips projectId={project.id} workstream={workstream} pr={pr} />
           {working && (
             <span className="chat-title-state" data-status="working">
-              <ProgressBar variant="spinner" size="small" isIndeterminate aria-label="Claude is working" />
+              <ProgressBar variant="spinner" size="small" isIndeterminate aria-label={`${agentName} is working`} />
               <span aria-hidden="true">Working</span>
             </span>
           )}
@@ -157,32 +189,39 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
         <ChatSpaceChip place={{ instanceId: project.instanceId ?? null, spaceId: wsRow?.spaceId, spaceFixed: wsRow?.spaceFixedAt != null }} />
         <span className="chat-crumb-sep" aria-hidden="true">/</span>
         <span className="chat-title-name" title={title}>{title}</span>
-        {title !== project.name && <span className="chat-title-project" title="Project"><Icon name="code" size="medium" aria-hidden="true" />{project.name}</span>}
+        {automationChip ?? (title !== project.name && <span className="chat-title-project" title="Project"><Icon name="code" size="medium" aria-hidden="true" />{project.name}</span>)}
         {repo && <span className="chat-title-repo" title={project.repoUrl ?? undefined}>{repo}</span>}
         {branch && (
           <span className="chat-title-project chat-title-branch" title="Branch">
             <Icon name="arrow-merge" size="medium" aria-hidden="true" />{branch}
           </span>
         )}
+        <FollowChips projectId={project.id} workstream={workstream} />
         {working && (
           <span className="chat-title-state" data-status="working">
-            <ProgressBar variant="spinner" size="small" isIndeterminate aria-label="Claude is working" />
+            <ProgressBar variant="spinner" size="small" isIndeterminate aria-label={`${agentName} is working`} />
             <span aria-hidden="true">Working</span>
           </span>
         )}
       </div>}
       <div className="chat-header-actions">
-        <ChatBoxTag project={project} box={box} />
-        <MenuTrigger>
+        <SessionSpend workstream={wsRow} />
+        {people}
+        {boxTag ?? <ChatBoxTag project={project} box={box} />}
+        {/* A chat member (multiplayer chat) has none of these: no Lab, no desktop thread, no box, no panel. */}
+        {!project.chatMember && <MenuTrigger>
           <IconButton icon="more-horiz" variant="minimal" aria-label="Session actions" className="chat-session-more" />
           <Popover placement="bottom end" className={`${LP_THEME} chat-menu-popover`}>
             <Menu
               aria-label="Session actions"
-              disabledKeys={[...(opening ? ['full'] : []), ...(archive?.disabled ? ['archive'] : [])]}
+              disabledKeys={[...(opening ? ['full'] : []), ...(archive?.disabled ? ['archive'] : []), ...(handoff?.disabled ? ['handoff'] : [])]}
               onAction={key => {
                 if (key === 'full') onOpenFull();
                 else if (key === 'size') resize?.onOpen();
+                else if (key === 'handoff') handoff?.onOpen();
                 else if (key === 'archive') archive?.onArchive();
+                // The item is a real link; this only watches for the app not opening (DesktopMissingDialog).
+                else if (key === 'desktop' && desktopHref) expectDesktopOpen(desktopHref);
               }}
             >
               <MenuItem id="full" textValue="Open in Lab">
@@ -204,6 +243,13 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
                   <Text slot="description">{resize.hint}</Text>
                 </MenuItem>
               ) : null}
+              {handoff ? (
+                <MenuItem id="handoff" textValue="Hand off…">
+                  <Icon name="forward" size="medium" aria-hidden="true" />
+                  <Text slot="label">Hand off…</Text>
+                  <Text slot="description">{handoff.hint}</Text>
+                </MenuItem>
+              ) : null}
               {archive ? (
                 <MenuItem id="archive" textValue="Archive">
                   <Icon name="archive-outline" size="medium" aria-hidden="true" />
@@ -213,9 +259,10 @@ export function SessionHeader({ project, workstream, repo, box, working, opening
               ) : null}
             </Menu>
           </Popover>
-        </MenuTrigger>
-        {sidePanel && !sidePanel.open && <span className="chat-header-sep" aria-hidden="true" />}
-        <SidePanelButton />
+        </MenuTrigger>}
+        <PaneInboxBell />
+        {!project.chatMember && sidePanel && !sidePanel.open && <span className="chat-header-sep" aria-hidden="true" />}
+        {!project.chatMember && <SidePanelButton />}
       </div>
     </>
   );

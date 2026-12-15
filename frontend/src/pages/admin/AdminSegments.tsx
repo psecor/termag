@@ -23,7 +23,7 @@ const SEGMENT_COLORS: Record<string, string> = {
  */
 const SEGMENT_DEFINITIONS: Partial<Record<SegmentName, string>> = {
   New: 'joined 3 days ago or less (checked first)',
-  Power: 'active 5+ of the last 7 days, and 2+ boxes or 5+ projects/workstreams created in the last 30 days',
+  Power: 'active 5+ of the last 7 days, and 2+ boxes or 5+ projects/workstreams/cloud sessions created in the last 30 days',
   Active: 'active 3+ of the last 7 days',
   Passive: 'active 1 or 2 of the last 7 days',
   Dormant: 'no active day in the last 7 days (drawn below the line)',
@@ -39,7 +39,7 @@ export function AdminSegments() {
   return (
     <div className="dash-grid-2">
       <ChartCard title="Engagement ladder"
-        subtitle={`per-user segment by day${overview ? ` (${overview.from.slice(5)} → ${overview.to.slice(5)})` : ''}`}
+        subtitle={`daily snapshots (UTC)${overview ? ` · ${overview.from.slice(5)} → ${overview.to.slice(5)}` : ''}`}
         value={overview ? `${overview.users} users` : '…'} stale={!overview}>
         <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
           <BarChart data={trendRows(overview)} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="20%" stackOffset="sign">
@@ -60,12 +60,13 @@ export function AdminSegments() {
         <SegmentDefinitions />
       </ChartCard>
 
-      <ChartCard title="Today" subtitle={overview?.to} value={undefined} stale={!overview}>
+      <ChartCard title="Latest snapshot" subtitle={overview ? `${overview.to} (UTC)` : undefined} value={undefined} stale={!overview}>
         <HistogramTiles overview={overview} />
         <div className="usage-dim" style={{ marginTop: 8 }}>
-          Active day: agent working time ≥ 5 min, human typing, or agent token usage.
+          Active day: agent working time ≥ 5 min, human typing, or agent token usage
+          (Claude cloud sessions included).
           Windows: 3d tenure (New) · 7d cadence (Power 5, Active 3, Passive 1; none is
-          Dormant) · 30d for the Power creation test (2 boxes or 5 projects/workstreams).
+          Dormant) · 30d for the Power creation test (2 boxes or 5 projects/workstreams/cloud sessions).
         </div>
       </ChartCard>
 

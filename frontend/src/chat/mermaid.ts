@@ -296,8 +296,7 @@ export function diagramCss(t: DiagramTheme): string {
 }
 
 /**
- * Colours derived from the theme so a diagram meets WCAG AA on it (the audit
- * is improve-termag:artifacts/mermaid-a11y/audit.md). `graphic` is the
+ * Colours derived from the theme so a diagram meets WCAG AA on it. `graphic` is the
  * outline of a node, cluster, actor or task and a lifeline: termag's
  * --border is about 1.4:1 on the canvas, too faint to find a shape's edge,
  * so it is moved toward the muted text until it reaches 3:1. Gantt bars are

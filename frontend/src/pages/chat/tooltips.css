@@ -1,0 +1,12 @@
+/* Tooltips (Tooltips.tsx), the Chat app's and Lab's alike (Lab's top bar spend figure): a soft, rounded bubble like the menus, instead of the browser's box. One for a dialog
+   portalled out of .chat-root (data-tips: New session's box picker) goes over its backdrop (z-index 300). */
+.chat-tip[data-over] { z-index: 320; }
+.chat-tip {
+  position: fixed; z-index: 60; max-width: 300px; pointer-events: none; white-space: pre-line; overflow-wrap: anywhere;
+  padding: 5px 9px; border-radius: 8px; font-size: 12px; line-height: 1.4; color: var(--text-primary);
+  background: var(--bg-elevated); border: 1px solid var(--border); box-shadow: var(--shadow-popover);
+  font-family: var(--font-ui);
+  animation: chat-tip-in 0.12s ease-out;
+}
+@keyframes chat-tip-in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .chat-tip { animation: none; } }

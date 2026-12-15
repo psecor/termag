@@ -126,7 +126,7 @@ export default function WelcomeRefresh() {
     recordUiMode(as === 'lab' ? 'full' : 'simple');
     navigate(to, { replace: true });
   }
-  const skip = () => void finish(mode === 'lab' ? '/' : '/chat', mode, 'skip');
+  const skip = () => void finish(mode === 'lab' ? '/labs' : '/', mode, 'skip');
 
   // Leaving the first step with a key typed but not added asks first, as the
   // wizard on main does (#371); a save in flight blocks leaving.
@@ -248,7 +248,7 @@ export default function WelcomeRefresh() {
             </ol>
             <footer className="wel-foot">
               <Button variant="minimal" onPress={() => setStep(stepBefore('start'))}>Back</Button>
-              <Button variant="primary" size="large" onPress={() => void finish('/chat/new')}>Start a session</Button>
+              <Button variant="primary" size="large" onPress={() => void finish('/new')}>Start a session</Button>
             </footer>
           </>
         )}
@@ -262,8 +262,8 @@ export default function WelcomeRefresh() {
                 submitLabel="Create project"
                 quiet
                 actions={<Button variant="minimal" onPress={() => setStep(stepBefore('start'))}>Back</Button>}
-                onBranchOff={projectId => void finish(`/?project=${encodeURIComponent(projectId)}&branchOff=1`, 'lab', 'branch-off')}
-                onCreated={project => finish(`/?project=${encodeURIComponent(project.id)}`, 'lab', 'project')}
+                onBranchOff={projectId => void finish(`/labs?project=${encodeURIComponent(projectId)}&branchOff=1`, 'lab', 'branch-off')}
+                onCreated={project => finish(`/labs?project=${encodeURIComponent(project.id)}`, 'lab', 'project')}
               />
             </div>
           </>

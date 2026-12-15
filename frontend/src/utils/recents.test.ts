@@ -19,8 +19,8 @@ function row(over: Partial<RecentRow> = {}): RecentRow {
 
 describe('recentHref', () => {
   it('omits ws for main and includes it otherwise, url-encoded', () => {
-    expect(recentHref({ projectId: 'abc', workstream: 'main' })).toBe('/?project=abc');
-    expect(recentHref({ projectId: 'abc', workstream: 'fix/x y' })).toBe('/?project=abc&ws=fix%2Fx%20y');
+    expect(recentHref({ projectId: 'abc', workstream: 'main' })).toBe('/labs?project=abc');
+    expect(recentHref({ projectId: 'abc', workstream: 'fix/x y' })).toBe('/labs?project=abc&ws=fix%2Fx%20y');
   });
 });
 

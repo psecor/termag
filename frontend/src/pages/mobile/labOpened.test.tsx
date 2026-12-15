@@ -67,7 +67,7 @@ describe('lab.opened from /m', () => {
     await show(<AppMenu />);
     await press(host.querySelector('.m-more'));
     await press(action('Lab'));
-    expect(where).toBe('/');
+    expect(where).toBe('/labs');
     expect(labOpened()).toEqual([{ 'termag.from': 'phone' }]);
   });
 
@@ -75,7 +75,7 @@ describe('lab.opened from /m', () => {
     await show(<RowMenu />);
     await press(host.querySelector('.open-row-menu'));
     await press(action('Open in Lab'));
-    expect(where).toBe('/?project=p1&ws=feat&lab=1');
+    expect(where).toBe('/labs?project=p1&ws=feat&lab=1');
     expect(labOpened()).toEqual([{ 'termag.from': 'phone' }]);
   });
 });

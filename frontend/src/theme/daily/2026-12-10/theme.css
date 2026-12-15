@@ -1,0 +1,99 @@
+/* Accent on base, surface, elevated and refreshed chrome, respectively:
+   dark #f2c17e on #0d1117, #161b22, #21262d, #181a1f, #23252a:
+   11.45, 10.47, 9.21, 10.53, 9.28:1.
+   light #805016 on #ffffff, #f6f8fa, #eaeef2, #f7f9fb:
+   6.83, 6.41, 5.85, 6.47:1.
+   White on dark dim #8e683e: 5.00:1; on light dim #68400f: 9.02:1.
+   Dark dim on #21262d and #23252a: 3.04 and 3.07:1.
+   #0d1117 on the dark accent (hot quote markers): 11.45:1.
+   White on the dark comment-pin fill: 5.00:1. */
+
+html[data-daily-theme="2026-12-10"],
+html[data-daily-theme="2026-12-10"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-10"] .settings-shell,
+html[data-daily-theme="2026-12-10"] .lp-theme,
+html[data-daily-theme="2026-12-10"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-10"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #f2c17e;
+  --accent-dim: #8e683e;
+  --accent-rgb: 242, 193, 126;
+  --accent-dim-rgb: 142, 104, 62;
+  --lp-color-bg-interactive-primary-hover: var(--accent-dim);
+  --lp-color-bg-interactive-primary-active: var(--accent-dim);
+  --lp-color-border-interactive-selected: var(--accent-dim);
+}
+
+/* The HTML comment bridge reads the root accent and uses white pin counts. */
+html[data-daily-theme="2026-12-10"]:not([data-palette="light"]) {
+  --accent: #8e683e;
+  --accent-rgb: 142, 104, 62;
+  --dt-glint-rgb: 242, 193, 126;
+}
+
+html[data-daily-theme="2026-12-10"]:not([data-palette="light"]) body {
+  --accent: #f2c17e;
+  --accent-rgb: 242, 193, 126;
+  --code-attr: var(--accent);
+  --unseen-rgb: var(--accent-rgb);
+  accent-color: var(--accent);
+}
+
+html[data-daily-theme="2026-12-10"]:not([data-palette="light"]) .pc-md-pin:not([data-active], [data-resolved]) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-10"][data-palette="light"],
+html[data-daily-theme="2026-12-10"][data-palette="light"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-10"][data-palette="light"] .settings-shell,
+html[data-daily-theme="2026-12-10"][data-palette="light"] .lp-theme,
+html[data-daily-theme="2026-12-10"][data-palette="light"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-10"][data-palette="light"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #805016;
+  --accent-dim: #68400f;
+  --accent-rgb: 128, 80, 22;
+  --accent-dim-rgb: 104, 64, 15;
+}
+
+html[data-daily-theme="2026-12-10"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send),
+html[data-daily-theme="2026-12-10"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send):is(:hover, :active):not(:disabled) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-10"]:not([data-palette="light"]) .chat-quote-mark:is(:hover, [data-hot]),
+html[data-daily-theme="2026-12-10"]:not([data-palette="light"]) .chat-quote[data-hot] .chat-quote-n {
+  color: #0d1117;
+}
+
+html[data-daily-theme="2026-12-10"] .chat-repo-list {
+  --lp-color-bg-interactive-primary-base: var(--accent-dim);
+  --lp-color-border-interactive-primary-base: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-10"] .lp-theme.chat-project-popover .chat-project-option[data-selected]:not([data-failed]) [slot='description'] {
+  color: var(--text-secondary);
+}
+
+@media (min-width: 1200px) {
+  html[data-daily-theme="2026-12-10"]::after {
+    content: '';
+    position: fixed;
+    inset: 0 auto auto 50%;
+    translate: -50% 0;
+    width: 30px;
+    height: 6px;
+    background: radial-gradient(ellipse at top, rgba(var(--dt-glint-rgb, var(--accent-rgb)), 0.5), transparent 70%);
+    opacity: 0.45;
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 1200px) and (prefers-reduced-motion: no-preference) {
+  html[data-daily-theme="2026-12-10"]::after {
+    animation: dt-20261210-glint 10s ease-in-out infinite alternate;
+  }
+
+  @keyframes dt-20261210-glint {
+    from { transform: translateX(-27px); }
+    to { transform: translateX(27px); }
+  }
+}

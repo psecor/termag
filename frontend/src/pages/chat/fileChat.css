@@ -80,3 +80,7 @@
    file's composer ends with (chat/UserMessageText.tsx): quieter than what
    was typed, on a line of its own. */
 .sdk-user-bubble .sdk-user-context { display: inline-block; margin-top: 4px; font-size: 0.82em; opacity: 0.68; overflow-wrap: anywhere; }
+
+/* The composer's To: control says where a batch of comments goes, while it carries one. */
+.fv-chat .fv-chat-agent[data-labelled] { gap: 6px; max-width: 220px; }
+.fv-chat .fv-chat-agent-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; font-family: var(--font-ui); font-size: 12px; color: var(--text-secondary); }

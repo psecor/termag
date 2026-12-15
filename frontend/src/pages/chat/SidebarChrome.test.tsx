@@ -58,10 +58,10 @@ afterEach(() => {
   setFlagValues({});
 });
 
-function show(chrome: Partial<ChatChrome>, at = '/chat') {
+function show(chrome: Partial<ChatChrome>, at = '/', onShortcutHelp?: () => void) {
   const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, ...chrome };
   act(() => root.render(
-    <ChatChromeProvider value={value}><MemoryRouter initialEntries={[at]}><ChatSidebar /><Where /></MemoryRouter></ChatChromeProvider>,
+    <ChatChromeProvider value={value}><MemoryRouter initialEntries={[at]}><ChatSidebar onShortcutHelp={onShortcutHelp} /><Where /></MemoryRouter></ChatChromeProvider>,
   ));
 }
 
@@ -92,12 +92,13 @@ describe('the sidebar chrome under the refresh', () => {
     show({ refresh: true });
     expect(host.querySelector('.chat-brand svg')).not.toBeNull();
     const docs = host.querySelector('.chat-sidebar-head a.chat-docs-link')!;
-    expect(docs.textContent).toBe('How it works');
+    expect(docs.getAttribute('aria-label')).toBe('How it works');
+    expect(docs.getAttribute('rel')).toContain('noopener');
     expect(docs.getAttribute('href')).toBe(DOCS_SITE_URL);
     expect(docs.getAttribute('target')).toBe('_blank');
     const row = host.querySelector('a.chat-new-row')!;
     expect(row.getAttribute('aria-label')).toBe('New session');
-    expect(row.getAttribute('href')).toBe('/chat/new');
+    expect(row.getAttribute('href')).toBe('/new');
     expect(row.querySelector('kbd')?.textContent).toBeTruthy();
     expect(host.querySelector('.chat-new')).toBeNull();
     // The palette's own trigger stays mounted (⌘K), beside the refresh's Search.
@@ -115,7 +116,7 @@ describe('the sidebar chrome under the refresh', () => {
   });
 
   it('puts the account at the foot, with a menu to Lab, Settings and How it works', async () => {
-    show({ refresh: true }, '/chat/p/p1?ws=feat');
+    show({ refresh: true }, '/p/p1?ws=feat');
     const account = host.querySelector('.chat-account')!;
     expect(account.textContent).toContain('Ada Lovelace');
     expect(account.textContent).toContain('ada@example.com');
@@ -125,6 +126,7 @@ describe('the sidebar chrome under the refresh', () => {
     await press(account);
     const items = [...document.querySelectorAll('[role="menuitem"]')];
     expect(items.map(i => i.querySelector('[slot="label"]')?.textContent)).toEqual(['Open Lab', 'Environments', 'Settings', 'How it works']);
+    expect(account.querySelector('.chat-account-caret')).toBeNull();
     expect(document.querySelector('.chat-menu-popover')?.classList.contains('lp-theme')).toBe(true);
     const open = vi.fn();
     vi.stubGlobal('open', open);
@@ -134,22 +136,42 @@ describe('the sidebar chrome under the refresh', () => {
 
     await press(account);
     await press(document.querySelectorAll('[role="menuitem"]')[0]);
-    expect(where).toBe('/?project=p1&ws=feat&lab=1');
+    expect(where).toBe('/labs?project=p1&ws=feat&lab=1');
+  });
+
+  it('opens Keyboard shortcuts from the account menu, not from a foot button', async () => {
+    const help = vi.fn();
+    show({ refresh: true }, '/', help);
+    expect(host.querySelector('.chat-shortcut-button')).toBeNull();
+    await press(host.querySelector('.chat-account')!);
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(i => i.textContent?.includes('Keyboard shortcuts'))!;
+    expect(item.textContent).toContain('?');
+    await press(item);
+    expect(help).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens Keyboard shortcuts on ? while the account menu has focus', async () => {
+    const help = vi.fn();
+    show({ refresh: true }, '/', help);
+    await press(host.querySelector('.chat-account')!);
+    const menu = document.querySelector('[role="menu"]')!;
+    await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true })); });
+    expect(help).toHaveBeenCalledTimes(1);
   });
 
   it('records lab.opened from the account menu\'s Open Lab (chat/labOpened.ts)', async () => {
-    show({ refresh: true }, '/chat/p/p1');
+    show({ refresh: true }, '/p/p1');
     await press(host.querySelector('.chat-account')!);
     await press(document.querySelectorAll('[role="menuitem"]')[0]);
-    expect(where).toBe('/?project=p1&lab=1');
+    expect(where).toBe('/labs?project=p1&lab=1');
     expect(recorded.filter(r => r.name === 'lab.opened')).toEqual([{ name: 'lab.opened', attributes: { 'termag.from': 'account-menu' } }]);
   });
 
   it('records lab.opened as account-menu from the old foot\'s Lab link', async () => {
-    show({}, '/chat/p/p1');
+    show({}, '/p/p1');
     const lab = [...host.querySelectorAll('.chat-foot-link')].find(l => l.textContent === 'Lab')!;
     await press(lab);
-    expect(where).toBe('/?project=p1&lab=1');
+    expect(where).toBe('/labs?project=p1&lab=1');
     expect(recorded.filter(r => r.name === 'lab.opened')).toEqual([{ name: 'lab.opened', attributes: { 'termag.from': 'account-menu' } }]);
   });
 
@@ -182,7 +204,7 @@ describe('the sidebar chrome under the refresh', () => {
     show({ refresh: true });
     await press(host.querySelector('.chat-account')!);
     await press([...document.querySelectorAll('[role="menuitem"]')][1]);
-    expect(where).toBe('/chat/environments');
+    expect(where).toBe('/environments');
   });
 
   describe('on a phone', () => {
@@ -193,7 +215,7 @@ describe('the sidebar chrome under the refresh', () => {
     afterEach(() => { vi.unstubAllGlobals(); });
 
     it('leads the old foot with Phone view, at the open conversation', () => {
-      show({}, '/chat/p/p1?ws=feat');
+      show({}, '/p/p1?ws=feat');
       const links = [...host.querySelectorAll('.chat-foot-link')];
       expect(links[0].textContent).toBe('Phone view');
       expect(links[0].getAttribute('href')).toBe('/m/p/p1?ws=feat');
@@ -202,7 +224,7 @@ describe('the sidebar chrome under the refresh', () => {
     it('clears a stored Lab opt-out when the old foot\'s Phone view is pressed', async () => {
       localStorage.setItem(MOBILE_OPT_OUT_KEY, '1');
       sessionStorage.setItem(MOBILE_OPT_OUT_KEY, '1');
-      show({}, '/chat');
+      show({}, '/');
       await press(host.querySelector('.chat-foot-link')!);
       expect(localStorage.getItem(MOBILE_OPT_OUT_KEY)).toBeNull();
       expect(sessionStorage.getItem(MOBILE_OPT_OUT_KEY)).toBeNull();
@@ -210,7 +232,7 @@ describe('the sidebar chrome under the refresh', () => {
     });
 
     it('puts Phone view first in the account menu, and goes there', async () => {
-      show({ refresh: true }, '/chat');
+      show({ refresh: true }, '/');
       await press(host.querySelector('.chat-account')!);
       const items = [...document.querySelectorAll('[role="menuitem"]')];
       expect(items[0].querySelector('[slot="label"]')?.textContent).toBe('Phone view');

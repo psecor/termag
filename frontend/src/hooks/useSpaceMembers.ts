@@ -12,6 +12,8 @@ export interface SpaceMembers {
   /** Pending invites; the server sends them to owners only. */
   invites: SpaceInvite[];
   boxes: SpaceBoxGrant[];
+  /** A team project's Project files: its members are that project's, changed there (409 managed_by_project here). */
+  managedBy: { projectId: string; name: string } | null;
   error: string;
   note: string;
   setError: (message: string) => void;
@@ -28,6 +30,7 @@ export function useSpaceMembers(space: string): SpaceMembers {
   const [members, setMembers] = useState<SpaceMember[]>([]);
   const [invites, setInvites] = useState<SpaceInvite[]>([]);
   const [boxes, setBoxes] = useState<SpaceBoxGrant[]>([]);
+  const [managedBy, setManagedBy] = useState<SpaceMembers['managedBy']>(null);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
@@ -41,6 +44,7 @@ export function useSpaceMembers(space: string): SpaceMembers {
       if (current.current !== space) return;
       setMembers(m.members);
       setInvites(m.invites);
+      setManagedBy(m.managedBy ?? null);
       setBoxes(b.boxes);
       setLoaded(true);
     } catch (err) {
@@ -64,5 +68,5 @@ export function useSpaceMembers(space: string): SpaceMembers {
     return true;
   }, [reload]);
 
-  return { loaded, members, invites, boxes, error, note, setError, setNote, reload, act };
+  return { loaded, members, invites, boxes, managedBy, error, note, setError, setNote, reload, act };
 }

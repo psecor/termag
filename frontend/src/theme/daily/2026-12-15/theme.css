@@ -1,0 +1,101 @@
+/* Accent on base, surface, elevated and refreshed chrome:
+   dark #ffc188 on #0d1117, #161b22, #21262d, #181a1f, #23252a:
+   11.93, 10.90, 9.59, 10.97, 9.66:1.
+   light #80371f on #ffffff, #f6f8fa, #eaeef2, #f7f9fb:
+   8.45, 7.94, 7.25, 8.01:1.
+   White on dark dim #ae593b and light dim #63301c: 4.89 and 10.66:1.
+   Dark dim on #21262d and #23252a: 3.11 and 3.13:1.
+   #0d1117 on the dark accent (hot quote markers): 11.93:1. */
+
+html[data-daily-theme="2026-12-15"],
+html[data-daily-theme="2026-12-15"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-15"] .settings-shell,
+html[data-daily-theme="2026-12-15"] .lp-theme,
+html[data-daily-theme="2026-12-15"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-15"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #ffc188;
+  --accent-dim: #ae593b;
+  --accent-rgb: 255, 193, 136;
+  --accent-dim-rgb: 174, 89, 59;
+  --lp-color-bg-interactive-primary-hover: var(--accent-dim);
+  --lp-color-bg-interactive-primary-active: var(--accent-dim);
+  --lp-color-border-interactive-selected: var(--accent-dim);
+}
+
+/* The embedded HTML comment bridge puts white pin numbers on the root accent. */
+html[data-daily-theme="2026-12-15"]:not([data-palette="light"]) {
+  --dt-carrier-rgb: 255, 193, 136;
+  --accent: var(--accent-dim);
+  --accent-rgb: var(--accent-dim-rgb);
+}
+
+html[data-daily-theme="2026-12-15"]:not([data-palette="light"]) body {
+  --accent: #ffc188;
+  --accent-rgb: var(--dt-carrier-rgb);
+  --code-attr: var(--accent);
+  --unseen-rgb: var(--accent-rgb);
+  accent-color: var(--accent);
+}
+
+html[data-daily-theme="2026-12-15"][data-palette="light"],
+html[data-daily-theme="2026-12-15"][data-palette="light"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-15"][data-palette="light"] .settings-shell,
+html[data-daily-theme="2026-12-15"][data-palette="light"] .lp-theme,
+html[data-daily-theme="2026-12-15"][data-palette="light"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-15"][data-palette="light"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #80371f;
+  --accent-dim: #63301c;
+  --accent-rgb: 128, 55, 31;
+  --accent-dim-rgb: 99, 48, 28;
+}
+
+html[data-daily-theme="2026-12-15"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send),
+html[data-daily-theme="2026-12-15"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send):is(:hover, :active):not(:disabled),
+html[data-daily-theme="2026-12-15"]:not([data-palette="light"]) .pc-md-pin:not([data-active], [data-resolved]) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-15"] .chat-composer[data-people-only] .chat-send-btn:is(:hover, :active) {
+  background: var(--bg-active);
+}
+
+html[data-daily-theme="2026-12-15"]:not([data-palette="light"]) .chat-quote-mark:is(:hover, [data-hot]),
+html[data-daily-theme="2026-12-15"]:not([data-palette="light"]) .chat-quote[data-hot] .chat-quote-n {
+  color: #0d1117;
+}
+
+html[data-daily-theme="2026-12-15"] .chat-repo-list {
+  --lp-color-bg-interactive-primary-base: var(--accent-dim);
+  --lp-color-border-interactive-primary-base: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-15"] .lp-theme.chat-project-popover .chat-project-option[data-selected]:not([data-failed]) [slot='description'] {
+  color: var(--text-secondary);
+}
+
+@media (min-width: 1200px) {
+  html[data-daily-theme="2026-12-15"]::after {
+    content: '';
+    position: fixed;
+    inset: 0 auto auto 50%;
+    translate: -50% 0;
+    width: 132px;
+    height: 1px;
+    background: linear-gradient(90deg,
+      transparent, rgba(var(--dt-carrier-rgb, var(--accent-rgb)), 0.75) 42%, transparent 46% 54%,
+      rgba(var(--dt-carrier-rgb, var(--accent-rgb)), 0.75) 58%, transparent);
+    opacity: 0.55;
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 1200px) and (prefers-reduced-motion: no-preference) {
+  html[data-daily-theme="2026-12-15"]::after {
+    animation: dt-20261215-carrier 13s ease-in-out infinite alternate;
+  }
+
+  @keyframes dt-20261215-carrier {
+    from { opacity: 0.38; }
+    to { opacity: 0.7; }
+  }
+}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Terminal } from './Terminal';
+import { Terminal } from './terminalChunk';
 import { reviewApi } from '../services/api';
 import { reviewStateLabel, reviewStateText, type ReviewStatus } from '../utils/review';
 import { panePrLabel } from '../utils/reviewPanes';
@@ -8,6 +8,9 @@ import type { SessionReview } from '../types';
 interface Props {
   projectId: string;
   instanceId: string | null | undefined;
+  /** Whose box it is, and whether the viewer is a collaborator, for a parked pane's Start box (StartBoxNotice). */
+  boxOwner?: string | null;
+  collaborator?: boolean;
   workstream: string;
   sessionName: string;
   status: Pick<ReviewStatus, 'alive' | 'state' | 'pr' | 'url' | 'reviewer'>;
@@ -30,7 +33,7 @@ interface Props {
  * Its state comes from the backend's review sweep via the status channel,
  * not from polling.
  */
-export function ReviewDock({ projectId, instanceId, workstream, sessionName, status, review, expanded, onToggle, onStop, onCollapseAll }: Props) {
+export function ReviewDock({ projectId, instanceId, boxOwner, collaborator, workstream, sessionName, status, review, expanded, onToggle, onStop, onCollapseAll }: Props) {
   const label = reviewStateLabel(status);
   // Clicking into the Devin pane is what "reading the review" means: post
   // seen while the review is ready, so the ring clears.
@@ -88,6 +91,8 @@ export function ReviewDock({ projectId, instanceId, workstream, sessionName, sta
             projectId={projectId}
             workstream={workstream}
             instanceId={instanceId}
+            boxOwner={boxOwner}
+            collaborator={collaborator}
             active={true}
             autoFocus={false}
             onFocus={seenDue ? onTerminalFocus : undefined}

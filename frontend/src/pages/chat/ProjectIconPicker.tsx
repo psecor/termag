@@ -14,11 +14,14 @@ import {
 import { userProjectsApi, type ProjectIconCandidate, type ProjectIconChoice, type RepoIcons } from '../../services/api';
 import { LP_THEME } from '../../launchpad/theme';
 import { ProjectGlyph, type GlyphIcons } from './ProjectGlyph';
-import { useSimpleDataIfAny, type OwnProject } from './simpleData';
+import { useProjectsDataIfAny, type OwnProject } from './simpleData';
 import './projectIcons.css';
+import { FLAGS, useFlag } from '../../flags';
+import { loadEmoji } from './projectEmoji';
+import { ProjectEmojiPicker } from './ProjectEmojiPicker';
 
 /** What the picker holds: automatic, the letters, or one of the person's icons. */
-export type IconPick = { choice: 'auto' } | { choice: 'letter' } | { choice: 'image'; iconId: string };
+export type IconPick = { choice: 'auto' } | { choice: 'letter' } | { choice: 'image'; iconId: string } | { choice: 'emoji'; emoji: string };
 
 /** The picker's tiles: automatic, the letters, each repository's candidates (deduplicated), then uploads. */
 export interface IconTile {
@@ -36,10 +39,11 @@ const imageKey = (id: string) => `img:${id}`;
 const baseName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
 export function keyOfPick(pick: IconPick): string {
-  return pick.choice === 'image' ? imageKey(pick.iconId) : pick.choice;
+  return pick.choice === 'emoji' ? `emoji:${pick.emoji}` : pick.choice === 'image' ? imageKey(pick.iconId) : pick.choice;
 }
 
 export function pickOf(choice: ProjectIconChoice | undefined | null): IconPick {
+  if (choice?.choice === 'emoji' && choice.emoji) return { choice: 'emoji', emoji: choice.emoji };
   if (choice?.choice === 'letter') return { choice: 'letter' };
   if (choice?.choice === 'image' && choice.imageId) return { choice: 'image', iconId: choice.imageId };
   return { choice: 'auto' };
@@ -144,6 +148,22 @@ const errorText = (err: unknown, fallback: string) => {
   return typeof e === 'string' && e ? e : err instanceof Error && err.message ? err.message : fallback;
 };
 
+export function IconChoiceTiles({ tiles, selected, onChange, repoKeys = [], label = 'Icon', showLabel = true, size = 18 }: {
+  tiles: readonly IconTile[]; selected: string; onChange: (pick: IconPick) => void;
+  repoKeys?: readonly string[]; label?: string; showLabel?: boolean; size?: number;
+}) {
+  return <RadioGroup aria-label={label} orientation="horizontal" value={selected} className="pi-group"
+    onChange={key => { const tile = tiles.find(t => t.key === key); if (tile) onChange(tile.pick); }}>
+    {showLabel && <Label className="pi-label">{label}</Label>}
+    <div className="pi-tiles">
+      {tiles.map(tile => <RadioButton key={tile.key} value={tile.key} variant="minimal" className="pi-tile" aria-label={`${tile.caption}: ${tile.title}`}>
+        <ProjectGlyph repos={repoKeys} size={size * 2} icons={tile.icons} tip={tile.title} />
+        <span className="pi-caption">{tile.caption}</span>
+      </RadioButton>)}
+    </div>
+  </RadioGroup>;
+}
+
 export type IconsRead = { kind: 'loading' } | { kind: 'failed'; error: string } | { kind: 'ready'; repos: RepoIcons[]; upload: ProjectIconCandidate | null };
 
 /** A pick's image as the picker shows it (a data: URI), for a view made before the server's next answer; null for none. */
@@ -166,7 +186,7 @@ export function effectivePick(repoKeys: readonly string[], read: IconsRead, uplo
  * (`uploads`, `onUploaded`), so they outlive this picker (New project's Back, then its repositories again),
  * and the caller hears when an upload is under way, to hold its own Save or Create until it lands.
  */
-export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, onUploaded, onBusyChange, current = null, label = 'Icon', showLabel = true, size = 18 }: {
+export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, onUploaded, onBusyChange, onEmojiOpenChange, current = null, label = 'Icon', showLabel = true, size = 18 }: {
   /** The project's repositories, owner/name, in order: the letters and the split. */
   repoKeys: readonly string[];
   read: IconsRead;
@@ -175,6 +195,7 @@ export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, on
   uploads: readonly ProjectIconCandidate[];
   onUploaded: (upload: ProjectIconCandidate) => void;
   onBusyChange?: (busy: boolean) => void;
+  onEmojiOpenChange?: (open: boolean) => void;
   /** The image the project shows now, from its list view: a tile even when the read failed. */
   current?: ProjectIconCandidate | null;
   label?: string;
@@ -185,9 +206,35 @@ export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, on
 }) {
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState('');
+  const emojiEnabled = useFlag(FLAGS.projectIconEmoji, false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  useEffect(() => {
+    onEmojiOpenChange?.(emojiOpen);
+    return () => onEmojiOpenChange?.(false);
+  }, [emojiOpen, onEmojiOpenChange]);
+  const [initialEmoji] = useState(() => value.choice === 'emoji' ? value.emoji : null);
+  const [emojiCaptions, setEmojiCaptions] = useState<Record<string, string>>({});
+  const chosenEmoji = value.choice === 'emoji' ? value.emoji : null;
+  useEffect(() => {
+    let active = true;
+    const chars = [...new Set([initialEmoji, chosenEmoji])].filter((char): char is string => !!char);
+    if (chars.length) loadEmoji().then(entries => {
+      if (active) setEmojiCaptions(Object.fromEntries(chars.map(char => {
+        const entry = entries.find(e => e.char === char);
+        return [char, entry ? `:${entry.short_names[0]}:` : 'Emoji'];
+      })));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [initialEmoji, chosenEmoji]);
   const repos = read.kind === 'ready' ? read.repos : [];
   const shownUploads = useMemo(() => [...(read.kind === 'ready' && read.upload ? [read.upload] : []), ...uploads], [read, uploads]);
   const tiles = iconTiles(repoKeys, repos, shownUploads, current);
+  for (const emoji of new Set([initialEmoji, chosenEmoji])) {
+    if (!emoji) continue;
+    const pick: IconPick = { choice: 'emoji', emoji };
+    const caption = emojiCaptions[emoji] ?? 'Emoji';
+    tiles.push({ key: keyOfPick(pick), pick, caption, title: caption, icons: { emoji } });
+  }
   const listed = tiles.some(t => t.key === keyOfPick(value));
   const selected = listed ? keyOfPick(value) : AUTO;
   // A choice no tile shows (an icon of a repository since unpicked) becomes Automatic, so what's saved is what's shown.
@@ -217,19 +264,11 @@ export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, on
 
   return (
     <div className="pi-picker">
-      <RadioGroup aria-label={label} orientation="horizontal" value={selected} className="pi-group"
-        onChange={key => { const t = tiles.find(x => x.key === key); if (t) onChange(t.pick); }}>
-        {showLabel && <Label className="pi-label">{label}</Label>}
-        <div className="pi-tiles">
-          {tiles.map(t => (
-            <RadioButton key={t.key} value={t.key} variant="minimal" className="pi-tile" aria-label={`${t.caption}: ${t.title}`}>
-              <ProjectGlyph repos={repoKeys} size={size * 2} icons={t.icons} tip={t.title} />
-              <span className="pi-caption">{t.caption}</span>
-            </RadioButton>
-          ))}
-        </div>
-      </RadioGroup>
+      <IconChoiceTiles tiles={tiles} selected={selected} onChange={onChange} repoKeys={repoKeys} label={label} showLabel={showLabel} size={size} />
       <div className="pi-foot">
+        {emojiEnabled && <Button size="small" isDisabled={uploading} onPress={() => setEmojiOpen(true)}>Emoji…</Button>}
+        {emojiOpen && <ProjectEmojiPicker onClose={() => setEmojiOpen(false)} onPick={emoji => onChange({ choice: 'emoji', emoji })}
+          onCustom={icon => { onUploaded(icon); onChange({ choice: 'image', iconId: icon.id }); }} />}
         <FileTrigger acceptedFileTypes={['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/x-icon', 'image/vnd.microsoft.icon']}
           onSelect={files => { void upload(files); }}>
           <Button size="small" isDisabled={uploading}>{uploading ? 'Uploading…' : 'Upload…'}</Button>
@@ -247,7 +286,7 @@ export function ProjectIconPicker({ repoKeys, read, value, onChange, uploads, on
 
 /** "Change icon…": the project's picker in a dialog; Save stores the choice, once any upload has landed. */
 export function ChangeIconDialog({ project, onClose }: { project: OwnProject; onClose: () => void }) {
-  const data = useSimpleDataIfAny();
+  const data = useProjectsDataIfAny();
   // The project as the list has it: its repositories, its choice and its image now, so a failed read still
   // offers the letters, Automatic, Upload… and the current image, for the right repositories.
   const listed = data?.userProjects.list?.find(p => p.id === project.id);
@@ -258,6 +297,7 @@ export function ChangeIconDialog({ project, onClose }: { project: OwnProject; on
   const [uploads, setUploads] = useState<ProjectIconCandidate[]>([]);
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const [error, setError] = useState('');
   const current = listed?.icon?.choice === 'image' && listed.icon.imageId && listed.icon.src
     ? { id: listed.icon.imageId, path: null, mimeType: '', src: listed.icon.src } : null;
@@ -287,7 +327,7 @@ export function ChangeIconDialog({ project, onClose }: { project: OwnProject; on
     }
   };
   return (
-    <ModalOverlay isOpen isDismissable={!busy} onOpenChange={open => { if (!open) onClose(); }} className={LP_THEME}>
+    <ModalOverlay isOpen isDismissable={!busy && !emojiOpen} onOpenChange={open => { if (!open && !busy && !emojiOpen) onClose(); }} className={LP_THEME}>
       <Modal size="small" className="chat-project-modal">
         <Dialog className="chat-project-dialog" aria-label={`Change ${project.name}'s icon`}>
           <form onSubmit={e => { e.preventDefault(); void save(); }}>
@@ -299,7 +339,7 @@ export function ChangeIconDialog({ project, onClose }: { project: OwnProject; on
             {read.kind === 'loading'
               ? <ProgressBar isIndeterminate size="small" variant="spinner" aria-label="Looking for icons in its repositories" />
               : <ProjectIconPicker repoKeys={repoKeys} read={read} value={value} onChange={setValue} showLabel={false} current={current}
-                  uploads={uploads} onUploaded={u => setUploads(list => [...list.filter(x => x.id !== u.id), u])} onBusyChange={setUploading} />}
+                  uploads={uploads} onUploaded={u => setUploads(list => [...list.filter(x => x.id !== u.id), u])} onBusyChange={setUploading} onEmojiOpenChange={setEmojiOpen} />}
             {error && <Alert status="error" hideIcon><AlertText><p>{error}</p></AlertText></Alert>}
             <ButtonGroup className="chat-project-dialog-buttons">
               <Button variant="minimal" onPress={onClose} isDisabled={busy}>Cancel</Button>

@@ -198,12 +198,12 @@ function WelcomeClassic() {
                 onBranchOff={projectId => {
                   void (async () => {
                     await setOnboarded(true).catch(() => {});
-                    navigate(`/?project=${encodeURIComponent(projectId)}&branchOff=1`, { replace: true });
+                    navigate(`/labs?project=${encodeURIComponent(projectId)}&branchOff=1`, { replace: true });
                   })();
                 }}
                 onCreated={async project => {
                   await setOnboarded(true).catch(() => {});
-                  navigate(`/?project=${encodeURIComponent(project.id)}`, { replace: true });
+                  navigate(`/labs?project=${encodeURIComponent(project.id)}`, { replace: true });
                 }}
               />
             </div>

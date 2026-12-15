@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAIM_TTL_MS, claimQueued, queueKey, readQueued, releaseQueued, writeQueued } from './newChat';
-import { useQueuedMessage, type QueuedMessage } from './useQueuedMessage';
+import { handOffQueued, useQueuedMessage, type QueuedMessage } from './useQueuedMessage';
 
 const latest: { current: QueuedMessage | null } = { current: null };
 let renders = 0;
@@ -328,5 +328,115 @@ describe('useQueuedMessage', () => {
     await flush();
     expect(send.mock.calls.map(c => c[2])).toEqual(['first', 'second']);
     expect(readQueued(localStorage, 'G')).toBeNull();
+  });
+});
+
+// : New session hands its first message to the orchestrator at once (handOffQueued), so leaving the
+// page while the box provisions loses nothing; the session's own view, mounted meanwhile, never sends it a second time.
+describe('handOffQueued', () => {
+  it('sends the queued message once, with its send id, and the view mounted meanwhile shows it queued, then echoes it', async () => {
+    writeQueued(localStorage, 'A', 'fix the flaky test');
+    const pending = deferred();
+    const handed = vi.fn((_p: string, _w: string, _k: string, _id?: string) => pending.promise);
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: handed, raw: true });
+    expect(handed).toHaveBeenCalledTimes(1);
+    expect(handed.mock.calls[0].slice(0, 3)).toEqual(['A', 'main', 'fix the flaky test']);
+    const id = handed.mock.calls[0][3];
+    expect(id).toMatch(/^[A-Za-z0-9-]{8,64}$/);
+    // The session's view opens while the send is in flight, with Claude "up": it shows the message and sends nothing.
+    const viewSend = vi.fn(() => Promise.resolve());
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await flush();
+    expect(viewSend).not.toHaveBeenCalled();
+    expect(latest.current?.queued).toBe('fix the flaky test');
+    // The orchestrator took it (held, or sent): the queue lets it go and the view echoes it.
+    await act(async () => { pending.resolve(); await pending.promise; });
+    await flush();
+    expect(readQueued(localStorage, 'A')).toBeNull();
+    expect(latest.current?.queued).toBeNull();
+    expect(latest.current?.echo).toBe('fix the flaky test');
+    expect(viewSend).not.toHaveBeenCalled();
+  });
+
+  it('keeps going after the page that started it is gone: nothing is left queued, and nothing sends it again', async () => {
+    writeQueued(localStorage, 'A', 'fix the flaky test');
+    const pending = deferred();
+    const handed = vi.fn(() => pending.promise);
+    // New session hands it off and moves on; no view of the session is ever mounted in this tab.
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: handed, raw: true });
+    await act(async () => { pending.resolve(); await pending.promise; });
+    await flush();
+    expect(handed).toHaveBeenCalledTimes(1);
+    expect(readQueued(localStorage, 'A')).toBeNull();
+    // Opening the session later sends nothing: the orchestrator has it.
+    const viewSend = vi.fn(() => Promise.resolve());
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await flush();
+    expect(viewSend).not.toHaveBeenCalled();
+  });
+
+  // Devin on #1976: a refusal that let go of the attachments waits for Retry in the view, as the view's own would.
+  it("a hand-off's refusal shows in the view with Retry, and nothing goes until Retry", async () => {
+    writeQueued(localStorage, 'A', 'summarize this');
+    const refusal = { response: { data: { error: 'This box takes no PDFs. Retry sends the text without the PDF.' } }, queueRefusal: true };
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: () => Promise.reject(refusal), raw: true });
+    await flush();
+    await flush();
+    const viewSend = vi.fn(() => Promise.resolve());
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await flush();
+    expect(latest.current?.error).toContain('This box takes no PDFs');
+    expect(viewSend).not.toHaveBeenCalled();
+    await act(async () => { latest.current!.retry(); });
+    await flush();
+    expect(viewSend).toHaveBeenCalledTimes(1);
+    expect(readQueued(localStorage, 'A')).toBeNull();
+  });
+
+  it('a view mounted while the hand-off runs shows its refusal when it settles', async () => {
+    writeQueued(localStorage, 'A', 'summarize this');
+    const pending = deferred();
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: () => pending.promise, raw: true });
+    const viewSend = vi.fn(() => Promise.resolve());
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await act(async () => { pending.reject({ response: { data: { error: 'Refused: retry without it' } }, queueRefusal: true }); await pending.promise.catch(() => {}); });
+    await flush();
+    expect(latest.current?.error).toContain('Refused: retry without it');
+    expect(viewSend).not.toHaveBeenCalled();
+  });
+
+  it('echoes what the hand-off says went: no text for a first message of attachments alone', async () => {
+    writeQueued(localStorage, 'A', '[termag:attachments-only] typed literally');
+    const viewSend = vi.fn(() => Promise.resolve());
+    const pending = deferred();
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: () => pending.promise.then(() => ({ shown: '' })), raw: true });
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await act(async () => { pending.resolve(); await pending.promise; });
+    await flush();
+    expect(latest.current?.echo).toBe('');
+  });
+
+  // Bugbot on #1976: the view's own send says what went too, so its echo never shows the attachments-only stand-in.
+  it("echoes what the view's own send says went", async () => {
+    writeQueued(localStorage, 'A', '[termag:attachments-only]');
+    const send = vi.fn(() => Promise.resolve({ shown: '' }));
+    await act(async () => root.render(<Harness projectId="A" send={send as never} />));
+    await flush();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(latest.current?.echo).toBe('');
+  });
+
+  it('a failed hand-off leaves it queued for the view, which sends it with the same send id', async () => {
+    writeQueued(localStorage, 'A', 'fix the flaky test');
+    const handed = vi.fn((_p: string, _w: string, _k: string, _id?: string) => Promise.reject(new Error('network')));
+    handOffQueued({ key: 'A', projectId: 'A', workstream: 'main', send: handed, raw: true });
+    await flush();
+    await flush();
+    expect(readQueued(localStorage, 'A')).toBe('fix the flaky test');
+    const viewSend = vi.fn(() => Promise.resolve());
+    await act(async () => root.render(<Harness projectId="A" send={viewSend} />));
+    await flush();
+    expect(viewSend).toHaveBeenCalledTimes(1);
+    expect(sendIds).toEqual([handed.mock.calls[0][3]]);
   });
 });

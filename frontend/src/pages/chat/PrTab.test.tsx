@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../types';
 
-const mocks = vi.hoisted(() => ({ rows: [] as unknown[], list: vi.fn(), overview: null as unknown, overviews: {} as Record<string, unknown>, reads: vi.fn(), merge: null as null | (() => unknown) }));
+const mocks = vi.hoisted(() => ({ rows: [] as unknown[], list: vi.fn(), overview: null as unknown, overviews: {} as Record<string, unknown>, reads: vi.fn(), merge: null as null | (() => unknown), decisions: vi.fn() }));
 vi.mock('../../services/api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../services/api')>();
   return {
@@ -16,14 +16,32 @@ vi.mock('../../services/api', async importOriginal => {
       overview: async (repo: string, number: number) => { mocks.reads(repo, number); if (overviewFails) throw new Error('502'); return mocks.overviews[`${repo}#${number}`] ?? mocks.overview; },
       merge: async () => { mocks.merge?.(); return { merged: true, sha: 'abc', autoMerge: false, message: null }; },
     },
+    decisionsApi: { ...actual.decisionsApi, get: mocks.decisions },
   };
 });
+const flagsMock = vi.hoisted(() => ({ decisions: false, chrome: false }));
+vi.mock('../../flags', async () => {
+  const React = await import('react');
+  return {
+    FLAGS: { simpleUiDecisions: 'decisions', chatChromeRefresh: 'chrome' },
+    useFlag: (key: string, fallback: unknown) => {
+      React.useState(0);
+      return key === 'decisions' ? flagsMock.decisions : key === 'chrome' ? flagsMock.chrome : fallback;
+    },
+  };
+});
+const simpleMock = vi.hoisted(() => ({ userProjectOf: (projectId: string) => projectId === 'ask-project' ? { id: 'up-api', name: 'API' } : null }));
+vi.mock('./simpleData', async importOriginal => {
+  const actual = await importOriginal<typeof import('./simpleData')>();
+  return { ...actual, useSimpleDataIfAny: () => ({ userProjectOf: simpleMock.userProjectOf }) as never };
+});
 
+import { MemoryRouter } from 'react-router-dom';
 import { PrTab } from './PrTab';
 import { askStore } from '../../chat/askStore';
 import type { AskView } from '../../chat/asks';
 
-const project = { id: 'p1', name: 'webapp' } as unknown as Project;
+const project = { id: 'p1', name: 'webapp', userProjectId: 'up-platform' } as unknown as Project;
 const row = {
   kind: 'pr', lane: 'mine', repo: 'example-org/webapp', number: 42, title: 'Fix the flaky retry', url: 'https://github.com/x', author: 'ada',
   headRefName: 'fix-retry', baseRefName: 'main', at: '2026-10-27T00:00:00Z', badges: [], failingChecks: [], pendingChecks: [], waitingOn: [],
@@ -39,8 +57,8 @@ const overview = {
   failedSuites: { runs: [], other: [] }, requestedUsers: [], requestedTeams: [],
 };
 
-const ask = (thread: string, number: number, repo = 'example-org/webapp') => ({
-  thread, title: `Ask ${thread}`, prs: [{ key: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}`, number, branch: null }],
+const ask = (thread: string, number: number, repo = 'example-org/webapp', chat: { projectId: string; workstream: string } | null = null) => ({
+  thread, title: `Ask ${thread}`, chat, prs: [{ key: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}`, number, branch: null }],
 } as AskView);
 const publish = (...asks: AskView[]) => askStore.publish('p1|main', new Map(asks.map(a => [a.thread, a])));
 
@@ -61,6 +79,9 @@ beforeEach(() => {
   mocks.overview = overview;
   mocks.overviews = {};
   mocks.reads.mockClear();
+  mocks.decisions.mockReset().mockResolvedValue({ pr: 42, repo: 'example-org/webapp', entries: [], etag: null });
+  flagsMock.decisions = false;
+  flagsMock.chrome = false;
   overviewFails = false;
 });
 
@@ -129,6 +150,19 @@ describe('PrTab', () => {
     expect(picker().querySelectorAll('button')).toHaveLength(3);
     expect(host.querySelector('.pro-title')?.textContent).toContain('Second PR');
     expect(picker().querySelector('[aria-pressed="true"]')?.textContent).toContain('Ask one');
+  });
+
+  it('reads a cross-project ask PR’s decisions from the publishing project', async () => {
+    flagsMock.decisions = true;
+    flagsMock.chrome = true;
+    mocks.rows = [row];
+    publish(ask('one', 43, 'example-org/webapp', { projectId: 'ask-project', workstream: 'main' }));
+    await act(async () => root.render(<MemoryRouter><PrTab project={project} workstream="main" /></MemoryRouter>));
+    await act(async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); });
+    expect(mocks.decisions).toHaveBeenCalledWith('example-org/webapp', 42, 'up-platform');
+    const picker = () => host.querySelector('[aria-label="Pull requests for this session"]')!;
+    await act(async () => (picker().querySelectorAll('button')[1] as HTMLButtonElement).click());
+    expect(mocks.decisions).toHaveBeenCalledWith('example-org/webapp', 43, 'up-api');
   });
 
   it('updates when an ask publishes a PR and never carries it into another workstream', async () => {

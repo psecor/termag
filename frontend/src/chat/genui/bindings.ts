@@ -47,19 +47,8 @@ function each(value: unknown, keep: (b: Binding) => Binding | null): unknown {
 
 /** A Form's submit button (its first Button of type "submit"): what names the answer and whether it is destructive. */
 function submitButton(spec: Spec, formKey: string): Record<string, unknown> | undefined {
-  const queue = [...(spec.elements[formKey]?.children ?? [])];
-  const seen = new Set<string>();
-  while (queue.length) {
-    const key = queue.shift()!;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const el = spec.elements[key];
-    if (!el) continue;
-    const props = (el.props ?? {}) as Record<string, unknown>;
-    if (el.type === 'Button' && props.type === 'submit') return props;
-    queue.push(...(el.children ?? []), ...Object.values(el.slots ?? {}).flat());
-  }
-  return undefined;
+  const key = submitButtonKey(spec, formKey);
+  return key ? (spec.elements[key].props ?? {}) as Record<string, unknown> : undefined;
 }
 
 /** The spec with only the bindings allowed to run, catalog ones stamped. A new spec; the input is not changed. */
@@ -110,4 +99,67 @@ export function armedOf(params: unknown, nonce: string): Armed | null {
   if (!a || typeof a !== 'object') return null;
   const o = a as Record<string, unknown>;
   return o.nonce === nonce && typeof o.source === 'string' ? o as unknown as Armed : null;
+}
+
+/**
+ * A spec drawn view-only (a space file's dashboard):
+ * every binding that would send something (a catalog action, GEN_UI_ACTIONS)
+ * is dropped, so only local ones (setState, pushState, …) are left. What was
+ * there to send is disabled rather than left pressable for nothing: a Button
+ * whose press only sent, a Form's submit button, a Table's row buttons. A
+ * new spec; the input is not changed.
+ *
+ * The seam for a later receiver (a press going to a workflow lead's inbox):
+ * draw the surface with a GenUiChat whose send posts there instead of
+ * view-only, and these bindings are armed as in a chat.
+ */
+export function dropSending(spec: Spec): Spec {
+  const elements: Spec['elements'] = {};
+  const disable = new Set<string>();
+  for (const [key, el] of Object.entries(spec.elements)) {
+    const next = { ...el } as Spec['elements'][string] & { on?: Record<string, unknown> };
+    if (el.on) {
+      const on: Record<string, unknown> = {};
+      for (const [event, value] of Object.entries(el.on as Record<string, unknown>)) {
+        const kept = each(value, b => (isGenUiAction(b.action) ? null : b));
+        if (kept !== undefined) on[event] = kept;
+        else if (SENDING_EVENTS[el.type] === event) {
+          // A plugin control that sends (an ActionMenu) takes isDisabled too.
+          if (el.type === 'Button' || GEN_UI_PLUGINS.some(c => c.name === el.type && c.sends)) disable.add(key);
+          if (el.type === 'Form') {
+            const submit = submitButtonKey(spec, key);
+            if (submit) disable.add(submit);
+          }
+          if (el.type === 'Table') {
+            const { rowActions: _rowActions, ...props } = (el.props ?? {}) as Record<string, unknown>;
+            next.props = props as never;
+          }
+        }
+      }
+      if (Object.keys(on).length) next.on = on as never;
+      else delete next.on;
+    }
+    elements[key] = next;
+  }
+  for (const key of disable) {
+    const el = elements[key];
+    if (el) elements[key] = { ...el, props: { ...(el.props ?? {}), isDisabled: true } };
+  }
+  return { ...spec, elements };
+}
+
+/** The key of a Form's first Button of type "submit", breadth-first. */
+function submitButtonKey(spec: Spec, formKey: string): string | undefined {
+  const queue = [...(spec.elements[formKey]?.children ?? [])];
+  const seen = new Set<string>();
+  while (queue.length) {
+    const key = queue.shift()!;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const el = spec.elements[key];
+    if (!el) continue;
+    if (el.type === 'Button' && (el.props as Record<string, unknown> | undefined)?.type === 'submit') return key;
+    queue.push(...(el.children ?? []), ...Object.values(el.slots ?? {}).flat());
+  }
+  return undefined;
 }

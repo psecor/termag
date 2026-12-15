@@ -21,8 +21,10 @@ describe('a new channel\'s name', () => {
     expect(channelNameProblem('Payments')).toMatch(/lowercase/);
     expect(channelNameProblem('has space')).toMatch(/lowercase/);
     expect(channelNameProblem('x'.repeat(81))).toMatch(/80/);
-    expect(channelNameProblem('proj-me-x')).toMatch(/workstream/);
-    expect(defaultChannelName('payments')).toBe('space-payments');
+    expect(channelNameProblem('proj-me-x')).toMatch(/session/);
+    expect(defaultChannelName('payments')).toBe('trm-payments');
+    expect(defaultChannelName('ana-payments', 'Payments API')).toBe('trm-payments-api');
+    expect(defaultChannelName('x', '!Payments')).toBe('trm-payments');
   });
 });
 

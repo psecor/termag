@@ -71,7 +71,7 @@ async function render() {
   const chrome: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true };
   await act(async () => root.render(
     <ChatChromeProvider value={chrome}>
-      <MemoryRouter initialEntries={['/chat']}>
+      <MemoryRouter initialEntries={['/']}>
         <SimpleDataProvider><ChatSidebar /><Transcript lines={lines} /></SimpleDataProvider>
       </MemoryRouter>
     </ChatChromeProvider>,

@@ -1,12 +1,13 @@
 // A donut of the parts of one whole. LaunchPad has no chart; this is drawn
 // with recharts, as termag's other charts are (pages/dashboard/chartTheme.tsx),
 // loaded only when a spec draws one (piecharts/PieChartView.tsx).
-import React, { lazy, Suspense } from 'react';
+import React, { Suspense } from 'react';
+import { lazyChunk } from '../../../utils/staleChunk';
 import { z } from 'zod';
 import { defineGenUiComponent } from './index';
 import './PieChart.css';
 
-const PieChartView = lazy(() => import('./piecharts/PieChartView'));
+const PieChartView = lazyChunk(() => import('./piecharts/PieChartView'));
 
 /** The donut's width and height, px. */
 export const PIE_SIZE = 160;

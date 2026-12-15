@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyTheme, BACKDROP_VAR, PALETTE_STORAGE_KEY, showStarfield, StyleRoot, THEME_COLOR, themeCssVariables, themePalette } from './apply';
+import { applyTheme, BACKDROP_VAR, PALETTE_STORAGE_KEY, PREFERS_LIGHT_QUERY, showStarfield, StyleRoot, THEME_COLOR, themeCssVariables, themePalette } from './apply';
 import { BASE_BACKGROUND_COLOR, BASE_BACKGROUND_COLORS, DEFAULT_THEME } from './schema';
 
 describe('themeCssVariables', () => {
@@ -36,6 +36,15 @@ describe('themePalette', () => {
   it('reads an absent palette as dark', () => {
     expect(themePalette(DEFAULT_THEME)).toBe('dark');
     expect(themePalette({ ...DEFAULT_THEME, palette: 'light' })).toBe('light');
+  });
+  it('resolves Match my computer from the device, and dark when it cannot tell', () => {
+    expect(themePalette({ ...DEFAULT_THEME, palette: 'system' }, true)).toBe('light');
+    expect(themePalette({ ...DEFAULT_THEME, palette: 'system' }, false)).toBe('dark');
+    // No matchMedia here (node): dark.
+    expect(themePalette({ ...DEFAULT_THEME, palette: 'system' })).toBe('dark');
+    // An explicit choice ignores the device.
+    expect(themePalette({ ...DEFAULT_THEME, palette: 'light' }, false)).toBe('light');
+    expect(themePalette(DEFAULT_THEME, true)).toBe('dark');
   });
 });
 
@@ -82,6 +91,14 @@ describe('applyTheme', () => {
     expect(setItem).toHaveBeenCalledWith(PALETTE_STORAGE_KEY, 'dark');
   });
 
+  it('caches Match my computer as system, so the next first paint asks the device again', () => {
+    const root = fakeRoot();
+    const { doc } = fakeDoc();
+    const setItem = vi.fn();
+    applyTheme({ ...DEFAULT_THEME, palette: 'system' }, root, doc, { setItem });
+    expect(setItem).toHaveBeenCalledWith(PALETTE_STORAGE_KEY, 'system');
+  });
+
   it('survives a missing meta tag and storage that throws', () => {
     const root = fakeRoot();
     const setItem = vi.fn(() => { throw new Error('QuotaExceededError'); });
@@ -94,7 +111,8 @@ describe('index.html pre-paint script', () => {
   it('reads the same cache key and sets the same light theme-color as applyTheme', async () => {
     const { readFileSync } = await import('node:fs');
     const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
-    expect(html).toContain(`localStorage.getItem('${PALETTE_STORAGE_KEY}') === 'light'`);
+    expect(html).toContain(`localStorage.getItem('${PALETTE_STORAGE_KEY}')`);
+    expect(html).toContain(`p === 'light' || (p === 'system' && window.matchMedia && window.matchMedia('${PREFERS_LIGHT_QUERY}').matches)`);
     expect(html).toContain(`dataset.palette = 'light'`);
     expect(html).toContain(`'${THEME_COLOR.light}'`);
     expect(html).toContain(`<meta name="theme-color" content="${THEME_COLOR.dark}" />`);

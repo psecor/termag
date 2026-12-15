@@ -38,12 +38,22 @@ export interface UseCaptureOptions {
   statusUpdatedAt: string | undefined;
   enabled: boolean;
   lines?: number;
+  /**
+   * The pane is coming up (its box waking, Claude not at its prompt yet): poll
+   * every COMING_UP_MS, so the chat opens within seconds of Claude being there
+   * rather than on the next 30 s tick.
+   */
+  comingUp?: boolean;
 }
 
 const MIN_GAP_MS = 1100;          // the route's limit is 1/s; stay a hair under
 const AFTER_STATUS_MS = 400;      // let the pane repaint after a hook fires
 
-export function intervalFor(status: AgentStatusValue | undefined): number {
+/** How often a pane that is coming up is read (UseCaptureOptions.comingUp). */
+export const COMING_UP_MS = 3_000;
+
+export function intervalFor(status: AgentStatusValue | undefined, comingUp = false): number {
+  if (comingUp && status !== 'working') return COMING_UP_MS;
   switch (status) {
     case 'working': return 2_000;
     case 'waiting': return 10_000;
@@ -119,7 +129,7 @@ export function useCapture(o: UseCaptureOptions): CaptureState & { refresh: () =
   useEffect(() => {
     if (!enabled || !projectId) return;
     void capture();
-    const every = intervalFor(o.status);
+    const every = intervalFor(o.status, o.comingUp === true);
     let timer: ReturnType<typeof setInterval> | null = setInterval(() => { void capture(); }, every);
     const onVis = () => {
       if (document.visibilityState === 'visible') {
@@ -132,7 +142,7 @@ export function useCapture(o: UseCaptureOptions): CaptureState & { refresh: () =
       if (timer) clearInterval(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [capture, enabled, projectId, o.status]);
+  }, [capture, enabled, projectId, o.status, o.comingUp]);
 
   // One extra capture shortly after each status event for this session.
   useEffect(() => {

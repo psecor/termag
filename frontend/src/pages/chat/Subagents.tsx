@@ -15,6 +15,7 @@ import { agentDuration, isAgentTool, reportGist, subagentElapsed, subagentLine, 
 import type { ToolItem } from '../../chat/toolRuns';
 import { keptNested, nestedSubagents } from '../../chat/sessionAgents';
 import { FLAGS, useFlag } from '../../flags';
+import { formatTokens } from '../../chat/contextUsage';
 
 export interface SubagentsUi {
   /** The chat's subagents, by their Agent call's id. */
@@ -110,25 +111,35 @@ export function AgentCallRow({ item, ui }: { item: ToolItem; ui: SubagentsUi }) 
 function rowSub(v: SubagentView): string {
   if (v.status === 'running') return v.step ?? (v.background ? 'Working in the background' : 'Working');
   if (v.status === 'failed') return reportGist(v.report) ?? 'Failed';
-  if (v.status === 'stopped') return 'Stopped before it finished';
+  // One an earlier Claude process left: whether it finished first is unknown.
+  if (v.status === 'stopped') return v.earlierProcess ? 'Ended with an earlier session' : 'Stopped before it finished';
   return reportGist(v.report) ?? 'Finished';
 }
 
 /**
  * One subagent kept in view: its mark, what it is for, what it is doing or returned, and its time. Opens its tab,
- * or with `onOpen` that instead (one in another session, Asks.tsx SessionAgentsRows).
+ * or with `onOpen` that instead (one in another session, Asks.tsx SessionAgentsRows). With neither (the side
+ * panel's Agents tab on a phone's overlay, which shows no agent tabs) there is nowhere to go, and it is disabled.
  */
-export function SubagentRow({ view, ui, onOpen }: { view: SubagentView; ui?: SubagentsUi | null; onOpen?: () => void }) {
+export function SubagentRow({ view, ui, onOpen, showTokens = false }: {
+  view: SubagentView; ui?: SubagentsUi | null; onOpen?: () => void;
+  /** Its tokens beside its time (the context card's one agents list, where asks and sessions show dollars). */
+  showTokens?: boolean;
+}) {
   const now = useTicking(view.status === 'running');
   const ms = subagentElapsed(view, now);
+  // Its tokens, where it shows them, are in its name too: the label is the button's whole accessible name.
+  const tokens = showTokens && view.tokens != null ? `${formatTokens(view.tokens)} tokens` : null;
+  const action = onOpen ? 'Open its session' : ui ? 'Show its transcript' : 'Nothing to open here';
   return (
     <Button variant="minimal" className="agent-row" data-shown={ui?.shownId === view.id || undefined} onPress={() => (onOpen ? onOpen() : ui?.open(view))}
-      aria-label={`${view.description}: ${STATUS_WORD[view.status].toLowerCase()}. ${onOpen ? 'Open its session' : 'Show its transcript'}`}>
+      isDisabled={!onOpen && !ui} aria-label={`${view.description}: ${STATUS_WORD[view.status].toLowerCase()}. ${tokens ? `${tokens}. ` : ''}${action}`}>
       <SubagentMark status={view.status} />
       <span className="agent-row-text">
         <span className="agent-row-name">{view.description}</span>
         <span className="agent-row-sub">{rowSub(view)}</span>
       </span>
+      {tokens && <span className="agent-row-cost">{tokens}</span>}
       {ms != null && <span className="agent-row-time">{agentDuration(ms)}</span>}
     </Button>
   );
@@ -146,15 +157,15 @@ export function NestedRows({ children, label }: { children: React.ReactNode; lab
  * A subagent kept in view and, with chat-nested-agents-enabled, the subagents it started under it (an SDK chat
  * folds them into the one that called each), indented, NESTED_DEPTH deep. Each opens its own tab.
  */
-export function SubagentBranch({ view, ui, depth = 0 }: { view: SubagentView; ui: SubagentsUi; depth?: number }) {
+export function SubagentBranch({ view, ui, depth = 0, showTokens = false }: { view: SubagentView; ui: SubagentsUi; depth?: number; showTokens?: boolean }) {
   const nestedOn = useFlag(FLAGS.chatNestedAgents, false);
   const kids = nestedOn && depth < NESTED_DEPTH ? keptNested(nestedSubagents(view), v => v.status === 'running') : [];
   return (
     <>
-      <SubagentRow view={view} ui={ui} />
+      <SubagentRow view={view} ui={ui} showTokens={showTokens} />
       {kids.length > 0 && (
         <NestedRows label={`Started by ${view.description}`}>
-          {kids.map(v => <SubagentBranch key={v.id} view={v} ui={ui} depth={depth + 1} />)}
+          {kids.map(v => <SubagentBranch key={v.id} view={v} ui={ui} depth={depth + 1} showTokens={showTokens} />)}
         </NestedRows>
       )}
     </>

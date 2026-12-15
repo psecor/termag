@@ -91,7 +91,7 @@ export function sessionHref(
   if (!projectId || !projects[projectId]) return null;
   const ws = workstream && workstream !== 'main' ? workstream : null;
   if (mode === 'mobile') return `/m/p/${encodeURIComponent(projectId)}${ws ? `?ws=${encodeURIComponent(ws)}` : ''}`;
-  return `/?project=${encodeURIComponent(projectId)}${ws ? `&ws=${encodeURIComponent(ws)}` : ''}`;
+  return `/labs?project=${encodeURIComponent(projectId)}${ws ? `&ws=${encodeURIComponent(ws)}` : ''}`;
 }
 
 /** "termag · feat-x", or "termag" for main, or null when the project is unknown. */
@@ -117,7 +117,8 @@ export function statTiles(stats: LedgerTotals | null): StatTile[] {
     { id: 'human', label: 'Your time', value: fmtDurationShort(stats.humanMs) },
     { id: 'sessions', label: 'Sessions touched', value: String(stats.sessionsTouched) },
     { id: 'waiting', label: 'Waiting now', value: String(stats.waitingNow) },
-    { id: 'prs', label: 'PRs needing attention', value: String(stats.prsNeedingAttention) },
+    // An attention lane's read was partial (`prsIncomplete`): the count is a floor, or unknown when none counted.
+    { id: 'prs', label: 'PRs needing attention', value: stats.prsIncomplete?.length ? (stats.prsNeedingAttention ? `${stats.prsNeedingAttention}+` : '?') : String(stats.prsNeedingAttention) },
     { id: 'kept', label: 'Kept checkouts', value: String(stats.keptCheckouts) },
   ];
 }

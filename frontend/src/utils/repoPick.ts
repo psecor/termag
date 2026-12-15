@@ -97,6 +97,10 @@ export function repoPromptDue(input: {
 export interface CatalogRepo {
   fullName: string;
   defaultBranch: string;
+  /** As GitHub said; absent from an older answer. */
+  private?: boolean;
+  /** When it was last pushed (ISO), as GitHub said; New project lists the most recent first. */
+  pushedAt?: string | null;
 }
 
 export interface CatalogGroup {
@@ -129,7 +133,12 @@ function parseRepo(raw: unknown): CatalogRepo | null {
   const slash = row.fullName.indexOf('/');
   if (slash <= 0 || slash !== row.fullName.lastIndexOf('/')) return null;
   if (typeof row.defaultBranch !== 'string' || row.defaultBranch === '') return null;
-  return { fullName: row.fullName, defaultBranch: row.defaultBranch };
+  return {
+    fullName: row.fullName,
+    defaultBranch: row.defaultBranch,
+    ...(typeof row.private === 'boolean' ? { private: row.private } : {}),
+    ...(typeof row.pushedAt === 'string' || row.pushedAt === null ? { pushedAt: row.pushedAt as string | null } : {}),
+  };
 }
 
 function groupAccess(raw: Record<string, unknown>, status: CatalogGroup['status']): OrgAccess {

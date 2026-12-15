@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { REPLAY_BLOCK_CLASS } from '../observability';
 import { ClaudeLoginPanel } from './ClaudeLoginCard';
-import { claudeAuthorizeUrl, claudeSignInApplies, isClaudeAuthError, loginCard, loginCodeError, loginTransport, safeLoginMessage, takeLoginView, type ClaudeLoginView, type LoginTransport } from './claudeLogin';
+import { claudeAuthorizeUrl, claudeSignInApplies, claudeSignInFor, isClaudeAuthError, loginCard, loginCodeError, loginTransport, safeLoginMessage, takeLoginView, type ClaudeLoginView, type LoginTransport } from './claudeLogin';
 import type { InstanceStatus } from '../types';
 
 const URL = 'https://claude.com/cai/oauth/authorize?code=true&code_challenge=abc&login_method=sso&state=xyz';
@@ -60,13 +60,15 @@ describe('which cases get the sign-in title', () => {
   const cases: Case[] = [
     ['agent offline, box starting', view({ phase: 'offline' }), { box: 'starting' }, 'Box is starting', /come online/],
     ['agent offline, box provisioning', view({ phase: 'offline' }), { box: 'provisioning' }, 'Box is starting', /come online/],
-    ['agent offline, box stopped', view({ phase: 'offline' }), { box: 'stopped' }, 'Box is stopped', /Start it/],
-    ['agent offline, box hibernated', view({ phase: 'offline' }), { box: 'hibernated' }, 'Box is hibernated', /Start it/],
+    ['agent offline, box stopped', view({ phase: 'offline' }), { box: 'stopped' }, 'Box is stopped', /Send a message to start it\./],
+    ['agent offline, box hibernated', view({ phase: 'offline' }), { box: 'hibernated' }, 'Box is hibernated', /Send a message to start it\./],
+    ['collaborator, box stopped', view({ phase: 'offline' }), { owner: false, box: 'stopped' }, 'Box is stopped', /Only the owner of this box can start it/],
+    ['collaborator, box hibernated', null, { owner: false, transport: 'offline', box: 'hibernated' }, 'Box is hibernated', /Only the owner/],
     ['agent offline, box gone', view({ phase: 'offline' }), { box: 'terminated' }, 'Box is gone', /terminated/],
     ['agent offline, box running', view({ phase: 'offline' }), { box: 'ready' }, "Couldn't reach the agent", /not connected/],
     ['agent offline, box unknown', view({ phase: 'offline' }), {}, 'Box is offline', /come online/],
     ['503 on the status read', null, { transport: 'offline', box: 'starting' }, 'Box is starting', /come online/],
-    ['503 after the box said needed', view({ phase: 'needed' }), { transport: 'offline', box: 'stopped' }, 'Box is stopped', /Start it/],
+    ['503 after the box said needed', view({ phase: 'needed' }), { transport: 'offline', box: 'stopped' }, 'Box is stopped', /Send a message to start it/],
     ['no answer from termag', null, { transport: loginTransport(new Error('Network Error'), 'status') }, "Couldn't reach termag", /connection/],
     ['status read 502', null, { transport: loginTransport({ response: { status: 502, data: { code: 'status-failed' } } }, 'status'), transportError: "The box's agent could not read Claude's sign-in status." }, "Couldn't reach the agent", /could not read/],
     ['status read 504', null, { transport: loginTransport({ response: { status: 504, data: { code: 'timeout' } } }, 'status') }, "Couldn't reach the agent", /did not answer/],
@@ -85,6 +87,8 @@ describe('which cases get the sign-in title', () => {
     ['waiting for the paste', view({ phase: 'needs-code', url: URL }), {}, SIGN_IN, /paste the code/],
     ['waiting for the paste, poll blip', view({ phase: 'needs-code', url: URL }), { transport: 'check-failed' }, SIGN_IN, /paste the code/],
     ['Sign in pressed, box parked', view({ phase: 'needed' }), { transport: 'failed', transportError: 'This box is stopped. Start it from the Boxes list first.' }, SIGN_IN, /stopped/],
+    ['Sign in pressed, box known parked', view({ phase: 'needed' }), { transport: 'failed', box: 'stopped', transportError: 'This box is stopped. Start it from the Boxes list first.' }, 'Box is stopped', /Send a message to start it\./],
+    ['Sign in again pressed after an auth failure, box known parked', view({ phase: 'ready', loggedIn: true }), { transport: 'failed', box: 'hibernated', authLost: true, transportError: 'This box is hibernated. Resume it from the Boxes list first.' }, 'Box is hibernated', /Send a message to start it\./],
     ['Sign in pressed, rate limited', view({ phase: 'needed' }), { transport: 'rate' }, SIGN_IN, /Too many/],
     // The chat's status line already says the box is down: the card leaves it there.
     ['agent offline, chat already says so', view({ phase: 'offline' }), { box: 'stopped', hostShowsBox: true }, ''],
@@ -132,6 +136,17 @@ describe('which cases get the sign-in title', () => {
     for (const p of ['pi-chat', 'pi', 'codex', 'devin', 'mistral', null, undefined]) {
       expect(claudeSignInApplies(p)).toBe(false);
     }
+  });
+
+  it("follows the engine the next message runs on in a chat that can switch: none for a GPT pick, Claude's for a Claude pick in a Codex chat", () => {
+    expect(claudeSignInFor('claude-chat', 'sonnet')).toBe(true);
+    expect(claudeSignInFor('claude-chat', 'codex:gpt-6.2-sol')).toBe(false);
+    expect(claudeSignInFor('codex-chat', 'codex:gpt-5.5')).toBe(false);
+    expect(claudeSignInFor('codex-chat', 'opus')).toBe(true);
+    // Not known yet: as the provider says.
+    expect(claudeSignInFor('claude-chat', null)).toBe(true);
+    expect(claudeSignInFor('codex-chat', null)).toBe(false);
+    expect(claudeSignInFor('cursor-chat', 'sonnet')).toBe(false);
   });
 });
 
@@ -204,5 +219,17 @@ describe('ClaudeLoginPanel', () => {
     expect(masked).toContain('chat-claude-login-discs');
     expect(masked).toContain('aria-hidden="true"');
     expect(masked).toContain('••••');
+  });
+
+  it('draws the Start box it is handed under an offline card only', () => {
+    const offline = { mode: 'offline' as const, title: 'Box is stopped', body: 'Send a message to start it.' };
+    const start = <button type="button">Start box</button>;
+    expect(renderToStaticMarkup(
+      <ClaudeLoginPanel card={offline} busy={false} draft="" onDraft={() => {}} onStart={() => {}} onSubmit={() => {}} startBox={start} />,
+    )).toContain('Start box');
+    const needed = loginCard(view({ phase: 'needs-code', url: URL }), { owner: true, engaged: true, transport: null })!;
+    expect(renderToStaticMarkup(
+      <ClaudeLoginPanel card={needed} busy={false} draft="" onDraft={() => {}} onStart={() => {}} onSubmit={() => {}} startBox={start} />,
+    )).not.toContain('Start box');
   });
 });

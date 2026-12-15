@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Instance, Project } from '../types';
 import {
-  cloneFor, cloneForReview, cloneProgressText, isCheckoutNotLanded, reviewCloneBox, reviewProjectName, unreadyCloneOf, untilCheckedOut, wakeProjectBox, type CloneDeps,
+  cloneFor, cloneForReview, cloneProgressText, isCheckoutNotLanded, reviewCloneBox, reviewProjectName, unreadyCloneOf, untilBoxRunsEngine, untilCheckedOut, wakeProjectBox, type CloneDeps,
 } from './reviewClone';
 
 type Box = Pick<Instance, 'id' | 'name' | 'status' | 'kind' | 'ec2InstanceId'>;
@@ -192,6 +192,7 @@ describe('cloneProgressText', () => {
     expect(cloneProgressText({ repo: 'acme/web', box: 'box-1', phase: 'waking' })).toBe('Waking box-1 to clone acme/web…');
     expect(cloneProgressText({ repo: 'acme/web', box: 'box-1', phase: 'cloning', projectName: 'web' })).toBe('Cloning acme/web into web on box-1…');
     expect(cloneProgressText({ repo: 'acme/web', box: '', phase: 'checkout', projectName: 'web' })).toBe('Waiting for web\'s checkout to land…');
+    expect(cloneProgressText({ repo: 'acme/web', box: 'box-1', phase: 'update', engine: 'Devin' })).toBe("Waiting for box-1's agent to update so it can run Devin…");
   });
   it('says a review chat\'s steps: its box waking, then the PR checked out in its project', () => {
     expect(cloneProgressText({ repo: 'acme/web', box: 'box-1', phase: 'box', number: 12 })).toBe('Waking box-1…');
@@ -239,5 +240,41 @@ describe('wakeProjectBox (a review chat in a project that is there)', () => {
     const states: Instance['status'][] = ['hibernated', 'failed'];
     await expect(wakeProjectBox('b1', deps({ listBoxes: async () => [{ id: 'b1', name: 'box-1', status: states.shift() ?? 'failed' }] }), () => {}))
       .rejects.toThrow('box-1 failed to start');
+  });
+});
+
+describe('untilBoxRunsEngine (a Cursor or Devin review chat on a box that woke with an older agent)', () => {
+  type Listed = { id: string; name: string; status: Instance['status']; chatEngines?: string[] };
+  const listed = (chatEngines?: string[]): Listed => ({ id: 'b1', name: 'box-1', status: 'ready', ...(chatEngines ? { chatEngines } : {}) });
+  it('goes on at once, saying nothing, when its agent runs the engine', async () => {
+    const onWait = vi.fn();
+    expect(await untilBoxRunsEngine('b1', 'devin', deps({ listBoxes: async () => [listed(['cursor', 'devin'])] }), onWait)).toBe(true);
+    expect(onWait).not.toHaveBeenCalled();
+  });
+  it("waits through an older agent's update, its restart included, saying so once", async () => {
+    // An older agent, then none while the update restarts it, then the new one.
+    const reads = [listed(['cursor']), listed(['cursor']), listed(), listed(['cursor', 'devin'])];
+    const listBoxes = vi.fn(async () => [reads.shift() ?? listed(['cursor', 'devin'])]);
+    const onWait = vi.fn();
+    expect(await untilBoxRunsEngine('b1', 'devin', deps({ listBoxes }), onWait)).toBe(true);
+    expect(listBoxes).toHaveBeenCalledTimes(4);
+    expect(onWait).toHaveBeenCalledTimes(1);
+    expect(onWait).toHaveBeenCalledWith('box-1');
+  });
+  it('gives up after three minutes, so the chat opens and its first message says what the box needs', async () => {
+    let at = 0;
+    const sleep = vi.fn(async (ms: number) => { at += ms; });
+    const onWait = vi.fn();
+    expect(await untilBoxRunsEngine('b1', 'devin', deps({ listBoxes: async () => [listed([])], sleep, now: () => at }), onWait)).toBe(false);
+    expect(at).toBeGreaterThanOrEqual(3 * 60_000);
+    expect(at).toBeLessThan(3 * 60_000 + 5_000);
+    expect(onWait).toHaveBeenCalledTimes(1);
+  });
+  it('never holds the start up for a box it can\'t read: not listed, no box, or the list failing', async () => {
+    const onWait = vi.fn();
+    expect(await untilBoxRunsEngine('gone', 'devin', deps({ listBoxes: async () => [listed(['devin'])] }), onWait)).toBe(false);
+    expect(await untilBoxRunsEngine(null, 'devin', deps(), onWait)).toBe(false);
+    expect(await untilBoxRunsEngine('b1', 'devin', deps({ listBoxes: async () => { throw new Error('offline'); } }), onWait)).toBe(false);
+    expect(onWait).not.toHaveBeenCalled();
   });
 });

@@ -30,7 +30,7 @@ describe('TabBar', () => {
     show('/m');
     const tabs = [...host.querySelectorAll('.m-tabbar-item')];
     expect(tabs.map(t => t.querySelector('.m-tabbar-label')?.textContent)).toEqual(['Sessions', 'Search', 'Chat']);
-    expect(tabs.map(t => t.getAttribute('href'))).toEqual(['/m', '/m/search', '/chat']);
+    expect(tabs.map(t => t.getAttribute('href'))).toEqual(['/m', '/m/search', '/']);
   });
 
   it('never marks Chat active: it leaves the phone client', () => {

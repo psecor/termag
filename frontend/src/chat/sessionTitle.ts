@@ -4,6 +4,7 @@
 // call sessionTitle, and no surface appends " · <workstream>" to it. The
 // server's push titles take the same order (backend services/sessionTitle.ts).
 import type { Project, Workstream } from '../types';
+import { checkoutLabel, checkoutLine } from './checkoutLabel';
 
 export interface TitledSession {
   projectName: string;
@@ -46,14 +47,17 @@ export function workstreamTitle(project: Pick<Project, 'name'>, workstream: stri
 }
 
 /**
- * The branch the header shows as a chip: the session's recorded branch
- * (Workstream.branch) when it isn't the repository's default, which is the
- * branch the project's `main` checks out. Null for `main`, and for a session
- * on the default branch, so the common case stays quiet.
+ * The branch the header shows as a chip: the session's live checkout (chat/checkoutLabel.ts) unless
+ * every repository is on its default branch; before one is recorded, its created branch
+ * (Workstream.branch) when it isn't the repository's default, which is the branch the project's
+ * `main` checks out. Null for `main`, and for a session on the default branch, so the common case
+ * stays quiet.
  */
 export function branchChip(project: Pick<Project, 'workstreams'>, workstream: string): string | null {
   if (workstream === 'main') return null;
-  const own = project.workstreams?.find(w => w.name === workstream)?.branch?.trim();
+  const row = project.workstreams?.find(w => w.name === workstream);
+  if (row?.checkout?.length && checkoutLine(row).text) return checkoutLine(row).allDefault ? null : checkoutLabel(row);
+  const own = row?.branch?.trim();
   if (!own) return null;
   const base = project.workstreams?.find(w => w.name === 'main')?.branch?.trim();
   return own === base ? null : own;

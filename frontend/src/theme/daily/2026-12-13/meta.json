@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-13",
+  "title": "A Short Day in Oakland",
+  "blurb": "With the solstice eight days away, Oakland gets just over nine and a half hours of daylight. Icy teal and a small rising sun recall a late sunrise over a frosty morning.",
+  "sources": [
+    {
+      "label": "National Weather Service Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

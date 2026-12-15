@@ -15,15 +15,20 @@ import { boxFeed } from '../../services/boxFeed';
 import { spacesApi, type SpaceView } from '../../services/api';
 import { browserStorage, rememberPerson } from '../../utils/recentPeople';
 import type { SpaceRole } from '../../utils/spaces';
-import { DEFAULT_SHARE_ROLE, initials, SHARE_ROLE_HINT, SHARE_ROLE_LABEL, SHARE_ROLES, shareAbilities, spaceShareLink } from '../../chat/spaceShare';
+import { DEFAULT_SHARE_ROLE, initials, managedNote, SHARE_ROLES, shareAbilities, shareRoleWords, spaceShareLink } from '../../chat/spaceShare';
+import { FLAGS, useFlag } from '../../flags';
 import { SpaceSwatch } from './SpaceSwatch';
+import { LP_THEME } from '../../launchpad/theme';
+import { PersonAvatar } from '../../components/PersonAvatar';
 
 type Confirm = { message: React.ReactNode; confirmLabel: string; onConfirm: () => void };
 
-export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onLeft }: {
+export function SpaceShareDialog({ space, label, warning, userId, onClose, onChanged, onLeft }: {
   space: SpaceView;
   /** What the space is called in the words, when it isn't its name: a project's files ("termag's files"). */
   label?: string;
+  /** Said before anything else is done, under the note: Scratch's files are every repo-less session's (ProjectMenu.tsx). */
+  warning?: React.ReactNode;
   userId: string | undefined;
   onClose: () => void;
   /** Someone or a box was added or removed: the sidebar's spaces should load again. */
@@ -32,8 +37,10 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
   onLeft: () => void;
 }) {
   const m = useSpaceMembers(space.name);
+  // A viewer also comments on pages under page-comments-enabled, and the role's words say so.
+  const roleWords = shareRoleWords(useFlag(FLAGS.pageComments, false));
   const shown = label ?? space.name;
-  const can = shareAbilities(space.role, Boolean(space.readOnly));
+  const can = shareAbilities(space.role, Boolean(space.readOnly), m.managedBy !== null);
   const myBoxes = useSyncExternalStore(boxFeed.subscribe, boxFeed.getSnapshot);
   const [email, setEmail] = useState('');
   const [pickedName, setPickedName] = useState<string | undefined>();
@@ -82,6 +89,7 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
             : <>People you add see {space.name} in their sidebar and can open its files. Each person keeps their own agents.</>
           : <>Who can open {shown}, and the boxes whose agents reach it.</>}
       </p>
+      {warning && <div className={`${LP_THEME} chat-share-warning`}>{warning}</div>}
       {/* The space's link, the one way to copy it: near the top, where it's seen first. */}
       <div className="chat-share-link">
         <input readOnly value={link} aria-label={`Link to ${shown}`} onFocus={e => e.currentTarget.select()} />
@@ -102,18 +110,20 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
       )}
       {m.note && <div className="chat-share-note" role="status">{m.note}</div>}
 
-      {can.addPeople === 'yes' && (
+      {/* Not before the members load: managedBy (a team project's people) isn't known until then. */}
+      {can.addPeople === 'yes' && m.loaded && (
         <form className="chat-share-add" onSubmit={add} aria-label={`Add people to ${shown}`}>
           <div className="chat-share-who">
             <PersonPicker required value={email} placeholder="Add people by name or email" ariaLabel="Email"
               onChange={(next, name) => { setEmail(next); setPickedName(name); }} />
           </div>
-          <select aria-label="Role" value={role} title={SHARE_ROLE_HINT[role]} onChange={e => setRole(e.target.value as SpaceRole)}>
-            {SHARE_ROLES.map(r => <option key={r} value={r}>{SHARE_ROLE_LABEL[r]}</option>)}
+          <select aria-label="Role" value={role} title={roleWords.hint[role]} onChange={e => setRole(e.target.value as SpaceRole)}>
+            {SHARE_ROLES.map(r => <option key={r} value={r}>{roleWords.label[r]}</option>)}
           </select>
           <button type="submit" className="chat-share-primary" disabled={!m.loaded || !email.trim()}>Add</button>
         </form>
       )}
+      {can.addPeople === 'managed' && m.managedBy && <div className="chat-share-gate" role="status">{managedNote(m.managedBy.name)}</div>}
       {can.addPeople === 'not_owner' && !space.readOnly && (
         <div className="chat-share-gate">
           You can {space.role === 'viewer' ? 'view' : 'edit'} this space. Only its owners add people
@@ -131,7 +141,7 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
             const name = p.displayName || p.email;
             return (
               <li key={p.userId} className="chat-share-row">
-                <span className="chat-share-avatar" aria-hidden="true">{initials(name)}</span>
+                <PersonAvatar userId={p.userId} look="plain" className="chat-share-avatar" initials={initials(name)} />
                 <span className="chat-share-who-text">
                   <span className="chat-share-name">{name}{self ? ' (you)' : ''}</span>
                   <span className="chat-share-sub">{p.email}</span>
@@ -139,9 +149,9 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
                 {can.manage && !self ? (
                   <select aria-label={`Role of ${p.email}`} value={p.role}
                     onChange={e => { const next = e.target.value; void m.act(() => spacesApi.setRole(space.name, p.userId, next), 'Could not change the role'); }}>
-                    {SHARE_ROLES.map(r => <option key={r} value={r}>{SHARE_ROLE_LABEL[r]}</option>)}
+                    {SHARE_ROLES.map(r => <option key={r} value={r}>{roleWords.label[r]}</option>)}
                   </select>
-                ) : <span className="chat-share-role">{SHARE_ROLE_LABEL[p.role]}</span>}
+                ) : <span className="chat-share-role">{roleWords.label[p.role]}</span>}
                 {can.manage && !self && (
                   <button type="button" className="chat-share-action" aria-label={`Remove ${p.email}`} onClick={() => setConfirm({
                     message: <>Remove {p.email} from <b>{shown}</b>? The boxes they added lose access too.</>,
@@ -149,7 +159,7 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
                     onConfirm: () => void m.act(() => spacesApi.removeMember(space.name, p.userId), 'Could not remove them', changed),
                   })}>Remove</button>
                 )}
-                {self && (
+                {self && !m.managedBy && (
                   <button type="button" className="chat-share-action" disabled={lastOwner}
                     title={lastOwner ? 'Make someone else an owner first' : undefined}
                     onClick={() => setConfirm({
@@ -168,7 +178,7 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
                 <span className="chat-share-name">{i.email}</span>
                 <span className="chat-share-sub">Invited · not signed in to termag yet</span>
               </span>
-              <span className="chat-share-role">{SHARE_ROLE_LABEL[i.role]}</span>
+              <span className="chat-share-role">{roleWords.label[i.role]}</span>
               {can.manage && (
                 <button type="button" className="chat-share-action" aria-label={`Cancel the invite to ${i.email}`}
                   onClick={() => void m.act(() => spacesApi.removeInvite(space.name, i.id), 'Could not cancel the invite')}>Cancel</button>
@@ -195,7 +205,7 @@ export function SpaceShareDialog({ space, label, userId, onClose, onChanged, onL
                       <span className="chat-share-name">{b.name}</span>
                       <span className="chat-share-sub">{b.mine ? 'Your box' : b.ownerEmail ?? ''} · {b.status}</span>
                     </span>
-                    {(b.mine || can.manage) && (
+                    {(b.mine || can.manageBoxes) && (
                       <button type="button" className="chat-share-action" aria-label={`Remove box ${b.name}`}
                         onClick={() => void m.act(() => spacesApi.removeBox(space.name, b.id), 'Could not remove the box', changed)}>Remove</button>
                     )}

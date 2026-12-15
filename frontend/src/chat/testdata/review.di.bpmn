@@ -1,0 +1,151 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" id="defs_review" targetNamespace="https://termag/processes/review">
+  <bpmn:process id="review" name="Review demo" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Started">
+      <bpmn:outgoing>f1</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="log" />
+    <bpmn:serviceTask id="log" name="Log it" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="message" value="review demo started" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="log" targetRef="ask" />
+    <bpmn:userTask id="ask" name="Ship it?">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="termag.tier" value="3" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f2</bpmn:incoming>
+      <bpmn:outgoing>f3</bpmn:outgoing>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="ask_deadline" name="15 s" attachedToRef="ask">
+      <bpmn:outgoing>f4</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT15S</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f3" sourceRef="ask" targetRef="merge" />
+    <bpmn:sequenceFlow id="f4" sourceRef="ask_deadline" targetRef="take_default" />
+    <bpmn:serviceTask id="take_default" name="Take the default" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="message" value="no answer in time: shipping by default" />
+        </operaton:properties>
+        <operaton:inputOutput>
+          <operaton:outputParameter name="answer">ship</operaton:outputParameter>
+        </operaton:inputOutput>
+      </bpmn:extensionElements>
+      <bpmn:incoming>f4</bpmn:incoming>
+      <bpmn:outgoing>f5</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f5" sourceRef="take_default" targetRef="merge" />
+    <bpmn:exclusiveGateway id="merge">
+      <bpmn:incoming>f3</bpmn:incoming>
+      <bpmn:incoming>f5</bpmn:incoming>
+      <bpmn:outgoing>f6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f6" sourceRef="merge" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait" name="Wait 3 min">
+      <bpmn:incoming>f6</bpmn:incoming>
+      <bpmn:outgoing>f7</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT3M</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f7" sourceRef="wait" targetRef="finish" />
+    <bpmn:serviceTask id="finish" name="Done?" operaton:type="external" operaton:topic="op.noop">
+      <bpmn:incoming>f7</bpmn:incoming>
+      <bpmn:outgoing>f8</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f8" sourceRef="finish" targetRef="end" />
+    <bpmn:endEvent id="end" name="Done">
+      <bpmn:incoming>f8</bpmn:incoming>
+    </bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="diagram">
+    <bpmndi:BPMNPlane id="plane" bpmnElement="review">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start">
+        <dc:Bounds x="40" y="100" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="log_di" bpmnElement="log">
+        <dc:Bounds x="146" y="78" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_di" bpmnElement="ask">
+        <dc:Bounds x="316" y="78" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="take_default_di" bpmnElement="take_default">
+        <dc:Bounds x="486" y="40" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="merge_di" bpmnElement="merge" isMarkerVisible="true">
+        <dc:Bounds x="656" y="93" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="wait_di" bpmnElement="wait">
+        <dc:Bounds x="776" y="100" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="finish_di" bpmnElement="finish">
+        <dc:Bounds x="882" y="78" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end">
+        <dc:Bounds x="1052" y="100" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ask_deadline_di" bpmnElement="ask_deadline">
+        <dc:Bounds x="348" y="140" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1">
+        <di:waypoint x="76" y="118" />
+        <di:waypoint x="111" y="118" />
+        <di:waypoint x="146" y="118" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2">
+        <di:waypoint x="246" y="118" />
+        <di:waypoint x="281" y="118" />
+        <di:waypoint x="316" y="118" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3">
+        <di:waypoint x="416" y="140" />
+        <di:waypoint x="434" y="140" />
+        <di:waypoint x="434" y="155" />
+        <di:waypoint x="451" y="155" />
+        <di:waypoint x="536" y="155" />
+        <di:waypoint x="621" y="155" />
+        <di:waypoint x="639" y="155" />
+        <di:waypoint x="639" y="133" />
+        <di:waypoint x="656" y="133" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f4_di" bpmnElement="f4">
+        <di:waypoint x="366" y="176" />
+        <di:waypoint x="366" y="80" />
+        <di:waypoint x="451" y="80" />
+        <di:waypoint x="486" y="80" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f5_di" bpmnElement="f5">
+        <di:waypoint x="586" y="80" />
+        <di:waypoint x="621" y="80" />
+        <di:waypoint x="639" y="80" />
+        <di:waypoint x="639" y="102" />
+        <di:waypoint x="656" y="102" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f6_di" bpmnElement="f6">
+        <di:waypoint x="706" y="118" />
+        <di:waypoint x="741" y="118" />
+        <di:waypoint x="776" y="118" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f7_di" bpmnElement="f7">
+        <di:waypoint x="812" y="118" />
+        <di:waypoint x="847" y="118" />
+        <di:waypoint x="882" y="118" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f8_di" bpmnElement="f8">
+        <di:waypoint x="982" y="118" />
+        <di:waypoint x="1017" y="118" />
+        <di:waypoint x="1052" y="118" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

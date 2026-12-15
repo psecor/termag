@@ -1,0 +1,98 @@
+/* Accent on base, surface, elevated and refreshed chrome:
+   dark #83d9de on #0d1117, #161b22, #21262d, #181a1f, #23252a:
+   11.67, 10.66, 9.38, 10.73, 9.45:1.
+   light #216065 on #ffffff, #f6f8fa, #eaeef2, #f7f9fb:
+   7.18, 6.74, 6.16, 6.80:1.
+   White on dark dim #377b81 and light dim #184d52: 4.87 and 9.45:1.
+   Dark dim on #21262d and #23252a: 3.13 and 3.15:1.
+   #0d1117 on the dark accent (hot quote markers): 11.67:1. */
+
+html[data-daily-theme="2026-12-13"],
+html[data-daily-theme="2026-12-13"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-13"] .settings-shell,
+html[data-daily-theme="2026-12-13"] .lp-theme,
+html[data-daily-theme="2026-12-13"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-13"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #83d9de;
+  --accent-dim: #377b81;
+  --accent-rgb: 131, 217, 222;
+  --accent-dim-rgb: 55, 123, 129;
+  --lp-color-bg-interactive-primary-hover: var(--accent-dim);
+  --lp-color-bg-interactive-primary-active: var(--accent-dim);
+  --lp-color-border-interactive-selected: var(--accent-dim);
+}
+
+/* The HTML comment bridge reads the root accent for pins with white text. */
+html[data-daily-theme="2026-12-13"]:not([data-palette="light"]) {
+  --accent: #377b81;
+  --accent-rgb: 55, 123, 129;
+  --dt-frost-rgb: 131, 217, 222;
+}
+
+html[data-daily-theme="2026-12-13"]:not([data-palette="light"]) body {
+  --accent: #83d9de;
+  --accent-rgb: 131, 217, 222;
+  --code-attr: var(--accent);
+  --unseen-rgb: var(--accent-rgb);
+  accent-color: var(--accent);
+}
+
+html[data-daily-theme="2026-12-13"]:not([data-palette="light"]) .pc-md-pin:not([data-active], [data-resolved]) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-13"][data-palette="light"],
+html[data-daily-theme="2026-12-13"][data-palette="light"] .chat-root[data-chrome='refresh'],
+html[data-daily-theme="2026-12-13"][data-palette="light"] .settings-shell,
+html[data-daily-theme="2026-12-13"][data-palette="light"] .lp-theme,
+html[data-daily-theme="2026-12-13"][data-palette="light"]:has(.chat-root[data-chrome='refresh']) .lp-theme:not(.chat-ctx-popover),
+html[data-daily-theme="2026-12-13"][data-palette="light"]:has(.settings-shell) .lp-theme:not(.chat-ctx-popover) {
+  --accent: #216065;
+  --accent-dim: #184d52;
+  --accent-rgb: 33, 96, 101;
+  --accent-dim-rgb: 24, 77, 82;
+}
+
+html[data-daily-theme="2026-12-13"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send),
+html[data-daily-theme="2026-12-13"] :is(.btn-primary, .confirm-btn-primary, .terminal-reconnect-button, .chat-share-primary, .chat-send-btn, .chat-compose-send):is(:hover, :active):not(:disabled) {
+  background: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-13"]:not([data-palette="light"]) .chat-quote-mark:is(:hover, [data-hot]),
+html[data-daily-theme="2026-12-13"]:not([data-palette="light"]) .chat-quote[data-hot] .chat-quote-n {
+  color: #0d1117;
+}
+
+html[data-daily-theme="2026-12-13"] .chat-repo-list {
+  --lp-color-bg-interactive-primary-base: var(--accent-dim);
+  --lp-color-border-interactive-primary-base: var(--accent-dim);
+}
+
+html[data-daily-theme="2026-12-13"] .lp-theme.chat-project-popover .chat-project-option[data-selected]:not([data-failed]) [slot='description'] {
+  color: var(--text-secondary);
+}
+
+@media (min-width: 1200px) {
+  html[data-daily-theme="2026-12-13"]::after {
+    content: '';
+    position: fixed;
+    inset: 5px auto auto 50%;
+    translate: -50% 0;
+    width: 104px;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(var(--dt-frost-rgb, var(--accent-rgb)), 0.68), transparent);
+    opacity: 0.5;
+    pointer-events: none;
+  }
+}
+
+@media (min-width: 1200px) and (prefers-reduced-motion: no-preference) {
+  html[data-daily-theme="2026-12-13"]::after {
+    animation: dt-20261213-daybreak 12s ease-in-out infinite alternate;
+  }
+
+  @keyframes dt-20261213-daybreak {
+    from { opacity: 0.32; }
+    to { opacity: 0.65; }
+  }
+}

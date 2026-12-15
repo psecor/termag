@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SIDEBAR_VIEW } from '../../chat/sidebarView';
-import type { PaletteAction } from '../../utils/searchPalette';
+import { matchActions, type PaletteAction } from '../../utils/searchPalette';
 import { DOCS_SITE_URL } from '../settings/settingsDocs';
-import { chatCommands, type ChatCommandInput } from './chatCommands';
+import { chatCommands, paletteTools, type ChatCommandInput } from './chatCommands';
 
 const input = (over: Partial<ChatCommandInput> = {}): ChatCommandInput => ({
   navigate: vi.fn(), openLab: vi.fn(), newSessionKeys: '⌘⇧O', panel: null, tools: [], view: null, setView: vi.fn(), screen: [], ...over,
@@ -18,6 +18,17 @@ describe('chatCommands', () => {
     expect(byId(out, 'new-session').keys).toBe('⌘⇧O');
   });
 
+  it('with New project there (user-projects-enabled), offers New project… after New session, suggested, opening its dialog', () => {
+    const newProject = vi.fn();
+    const out = chatCommands(input({ newProject }));
+    expect(ids(out).slice(0, 2)).toEqual(['new-session', 'new-project']);
+    expect(byId(out, 'new-project')).toMatchObject({ label: 'New project…', suggested: true });
+    expect(ids(matchActions(out, 'repo'))).toContain('new-project');
+    byId(out, 'new-project').run();
+    expect(newProject).toHaveBeenCalledTimes(1);
+    expect(ids(chatCommands(input()))).not.toContain('new-project');
+  });
+
   it('runs each where it goes', () => {
     const c = input();
     const out = chatCommands(c);
@@ -27,7 +38,7 @@ describe('chatCommands', () => {
     const open = vi.fn();
     vi.stubGlobal('open', open);
     byId(out, 'docs').run();
-    expect(c.navigate).toHaveBeenNthCalledWith(1, '/chat/new');
+    expect(c.navigate).toHaveBeenNthCalledWith(1, '/new');
     expect(c.navigate).toHaveBeenNthCalledWith(2, '/settings?from=chat');
     expect(c.openLab).toHaveBeenCalledTimes(1);
     expect(open).toHaveBeenCalledWith(DOCS_SITE_URL, '_blank', 'noopener,noreferrer');
@@ -40,7 +51,7 @@ describe('chatCommands', () => {
     expect(ids(out)).toEqual(['new-session', 'open-lab', 'review-pr', 'docs', 'settings']);
     expect(byId(out, 'review-pr')).toMatchObject({ label: 'Review a pull request…', suggested: true });
     byId(out, 'review-pr').run();
-    expect(c.navigate).toHaveBeenCalledWith('/chat/reviews');
+    expect(c.navigate).toHaveBeenCalledWith('/reviews');
     expect(ids(chatCommands(input({ reviews: false })))).not.toContain('review-pr');
   });
 
@@ -64,6 +75,18 @@ describe('chatCommands', () => {
     byId(closed, 'tools').run();
     expect(toggle).toHaveBeenCalled();
     expect(byId(chatCommands(input({ panel: { open: true, toggle, show } })), 'tools').label).toBe('Hide tools');
+  });
+
+  it('offers Agents beside a session of your own with chat-agents-panel-enabled, found by "agents" or "asks"', () => {
+    expect(paletteTools({ session: true, inSpace: true, narrow: false, agents: true })).toEqual(['files', 'terminal', 'browser', 'pr', 'agents']);
+    expect(paletteTools({ session: true, inSpace: false, narrow: true, agents: true })).toEqual(['terminal', 'browser', 'agents']);
+    expect(paletteTools({ session: true, inSpace: false, narrow: false, agents: false })).toEqual(['terminal', 'browser', 'pr']);
+    expect(paletteTools({ session: false, inSpace: false, narrow: false, agents: true })).toEqual([]);
+    const show = vi.fn();
+    const out = chatCommands(input({ panel: { open: false, toggle: vi.fn(), show }, tools: paletteTools({ session: true, inSpace: false, narrow: false, agents: true }) }));
+    for (const q of ['agents', 'asks']) expect(ids(matchActions(out, q))).toContain('tool:agents');
+    byId(out, 'tool:agents').run();
+    expect(show).toHaveBeenCalledWith('agents');
   });
 
   it("lists no tools where the panel can't show one", () => {

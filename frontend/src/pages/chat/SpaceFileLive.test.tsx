@@ -83,8 +83,8 @@ afterEach(() => {
 async function openFile(path = 'pr-outbox.md', space = 'improve-termag') {
   await act(async () => {
     root.render(
-      <MemoryRouter initialEntries={[`/chat/f/${space}/${path}`]}>
-        <Routes><Route path="/chat/f/:space/*" element={<SpaceFileView />} /></Routes>
+      <MemoryRouter initialEntries={[`/f/${space}/${path}`]}>
+        <Routes><Route path="/f/:space/*" element={<SpaceFileView />} /></Routes>
       </MemoryRouter>,
     );
   });
@@ -138,7 +138,7 @@ describe('the file view', () => {
     expect(host.textContent).toContain('This file is gone from improve-termag');
     const link = cue()!.querySelector('a')!;
     expect(cue()!.textContent).toBe('Moved to archive/d/pr-outbox.md');
-    expect(link.getAttribute('href')).toBe('/chat/f/improve-termag/archive/d/pr-outbox.md');
+    expect(link.getAttribute('href')).toBe('/f/improve-termag/archive/d/pr-outbox.md');
   });
 
   it('keeps a PDF where the reader is: the cue offers Reload instead', async () => {
@@ -161,8 +161,8 @@ describe('the file view', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
     await act(async () => {
       root.render(
-        <MemoryRouter initialEntries={['/chat/f/improve-termag/pr-outbox.md']}>
-          <Routes><Route path="/chat/f/:space/*" element={<SpaceFileView />} /></Routes>
+        <MemoryRouter initialEntries={['/f/improve-termag/pr-outbox.md']}>
+          <Routes><Route path="/f/:space/*" element={<SpaceFileView />} /></Routes>
         </MemoryRouter>,
       );
     });

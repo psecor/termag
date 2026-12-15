@@ -40,6 +40,7 @@ const drawn = vi.hoisted(() => ({ texts: [] as string[] }));
 vi.mock('../../chat/Markdown', () => ({ Markdown: ({ text }: { text: string }) => { drawn.texts.push(text); return <div>{text}</div>; } }));
 
 import { SdkChatView } from './SdkChatView';
+import { forgetSnapshots } from '../../chat/chatSnapshot';
 
 const project = {
   id: 'p1', name: 'web', instanceId: null, repoUrl: null, setupStatus: 'ready', setupError: null, role: 'owner', workflows: [], workstreams: [],
@@ -94,6 +95,7 @@ async function scrollTo(top: number) {
 }
 
 beforeEach(() => {
+  forgetSnapshots();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
   sessionStorage.clear();

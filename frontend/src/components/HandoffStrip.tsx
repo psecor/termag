@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import type { AgentStatus } from '../types';
 import { handoffApi } from '../services/api';
-import { handoffStateLabel, isHandoffAbortable, isHandoffOpen, showHandoffStrip } from '../utils/handoff';
+import { boxFeed } from '../services/boxFeed';
+import { FLAGS, useFlag } from '../flags';
+import { handoffStateLabel, handoffWaitsOn, isHandoffAbortable, isHandoffOpen, showHandoffStrip } from '../utils/handoff';
 
 /**
  * A handoff of this agent pane in progress, as a strip
@@ -9,10 +11,14 @@ import { handoffStateLabel, isHandoffAbortable, isHandoffOpen, showHandoffStrip 
  * while a handoff is open). State comes from the session's status push; Abort
  * is offered until the pane has been touched.
  */
-export function HandoffStrip({ status, canAbort }: { status: AgentStatus | undefined; canAbort: boolean }) {
+export function HandoffStrip({ status, canAbort, instanceId }: { status: AgentStatus | undefined; canAbort: boolean; instanceId?: string | null }) {
   const [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState(false);
   const h = status?.handoff;
+  // A hand-off held while its box wakes (box-wake-on-action-enabled) says so, by the box's name.
+  const wakeOn = useFlag(FLAGS.boxWakeOnAction, false);
+  const boxes = useSyncExternalStore(boxFeed.subscribe, boxFeed.getSnapshot);
+  const wakingBox = wakeOn ? handoffWaitsOn(h, instanceId ? boxes.find(b => b.id === instanceId) : null) : null;
   const visible = showHandoffStrip(h, now);
 
   useEffect(() => {
@@ -32,7 +38,7 @@ export function HandoffStrip({ status, canAbort }: { status: AgentStatus | undef
   };
   return (
     <div className={`pr-prompt handoff-strip${failed ? ' handoff-strip--failed' : ''}`} role="status" aria-live="polite">
-      <span className="pr-prompt-text">{handoffStateLabel(h)}</span>
+      <span className="pr-prompt-text">{handoffStateLabel(h, wakingBox)}</span>
       {canAbort && isHandoffAbortable(h) && (
         <span className="pr-prompt-actions">
           <button className="pr-prompt-btn pr-prompt-btn--ghost" onClick={() => void abort()} disabled={busy} title="Stop the handoff; nothing has been reset yet">

@@ -7,6 +7,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { claudeLoginApi } from '../services/api';
 import type { InstanceStatus } from '../types';
 import { REPLAY_BLOCK_CLASS } from '../observability';
+import { FLAGS, useFlag } from '../flags';
+import { StartBoxNotice } from '../components/StartBoxNotice';
 import {
   loginCard, loginCodeError, loginTransport, safeLoginMessage, sawLoginFlow, takeLoginView,
   type ClaudeLoginView, type LoginCardModel, type LoginTransport,
@@ -18,7 +20,7 @@ const POLL = new Set(['offline', 'starting', 'submitting', 'needs-code']);
 const POLL_TRANSPORT = new Set<LoginTransport>(['offline', 'unreachable', 'check-failed']);
 
 export function ClaudeLoginPanel({
-  card, busy, draft, localError, onDraft, onStart, onSubmit,
+  card, busy, draft, localError, onDraft, onStart, onSubmit, startBox,
 }: {
   card: LoginCardModel | null;
   busy: boolean;
@@ -27,6 +29,8 @@ export function ClaudeLoginPanel({
   onDraft: (value: string) => void;
   onStart: () => void;
   onSubmit: (event: React.FormEvent) => void;
+  /** A parked box's Start box, under an offline card. */
+  startBox?: React.ReactNode;
 }) {
   if (!card || card.mode === 'hidden') return null;
   const error = localError || card.error;
@@ -60,6 +64,7 @@ export function ClaudeLoginPanel({
       )}
       {card.primary === 'start' && <button type="button" className="btn-primary" onClick={onStart} disabled={busy}>Sign in</button>}
       {card.primary === 'retry' && <button type="button" className="btn-tiny" onClick={onStart} disabled={busy}>Start again</button>}
+      {card.mode === 'offline' && startBox}
     </section>
   );
 }
@@ -69,8 +74,10 @@ function messageOf(err: unknown): string | undefined {
   return safeLoginMessage(data?.error);
 }
 
-export function ClaudeLoginCard({ projectId, owner, enabled, box, hostShowsBox, authFailure }: {
+export function ClaudeLoginCard({ projectId, instanceId, owner, enabled, box, hostShowsBox, authFailure, onShown }: {
   projectId: string;
+  /** The project's box, for an offline card's Start box. */
+  instanceId?: string | null;
   owner: boolean;
   enabled: boolean;
   /** The box feed's status, so a box that is down can say why. */
@@ -79,7 +86,10 @@ export function ClaudeLoginCard({ projectId, owner, enabled, box, hostShowsBox, 
   hostShowsBox?: boolean;
   /** Changes each time a turn fails on Claude's sign-in; null once Claude answers again. */
   authFailure?: number | null;
+  /** Told whether a card is drawn: the composer holds its tip while one is. */
+  onShown?: (shown: boolean) => void;
 }) {
+  const startHere = useFlag(FLAGS.boxWakeOnAction, false);
   const [view, setView] = useState<ClaudeLoginView | null>(null);
   const [engaged, setEngaged] = useState(false);
   const [transport, setTransport] = useState<LoginTransport>(null);
@@ -174,8 +184,11 @@ export function ClaudeLoginCard({ projectId, owner, enabled, box, hostShowsBox, 
     loadRef.current?.();
   }, [authFailure]);
 
+  const card = enabled ? loginCard(view, { owner, engaged, transport, transportError, box, hostShowsBox, authLost }) : null;
+  const shown = Boolean(card && card.mode !== 'hidden');
+  useEffect(() => { onShown?.(shown); }, [onShown, shown]);
+  useEffect(() => () => onShown?.(false), [onShown]);
   if (!enabled) return null;
-  const card = loginCard(view, { owner, engaged, transport, transportError, box, hostShowsBox, authLost });
 
   const onStart = () => {
     const forProject = projectId;
@@ -229,5 +242,8 @@ export function ClaudeLoginCard({ projectId, owner, enabled, box, hostShowsBox, 
     });
   };
 
-  return <ClaudeLoginPanel card={card} busy={busy} draft={draft} localError={localError} onDraft={setDraft} onStart={onStart} onSubmit={onSubmit} />;
+  // The owner's parked box: Start box on the card, not only "Send a message to start it". StartBoxNotice draws
+  // nothing for a box it can't start (up, going down, gone), and anyone else's card already says only the owner can.
+  const startBox = startHere && owner && instanceId ? <StartBoxNotice instanceId={instanceId} className="chat-claude-login-start" /> : null;
+  return <ClaudeLoginPanel card={card} busy={busy} draft={draft} localError={localError} onDraft={setDraft} onStart={onStart} onSubmit={onSubmit} startBox={startBox} />;
 }

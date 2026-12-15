@@ -83,7 +83,7 @@ afterEach(() => {
 async function render(refresh: boolean) {
   const chrome: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh };
   await act(async () => root.render(
-    <ChatChromeProvider value={chrome}><MemoryRouter initialEntries={['/chat']}><SimpleDataProvider><ChatSidebar /></SimpleDataProvider></MemoryRouter></ChatChromeProvider>,
+    <ChatChromeProvider value={chrome}><MemoryRouter initialEntries={['/']}><SimpleDataProvider><ChatSidebar /></SimpleDataProvider></MemoryRouter></ChatChromeProvider>,
   ));
   await act(async () => { for (let i = 0; i < 3; i++) await new Promise(r => setTimeout(r, 0)); });
 }
@@ -119,7 +119,7 @@ describe('sidebar rows under the chrome refresh', () => {
   });
 });
 
-describe('an agent that finished since you looked (docs/unseen-stops.md)', () => {
+describe('an agent that finished since you looked', () => {
   beforeEach(() => {
     const now = Date.now();
     // This browser's baseline is an hour ago: c stopped after it, a before it.
@@ -159,10 +159,10 @@ describe('an agent that finished since you looked (docs/unseen-stops.md)', () =>
   it("never counts an automation's run, which finishes on its schedule", async () => {
     let unseen: ReadonlySet<string> = new Set();
     function Probe() { unseen = useSimpleData().unseen; return null; }
-    await act(async () => root.render(<MemoryRouter initialEntries={['/chat']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
+    await act(async () => root.render(<MemoryRouter initialEntries={['/']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
     expect([...unseen]).toEqual(['c|main']);
     mocks.projects = mocks.projects.map(p => (p.id === 'c' ? { ...p, kind: 'automation' } as Project : p));
-    await act(async () => root.render(<MemoryRouter initialEntries={['/chat']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
+    await act(async () => root.render(<MemoryRouter initialEntries={['/']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
     expect([...unseen]).toEqual([]);
   });
 });

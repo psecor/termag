@@ -43,6 +43,11 @@ describe('statusLine', () => {
     expect(statusLine({ status: 'working', offline: true }).tone).toBe('offline');
   });
 
+  it('says the box is waking, by name, when it is offline on its way back', () => {
+    expect(statusLine({ status: 'idle', offline: true, waking: 'dev' })).toEqual({ tone: 'setup', text: 'Working · waking dev…' });
+    expect(statusLine({ status: 'idle', offline: false, waking: 'dev' }).tone).toBe('idle');
+  });
+
   it('names the running tool, else the spinner, else just working', () => {
     expect(statusLine({ status: 'working', message: 'Bash(npm test)' }).text).toBe('Working · Bash(npm test)');
     expect(statusLine({ status: 'working', spinner: '✻ Channeling… (12s)' }).text).toBe('Working · channeling… (12s)');
@@ -73,12 +78,12 @@ describe('showAnswerKeys', () => {
 
 describe('links', () => {
   it('builds the chat URL, with the workstream only when it is not main', () => {
-    expect(chatHref('p1', 'main')).toBe('/chat/p/p1');
-    expect(chatHref('p1', 'feature x')).toBe('/chat/p/p1?ws=feature%20x');
+    expect(chatHref('p1', 'main')).toBe('/p/p1');
+    expect(chatHref('p1', 'feature x')).toBe('/p/p1?ws=feature%20x');
   });
 
   it('sends a run\'s conversation to the simple UI', () => {
-    expect(runConversationHref('p1', 'run-20261020-0900')).toBe('/chat/p/p1?ws=run-20261020-0900');
+    expect(runConversationHref('p1', 'run-20261020-0900')).toBe('/p/p1?ws=run-20261020-0900');
   });
 
   it('says which Lab links have a conversation in the chat', () => {
@@ -101,9 +106,9 @@ describe('links', () => {
   });
 
   it('builds the full-UI deep link', () => {
-    expect(fullUiHref('p1')).toBe('/?project=p1&lab=1');
-    expect(fullUiHref('p1', 'tui')).toBe('/?project=p1&ws=tui&lab=1');
-    expect(fullUiHref(null)).toBe('/');
+    expect(fullUiHref('p1')).toBe('/labs?project=p1&lab=1');
+    expect(fullUiHref('p1', 'tui')).toBe('/labs?project=p1&ws=tui&lab=1');
+    expect(fullUiHref(null)).toBe('/labs');
   });
 });
 
@@ -235,6 +240,22 @@ describe('sidebarLine', () => {
     expect(sidebarLine(row({ status: 'not_running' }), undefined, 'done').state).not.toBe('Working · setting up');
   });
 
+  it('says a chat whose setup failed is not running, not working: it never finishes, so no spinner', () => {
+    expect(sidebarLine(row({ status: 'not_running' }), undefined, 'failed')).toEqual({ state: 'Not running · setup failed', message: null, glyph: 'not_running' });
+    // Not even with a message held for it (refused once the sweep reaches it).
+    expect(sidebarLine(row({ status: 'not_running', heldWaiting: 1 }), undefined, 'failed').glyph).toBe('not_running');
+  });
+
+  // ("the new box seemed to disappear"): between its clone and its first turn a new session read Not
+  // running, which the sidebar hides; with its first message waiting on the orchestrator it's starting.
+  it('says a chat whose first message waits on the orchestrator is starting, not "Not running"', () => {
+    expect(sidebarLine(row({ status: 'not_running', heldWaiting: 1 }), undefined, 'ready')).toEqual({ state: 'Working · starting', message: null, glyph: 'working' });
+    expect(sidebarLine(row({ status: 'not_running', heldWaiting: 0 }), undefined, 'ready').glyph).toBe('not_running');
+    // Once its turn runs, its own status says so.
+    expect(sidebarLine(row({ status: 'working', heldWaiting: 1 }), undefined, 'ready').glyph).toBe('working');
+    expect(sidebarLine(row({ status: 'not_running', heldWaiting: 1 }), undefined, 'ready').state).not.toBe('Not running');
+  });
+
   it('otherwise reads the status pipeline', () => {
     expect(sidebarLine(row({ status: 'idle', message: 'All green.' }), undefined, 'done')).toMatchObject({ message: 'All green.', glyph: 'idle' });
   });
@@ -331,15 +352,37 @@ describe('ask placeholders', () => {
 });
 
 describe('chatAgentOf', () => {
-  const projectOn = (provider: string) => ({
+  const projectOn = (provider: string, backend: string | null = null) => ({
     workstreams: [{ id: 'w1', name: 'main' }, { id: 'w2', name: 'review' }],
-    workflows: [{ type: 'agent', provider: 'claude', workstreamId: 'w1' }, { type: 'agent', provider, workstreamId: 'w2' }],
+    workflows: [{ type: 'agent', provider: 'claude', workstreamId: 'w1' }, { type: 'agent', provider, backend, workstreamId: 'w2' }],
   } as unknown as Parameters<typeof chatAgentOf>[0]);
   it("is Claude Code for Claude's chat, and the engine's own agent, without Claude's picker, for a Cursor review chat", () => {
     expect(chatAgentOf(projectOn('claude-chat'), 'review')).toMatchObject({ name: 'Claude', claudeCode: true, readTier: expect.stringContaining('Read, Grep and Glob') });
     expect(chatAgentOf(projectOn('cursor-chat'), 'review')).toMatchObject({ name: 'Cursor', claudeCode: false, readTier: expect.stringContaining('plan mode') });
     expect(chatAgentOf(projectOn('cursor-chat'), 'main')).toMatchObject({ name: 'Claude', claudeCode: true });
     // Devin's review chat names Devin, has no Claude model picker, and its read tier is its ask mode.
-    expect(chatAgentOf(projectOn('devin-chat'), 'review')).toMatchObject({ name: 'Devin', claudeCode: false, readTier: expect.stringContaining('ask mode') });
+    expect(chatAgentOf(projectOn('devin-chat'), 'review')).toMatchObject({ name: 'Devin', claudeCode: false, picksModel: false, readTier: expect.stringContaining('ask mode') });
+    // Codex isn't Claude Code, but it picks its GPT model (and a Claude pick takes the chat back).
+    expect(chatAgentOf(projectOn('codex-chat'), 'review')).toMatchObject({ name: 'Codex', claudeCode: false, picksModel: true, readTier: expect.stringContaining('only with Full access') });
+    // Pi (a Self-hosted chat) keeps the picker too, so a session sent on GLM can switch back.
+    expect(chatAgentOf(projectOn('pi-chat', 'selfhost'), 'review')).toMatchObject({ name: 'pi', claudeCode: false, picksModel: true, readTier: expect.stringContaining('read, grep, find and ls') });
+    // A Self-hosted workflow with no backend is an older automation's run chat: Claude's default, so no picker.
+    expect(chatAgentOf(projectOn('pi-chat'), 'review')).toMatchObject({ name: 'pi', claudeCode: false, picksModel: false });
+    expect(chatAgentOf(projectOn('claude-chat'), 'review').picksModel).toBe(true);
+  });
+  // a chat on Kimi waiting for its box (no history yet) is named by its workflow's model, never "Claude".
+  it("names a Fireworks or Gateway model's chat by its model, and Claude's chat Claude", () => {
+    const on = (backend: string | null, model: string | null) => ({
+      workstreams: [{ id: 'w1', name: 'main' }],
+      workflows: [{ type: 'agent', provider: 'claude-chat', backend, model, workstreamId: 'w1' }],
+    } as unknown as Parameters<typeof chatAgentOf>[0]);
+    expect(chatAgentOf(on('fireworks', 'accounts/fireworks/models/kimi-k2p5'), 'main')).toMatchObject({ name: 'Kimi', claudeCode: true });
+    expect(chatAgentOf(on('fireworks', 'accounts/fireworks/models/glm-4p6'), 'main').name).toBe('GLM');
+    expect(chatAgentOf(on('vercel', 'moonshotai/kimi-k3'), 'main').name).toBe('Kimi');
+    expect(chatAgentOf(on(null, null), 'main').name).toBe('Claude');
+    // A workstream with no agent of its own takes the main one's model, not the first workflow's.
+    const fallback = { workstreams: [{ id: 'w1', name: 'other' }, { id: 'w2', name: 'main' }, { id: 'w3', name: 'x' }],
+      workflows: [{ type: 'agent', provider: 'claude-chat', backend: 'fireworks', model: 'kimi-k3', workstreamId: 'w1' }, { type: 'agent', provider: 'claude-chat', backend: null, workstreamId: 'w2' }] } as unknown as Parameters<typeof chatAgentOf>[0];
+    expect(chatAgentOf(fallback, 'x').name).toBe('Claude');
   });
 });

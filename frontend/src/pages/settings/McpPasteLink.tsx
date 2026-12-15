@@ -45,7 +45,7 @@ export function McpPasteLink({ c, signIn, returnTo }: { c: McpConnector; signIn:
   if (!pasteLinkShown(c, signIn)) return null;
   const { action, hidden } = pasteLinkForm(c, returnTo);
   return (
-    <form className="mcp-form mcp-paste" method="post" action={action}>
+    <form className="mcp-form mcp-paste" data-connector={c.id} method="post" action={action}>
       {Object.entries(hidden).map(([k, v]) => <input key={k} type="hidden" name={k} value={v} />)}
       {signIn?.blocked && (
         <div className="credentials-error mcp-field-hint mcp-paste-fallback">

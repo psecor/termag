@@ -113,6 +113,17 @@ describe('a What\'s new button', () => {
     expect(tab('lab')!.querySelector('.whats-new-count')?.textContent).toBe('1');
   });
 
+  it('dots an entry that appears while it is open, as a Try early switch makes one (Bugbot on #1896)', async () => {
+    await render('termag');
+    await open();
+    expect(titles()).toEqual(['The composer names your model']);
+    flags.on = new Set([FLAG]);
+    await render('termag');
+    await vi.waitFor(() => expect(titles()).toEqual(['Side panel tabs', 'The composer names your model']));
+    expect([...document.querySelectorAll('.whats-new-entry[data-fresh] .whats-new-title')].map(t => t.firstChild?.textContent)).toContain('Side panel tabs');
+    expect(tab('termag')!.querySelector('.whats-new-count')?.textContent).toBe('2');
+  });
+
   it('marks the other tab seen once it is shown', async () => {
     await render('termag');
     await open();

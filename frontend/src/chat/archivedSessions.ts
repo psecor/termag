@@ -47,6 +47,34 @@ export function archivedOutKeys<R extends ArchivableRow>(rows: readonly R[], lin
 }
 
 /**
+ * The sessions under `key` (its asks and spawns, by `links`, at any depth) that keep it in the list once it is archived:
+ * the ones `archivedOutKeys` would `keep`, because they are working, need you or are open. Archive on `key` marks it
+ * archived, but it stays where it is while any of these does, so the person is told which (cardActions.ts archiveToast).
+ */
+export function keepersUnder<R extends ArchivableRow>(key: string, rows: readonly R[], links: readonly SpawnLink[], keep: (r: R) => boolean): R[] {
+  const byKey = new Map(rows.map(r => [r.key, r]));
+  const children = new Map<string, string[]>();
+  for (const l of links) {
+    const parent = `${l.parentProjectId}|${l.parentWorkstream}`;
+    const child = `${l.projectId}|${l.workstream}`;
+    if (byKey.has(parent) && byKey.has(child) && parent !== child) children.set(parent, [...(children.get(parent) ?? []), child]);
+  }
+  const out: R[] = [];
+  const seen = new Set<string>([key]);
+  const walk = (k: string) => {
+    for (const c of children.get(k) ?? []) {
+      if (seen.has(c)) continue;
+      seen.add(c);
+      const r = byKey.get(c);
+      if (r && keep(r)) out.push(r);
+      walk(c);
+    }
+  };
+  walk(key);
+  return out;
+}
+
+/**
  * The archived sessions to clear when `key` is unarchived: it, and every session under it in Archived that carries
  * a mark of its own, so the whole subtree comes back together (only its top offers Unarchive).
  */

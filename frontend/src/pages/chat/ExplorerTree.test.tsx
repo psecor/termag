@@ -65,7 +65,7 @@ function Tree({ activeKey = null, query = '', space, rows = ROWS, placed }: {
 }
 const openPage = vi.fn();
 
-function render(props: React.ComponentProps<typeof Tree> = {}, path = '/chat') {
+function render(props: React.ComponentProps<typeof Tree> = {}, path = '') {
   act(() => root.render(<MemoryRouter initialEntries={[path]}><AutomationsProvider><Tree {...props} /></AutomationsProvider></MemoryRouter>));
 }
 
@@ -196,7 +196,7 @@ describe('an automation\'s runs', () => {
     expect(runNames()[0]).toBe('Wed 11:30');
     const all = host.querySelector<HTMLAnchorElement>('.fx-runs-all a')!;
     expect(all.textContent).toBe('Show all 12 runs');
-    expect(all.getAttribute('href')).toBe('/automations/babysit');
+    expect(all.getAttribute('href')).toBe('/labs/automations/babysit');
     resetUnfoldedRuns();
     render({ rows: runs(12), activeKey: 'babysit|run-20261028-0600' });
     expect(runNames()).toHaveLength(11);
@@ -224,13 +224,13 @@ describe('automations in an explorer, with their own pages (simple-ui-automation
     await act(async () => {});
     expect([...host.querySelectorAll('.fx-tree > li')].map(li => li.querySelector('.fx-name')!.textContent)).toEqual(['alpha', 'deps-bump', 'solo']);
     const a = autoRow('deps-bump');
-    expect(a.getAttribute('href')).toBe('/chat/automations/deps');
+    expect(a.getAttribute('href')).toBe('/automations/deps');
     expect(a.querySelector('.fx-runs-count')!.textContent).toBe('0');
     expect(a.querySelector('.fx-where')!.textContent).toBe('every day at 07:00 (UTC)');
     // No runs: no caret.
     expect(a.closest('li')!.querySelector('.fx-twisty')).toBeNull();
     act(() => a.click());
-    expect(openPage).toHaveBeenCalledWith('/chat/automations/deps');
+    expect(openPage).toHaveBeenCalledWith('/automations/deps');
     expect(show).not.toHaveBeenCalled();
   });
 
@@ -239,7 +239,7 @@ describe('automations in an explorer, with their own pages (simple-ui-automation
     await act(async () => {});
     expect(host.querySelectorAll('.fx-tree > li')).toHaveLength(1);
     const a = autoRow('pr-babysitter');
-    expect(a.getAttribute('href')).toBe('/chat/automations/babysit');
+    expect(a.getAttribute('href')).toBe('/automations/babysit');
     expect(a.querySelector('.fx-runs-count')!.textContent).toBe('2');
     const caret = a.closest('li')!.querySelector<HTMLButtonElement>('.fx-twisty')!;
     expect(caret.getAttribute('aria-expanded')).toBe('false');
@@ -255,7 +255,7 @@ describe('automations in an explorer, with their own pages (simple-ui-automation
   });
 
   it('is highlighted on its page', async () => {
-    render({ rows: [], placed: [solo] }, '/chat/automations/a2');
+    render({ rows: [], placed: [solo] }, '/automations/a2');
     await act(async () => {});
     expect(autoRow('deps-bump').classList.contains('active')).toBe(true);
   });
@@ -264,7 +264,7 @@ describe('automations in an explorer, with their own pages (simple-ui-automation
     render({ rows: [row('solo')], placed: [solo], query: 'deps' });
     await act(async () => {});
     const hit = host.querySelector<HTMLAnchorElement>('a.fx-hit')!;
-    expect(hit.getAttribute('href')).toBe('/chat/automations/deps');
+    expect(hit.getAttribute('href')).toBe('/automations/deps');
     expect(hit.querySelector('mark')!.textContent).toBe('deps');
   });
 

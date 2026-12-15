@@ -32,11 +32,24 @@ export function liveSiblings(row: Pick<InboxRow, 'projectId' | 'key'>, listed: r
   return listed.filter(r => r.projectId === row.projectId && r.key !== row.key).length;
 }
 
-/** A title short enough for a toast's one line. */
-export function toastTitle(title: string, max = 48): string {
+/**
+ * What a session is called in a toast. An untitled session is called by its workstream's name, which ends in a random
+ * id (`termag-pr1463-bug-cmvzppjyv3qik1wgnxuc0lakk`): the id is dropped, leaving what a person can read. The CSS keeps
+ * the name to one line (.sb-toast-name), so no length cut is made here.
+ */
+export function toastTitle(title: string, workstream?: string): string {
   const t = title.trim();
-  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+  // An ask thread's `ask-<id>` is its only identity (two untitled asks must read differently): it keeps its id.
+  if (workstream && t === workstream.trim() && !t.startsWith('ask-')) {
+    const readable = t.replace(/-[a-z0-9]{20,}$/i, '');
+    if (readable) return readable;
+  }
+  return t;
 }
+
+/** A toast's title: a lead in bold ("Archived"), then a name in the normal weight, kept to one line (ToastTitle.tsx). */
+export interface ToastWords { lead: string; name?: string; tail?: string }
+export type ToastTitleContent = string | ToastWords;
 
 /**
  * What the archive's box did, from its answer (routes/chats.ts archiveChatFor): stopping (by the dry run's name for
@@ -50,9 +63,11 @@ export function archivedBox(box: { action: string | null; status?: string | null
   return { stopping: name };
 }
 
-/** The Undo toast: what was archived, and what happened to its box. */
-export function archiveToast(title: string, box: ArchivedBox = null): { title: string; description?: string; status: 'info' | 'error' } {
-  const what = `Archived “${toastTitle(title)}”`;
+/** The Undo toast: what was archived, what happened to its box, and `stays`: the session under it that keeps it in the list. */
+export function archiveToast(title: string, box: ArchivedBox = null, workstream?: string, stays: string | null = null): { title: ToastTitleContent; description?: string; status: 'info' | 'error' } {
+  const what: ToastWords = { lead: 'Archived', name: toastTitle(title, workstream) };
+  // A session with one working or open under it is marked archived but stays in the list with it (archivedSessions.ts).
+  if (stays) return { title: what, description: `It stays in the list while ${stays}, under it, is working or open, and moves to Archived once that stops.`, status: 'info' };
   if (box && 'stopping' in box) return { title: what, description: `${box.stopping ?? 'Its box'} is stopping: nothing else runs on it.`, status: 'info' };
   if (box && 'failed' in box) return { title: what, description: `Its box is still running: ${box.failed}`, status: 'error' };
   return { title: what, status: 'info' };
@@ -85,7 +100,7 @@ export function reopenSettling(err: unknown): boolean {
 
 /** One item of a card's session menu: about the session, never a tab. */
 export interface SessionMenuItem {
-  id: 'rename' | 'pin' | 'unread' | 'copy' | 'desktop' | 'archive';
+  id: 'rename' | 'icon' | 'pin' | 'unread' | 'copy' | 'desktop' | 'archive';
   label: string;
   hint?: string;
   disabled?: boolean;
@@ -99,6 +114,7 @@ export interface SessionMenuItem {
  */
 export function sessionMenuItems(i: {
   canRename: boolean;
+  iconEnabled?: boolean;
   /** null: pins aren't on. */
   pinned: boolean | null;
   /** null: it never shows as unread (an automation's run), so it isn't offered. */
@@ -108,6 +124,7 @@ export function sessionMenuItems(i: {
 }): SessionMenuItem[] {
   const items: SessionMenuItem[] = [];
   if (i.canRename) items.push({ id: 'rename', label: 'Rename…' });
+  if (i.canRename && i.iconEnabled) items.push({ id: 'icon', label: 'Change icon…' });
   if (i.pinned !== null) items.push({ id: 'pin', label: i.pinned ? 'Unpin' : 'Pin to top' });
   if (i.unread !== null) {
     items.push(typeof i.unread === 'object'

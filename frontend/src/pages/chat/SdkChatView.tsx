@@ -7,18 +7,24 @@
 // a first message waits in the same storage-backed queue the pane chat uses
 // (chat/useQueuedMessage.ts) until the runner can take it. The chat's state
 // is useSdkChat's and its composer SdkComposer, shared with the file view.
+import { HandoffCard, HandoffRequestLine, HandoffStartCard } from './HandoffTranscript';
+import { handoffGroups, handoffShown, type HandoffTurn } from '../../chat/handoff';
 import { HeadingStoreContext } from '../../chat/toolGroupHeadings';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { Link } from 'react-router-dom';
-import { Button } from '@launchpad-ui/components';
+import { Button, IconButton } from '@launchpad-ui/components';
+import { ensureLaunchPadSprite } from '../../launchpad/sprite';
+import { LP_THEME } from '../../launchpad/theme';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { StartBoxNotice } from '../../components/StartBoxNotice';
 import { Dialog } from '../../components/Dialog';
 import { announceChatsChanged, archiveBoxNotice, clearRunningBox, dismissRunningBoxNotice, dropLastActiveProject, parkedPowerError, runningBoxFromNotice, saveRunningBox, stillRunningWorkspaceHref } from '../../chat/archive';
 import { LAST_ACTIVE_PROJECT_KEY, useProjects } from '../../contexts/ProjectContext';
 import { chatsApi, heldImageUrl, instancesApi, projectsApi, visitsApi } from '../../services/api';
 import { boxFeed } from '../../services/boxFeed';
 import { REPLAY_BLOCK_CLASS } from '../../observability';
+import { GithubRefContext } from '../../chat/githubRefs';
 import { Markdown } from '../../chat/Markdown';
 import { CodeFenceContext } from '../../chat/codeFence';
 import { GenUiChatContext, GenUiItemContext, renderGenUiFence, type GenUiChat } from '../../chat/genui/SpecFence';
@@ -27,26 +33,39 @@ import { parseActionMessage, sentSurfaces } from '../../chat/genui/action';
 import { preLaunchTail } from '../../chat/newChat';
 import { parsePane } from '../../chat/paneChat';
 import { commandLine, formatCost, groupTurns, loadsEarlier, chatGroupKey, earlierStart, TRANSCRIPT_WINDOW, transcriptWindow, windowStart, windowStartAfterPage, type ChatGroup, type ChatItem, type ChatState, tasksLine } from '../../chat/sdkChat';
+import { modelPrices } from '../../chat/modelPrices';
+import type { ModelPrices } from '../../chat/sessionUsage';
 import { SetupSteps } from '../../chat/SetupSteps';
+import { isRunName } from '../../utils/workstreamChoices';
 import { groupToolRuns } from '../../chat/toolRuns';
-import { SkillCard, ToolCard, ToolRun } from './ToolCards';
-import { ReplyMeta } from './ChatTimes';
+import { SkillCard, ToolCard, ToolResultContext, ToolRun } from './ToolCards';
+import { MessageStamp, ReplyMeta, replyStamp, replyStampTimes, userStamp, useStampLayout } from './ChatTimes';
 import { ChatError, HotBoxNotice, UnsentMessages } from './TranscriptNotices';
+import { ApprovalCard, ChatApprovalNotesContext, ChatOwnerContext } from './ApprovalCard';
+import { QuestionCard } from './QuestionCard';
 import { dismissHotBoxNotice, readHotBoxNotice } from '../../chat/hotBoxNotice';
-import { ReadOnlyTurnNoticeFor } from './ReadOnlyTurnNotice';
+import { ReadOnlyChip, ReadOnlyTurnLine, ReadOnlyTurnLineFor, type ReadOnlyAgent } from './ReadOnlyTurnNotice';
+import { chatNoticeAgentName } from '../../chat/composer';
 import { chatAgentOf, chatHref, chatProvider, fullUiHref, repoSlug } from '../../chat/simpleChat';
+import { parseSessionMessage } from '../../chat/sessionMessage';
+import { SessionMessageBubble } from './SessionMessageBubble';
+import { AskCompletionLinks, AskCompletionNotice, askCompletionLinks, parseAskCompletion } from './AskCompletionNotice';
 import { recordLabOpened, type LabOpenedFrom } from '../../chat/labOpened';
-import { desktopSessionHref, openDesktopLink } from '../../chat/desktopLinks';
+import { useIsPhoneDevice } from '../../chat/useIsPhoneDevice';
+import { desktopSessionHref, expectDesktopOpen, openDesktopLink } from '../../chat/desktopLinks';
 import { useCapture } from '../../chat/useCapture';
-import { useFollowBottom } from '../../chat/useFollowBottom';
+import { FollowBottomContext, useFollowBottom } from '../../chat/useFollowBottom';
 import { useTranscriptFocus } from '../../chat/transcriptFocus';
 import { MessageImages, MessageTextFiles } from '../../chat/ChatImages';
+import { chatCostEstimated } from '../../chat/sessionUsage';
 import { splitTextFiles } from '../../chat/chatTextFiles';
 import type { Project } from '../../types';
 import { FLAGS, useFlag } from '../../flags';
 import { ChatHistoryButton, ChatMoreButton, SidePanelButton, useChatChrome } from './chatChrome';
+import { ChatNavButtons } from './ChatNavButtons';
 import { useProvideScreenCommands } from '../../chat/screenCommands';
 import { ProjectCrumb, SessionHeader, useOwnProject } from './SessionHeader';
+import { headerCostFigure, SessionSpend, spendMenuAction, useSessionSpendOn, useSessionSpendView } from './SessionSpend';
 import { BoxResizeLaunchPad } from './BoxResizeLaunchPad';
 import { currentSizeLabel, offersResize, resizeBadge } from '../../utils/boxResize';
 import { useResizeSizes } from '../../hooks/useBoxResize';
@@ -55,21 +74,37 @@ import { renderReviewFence, ReviewCardContext, type ReviewCardSession } from './
 import { PostControl } from './PostReviewDialog';
 import { FollowUpCard } from './FollowUpCard';
 import { FollowUpStrip } from './FollowUpStrip';
+import { catchUpCheckout } from '../../chat/reviewCheckout';
 import { REVIEW_DIFF_MARK, REVIEW_FORMAT_MARK, TERMAG_NOTE } from '../../chat/reviewCard';
+import { FollowUpdateEvent, splitFollowUpdate } from '../../chat/followUpdate';
 import { approvedSince, type PostedRound } from '../../chat/reviews';
 import type { CodeFence } from '../../chat/codeFence';
 import { SessionContextCard } from './SessionContextCard';
+import { CardAgentsSection } from './CardAgents';
+import { AgentsNeedYou } from './AgentsNeedYou';
+import { useChatAgents } from '../../chat/useChatAgents';
+import { waitingOpensAs, withWaitingState } from '../../chat/agentsWaiting';
+import type { InboxRow } from '../../mobile/inbox';
+import { useSimpleDataIfAny } from './simpleData';
 import type { MenuAction } from './ContextMenu';
 import { AgentIcon } from './OpenItems';
 import { workstreamTip } from '../../chat/explorerAgents';
-import { branchChip, workstreamTitle } from '../../chat/sessionTitle';
+import { branchChip, sessionTitle, workstreamTitle } from '../../chat/sessionTitle';
 import { useDocumentTitle } from '../../chat/useDocumentTitle';
 import { ChatSpaceChip } from './SpaceSwatch';
 import { ChatBoxTag } from './ChatBoxTag';
 import { SdkComposer } from './SdkComposer';
+import { useBesideChatHandle } from './CommentsCard';
 import { SessionRepoPill } from './SessionRepoPill';
 import { errorOf, useSdkChat } from './useSdkChat';
 import { UserMessageText } from '../../chat/UserMessageText';
+import { QuoteJumpContext } from '../../chat/BubbleQuote';
+import { QUOTE_KEY_ATTR } from '../../chat/quoteReply';
+import { useQuoteJump } from '../../chat/useQuoteJump';
+import { useQuoteMarks } from '../../chat/useQuoteMarks';
+import { useQuoteReplies } from '../../chat/quoteComposer';
+import { useQuoteSelection } from '../../chat/useQuoteSelection';
+import { QuoteChip, QuoteMarks } from './QuoteReply';
 import { formatTokens } from '../../chat/contextUsage';
 import { recentSubagents, subagentsOf, type SubagentView } from '../../chat/subagents';
 import { subagentStore, useShownSubagent } from '../../chat/subagentStore';
@@ -78,6 +113,20 @@ import { AsksCardSection, AsksContext, AsksDrawer } from './Asks';
 import { useAsksUi } from '../../chat/useChatAsks';
 import { askStore, askTabId, askThreadOf } from '../../chat/askStore';
 import { askAgentName, recentAsks, type AskView } from '../../chat/asks';
+import { ChatPeopleContext, ChatSendersContext, useChatPeople, useChatSenders } from '../../chat/useChatPeople';
+import { PeopleOnlyContext, usePeopleOnly, usePeopleOnlyContext, withPeopleOnly } from '../../chat/peopleOnly';
+import { AlsoReadLine, PeopleOnlyTag } from './PeopleOnly';
+import { boxLineShows, ChatBoxLine, ChatOnBox, chatBoxState, heldNote, MessageHead, senderHead, unnamedOthers, userHead } from './ChatTranscriptPeople';
+import { keepDraftAtLoss } from '../../chat/chatUnsent';
+import { onChatRemoved, reloadChatMemberships } from '../../chat/chatMemberships';
+import { boxWords } from './ChatPeople';
+import { answersApprovals, chatHasOthers, firstName, watchedApprovalStatus } from '../../chat/chatPeople';
+import { useAuth } from '../../contexts/AuthContext';
+import { FireworksKeyLink } from '../../chat/fireworksKey';
+import { ChatPeopleControls } from './ChatPeople';
+import { ReplyFileChips } from './ReplyFileChips';
+import { SummarySeedCard, SummarySourceContext } from './InviteFromSummary';
+import { seedKeyOf, summarySeedNameOf, summarySeedOf } from '../../chat/summarySeed';
 
 let lastVisitedProjectId: string | null = null;
 
@@ -109,29 +158,108 @@ function ReviewFormatChip({ text }: { text: string | null | undefined }) {
   return <div className="rv-format-chip" title={format}>and the findings as a review card{diff !== undefined ? ", with the PR's diff" : ''}</div>;
 }
 
-export function ItemView({ item, onRetry, onResume, projectId, workstream }: { item: ChatItem; onRetry?: () => void; onResume?: () => void; projectId: string; workstream: string }) {
+/**
+ * A queued bubble's edit and delete (chat-queue-edit-v1): a message the box holds behind the turn,
+ * addressed by the send id it went with, while the box's agent takes it. The view provides the two
+ * handlers; nothing here renders where they are absent (an older box, the ask tab's own bubbles).
+ */
+const QueuedEditContext = React.createContext<{ edit: (item: { key: string; text: string; sendId?: string }) => void; confirmDelete: (item: { key: string; text: string; sendId?: string }) => void } | null>(null);
+
+function QueuedEditButtons({ item }: { item: Extract<ChatItem, { kind: 'user' }> }) {
+  const acts = React.useContext(QueuedEditContext);
+  useEffect(() => { void ensureLaunchPadSprite(); }, []);
+  if (!acts) return null;
+  const name = item.text.trim().split('\n')[0] ?? '';
+  const label = name.length > 60 ? `${name.slice(0, 59)}…` : name;
+  return (
+    // The lp-theme class maps LaunchPad's colour tokens to the theme's (the held list's
+    // section carries it too): without it the icons' fill has no token and falls back to
+    // the sprite's default black — black on the bubble's dark background (the person, on #2618).
+    <div className={`sdk-user-queued-acts ${LP_THEME}`}>
+      <IconButton icon="edit" size="small" variant="minimal" className="sdk-queued-edit"
+        aria-label={`Edit queued message: ${label}`} onPress={() => acts.edit(item)} />
+      <IconButton icon="delete" size="small" variant="minimal" className="sdk-queued-delete"
+        aria-label={`Delete queued message: ${label}`} onPress={() => acts.confirmDelete(item)} />
+    </div>
+  );
+}
+
+export function ItemView({ item, onRetry, onResume, projectId, workstream, showStamp = true, readOnlyAgent }: {
+  item: ChatItem; onRetry?: () => void; onResume?: () => void; projectId: string; workstream: string;
+  /** Whether a message shows its stamp (ChatTimes.tsx): off for the desktop (Mac) thread view, which the stamp work left alone. */
+  showStamp?: boolean;
+  /** Who a read-only turn's line names; absent, the workstream's engine names it (ReadOnlyTurnLineFor). */
+  readOnlyAgent?: ReadOnlyAgent;
+}) {
   // With subagents on, a background agent's end is its row's to say (Subagents.tsx).
   const agents = React.useContext(SubagentsContext);
   // A generative-UI answer (chat/genui/action.ts) reads as what was done, not as its payload.
   const action = React.useContext(GenUiChatContext) && item.kind === 'user' ? parseActionMessage(item.text) : null;
+  // When it was sent, beside it on hover or focus (chat.css .sdk-stamp); a message with no time of its own has none.
+  // Memoized so a transcript streaming into its last reply, which redraws every group, keeps MessageStamp memoized too.
+  const stamp = React.useMemo(() => (showStamp && item.kind === 'user' ? userStamp(item) : null), [item, showStamp]);
+  // Multiplayer chat: who sent it, from the runner's sender line: named as People names them now, or by the line's own
+  // name for someone no longer in it (removed, or left), whose messages keep their name. The line is the runner's alone:
+  // the orchestrator defuses a typed one (#2688), as it names a held message's sender.
+  const senders = React.useContext(ChatSendersContext);
+  const seedCtx = React.useContext(SummarySourceContext);
+  const head = item.kind === 'user' ? userHead(senders, item) : null;
+  // Who the "also read" line names: the chat's agent (chat/peopleOnly.ts).
+  const po = usePeopleOnlyContext();
+  const peopleAgent = po?.agentName ?? 'The agent';
+  // The also-read line points at people-only messages above it, so it waits for them: not before the list has come in,
+  // and never for a viewer who can't see them (Termy, 2026-12-10 spot check).
+  const peopleShown = (po?.messages.length ?? 0) > 0;
   switch (item.kind) {
     case 'user': {
+      // A chat started from a summary: its seed, the owner's first message (seedKeyOf), is the summary card.
+      const seed = seedCtx.seedKey != null && item.key === seedCtx.seedKey ? summarySeedOf(item.text) : null;
+      if (seed) return <SummarySeedCard summary={seed} told={summarySeedNameOf(item.text)} head={head} senders={senders} />;
+      // An automatic ask completion also uses the generic termag note prefix.
+      const notice = item.images?.length ? null : parseAskCompletion(item.text ?? '');
+      if (notice) return <AskCompletionNotice notices={notice} queued={item.pending && item.queued} />;
       // termag's own note into a review session (Check the fixes) reads as an event, not as the user's words.
-      if (item.text?.startsWith(TERMAG_NOTE)) return <div className="rv-event" role="note">{item.text.slice(TERMAG_NOTE.length).split(REVIEW_FORMAT_MARK)[0]}</div>;
+      if (item.text?.startsWith(TERMAG_NOTE)) {
+        // A session follow's update (chat/followUpdate.tsx): its line, and what the agent was told folded under it.
+        const follow = splitFollowUpdate(item.text.slice(TERMAG_NOTE.length));
+        if (follow) return <FollowUpdateEvent headline={follow.headline} body={follow.body} />;
+        return <div className="rv-event" role="note">{item.text.slice(TERMAG_NOTE.length).split(REVIEW_FORMAT_MARK)[0]}</div>;
+      }
       // Text files the message carries (chat/chatTextFiles.ts) show as chips, live and from the history alike.
       const { text, files, boxFiles } = splitTextFiles(item.text ?? '');
+      // A message another of the person's sessions sent with `termag send`: its own bubble,
+      // once confirmed against the whole turn's text. `termag send` attaches nothing, so a turn with images, text
+      // files or box files is a typed one, whatever its text says: plain, so nothing rides under a confirmed sender.
+      const attached = !!item.images?.length || files.length > 0 || !!boxFiles;
+      const sent = action || attached ? null : parseSessionMessage(item.text);
+      // A people-only message (chat/peopleOnly.ts): to the people here, never the agent's, in its own plain bubble.
+      if (item.peopleOnly) {
+        return (
+          <div className="sdk-user mpc-user" data-people-only="" data-others={(head && !head.mine) || undefined}>
+            {head && <MessageHead head={head} at={item.at} tag={<PeopleOnlyTag />} />}
+            <div className="sdk-user-bubble"><UserMessageText text={item.text} /></div>
+          </div>
+        );
+      }
       return (
-        <div className="sdk-user" data-pending={item.pending || undefined}>
+        <div className={head || unnamedOthers(senders, item) ? 'sdk-user mpc-user' : 'sdk-user'} data-pending={item.pending || undefined} data-others={(head && !head.mine) || unnamedOthers(senders, item) || undefined}>
+          {head && <MessageHead head={head} at={item.at} />}
           {item.images?.length || files.length || boxFiles ? <MessageImages images={item.images ?? []} files={files} boxFiles={boxFiles} projectId={projectId} workstream={workstream} /> : null}
-          {action ? <ActionBubble payload={action} /> : text && <div className="sdk-user-bubble"><UserMessageText text={text.split(REVIEW_FORMAT_MARK)[0]} /></div>}
+          {/* The bubble is quotable (chat/quoteReply.ts QUOTE_KEY_ATTR): a quote-reply can quote the person's own words. */}
+          {sent ? <SessionMessageBubble text={item.text ?? ''} message={sent} projectId={projectId} workstream={workstream} quoteKey={item.key} />
+            : action ? <ActionBubble payload={action} /> : text && <div className="sdk-user-bubble" {...{ [QUOTE_KEY_ATTR]: item.key }}><UserMessageText text={text.split(REVIEW_FORMAT_MARK)[0]} from={item.key} /></div>}
           <ReviewFormatChip text={text} />
-          {item.pending && <div className="sdk-user-note">queued</div>}
+          {stamp && <MessageStamp stamp={stamp} />}
+          {!item.pending && item.asides && peopleShown ? <AlsoReadLine agentName={peopleAgent} n={item.asides} /> : null}
+          {item.pending && <div className="sdk-user-note">{item.live ? 'sent · it reads this at its next step' : item.queued ? 'queued · sent after this turn' : item.sending ? 'sending' : 'queued'}</div>}
+          {/* Not on one already in the turn's inbox (`inbox`): the queue edit refuses it as taken. */}
+          {item.pending && item.queued && item.sendId && !item.inbox && <QueuedEditButtons item={item} />}
         </div>
       );
     }
     case 'text':
       return (
-        <div className="sdk-text" data-streaming={item.streaming || undefined}>
+        <div className="sdk-text" data-streaming={item.streaming || undefined} {...{ [QUOTE_KEY_ATTR]: item.key }}>
           <GenUiItemContext.Provider value={{ key: item.key, streaming: item.streaming }}>
             <Markdown text={item.text} streaming={item.streaming} />
           </GenUiItemContext.Provider>
@@ -144,10 +272,17 @@ export function ItemView({ item, onRetry, onResume, projectId, workstream }: { i
       return <SkillCard name={item.name} text={item.text} />;
     case 'error':
       return <ChatError text={item.text} onRetry={onRetry} />;
+    case 'approval':
+      return <ApprovalCard item={item} projectId={projectId} workstream={workstream} />;
+    case 'question':
+      return <QuestionCard item={item} projectId={projectId} workstream={workstream} />;
     case 'note':
       return <div className="sdk-note">{item.text}</div>;
     case 'readonly':
-      return <ReadOnlyTurnNoticeFor projectId={projectId} workstream={workstream} reason={item.reason} fix={item.fix} />;
+      // Said once where it starts or changes; the composer's Read-only chip has it on every turn.
+      return item.repeat ? null : readOnlyAgent
+        ? <ReadOnlyTurnLine reason={item.reason} fix={item.fix} agent={readOnlyAgent} />
+        : <ReadOnlyTurnLineFor projectId={projectId} workstream={workstream} reason={item.reason} fix={item.fix} />;
     case 'command':
       return <div className="sdk-note" data-command={item.name}>{commandLine(item)}</div>;
     case 'divider': {
@@ -155,16 +290,20 @@ export function ItemView({ item, onRetry, onResume, projectId, workstream }: { i
       const at = item.at ? new Date(item.at) : null;
       const when = at && !Number.isNaN(at.getTime()) ? at.toLocaleString() : null;
       const compacted = item.variant === 'compacted';
-      const title = compacted
-        ? `Compacted${item.preTokens != null ? ` from ${formatTokens(item.preTokens)} tokens` : ''}${when ? ` · ${when}` : ''}. Claude goes on from its summary of what is above.`
-        : item.undone ? 'This clear was undone: the context above carried on.' : when ? `Cleared ${when}` : undefined;
+      const switched = item.engineSwitch;
+      const switchLabel = switched ? `Switched to ${switched.to === 'codex' ? 'Codex' : 'Claude Code'} · new thread · ${switched.carriedText ? 'recent text only' : 'no text carried over'}` : null;
+      const title = switched ? 'The earlier conversation stays visible. Context carried forward is limited to 12 recent messages and 3,000 characters of text.' : compacted
+        ? `Compacted${item.preTokens != null ? ` from ${formatTokens(item.preTokens)} tokens` : ''}${when ? ` · ${when}` : ''}. The session continues from a summary of the earlier messages.`
+        : item.undone ? 'This clear was undone: the context above carried on.'
+        : item.handoff ? `Handed off${when ? ` ${when}` : ''}: the next turn starts from the handoff above, with nothing else of the earlier context.`
+        : when ? `Cleared ${when}` : undefined;
       return (
-        <div className="sdk-divider" data-variant={item.variant} data-undone={item.undone || undefined} title={title}>
-          <span className="sdk-divider-label" role="separator" aria-label={compacted ? 'Context compacted' : item.undone ? 'Context cleared, then resumed' : 'Context cleared'}>
-            {compacted ? 'Context compacted' : 'Context cleared'}
+        <div className="sdk-divider" data-variant={item.variant} data-undone={item.undone || undefined} data-handoff={item.handoff && !item.undone ? '' : undefined} title={title}>
+          <span className="sdk-divider-label" role="separator" aria-label={switchLabel ?? (compacted ? 'Context compacted' : item.undone ? 'Context cleared, then resumed' : item.handoff ? 'Handed off' : 'Context cleared')}>
+            {switchLabel ?? (compacted ? 'Context compacted' : item.handoff && !item.undone ? 'Handed off · fresh context, continues below' : 'Context cleared')}
           </span>
           {item.undone && <span>· resumed</span>}
-          {onResume && <button type="button" className="btn-tiny" onClick={onResume}>Resume previous context</button>}
+          {onResume && !switched && <button type="button" className="btn-tiny" onClick={onResume}>Resume previous context</button>}
         </div>
       );
     }
@@ -184,25 +323,52 @@ export function ItemView({ item, onRetry, onResume, projectId, workstream }: { i
  * and tool cards made each load stall the page for a frame or more).
  * `onRetry` goes to the reply's last item; only the last group gets one.
  */
-const TranscriptGroup = React.memo(function TranscriptGroup({ group: g, projectId, workstream, cost, onRetry, onResume, open = false, asks = false }: {
+/** A reply's finished text blocks, in order: what its file chips read (ReplyFileChips.tsx). */
+function replyTexts(items: readonly ChatItem[]): string[] {
+  return items.flatMap(it => (it.kind === 'text' && !it.streaming ? [it.text] : []));
+}
+
+export const TranscriptGroup = React.memo(function TranscriptGroup({ group: g, projectId, workstream, cost, onRetry, onResume, open = false, asks = false, handoff = null, readOnlyAgent, prices = null }: {
   group: ChatGroup; projectId: string; workstream: string; cost: ChatState['costs'][string] | undefined; onRetry?: () => void; onResume?: () => void;
+  /** The model rate rows a reply's footnote names an unpriced Fireworks turn's model from and prices its ≈ estimate with (chat/modelPrices.ts). */
+  prices?: ModelPrices | null;
+  /** A handoff's write turn: its prompt is a line, and its reply the handoff's card. */
+  handoff?: HandoffTurn | null;
   /** The last group while a turn runs: its last tool run can still grow, so it isn't settled. */
   open?: boolean;
   /** The running turn's box asks Haiku for its tool-group headings (its turn-start's `headings`), so its runs may wait for one. */
   asks?: boolean;
+  /** Who a read-only turn's line names (ItemView); absent, the workstream's engine names it. */
+  readOnlyAgent?: ReadOnlyAgent;
 }) {
-  if (g.kind === 'user') return <ItemView item={g.item} projectId={projectId} workstream={workstream} />;
-  if (g.kind === 'divider') return <ItemView item={g.item} projectId={projectId} workstream={workstream} onResume={onResume} />;
-  const grouped = groupToolRuns(g.items);
+  // groupTurns makes a new group object for every group on each streamed update, so this memo (and MessageStamp's)
+  // can't rely on prop identity: keep the reply stamp's Intl work off that path, keyed on its times alone. Scanning
+  // the items for the first own time is a string check; formatting is the expensive part.
+  const times = React.useMemo(() => (g.kind === 'reply' ? replyStampTimes(g.items, cost?.endedAt) : null), [g.kind === 'reply' ? g.items : null, cost?.endedAt]);
+  const stamp = React.useMemo(() => (times && g.kind === 'reply' ? replyStamp(g.items, cost?.endedAt) : null), [times?.at, times?.end, times?.began]);
+  if (g.kind === 'user' && handoff) return <HandoffRequestLine writing={open && !handoff.failed} failed={handoff.failed} />;
+  if (g.kind === 'user') return <ItemView item={g.item} projectId={projectId} workstream={workstream} readOnlyAgent={readOnlyAgent} />;
+  if (g.kind === 'divider') return <ItemView item={g.item} projectId={projectId} workstream={workstream} onResume={onResume} readOnlyAgent={readOnlyAgent} />;
+  // A handoff's write turn: its text is the card; anything else it did (a tool run, a note) is drawn as any reply's is,
+  // above it, so nothing it ran goes unseen (Security Agent, #2323).
+  const shown = handoff ? handoffShown(g.items) : g.items;
+  const grouped = groupToolRuns(shown);
+  const card = handoff ? <HandoffCard items={g.items} turn={handoff} streaming={open} /> : null;
+  if (handoff && !grouped.length) return card;
   return (
+    <>
     <div className="sdk-reply">
       {grouped.map((e, i) => (e.kind === 'tools'
         ? <ToolRun key={e.key} runKey={e.key} tools={e.tools} leadIn={e.leadIn}
             settled={i < grouped.length - 1 || !open} live={open} asks={asks} />
-        : <ItemView key={e.item.key} item={e.item} projectId={projectId} workstream={workstream}
+        : <ItemView key={e.item.key} item={e.item} projectId={projectId} workstream={workstream} readOnlyAgent={readOnlyAgent}
             onRetry={i === grouped.length - 1 ? onRetry : undefined} />))}
-      <ReplyMeta cost={cost} />
+      {/* The space pages the reply links to with open comments, once it's done. */}
+      {!handoff && !open && <ReplyFileChips texts={replyTexts(shown)} />}
+      {!handoff && <ReplyMeta cost={cost} stamp={stamp} prices={prices} />}
     </div>
+    {card}
+    </>
   );
 });
 
@@ -214,11 +380,23 @@ function apiErrorText(err: unknown, fallback: string): string {
 export function SdkChatView({ project, workstream }: { project: Project; workstream: string }) {
   // The chat's own space (chat/chatSpaces.ts chatHomeSpace) is the header chip's, and the server loads its memory.
   const wsRow = project.workstreams.find(w => w.name === workstream);
-  const { settleProjectClone, reloadProjects } = useProjects();
+  const { projects, settleProjectClone, reloadProjects } = useProjects();
+  const completionLinks = useMemo(() => askCompletionLinks(projects ?? [], project), [projects, project]);
   const chatId = `${project.id}|${workstream}`;
   const repo = repoSlug(project.repoUrl);
+  // The repositories this chat's GitHub references resolve against (chat/githubRefs.ts): the project's, else its one repo.
+  const repoKeysJoined = (project.repoKeys?.length ? project.repoKeys : repo ? [repo.toLowerCase()] : []).join(' ');
+  const refScope = useMemo(() => ({ repos: repoKeysJoined ? repoKeysJoined.split(' ') : [] }), [repoKeysJoined]);
   const follow = useRef<() => void>(() => {});
-  const s = useSdkChat(project, workstream, follow);
+  // Multiplayer chat (chat-multiplayer-enabled): who's in it, read once for the header, transcript and composer.
+  const chatPeople = useChatPeople(project.id, workstream);
+  const s = useSdkChat(project, workstream, follow, { boxName: chatPeople?.people?.owner.boxName ?? null, boxStatus: chatPeople?.people?.owner.boxStatus ?? null });
+  const { user: viewer } = useAuth();
+  // A chat whose others have all gone (removed, or left) keeps its heads while the transcript holds their messages.
+  const othersSent = useMemo(() => s.chat.items.some(it => it.kind === 'user' && it.from != null && it.from.id !== viewer?.id), [s.chat.items, viewer?.id]);
+  const senders = useChatSenders(chatPeople, viewer?.id, othersSent);
+  // The viewer's own head, over the bubbles this view draws before the box takes them (the echo, the browser's queue).
+  const ownHead = senderHead(senders, senders?.viewerId, 'You');
   // Why Retry or Start on a new box didn't work, for a session whose box wouldn't wake.
   const [wakeActionError, setWakeActionError] = useState('');
   // Runs on: Auto's note for a session started on a hot box (chat/hotBoxNotice.ts), until it's dismissed.
@@ -247,6 +425,7 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
     queueError,
     retryQueued,
     runnerReady,
+    ready,
     showSteps,
     loading,
     steps,
@@ -273,10 +452,14 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   const echoed = splitTextFiles(echo ?? '');
   const queuedParts = splitTextFiles(s.queuedText ?? '');
 
+  // A chat someone invited this person into (multiplayer chat): one chat of someone else's project, so no Lab,
+  // desktop thread, side panel, context card or visit of theirs (types Project.chatMember).
+  const member = project.chatMember != null;
   useEffect(() => {
+    if (member) return;
     visitsApi.record({ projectId: project.id, previousProjectId: lastVisitedProjectId, workstream });
     lastVisitedProjectId = project.id;
-  }, [project.id, workstream]);
+  }, [project.id, workstream, member]);
 
   const { mode: chromeMode, sidePanel, refresh } = useChatChrome();
   // A reply's ```spec fence drawn as UI; off, it is a code block.
@@ -286,11 +469,35 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   const review = useReviewOf(project.id, workstream);
   // Claude, or another engine's agent (a Cursor review chat): what the chat calls it, and whether its composer offers Claude's model and effort.
   const agent = chatAgentOf(project, workstream);
+  // A read-only turn's notice names who the turn runs as: another backend's model by its family ("Kimi"), never
+  // "Claude" for a chat that isn't (chat/composer.ts chatNoticeAgentName, as the composer's placeholder) — the
+  // session's model, never an unsent pick of another (Cursor Bugbot, #2522).
+  // Memoized: TranscriptGroup's memo keeps a streamed turn from redrawing settled groups only while
+  // this prop keeps its identity (SdkChatView.window.test.tsx).
+  const readOnlyAgent = useMemo<ReadOnlyAgent>(
+    () => ({ name: chatNoticeAgentName(s.sessionModel, s.modelOptions, agent), readTier: agent.readTier }),
+    [s.sessionModel, s.modelOptions, agent.name, agent.readTier, agent.claudeCode], // eslint-disable-line react-hooks/exhaustive-deps
+  );
   const reviews = useReviewsData();
+  // A reply's footnote prices an engine-unpriced turn's ≈ estimate (chat/modelPrices.ts): the rows are read once
+  // per page and cached, and a failed read only leaves the footnote without a cost. Only a turn the engine didn't
+  // cost needs a row, so they are asked for once such a turn is in the chat — including a chat reopened on a fixed
+  // model whose history holds earlier Auto turns (Devin's review on #2750). The effect keys on how many such turns
+  // there are, not on whether there are any: a failed read clears the module cache, and a later unpriced turn must
+  // ask again (vadim-korolik's review on #2750).
+  const [prices, setPrices] = useState<ModelPrices | null>(null);
+  const unpricedTurns = useMemo(() => [...Object.values(chat.costs), ...(chat.lastTurn ? [chat.lastTurn] : [])]
+    .filter(t => t.costUsd == null && t.tokens != null && typeof t.model === 'string' && t.model.length > 0).length, [chat.costs, chat.lastTurn]);
+  useEffect(() => {
+    if (!unpricedTurns) return;
+    let on = true;
+    modelPrices().then(p => { if (on) setPrices(p); }).catch(() => { /* the footnote says no cost */ });
+    return () => { on = false; };
+  }, [unpricedTurns]);
   // Its reviewer answers with a ```review fence, drawn as the review card.
   const drawFence = useMemo(() => {
     if (!reviews.on) return generativeUiOn ? renderGenUiFence : null;
-    return (block: CodeFence) => renderReviewFence(block) ?? (generativeUiOn ? renderGenUiFence(block) : null);
+    return (block: CodeFence, position: string) => renderReviewFence(block) ?? (generativeUiOn ? renderGenUiFence(block, position) : null);
   }, [reviews.on, generativeUiOn]);
   const reviewSession = useMemo<ReviewCardSession | null>(() => (review ? {
     projectId: project.id, workstream, repo: review.repo, number: review.number, viewer: reviews.queue.viewer,
@@ -298,10 +505,24 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
     posted: (reviews.prs && reviews.prs.connected ? (reviews.prs as { reviewRounds?: PostedRound[] }).reviewRounds ?? [] : [])
       .find(r => r.repo.toLowerCase() === review.repo.toLowerCase() && r.number === review.number) ?? null,
     postSlot: (findings, cardId) => <PostControl review={findings} cardId={cardId} repo={review.repo} number={review.number} viewer={reviews.queue.viewer} author={review.author} />,
-    followUp: fence => <FollowUpCard fence={fence} projectId={project.id} workstream={workstream} repo={review.repo} number={review.number} viewer={reviews.queue.viewer}
-      approvedOnServer={approvedSince((reviews.prs && reviews.prs.connected ? (reviews.prs as { reviewRounds?: PostedRound[] }).reviewRounds ?? [] : []), review.repo, review.number, fence.head)} />,
+    followUp: (fence, text) => <FollowUpCard fence={fence} fenceText={text} projectId={project.id} workstream={workstream} repo={review.repo} number={review.number} viewer={reviews.queue.viewer}
+      approvedOnServer={approvedSince((reviews.prs && reviews.prs.connected ? (reviews.prs as { reviewRounds?: PostedRound[] }).reviewRounds ?? [] : []), review.repo, review.number, fence.head)} review={review} />,
   } : null), [review, project.id, workstream, reviews.queue.viewer, reviews.prs, sidePanel]);
+  // A review of someone else's PR is read-only, so its reviewer can't fetch a head the author pushed after it began:
+  // while the session is open and idle, termag brings its checkout to the PR's head (chat/reviewCheckout.ts),
+  // on opening it, when the queue learns of a new head, and as a turn ends. The box moves only a PR's own checkout.
+  const reviewHead = review?.round?.now?.headSha ?? null;
+  const reviewRepo = review?.repo ?? null;
+  const reviewNumber = review?.number ?? null;
+  useEffect(() => {
+    if (!reviewRepo || reviewNumber == null || loading || chat.running) return;
+    void catchUpCheckout(reviewRepo, reviewNumber, { projectId: project.id, workstream }, reviewHead);
+  }, [reviewRepo, reviewNumber, project.id, workstream, reviewHead, loading, chat.running]);
   const phone = chromeMode === 'drawer';
+  // The conversation's tip card, in the phone's layout on the phone; one object, so the composer's memo holds.
+  const tipsFor = React.useMemo(() => ({ phone }), [phone]);
+  // A phone has no termag desktop (its link would only fail); a narrow desktop window does.
+  const isPhoneDevice = useIsPhoneDevice();
   // Subagents: an Agent call is a row that opens its transcript in the
   // panel's agent tab, which reads them from here (chat/subagentStore.ts). Only with the panel's tabs.
   const subagentsOn = useFlag(FLAGS.chatSubagents, false);
@@ -344,6 +565,27 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   // Those Claude started since the last message, and any still running: in the context card while it
   // shows, else in the drawer on the composer (chrome.css hides the drawer while the card shows).
   const keptAgents = useMemo(() => (agentsUi ? recentSubagents(chat.items, subagentList) : []), [agentsUi, chat.items, subagentList]);
+  // chat-agents-panel-enabled: the sidebar no longer lists the chat's asks or the
+  // sessions it spawned, so the card lists them all in one Agents, with their dollars, beside its subagents.
+  const agentsPanelOn = useFlag(FLAGS.chatAgentsPanel, false);
+  const agentsRead = useChatAgents(project.id, workstream, chat.running, agentsPanelOn && project.role !== 'collaborator', true);
+  // One whose own chat waits on you reads Needs you in the card, as the strip above the composer says.
+  const simpleRows = useSimpleDataIfAny()?.rows;
+  const agentsPage = useMemo(() => (agentsRead ? { ...agentsRead, agents: withWaitingState(agentsRead.agents, simpleRows) } : null), [agentsRead, simpleRows]);
+  // The asks drawer's line opens the panel's Agents tab, where every agent of the session is a row — the same
+  // ledger its count reads. Only where the panel is there to open (the chrome refresh's, an owner's, flag on).
+  const showPanel = sidePanel?.show;
+  const openAgents = agentsPanelOn && project.role !== 'collaborator' && showPanel ? () => showPanel('agents') : undefined;
+  // An agent of this session that waits on you shows above the composer, answerable there (AgentsNeedYou.tsx).
+  const needsYouOn = agentsPanelOn && project.role !== 'collaborator';
+  // An ask this chat sent opens its tab even when the transcript doesn't name it (AskTab reads it on its own). The
+  // panel draws agent tabs only with subagents on (SidePanel.tsx agentChat); without, it opens the ask's chat.
+  const agentTabsOn = subagentsOn && showAgent != null;
+  const openWaiting = useCallback((r: InboxRow) => {
+    const to = waitingOpensAs(r, chatId, agentTabsOn);
+    if ('askThread' in to) showAgent?.({ chat: chatId, id: askTabId(to.askThread), title: asksUi?.views.get(to.askThread)?.title ?? sessionTitle(r) });
+    else navigate(chatHref(to.chat.projectId, to.chat.workstream));
+  }, [asksUi, showAgent, agentTabsOn, chatId, navigate]);
 
   // A checkout still running in the pane (a box that clones there) may stop
   // on a credential prompt: its last lines show under the steps.
@@ -353,7 +595,20 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
     ? preLaunchTail(parsePane(capture.content, { provider: 'claude', role: 'agent' }).blocks)
     : []), [paneClone, capture.content]);
 
-  const { scroller, onScroll, unseen, jumpToBottom } = useFollowBottom(chat.items, chatId);
+  // Who answers an approval: the owner, and a member whose Can approve is on (chatPeople.ts answersApprovals); the rest
+  // watch. Questions stay the owner's (ChatOwnerContext).
+  const answersApprovalsNow = answersApprovals(s.approvalsYou, chatPeople?.people?.you, project.role !== 'collaborator');
+  // What follows the bottom: the transcript, and what's drawn under it from the orchestrator (held messages, and the
+  // box line a member's send wakes the box with), which otherwise came in below the fold. Can approve turning
+  // on grows a pending card by its Allow and Deny, so who answers is followed too.
+  const heldKey = s.heldShown.map(m => m.id).join(',');
+  const wakeAt = s.continuation?.wake?.at ?? null;
+  // A shared chat's people-only messages (chat/peopleOnly.ts), among the transcript by when they were sent. They're followed too, so
+  // one arriving alone scrolls into view or marks the chat unseen (Devin, #2800).
+  const peopleOnly = usePeopleOnly(chatPeople, viewer?.id, agent.name);
+  const shownItems = useMemo(() => withPeopleOnly(chat.items, peopleOnly?.messages ?? [], chatPeople?.people ?? null), [chat.items, peopleOnly?.messages, chatPeople?.people]);
+  const followed = useMemo(() => ({ items: shownItems, heldKey, wakeAt, answersApprovalsNow }), [shownItems, heldKey, wakeAt, answersApprovalsNow]);
+  const { scroller, onScroll, unseen, jumpToBottom, release: leaveBottom, stay: stayAtBottom } = useFollowBottom(followed, chatId);
   follow.current = jumpToBottom;
 
   // Only the newest groups are drawn at first (chat/sdkChat.ts windowStart);
@@ -362,7 +617,35 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   // fixed to a group, so a new prompt or reply appends and never pushes the
   // oldest drawn one out. The button above them is the fallback: for the
   // keyboard, and for a transcript too short to scroll.
-  const groups = useMemo(() => groupTurns(chat.items), [chat.items]);
+  // A handoff's write turns, by group key: the prompt and its reply are drawn as the handoff, and a message
+  // sent while it wrote comes after its reply (chat/handoff.ts handoffGroups).
+  const continuedBy = s.handoffPeers.handedOff?.id ?? null;
+  const { groups, turns: handoffs } = useMemo(() => handoffGroups(groupTurns(shownItems), continuedBy), [shownItems, continuedBy]);
+  // A Restart's source: where it went, from the server (with its title) or the box's live word; and whether
+  // the person chose to send here anyway, for this view.
+  // A session with no title of its own reads as the sidebar names it: main is the project.
+  const peerNamed = (p: { workstream: string; title: string | null }, projectName: string) => ({ ...p, title: p.title || (p.workstream === 'main' ? projectName : null) });
+  // A chat started from a summary opens on its summary card, which links back for its owner, rather than a
+  // Restart's handoff card.
+  // Only once the chat's start is loaded: with earlier pages still on the box, the first item shown isn't its first.
+  const seedKey = useMemo(() => (s.startLoaded ? seedKeyOf(chat.items) : null), [chat.items, s.startLoaded]);
+  const summaryChat = seedKey != null;
+  const summarySource = useMemo(() => {
+    const from = s.handoffPeers.continues;
+    // The link back is the owner's alone (a member's history never has `continues` either).
+    const source = from && project.role === 'owner' ? (() => {
+      const named = peerNamed(from, project.name);
+      return { name: named.title || named.workstream, onOpen: () => navigate(chatHref(project.id, from.workstream)) };
+    })() : null;
+    return { seedKey, source };
+  }, [seedKey, s.handoffPeers.continues, project.name, project.id, project.role]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A write turn's line and card are still writing while it runs: no clear yet, and nothing after it has started.
+  const handoffOpen = (g: ChatGroup, gi: number, all: readonly ChatGroup[]): boolean | null => {
+    const turn = handoffs.get(g.kind === 'reply' ? g.key : g.item.key);
+    if (!turn) return null;
+    return chat.running && !turn.written && !turn.failed && !all.slice(gi + 1).some(x => x.kind === 'user' && !x.item.pending && !x.item.queued);
+  };
   const groupKeys = useMemo(() => groups.map(chatGroupKey), [groups]);
   const [windowFrom, setWindowFrom] = useState<string | null>(null);
   useEffect(() => { setWindowFrom(null); }, [chatId]);
@@ -375,6 +658,26 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   const landed = fetching.current != null && s.earlier.loaded !== fetching.current.loaded ? fetching.current : null;
   const start = landed ? earlierStart(windowStartAfterPage(groupKeys, windowFrom, landed.tail)) : windowStart(groupKeys, windowFrom);
   const windowed = transcriptWindow(groups, start);
+  // Inline quote-replies: a sent quote's way back to its source, opening the window to it.
+  const revealGroup = useCallback((i: number) => { if (i < start && groupKeys[i]) setWindowFrom(groupKeys[i]); }, [start, groupKeys]);
+  const quoteJump = useQuoteJump({ chatKey: chatId, scroller, items: chat.items, groups, reveal: revealGroup, release: leaveBottom });
+  // The composer's quotes, kept with the chat's draft; a selection in the transcript offers Reply (and R) to add one.
+  const quoteReplies = useQuoteReplies(chatId);
+  const quoteSelection = useQuoteSelection({ root: scroller, onQuote: quoteReplies.add });
+  // Each quote's source as an inline comment, linked both ways to its card: hover lights the other, a click focuses its reply.
+  const transcriptInner = useRef<HTMLDivElement>(null);
+  // Where the messages' hover stamps go: beside the column when it has room, else in each reply's footnote (ChatTimes.tsx).
+  const stampLayout = useStampLayout(scroller);
+  const [hotCard, setHotCard] = useState<string | null>(null);
+  const [hotSpan, setHotSpan] = useState<string | null>(null);
+  const quoteHot = hotCard ?? hotSpan;
+  const pickQuote = quoteReplies.focus;
+  const quoteMarks = useQuoteMarks({ scroller, inner: transcriptInner, quotes: quoteReplies.quotes, hot: quoteHot,
+    onHover: setHotSpan, onPick: pickQuote, deps: [chat.items, start, windowed.groups.length] });
+  const jumpTo = quoteJump.jump;
+  const composerQuotes = useMemo(() => (jumpTo
+    ? { replies: quoteReplies, onJump: (q: { text: string; key: string }) => jumpTo(q.text, null, q.key), hot: quoteHot, onHover: setHotCard }
+    : undefined), [jumpTo, quoteReplies, quoteHot]);
   // Fix the start once there are groups, and again if its group went away.
   useEffect(() => {
     if (groupKeys.length && groupKeys[start] !== windowFrom) setWindowFrom(groupKeys[start]);
@@ -443,11 +746,13 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
 
   // Generative UI's answers go as messages (chat/genui/action.ts); a surface is sent once its message is in the transcript.
   // Never into the pre-ready queue: it is this browser's only, and the surface locks from the transcript.
-  const genUiSend = useCallback((message: string) => (runnerReady ? deliver(message, 'retry') : Promise.resolve(false)), [deliver, runnerReady]);
+  // `ready`, not `runnerReady`: a restored transcript draws before the box has answered, and its surfaces must not send on that.
+  const genUiSend = useCallback((message: string) => (ready ? deliver(message, 'retry') : Promise.resolve(false)), [deliver, ready]);
   const genUiSent = useMemo(() => (generativeUi ? sentSurfaces(chat.items) : null), [generativeUi, chat.items]);
+  const genUiDrafts = useMemo(() => new Map<string, Record<string, unknown>>(), [chatId]);
   const genUiChat = useMemo<GenUiChat | null>(
-    () => (genUiSent ? { send: genUiSend, sent: genUiSent, ready: runnerReady } : null),
-    [genUiSend, genUiSent, runnerReady],
+    () => (genUiSent ? { send: genUiSend, sent: genUiSent, ready, drafts: genUiDrafts } : null),
+    [genUiSend, genUiSent, ready, genUiDrafts],
   );
 
   // Archive moves the chat off the live list and into Archived. The box
@@ -471,7 +776,7 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   // The archived project is absent from the live list and session access
   // 404s it, so the full UI opens at the workspace home, where the box menu
   // can stop the box. Forget this chat as last-active or that home restores
-  // `/?project=` for it. The recovery stays, so opening the chat again still
+  // `/labs?project=` for it. The recovery stays, so opening the chat again still
   // offers Stop/Hibernate.
   const openRunningBox = async (from: LabOpenedFrom) => {
     dropLastActiveProject(project.id, typeof localStorage === 'undefined' ? null : localStorage, LAST_ACTIVE_PROJECT_KEY);
@@ -498,8 +803,10 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
         return;
       }
       clearRunningBox(project.id);
+      // Off the chat before the list reloads: the reload drops it, and the route would show "This session is not in
+      // your project list" until the navigation.
+      navigate('/');
       await reloadProjects().catch(() => {});
-      navigate('/chat');
     } catch (err) {
       setSendError(errorOf(err, 'Could not archive the session').text);
       setArchiving(false);
@@ -513,12 +820,12 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
       else await instancesApi.stop(project.instanceId);
       announceChatsChanged();
       void boxFeed.reload();
-      await leaveArchived('/chat');
+      await leaveArchived('/');
       clearRunningBox(project.id);
     } catch (err) {
       const text = errorOf(err, 'The box did not stop').text;
       if (parkedPowerError(text)) {
-        await leaveArchived('/chat');
+        await leaveArchived('/');
         clearRunningBox(project.id);
         return;
       }
@@ -554,17 +861,25 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
   useDocumentTitle(title);
   const archiveLabel = archiving ? 'Archiving…' : archiveNotice ? 'Archived' : 'Archive';
   const desktopHref = desktopSessionHref({ projectId: project.id, workstream, shared: project.role === 'collaborator' });
-  const phoneActions: MenuAction[] = [
-    ...(total != null ? [{ label: `${formatCost(total)} so far`, disabled: true, onSelect: () => {} }] : []),
+  // A chat whose total includes a Bedrock estimate (a managed Ergo turn) marks it with ≈, as the ring and a reply's
+  // own cost do (chat/sessionUsage.ts).
+  const totalEstimated = chatCostEstimated(chat);
+  // Under session-spend-enabled the ledger's month to date replaces that total in the header and the phone's ⋯
+  // (one per-chat dollar figure, not two); the ring keeps its own.
+  const ledgerSpend = useSessionSpendView(wsRow);
+  const costFigure = headerCostFigure(useSessionSpendOn(), ledgerSpend, total);
+  const phoneActions: MenuAction[] = member ? [] : [
+    ...(costFigure === 'ledger' && ledgerSpend ? [spendMenuAction(ledgerSpend)]
+      : costFigure === 'total' && total != null ? [{ label: `${totalEstimated ? '≈' : ''}${formatCost(total)} so far`, disabled: true, onSelect: () => {} }] : []),
     ...(canArchive ? [{ label: archiveLabel, disabled: archiving || chat.running || archiveNotice != null, onSelect: () => setConfirmArchive(true) }] : []),
     archiveNotice
       ? { label: 'Open in Lab', onSelect: () => { void openRunningBox('session-menu'); } }
       : { label: opening ? 'Opening…' : 'Open in Lab', disabled: opening, onSelect: () => { void openFull('session-menu'); } },
-    ...(desktopHref ? [{ label: 'Open in termag desktop', onSelect: () => openDesktopLink(desktopHref) }] : []),
+    ...(desktopHref && !isPhoneDevice ? [{ label: 'Open in termag desktop', onSelect: () => openDesktopLink(desktopHref) }] : []),
     ...(sidePanel ? [{ label: sidePanel.open ? 'Hide tools' : 'Show tools', onSelect: sidePanel.toggle }] : []),
   ];
   // This chat's ⌘K commands under the refresh, beside the sidebar's (chat/screenCommands.ts, chatCommands.ts).
-  useProvideScreenCommands(refresh ? [
+  useProvideScreenCommands(refresh && !member ? [
     {
       id: 'open-in-lab', label: !archiveNotice && opening ? 'Opening…' : 'Open in Lab', icon: 'arrow-up-right', keywords: ['full ui', 'workspace'],
       disabled: !archiveNotice && opening, suggested: true, run: () => { void (archiveNotice ? openRunningBox('command-menu') : openFull('command-menu')); },
@@ -580,15 +895,58 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
     }] : []),
   ] : null);
 
+  const peopleControls = chatPeople ? <ChatPeopleControls title={title} boxName={box?.name ?? null} /> : null;
+  // In a chat with others in it, the box pill says whose box it is and whether it's asleep or waking.
+  // A member's box feed hasn't the owner's box: People says its name and state (owner.boxStatus).
+  const ownerPerson = chatPeople?.people?.owner;
+  // Only while others are in it: ChatOnBox draws nothing otherwise, and the owner's own pill must stay (Bugbot, #2687).
+  const onBox = senders && chatHasOthers(chatPeople?.people ?? null) ? <ChatOnBox instanceId={project.instanceId} boxName={box?.name ?? ownerPerson?.boxName ?? null} state={chatBoxState(s.continuation, box?.status ?? ownerPerson?.boxStatus)} /> : null;
+  const people = chatPeople?.people ?? null;
+  const viewerOwns = !!people && people.owner.id === viewer?.id;
+  const ownerBox = people ? boxWords(people, viewer?.id, box?.name) : '';
+  // Their draft as they leave the chat: a removal they hear of on another page shows it on the removed view when they
+  // come back, and one they sent or wiped isn't shown (Devin and Bugbot, #2692).
+  useEffect(() => {
+    if (!(member && viewer?.id)) return undefined;
+    const id = viewer.id;
+    return () => keepDraftAtLoss(id, chatId);
+  }, [member, viewer?.id, chatId]);
+  // The member lost the chat: People answered 404 after answering before, or the chat's own read failed (one opened
+  // from Shared with me after a removal never had a People answer: Bugbot, #2692). The memberships say how (ChatRoute's
+  // removed view); their draft is kept for it now, while it's still the one on their screen.
+  const lost = member && (chatPeople?.gone === true || s.loadError != null);
+  useEffect(() => {
+    if (!lost) return;
+    if (viewer?.id) keepDraftAtLoss(viewer.id, chatId);
+    void reloadChatMemberships();
+  }, [lost]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The memberships saying it first (the owner removed them while this chat is open): the removed view takes this
+  // chat's place as soon as the lists change, so the draft is kept on the word, before they do.
+  useEffect(() => (member && viewer?.id
+    ? onChatRemoved(e => { if (`${e.projectId}|${e.workstream}` === chatId) keepDraftAtLoss(viewer.id, chatId); })
+    : undefined), [member, viewer?.id, chatId]);
+  const approvalNotes = useMemo(() => (people && senders && !viewerOwns
+    ? { answers: answersApprovalsNow, allow: `Allow runs it on ${ownerBox} as ${firstName(people.owner.name)}.`, wait: `Waiting for ${firstName(people.owner.name)} to answer.` }
+    : null), [people, senders, viewerOwns, ownerBox, answersApprovalsNow]);
+  // A side panel beside this chat showing a file: its composer sends that file's comments to this chat through this
+  // chat's handle (page-comments-send-enabled, CommentsCard.tsx useBesideChatHandle, PanelComposer.tsx).
+  useBesideChatHandle(s, { projectId: project.id, workstream, name: title });
+  // Someone who only watches an approval isn't who it needs: the status line says whose it is.
+  const watching = approvalNotes && people ? { ...s, status: watchedApprovalStatus(s.status, approvalNotes.answers, people.owner.name) } : s;
   return (
+    <ChatPeopleContext.Provider value={chatPeople}>
+    <PeopleOnlyContext.Provider value={peopleOnly}>
+    <ChatSendersContext.Provider value={senders}>
+    <GithubRefContext.Provider value={refScope}>
     <div className="chat-view">
       <section className="chat-conv" {...dropHandlers}>
-        {dragging && <div className="chat-drop-overlay" aria-hidden="true">Drop images to attach</div>}
+        {dragging && <div className="chat-drop-overlay" aria-hidden="true">Drop files to attach</div>}
         <header className={phone ? 'chat-header chat-header-agent' : 'chat-header'}>
           <ChatHistoryButton />
+          <ChatNavButtons />
           {/* The chrome refresh's header on a desktop width (SessionHeader.tsx); the phone keeps its one row. */}
           {refresh && !phone && (
-            <SessionHeader project={project} workstream={workstream} repo={repo} box={box} working={claudeWorking}
+            <SessionHeader project={project} workstream={workstream} repo={repo} box={box} working={claudeWorking} agentName={agent.name}
               opening={opening} onOpenFull={() => { void (archiveNotice ? openRunningBox('session-menu') : openFull('session-menu')); }}
               archive={canArchive ? {
                 label: archiveLabel,
@@ -596,7 +954,8 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
                 hint: chat.running ? 'Wait for the turn to end' : archiveNotice ? 'Its box is still running' : 'The box stops when this is its only session',
                 onArchive: () => setConfirmArchive(true),
               } : null}
-              resize={resizeMenu} />
+              resize={resizeMenu} people={peopleControls} boxTag={onBox}
+              handoff={s.handoff ? { disabled: !s.handoff.action.enabled, hint: s.handoff.action.reason ?? 'Have the agent write a handoff, then start fresh from it', onOpen: s.handoff.onOpen } : null} />
           )}
           {resizing && box && <BoxResizeLaunchPad box={box} onClose={() => setResizing(false)} onChanged={() => { void boxFeed.reload(); }} />}
           {!(refresh && !phone) && <div className="chat-title">
@@ -610,13 +969,14 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
             {!ownProject && title !== project.name && <span className="chat-title-repo" title="Project">{project.name}</span>}
             {!ownProject && repo && <span className="chat-title-repo" title={project.repoUrl ?? undefined}>{repo}</span>}
             {branch && <span className="chat-title-repo" title="Branch">{branch}</span>}
-            <ChatBoxTag project={project} box={box} />
+            {onBox ?? <ChatBoxTag project={project} box={box} />}
           </div>}
           {!(refresh && !phone) && <div className="chat-header-actions">
-            {phone ? <ChatMoreButton label={`${project.name}: actions`} actions={phoneActions} /> : <>
-            {total != null && (
-              <span className="sdk-cost-total" title={`What this chat has cost so far, across context clears, over ${replies} ${replies === 1 ? 'reply' : 'replies'}. Hover a reply for its own.`}>
-                {formatCost(total)} total
+            {peopleControls}
+            {phone ? (member ? null : <ChatMoreButton label={`${project.name}: actions`} actions={phoneActions} />) : member ? null : <>
+            {costFigure === 'ledger' ? <SessionSpend workstream={wsRow} /> : costFigure === 'total' && total != null && (
+              <span className="sdk-cost-total" title={`${totalEstimated ? 'An estimate of what this chat has cost' : 'What this chat has cost'} so far, across context clears, over ${replies} ${replies === 1 ? 'reply' : 'replies'}. Hover a reply for its own.`}>
+                {totalEstimated ? '≈' : ''}{formatCost(total)} total
               </span>
             )}
             {project.role !== 'collaborator' && workstream === 'main' && (
@@ -634,7 +994,7 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
               )
               : (
                 <button type="button" className="btn-ghost chat-full-ui" onClick={() => { void openFull('header'); }} disabled={opening}
-                  title={chat.sessionId ? `Continues this session in the terminal (claude --resume ${chat.sessionId})` : 'Opens this session in Lab'}>
+                  title={chat.sessionId ? 'Continues this session in the Lab terminal' : 'Opens this session in Lab'}>
                   {opening ? 'Opening…' : (
                     <>
                       <span className="chat-full-ui-long">Open in Lab</span>
@@ -644,7 +1004,7 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
                 </button>
               )}
             {desktopHref && (
-              <a className="btn-ghost" href={desktopHref} title="A new thread in this project in termag desktop, with its chats to import">Desktop</a>
+              <a className="btn-ghost" href={desktopHref} onClick={() => expectDesktopOpen(desktopHref)} title="A new thread in this project in termag desktop, with its chats to import">Desktop</a>
             )}
             <SidePanelButton />
             </>}
@@ -674,17 +1034,23 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
         </header>
 
         {/* The chrome refresh's context card, in the gutter while the panel is shut (chrome.css hides it when narrow). */}
-        {refresh && !phone && sidePanel && !sidePanel.open && !review && (
+        {refresh && !phone && sidePanel && !sidePanel.open && !review && !member && (
           <SessionContextCard project={project} workstream={workstream} onOpenPr={sidePanel.show ? () => sidePanel.show!('pr') : undefined}
-            agents={(agentsUi && keptAgents.length) || (asksUi && keptAsks.length) ? (
+            agents={agentsPanelOn ? (
+              <CardAgentsSection subagents={keptAgents} subagentsUi={agentsUi} page={agentsPage} asksUi={asksUi}
+                onShowAll={sidePanel.show ? () => sidePanel.show!('agents') : undefined} />
+            ) : (agentsUi && keptAgents.length) || (asksUi && keptAsks.length) ? (
               <>
                 {agentsUi && keptAgents.length > 0 && <AgentsCardSection list={keptAgents} ui={agentsUi} />}
                 {asksUi && keptAsks.length > 0 && <AsksCardSection list={keptAsks} ui={asksUi} />}
               </>
             ) : null} />
         )}
-        <div className="chat-transcript" ref={scroller} onScroll={onTranscriptScroll} {...transcriptFocus}>
-          <div className={`chat-transcript-inner sdk-transcript ${REPLAY_BLOCK_CLASS}`}>
+        <div className="chat-transcript" ref={scroller} onScroll={onTranscriptScroll} {...transcriptFocus} tabIndex={-1}>
+          <FollowBottomContext.Provider value={stayAtBottom}>
+          <div className={`chat-transcript-inner sdk-transcript ${REPLAY_BLOCK_CLASS}`} ref={transcriptInner} data-quote-marks={quoteMarks.length ? '' : undefined}
+            data-stamps={stampLayout}>
+            <QuoteMarks marks={quoteMarks} hot={quoteHot} onHover={setHotSpan} onPick={pickQuote} />
             {archiveNotice && (
               <div className="chat-archived-error" role="alert">
                 <div>{archiveNotice.message}</div>
@@ -695,7 +1061,7 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
                     </button>
                   )}
                   <button type="button" className="btn-tiny" disabled={stoppingBox} onClick={() => { void openRunningBox('archived'); }}>Open in Lab</button>
-                  <button type="button" className="btn-tiny" disabled={stoppingBox} onClick={() => { void leaveArchived('/chat'); }}>Back to sessions</button>
+                  <button type="button" className="btn-tiny" disabled={stoppingBox} onClick={() => { void leaveArchived('/'); }}>Back to sessions</button>
                 </div>
               </div>
             )}
@@ -766,26 +1132,52 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
             )}
             <SubagentsContext.Provider value={agentsUi}>
             <AsksContext.Provider value={asksUi}>
+            <AskCompletionLinks.Provider value={completionLinks}>
+            {/* A tool_result's whole body, on demand, for a page that carried only its start (agent chat-tool-result-v1). */}
+            <ToolResultContext.Provider value={s.loadToolResult}>
             {/* Haiku's headings for runs of tool calls, pushed by the box and kept in its history (chat/toolGroupHeadings.ts). */}
             <HeadingStoreContext.Provider value={headingStore}>
             <GenUiChatContext.Provider value={genUiChat}>
             <ReviewCardContext.Provider value={reviewSession}>
             <CodeFenceContext.Provider value={drawFence}>
+            <ChatOwnerContext.Provider value={project.role !== 'collaborator'}>
+            {/* A queued bubble's pencil and trash (chat-queue-edit-v1): present only while the box's agent takes them, and only for the chat's owner — a queued turn runs with the permissions it was queued under (routes/chat.ts). */}
+            <QueuedEditContext.Provider value={chat.queueEdit && project.role === 'owner' ? { edit: s.editQueued, confirmDelete: s.confirmQueuedDelete } : null}>
+            <ChatApprovalNotesContext.Provider value={approvalNotes}>
+            <SummarySourceContext.Provider value={summarySource}>
+            <QuoteJumpContext.Provider value={quoteJump.jump}>
+            {/* A Restart's continuation opens on the handoff it started from, above its first turn. */}
+            {windowed.hidden === 0 && s.startLoaded && (s.handoffPeers.continues || s.handoffPeers.handoffFrom) && !summaryChat && (
+              <HandoffStartCard continues={s.handoffPeers.continues ? peerNamed(s.handoffPeers.continues, project.name) : null} handoff={s.handoffPeers.handoffFrom ?? null}
+                waiting={!s.chat.items.length} onOpenSource={s.handoffPeers.continues ? () => navigate(chatHref(project.id, s.handoffPeers.continues!.workstream)) : null} />
+            )}
             {windowed.groups.map((g, gi, groups) => (
-              <TranscriptGroup key={chatGroupKey(g)} group={g} projectId={project.id} workstream={workstream}
-                onResume={g.kind === 'divider' && g.item.key === resumeKey && contextBusy == null ? onResumeCleared : undefined}
+              <TranscriptGroup key={chatGroupKey(g)} group={g} projectId={project.id} workstream={workstream} readOnlyAgent={readOnlyAgent}
+                onResume={g.kind === 'divider' && g.item.key === resumeKey && contextBusy == null && !member ? onResumeCleared : undefined}
                 cost={g.kind === 'reply' && g.userKey ? chat.costs[g.userKey] : undefined}
-                open={gi === groups.length - 1 && chat.running} asks={chat.turnHeadings === true}
+                prices={prices}
+                open={handoffOpen(g, gi, groups) ?? (gi === groups.length - 1 && chat.running)} asks={chat.turnHeadings === true}
+                handoff={handoffs.get(g.kind === 'reply' ? g.key : g.item.key) ?? null}
                 onRetry={retry != null && canSend && gi === groups.length - 1 ? onRetryLast : undefined} />
             ))}
+            </QuoteJumpContext.Provider>
+            </SummarySourceContext.Provider>
+            </ChatApprovalNotesContext.Provider>
+            </QueuedEditContext.Provider>
+            </ChatOwnerContext.Provider>
             </CodeFenceContext.Provider>
             </ReviewCardContext.Provider>
             </GenUiChatContext.Provider>
             </HeadingStoreContext.Provider>
+            </ToolResultContext.Provider>
+            </AskCompletionLinks.Provider>
             </AsksContext.Provider>
             </SubagentsContext.Provider>
+            {/* The echo and the queued message draw their quotes as a sent one does. */}
+            <QuoteJumpContext.Provider value={quoteJump.jump}>
             {echoShown && (
               <div className="sdk-user">
+                {ownHead && <MessageHead head={ownHead} />}
                 <MessageTextFiles files={echoed.files} boxFiles={echoed.boxFiles} />
                 {echoed.text && <div className="sdk-user-bubble"><UserMessageText text={echoed.text.split(REVIEW_FORMAT_MARK)[0]} /></div>}
                 <ReviewFormatChip text={echoed.text} />
@@ -793,43 +1185,71 @@ export function SdkChatView({ project, workstream }: { project: Project; workstr
             )}
             {queued && (
               <div className="sdk-user" data-pending="">
+                {ownHead && <MessageHead head={ownHead} />}
                 {(s.queuedImages.length > 0 || queuedParts.files.length > 0 || queuedParts.boxFiles) && <MessageImages images={s.queuedImages} files={queuedParts.files} boxFiles={queuedParts.boxFiles} projectId={project.id} workstream={workstream} />}
                 {queuedParts.text && <div className="sdk-user-bubble"><UserMessageText text={queuedParts.text.split(REVIEW_FORMAT_MARK)[0]} /></div>}
                 <ReviewFormatChip text={splitTextFiles(queued).text} />
-                <div className="sdk-user-note">{queueError ? `not sent: ${queueError}` : `sent as soon as ${agent.name} is ready`}</div>
+                <div className="sdk-user-note">{queueError ? `not sent: ${queueError}` : `sent as soon as ${agent.name} is ready`}<FireworksKeyLink text={queueError} /></div>
                 {queueError && <button type="button" className="btn-tiny chat-queued-retry" onClick={retryQueued}>Retry</button>}
               </div>
             )}
+            </QuoteJumpContext.Provider>
             {/* Held on the orchestrator (chat/continuation.ts): shown in every tab, with its images, until it goes in. */}
             {s.heldShown.map(m => {
               const held = splitTextFiles(m.text ?? '');
+              // Multiplayer chat: whose it is (the orchestrator's `from`), and what the box is doing for it.
+              const head = senderHead(senders, m.from?.userId, m.from?.name);
+              const shared = senders ? heldNote(s.continuation, people?.owner.boxName ?? box?.name ?? 'the box', head, viewerOwns) : null;
               return (
-              <div key={m.id} className="sdk-user" data-pending="" data-held-id={m.id}>
+              <div key={m.id} className="sdk-user mpc-user" data-pending="" data-held-id={m.id} data-others={(head && !head.mine) || undefined}>
+                {head && <MessageHead head={head} />}
                 {m.images?.length || held.files.length || held.boxFiles ? <MessageImages images={(m.images ?? []).map((i, n) => ({ mediaType: i.mediaType, src: heldImageUrl(project.id, workstream, m.id, n) }))} files={held.files} boxFiles={held.boxFiles} projectId={project.id} workstream={workstream} /> : null}
                 {held.text && <div className="sdk-user-bubble">{held.text}</div>}
-                <div className="sdk-user-note">{m.error ? `not sent: ${m.error}` : 'sent once the chat is back'}</div>
+                {/* A chat that hasn't had a turn is starting, not coming back: New session's first message waits for its box. */}
+                {/* One held for an automation's working run waits for the run to end (backend chatGate.ts); one
+                    held after it, for its box, says so as any chat's does (Bugbot, #2296). */}
+                <div className="sdk-user-note">{m.error ? `not sent: ${m.error}` : shared ?? ((project.kind === 'automation' || project.kind === 'automation-checkout') && isRunName(workstream) && chat.running ? 'sent once this run is done' : chat.items.length === 0 && !s.stored ? `sent as soon as ${agent.name} is ready` : 'sent once the chat is back')}<FireworksKeyLink text={m.error} /></div>
               </div>
               );
             })}
-            <UnsentMessages texts={unsent} disabled={!canSend} onSend={sendUnsent}
+            {boxLineShows(s.heldShown, s.chat.items) && <ChatBoxLine continuation={s.continuation} boxName={box?.name ?? null} />}
+            <UnsentMessages messages={unsent} projectId={project.id} workstream={workstream} disabled={!canSend} onSend={sendUnsent}
               onDiscard={i => setUnsent(u => u.filter((_, j) => j !== i))} />
             {hotBox && <HotBoxNotice text={hotBox} onDismiss={() => { dismissHotBoxNotice(hotStore, chatId); setHotBox(null); }} />}
           </div>
+          </FollowBottomContext.Provider>
         </div>
-        <SdkComposer s={s} project={project} workstream={workstream} unseen={unseen} onJump={jumpToBottom}
+        {/* The owner's stored chat on a parked box: Start box, not only a send. The status line then says it's waking. */}
+        {(s.startBox || s.startBoxDirect) && <StartBoxNotice instanceId={project.instanceId} onStart={s.startBox ?? undefined} className="chat-start-box" />}
+        {quoteJump.note && <div className="chat-quote-note" role="status">{quoteJump.note}</div>}
+        {/* A phone docks the chip above the composer, clear of the OS's own selection callout. */}
+        <QuoteChip pending={quoteSelection.pending} docked={phone} onQuote={quoteSelection.quote} />
+        <SdkComposer s={watching} project={project} workstream={workstream} unseen={unseen} onJump={jumpToBottom} quotes={composerQuotes} goals tips={tipsFor}
           drawer={agentsUi && keptAgents.length && asksUi && keptAsks.length ? (
             // Both: one frame on the composer holding the two, a line between them (chrome.css).
             <div className="agent-drawer-stack">
               <AgentsDrawer list={keptAgents} ui={agentsUi} />
-              <AsksDrawer list={keptAsks} ui={asksUi} />
+              <AsksDrawer list={keptAsks} ui={asksUi} sessionGoing={agentsPage?.counts.active ?? null} onOpenAgents={openAgents} />
             </div>
           ) : agentsUi && keptAgents.length ? <AgentsDrawer list={keptAgents} ui={agentsUi} />
-            : asksUi && keptAsks.length ? <AsksDrawer list={keptAsks} ui={asksUi} /> : null}
+            : asksUi && keptAsks.length ? <AsksDrawer list={keptAsks} ui={asksUi} sessionGoing={agentsPage?.counts.active ?? null} onOpenAgents={openAgents} /> : null}
           placeholder={review ? `Ask about this PR, or tell ${agent.name} what to change in the review…` : undefined}
-          placeholderWho={agent.claudeCode ? undefined : agent.name} claudeCode={agent.claudeCode} agentName={agent.name}
-          above={review?.section === 'pushed' ? <FollowUpStrip item={review} /> : undefined}
-          statusEnd={<SessionRepoPill project={project} />} />
+          placeholderWho={agent.picksModel ? undefined : agent.name} claudeCode={agent.claudeCode} picksModel={agent.picksModel} agentName={agent.name}
+          above={review?.section === 'pushed' || needsYouOn ? (
+            <>
+              {review?.section === 'pushed' && <FollowUpStrip item={review} />}
+              {needsYouOn && <AgentsNeedYou chatKey={chatId} agent={agent.name} onOpen={openWaiting} />}
+            </>
+          ) : undefined}
+          statusEnd={<>
+            {chat.readOnly && <ReadOnlyChip readOnly={chat.readOnly} agent={readOnlyAgent} />}
+            <SessionRepoPill project={project} />
+          </>} />
       </section>
     </div>
+    </GithubRefContext.Provider>
+    </ChatSendersContext.Provider>
+    </PeopleOnlyContext.Provider>
+    </ChatPeopleContext.Provider>
   );
 }

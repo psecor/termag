@@ -14,9 +14,9 @@ import {
 
 /**
  * Environments in the full UI, on the Automations
- * page's structure and classes (pages/Automations.tsx): `/environments` lists
- * every one, `/environments/new` makes one, `/environments/:id` is one
- * environment, editable in place, and `/environments/:id/history` is that
+ * page's structure and classes (pages/Automations.tsx): `/labs/environments` lists
+ * every one, `/labs/environments/new` makes one, `/labs/environments/:id` is one
+ * environment, editable in place, and `/labs/environments/:id/history` is that
  * environment's history. An environment is an inline definition (checked on
  * blur and on save, never while typing) or a pointer to a file (repo : branch
  * : path), personal (its owner's alone) or shared (anyone's to see and use,
@@ -33,7 +33,7 @@ export default function Environments({ history = false }: { history?: boolean })
   const { id } = useParams();
   const environmentsOn = useEnvironmentSelection();
   // environment-selection-enabled off: no Environments page, so a bookmark lands on the workspace.
-  if (!environmentsOn) return <Navigate to="/" replace />;
+  if (!environmentsOn) return <Navigate to="/labs" replace />;
   const title = id === 'new' ? 'New environment' : history ? 'Environment history' : id ? 'Environment' : 'Environments';
   return (
     <div className="dash-root">
@@ -41,8 +41,8 @@ export default function Environments({ history = false }: { history?: boolean })
         <header className="dash-header">
           <h1>{title}</h1>
           <Link to="/">← workspace</Link>
-          {id && <Link to="/environments">all environments</Link>}
-          {id && history && <Link to={`/environments/${encodeURIComponent(id)}`}>this environment</Link>}
+          {id && <Link to="/labs/environments">all environments</Link>}
+          {id && history && <Link to={`/labs/environments/${encodeURIComponent(id)}`}>this environment</Link>}
           {ENVIRONMENTS_DOCS_URL && <a href={ENVIRONMENTS_DOCS_URL} target="_blank" rel="noopener noreferrer">about</a>}
         </header>
         {id === 'new' ? <EnvironmentNew /> : id && history ? <EnvironmentHistory id={id} /> : id ? <EnvironmentDetail id={id} /> : <EnvironmentIndex />}
@@ -64,7 +64,7 @@ function EnvironmentIndex() {
   return (
     <>
       <section className="dash-card">
-        <div className="auto-actions"><Link className="btn-primary" to="/environments/new">New environment</Link></div>
+        <div className="auto-actions"><Link className="btn-primary" to="/labs/environments/new">New environment</Link></div>
         {error && <p className="error-text">{error}</p>}
         {list && list.length === 0 && <p className="usage-dim">No environments yet.</p>}
       </section>
@@ -74,7 +74,7 @@ function EnvironmentIndex() {
           <ul className="auto-list">
             {g.items.map(e => (
               <li key={e.id}>
-                <Link className="auto-row" to={`/environments/${encodeURIComponent(e.id)}`}>
+                <Link className="auto-row" to={`/labs/environments/${encodeURIComponent(e.id)}`}>
                   <span className="auto-name">{e.name}</span>
                   <span className="auto-sub">{e.kind === 'pointer' ? pointerLabel(e.file) : 'inline'}</span>
                   <span className="auto-sub">{whenLabel(e.updatedAt)} · {personLabel(e.updatedBy)}</span>
@@ -107,7 +107,7 @@ function EnvironmentNew() {
     if (!await check.check()) { setBusy(false); return; }
     try {
       const created = await environmentsApi.create(draftInput(draft), visibility);
-      navigate(`/environments/${encodeURIComponent(created.id)}`, { replace: true });
+      navigate(`/labs/environments/${encodeURIComponent(created.id)}`, { replace: true });
     } catch (err) {
       setError(environmentError(err, 'Could not create the environment'));
       setBusy(false);
@@ -129,7 +129,7 @@ function EnvironmentNew() {
       {error && error !== blocked && <p className="error-text">{error}</p>}
       <div className="auto-actions">
         <button type="button" className="btn-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Creating…' : 'Create environment'}</button>
-        <Link className="btn-ghost" to="/environments">Cancel</Link>
+        <Link className="btn-ghost" to="/labs/environments">Cancel</Link>
       </div>
     </section>
   );
@@ -183,7 +183,7 @@ function EnvironmentDetail({ id }: { id: string }) {
     setBusy(true); setError(null);
     try {
       await environmentsApi.remove(env.id, env.updatedAt);
-      navigate('/environments');
+      navigate('/labs/environments');
     } catch (err) {
       setError(environmentError(err, 'Could not delete the environment'));
       setBusy(false);
@@ -196,7 +196,7 @@ function EnvironmentDetail({ id }: { id: string }) {
     try {
       const switched = await environmentsApi.setVisibility(env.id, to, env.updatedAt);
       // Someone else's environment made personal is theirs alone: this page can no longer show it.
-      if (switched.visibility === 'personal' && switched.owner?.id !== user?.id) { navigate('/environments'); return; }
+      if (switched.visibility === 'personal' && switched.owner?.id !== user?.id) { navigate('/labs/environments'); return; }
       setEnv(switched);
     } catch (err) {
       setError(environmentError(err, to === 'shared' ? 'Could not share the environment' : 'Could not make the environment personal'));
@@ -225,7 +225,7 @@ function EnvironmentDetail({ id }: { id: string }) {
         <>
           <div className="auto-actions">
             <button type="button" className="btn-primary" disabled={!may.edit} title={may.reason ?? undefined} onClick={() => setDraft(draftFromEnvironment(env))}>Edit</button>
-            <Link className="btn-ghost" to={`/environments/${encodeURIComponent(env.id)}/history`}>History</Link>
+            <Link className="btn-ghost" to={`/labs/environments/${encodeURIComponent(env.id)}/history`}>History</Link>
             {may.share && <button type="button" className="btn-ghost" disabled={busy} title="Runs from a file on its repository's default branch" onClick={() => void switchTo('shared')}>Share with everyone</button>}
             {may.unshare && <button type="button" className="btn-ghost" disabled={busy} title={isOwner ? 'Only you see it and use it' : `Only ${personLabel(env.owner)} sees it and uses it`} onClick={() => void switchTo('personal')}>Make personal</button>}
             <button type="button" className="btn-ghost menu-danger" disabled={busy || !may.remove} title={may.reason ?? undefined} onClick={() => void remove()}>Delete</button>

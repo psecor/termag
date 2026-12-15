@@ -17,6 +17,8 @@ vi.mock('./admin/AdminCloud', () => ({ AdminCloud: tab('cloud') }));
 vi.mock('./admin/AdminSettings', () => ({ AdminSettings: tab('settings') }));
 vi.mock('./admin/AdminSoftware', () => ({ AdminSoftware: tab('software') }));
 vi.mock('./admin/AdminPrs', () => ({ AdminPrs: tab('prs') }));
+vi.mock('./admin/AdminRunLedger', () => ({ AdminRunLedger: tab('runs') }));
+vi.mock('./admin/AdminPreviews', () => ({ AdminPreviews: tab('previews') }));
 vi.mock('./admin/AdminSpend', () => ({ AdminSpend: tab('spend') }));
 vi.mock('./admin/AdminBugs', async () => {
   const { useParams } = await import('react-router-dom');
@@ -83,6 +85,13 @@ describe('Admin routes (v7 path resolution)', () => {
     expect(shown()).toBe('overview');
   });
 
+  it('opens the run ledger from its tab', () => {
+    mount('/admin/prs');
+    click('Run ledger');
+    expect(where()).toBe('/admin/runs');
+    expect(shown()).toBe('runs');
+  });
+
   it('opens a tab from its URL', () => {
     mount('/admin/fleet?box=i-1');
     expect(where()).toBe('/admin/fleet?box=i-1');
@@ -126,6 +135,15 @@ describe('Admin routes (v7 path resolution)', () => {
     expect([...el.querySelectorAll('nav.admin-tabs a.active')].map(a => a.textContent)).toEqual(['Feedback2']);
     const tabs = [...el.querySelectorAll('nav.admin-tabs a')].map(a => a.textContent);
     expect(tabs.indexOf('Feedback2')).toBe(tabs.indexOf('Bugs3') + 1);
+  });
+
+  it('opens the previews tab from its URL, after PRs and the Run ledger', () => {
+    mount('/admin/previews');
+    expect(shown()).toBe('previews');
+    expect([...el.querySelectorAll('nav.admin-tabs a.active')].map(a => a.textContent)).toEqual(['Previews']);
+    const tabs = [...el.querySelectorAll('nav.admin-tabs a')].map(a => a.textContent);
+    expect(tabs.indexOf('Run ledger')).toBe(tabs.indexOf('PRs') + 1);
+    expect(tabs.indexOf('Previews')).toBe(tabs.indexOf('Run ledger') + 1);
   });
 
   it('sends a non-admin to the dashboard', () => {

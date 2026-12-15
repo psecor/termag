@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { APP_START_LANDING, APP_START_PATH, appStartTarget, isAppStartLanding, launchPath } from './launch';
+import { APP_START_LANDING, APP_START_PATH, isAppStartLanding, isRawLaunch, launchPath, openRaw } from './launch';
 
 const here = (pathname: string, search = '') => ({ origin: 'https://t.example', pathname, search });
 
@@ -20,7 +20,7 @@ describe('launchPath', () => {
   });
 
   it('stays put for the app icon (start_url) wherever the window is', () => {
-    expect(launchPath('https://t.example/termag/app', here('/termag/chat'))).toBeNull();
+    expect(launchPath('https://t.example/termag/app', here('/termag/'))).toBeNull();
     expect(launchPath('https://t.example/termag/app', here('/termag/m/prs'))).toBeNull();
   });
 
@@ -32,27 +32,34 @@ describe('launchPath', () => {
   });
 });
 
-describe('appStartTarget', () => {
-  const app = { standalone: true };
+describe('launchPath and raw backend paths', () => {
+  const files = 'https://t.example/termag/files/ada-space/reports/spec-review.html';
 
-  it('opens the phone client on a touch device', () => {
-    expect(appStartTarget({ ...app, touch: true, phoneChat: false })).toBe('/m');
+  it('does not route a Project files link into the app', () => {
+    expect(launchPath(files, here('/termag/'))).toBeNull();
+    expect(launchPath(`${files}?x=1`, here('/termag/m/prs'))).toBeNull();
   });
 
-  it('opens the chat on a touch device under chat-phone-home-enabled', () => {
-    expect(appStartTarget({ ...app, touch: true, phoneChat: true })).toBe('/chat');
-  });
-
-  it('opens the simple UI on a desktop, flag or not', () => {
-    expect(appStartTarget({ ...app, touch: false, phoneChat: false })).toBe('/chat');
-    expect(appStartTarget({ ...app, touch: false, phoneChat: true })).toBe('/chat');
-  });
-
-  it('is the workspace URL in a browser tab, so its own redirect and opt-out apply', () => {
-    for (const phoneChat of [false, true]) {
-      expect(appStartTarget({ standalone: false, touch: true, phoneChat })).toBe('/');
-      expect(appStartTarget({ standalone: false, touch: false, phoneChat })).toBe('/');
+  it('does not route the other raw backend paths either', () => {
+    for (const p of ['api/projects', 'ws/status', 'auth/me', 'p/abc', 'previews/x/reverify', 'health', 'sound-garden/index.html']) {
+      expect(launchPath(`https://t.example/termag/${p}`, here('/termag/'))).toBeNull();
     }
+  });
+
+  it('isRawLaunch names them, and only same-origin ones', () => {
+    expect(isRawLaunch(files, 'https://t.example')).toBe(true);
+    expect(isRawLaunch(files, 'https://other.example')).toBe(false);
+    expect(isRawLaunch('https://t.example/termag/', 'https://t.example')).toBe(false);
+    expect(isRawLaunch('https://t.example/termag/files/assets?dir=docs', 'https://t.example')).toBe(false);
+    expect(isRawLaunch('https://t.example/termag/filesystem', 'https://t.example')).toBe(false);
+    expect(isRawLaunch(undefined, 'https://t.example')).toBe(false);
+  });
+
+  it('leaves app paths unchanged, including ones that merely start like a raw one', () => {
+    expect(launchPath('https://t.example/termag/new', here('/termag/m'))).toBe('/new');
+    expect(launchPath('https://t.example/termag/files/assets?dir=docs', here('/termag/m'))).toBe('/files/assets?dir=docs');
+    expect(launchPath('https://t.example/termag/preview/s1', here('/termag/m'))).toBe('/preview/s1');
+    expect(launchPath('https://t.example/termag/authors', here('/termag/m'))).toBe('/authors');
   });
 });
 
@@ -62,7 +69,7 @@ describe('isAppStartLanding', () => {
     expect(isAppStartLanding(null)).toBe(false);
     expect(isAppStartLanding(undefined)).toBe(false);
     expect(isAppStartLanding({ appStart: 'yes' })).toBe(false);
-    expect(isAppStartLanding({ from: '/chat' })).toBe(false);
+    expect(isAppStartLanding({ from: '/' })).toBe(false);
   });
 });
 
@@ -75,5 +82,44 @@ describe('manifest', () => {
 
   it('keeps the id existing installs were made with', () => {
     expect(manifest.id).toBe('/termag/m');
+  });
+});
+
+describe('openRaw', () => {
+  it('opens the URL once and offers no link when the popup opens', () => {
+    const w = {} as { opener?: unknown };
+    const open = vi.fn(() => w);
+    vi.stubGlobal('window', { open });
+    const createElement = vi.fn();
+    openRaw('https://t.example/termag/files/a/b.html', { createElement } as unknown as Document);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith('https://t.example/termag/files/a/b.html', '_blank');
+    expect(createElement).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('offers a link, and never navigates, when the popup is blocked', () => {
+    const open = vi.fn(() => null);
+    vi.stubGlobal('window', { open });
+    const els: Array<{ tag: string; [k: string]: unknown }> = [];
+    const mk = (tag: string) => {
+      const e: { tag: string; [k: string]: unknown } = {
+        tag, style: {}, children: [] as unknown[],
+        setAttribute() {}, addEventListener() {}, remove() {},
+        append(c: unknown) { (e.children as unknown[]).push(c); },
+      };
+      els.push(e);
+      return e;
+    };
+    const body = { append: vi.fn() };
+    vi.useFakeTimers();
+    openRaw('https://t.example/termag/files/a/b.html', { createElement: mk, body } as unknown as Document);
+    const link = els.find(e => e.tag === 'a')!;
+    expect(link.href).toBe('https://t.example/termag/files/a/b.html');
+    expect(link.target).toBe('_blank');
+    expect(link.rel).toBe('noopener');
+    expect(body.append).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 });

@@ -190,7 +190,7 @@ export function AgentTab({ project, workstream, agent, openAgent }: { project: P
           <section className="agent-brief" data-open={briefOpen || undefined}>
             <div className="agent-brief-head">
               <Icon name="robot" size="small" aria-hidden="true" />
-              <span>Claude&apos;s brief</span>
+              <span>Task brief</span>
               <Button variant="minimal" size="small" className="agent-brief-toggle" onPress={() => setBriefOpen(o => !o)} aria-expanded={briefOpen}>
                 {briefOpen ? 'Show less' : 'Show all'}
               </Button>
@@ -219,7 +219,7 @@ export function AgentTab({ project, workstream, agent, openAgent }: { project: P
           <section className="agent-result" data-status={view.status}>
             <div className="agent-result-head">
               <SubagentMark status={view.status} />
-              {view.status === 'failed' ? 'Failed' : view.status === 'stopped' ? 'Stopped. What it returned:' : 'Returned to Claude'}
+              {view.status === 'failed' ? 'Failed' : view.status === 'stopped' ? (view.earlierProcess ? 'Ended with an earlier session. What it returned:' : 'Stopped. What it returned:') : view.agentType === 'Codex' ? 'Returned to Codex' : 'Returned to Claude'}
             </div>
             <Markdown text={view.report} streaming={false} />
           </section>

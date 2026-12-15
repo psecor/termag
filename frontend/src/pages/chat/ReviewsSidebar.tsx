@@ -32,11 +32,11 @@ export function sameLink(here: string, to: string): boolean {
 
 /**
  * The section's count: what needs you, plus the lab's own count of requests that name you, not deferred (grouped
- * ones too), less what the queue has elsewhere. A PR asked again after your review is counted once, in what needs
+ * ones too), less what the queue has elsewhere (one a reviewer is reading isn't waiting on you either). A PR asked again after your review is counted once, in what needs
  * you; one you reviewed (Waiting on the author, or Reviewed) not at all, though GitHub often keeps its request.
  */
 export function sidebarCount(queue: ReviewQueue, prs: PrPipelineResponse | null, now: number): { count: number; toReview: number } {
-  const elsewhere = new Set([...queue.items.filter(i => NEEDS_YOU.includes(i.section) || i.section === 'waiting'), ...queue.reviewed]
+  const elsewhere = new Set([...queue.items.filter(i => NEEDS_YOU.includes(i.section) || i.section === 'waiting' || i.section === 'reviewing'), ...queue.reviewed]
     .map(i => `${i.repo.toLowerCase()}#${i.number}`));
   const toReview = myReviewCount(prs, now, r => !elsewhere.has(`${(r.repo ?? '').toLowerCase()}#${r.number}`));
   return { count: queue.needYou + toReview, toReview };
@@ -49,12 +49,12 @@ export function ReviewsSidebar() {
   // Every review session lives here: the queue's, and the ones it doesn't list (reviewsData moreReviewSessions).
   const shown = [...sidebarItems(queue), ...more];
   const { count, toReview } = sidebarCount(queue, prs, Date.now());
-  const onPage = pathname === '/chat/reviews';
+  const onPage = pathname === '/reviews';
   return (
     <ul className="chat-list chat-items rv-side" aria-label="Reviews">
       <li className="chat-group" data-group="reviews">
         <div className="chat-group-head">
-          <Link to="/chat/reviews" className="chat-group-toggle rv-side-head" aria-current={onPage ? 'page' : undefined}>
+          <Link to="/reviews" className="chat-group-toggle rv-side-head" aria-current={onPage ? 'page' : undefined}>
             <Icon name="preview" size="small" aria-hidden="true" className="rv-side-icon" />
             <span className="chat-group-name">Reviews</span>
             {count > 0 && <span className="chat-group-count" aria-label={`${count} for you`}>{count}</span>}
@@ -63,7 +63,7 @@ export function ReviewsSidebar() {
         <ul className="chat-group-list">
           {shown.map(i => {
             const to = reviewHref(i);
-            const active = to !== '/chat/reviews' && sameLink(here, to);
+            const active = to !== '/reviews' && sameLink(here, to);
             return (
               <li key={i.key} className="chat-item-li">
                 <Link to={to} state={reviewLinkState(i)} className={`chat-item${active ? ' active' : ''}`} aria-current={active ? 'page' : undefined} data-kind="chat"
@@ -76,7 +76,7 @@ export function ReviewsSidebar() {
           })}
           {toReview > 0 && (
             <li className="chat-item-li">
-              <Link to="/chat/reviews" className="chat-item rv-side-more">
+              <Link to="/reviews" className="chat-item rv-side-more">
                 <span className="chat-status-mark" aria-hidden="true" />
                 <span className="chat-item-name">{toReview} to review</span>
               </Link>

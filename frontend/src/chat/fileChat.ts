@@ -8,7 +8,7 @@
 // makes it the remembered one, so the next file in the space goes there too.
 // Kept in sessionStorage: each browser tab has its own "where I came from".
 import { useSyncExternalStore } from 'react';
-import { isStopNote, type ChatItem, type ChatState } from './sdkChat';
+import { isStopNote, typedText, type ChatItem, type ChatState } from './sdkChat';
 
 export interface FileChatTarget {
   projectId: string;
@@ -97,7 +97,7 @@ export interface FileChatSent { message: string; occurrence: number }
 
 /** How many bubbles in `state` carry `message`'s text. */
 export function countSent(state: ChatState, message: string): number {
-  return state.items.filter(it => it.kind === 'user' && it.text.trim() === message.trim()).length;
+  return state.items.filter(it => it.kind === 'user' && typedText(it.text).trim() === typedText(message).trim()).length;
 }
 
 /**
@@ -112,7 +112,7 @@ export function fileChatReply(state: ChatState, sent: FileChatSent): FileChatRep
   let seen = 0;
   for (let i = 0; i < state.items.length; i++) {
     const it = state.items[i];
-    if (it.kind === 'user' && it.text.trim() === sent.message.trim() && ++seen === sent.occurrence) { at = i; break; }
+    if (it.kind === 'user' && typedText(it.text).trim() === typedText(sent.message).trim() && ++seen === sent.occurrence) { at = i; break; }
   }
   const mine = at >= 0 ? state.items[at] as Extract<ChatItem, { kind: 'user' }> : null;
   if (!mine || mine.pending) return { phase: 'queued', text: null };

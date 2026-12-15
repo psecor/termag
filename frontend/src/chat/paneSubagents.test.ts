@@ -33,6 +33,26 @@ describe('a pane chat\'s subagents', () => {
     expect(paneSubagentViews([sub({ finished: false })], false)[0].status).toBe('stopped');
   });
 
+  it('have stopped when they last wrote before the pane Claude\'s live process started, finished or not', () => {
+    // A session resumed on 2026-11-16 from a process that ran one on 2026-10-14; that Claude Code wrote no `finished`.
+    const old = sub({ agentId: 'a301', toolUseId: 'toolu_old', finished: false, report: null, startedAt: '2026-10-14T19:55:31.000Z', updatedAt: '2026-10-14T19:57:49.000Z' });
+    const now = sub({ agentId: 'b402', toolUseId: 'toolu_new', finished: false, report: null, startedAt: '2026-11-16T10:00:00.000Z', updatedAt: '2026-11-16T10:05:00.000Z' });
+    const processStartedAt = Date.parse('2026-11-16T09:50:19.000Z');
+    const views = paneSubagentViews([old, now], true, processStartedAt);
+    expect(views.map(v => [v.id, v.status])).toEqual([['toolu_old', 'stopped'], ['toolu_new', 'running']]);
+    expect(views[0].call.endedAt).toBe('2026-10-14T19:57:49.000Z');
+    // Whether the old one finished is unknown, so it is marked as ended with an earlier process; the live one is not.
+    expect(views.map(v => v.earlierProcess)).toEqual([true, undefined]);
+    // The session file's start can trail its process's by a few seconds: one written in that gap is the live process's.
+    expect(paneSubagentViews([sub({ finished: false, updatedAt: '2026-11-16T09:50:16.000Z' })], true, processStartedAt)[0].status).toBe('running');
+    expect(paneSubagentViews([sub({ finished: false, updatedAt: '2026-11-16T09:50:13.000Z' })], true, processStartedAt)[0].status).toBe('stopped');
+    // So it is not kept in view: it ended a month ago.
+    expect(paneKeptSubagents(views, Date.parse('2026-11-17T06:40:00.000Z')).map(v => v.id)).toEqual(['toolu_new']);
+    // A finished one stays done, and with no start time to go on nothing changes.
+    expect(paneSubagentViews([sub({ updatedAt: '2026-10-14T19:57:49.000Z' })], true, processStartedAt)[0].status).toBe('done');
+    expect(paneSubagentViews([old], true, null)[0].status).toBe('running');
+  });
+
   it('are kept in view while running, and for an hour after they end', () => {
     const views = paneSubagentViews([sub({ agentId: 'run', toolUseId: 'toolu_02', finished: false, startedAt: '2026-11-05T16:43:00.000Z' }), sub()], true);
     const end = Date.parse('2026-11-05T16:42:30.000Z');

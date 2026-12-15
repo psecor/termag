@@ -67,7 +67,7 @@ export function AdminFleet({ range, now }: { range: AdminRange; now: number }) {
         if (!badge) return <span className="usage-dim">—</span>;
         return <span title={badge.title}>{r.size ? badge.label : <span className="usage-dim">{badge.label}</span>}</span>;
       } },
-    { id: 'disk', label: 'disk', value: r => r.diskGiB ?? 0, title: 'the root disk it was made with, in GB (50 to 300, else 120); the live volume, after any Grow disk, is in the box\'s Disk section',
+    { id: 'disk', label: 'disk', value: r => r.diskGiB ?? 0, title: 'the root disk it was made with, in GB (50 to 300, else the configured default); the live volume, after any Grow disk, is in the box\'s Disk section',
       render: r => (r.diskGiB ? `${r.diskGiB} GB` : <span className="usage-dim">—</span>) },
     { id: 'region', label: 'region', value: r => r.region },
     { id: 'projects', label: 'projects', value: r => r.projects.active, align: 'right', render: r => `${r.projects.active}${r.projects.archived ? ` (+${r.projects.archived})` : ''}` },

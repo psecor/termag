@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-12",
+  "title": "A Crescent After Sunset",
+  "blurb": "The sun sets at 4:50 p.m. in Oakland, with a thin waxing crescent and a mostly clear evening in the forecast. Warm amber accents and a tiny moon mark the early dusk.",
+  "sources": [
+    {
+      "label": "National Weather Service Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

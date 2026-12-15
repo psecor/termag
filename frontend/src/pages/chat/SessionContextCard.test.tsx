@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../types';
 
-const mocks = vi.hoisted(() => ({ rows: [] as unknown[], overview: null as unknown, boxes: [] as unknown[], flags: {} as Record<string, unknown>, changes: null as unknown, asked: [] as unknown[] }));
+const mocks = vi.hoisted(() => ({ receipt: null as unknown, rows: [] as unknown[], overview: null as unknown, boxes: [] as unknown[], flags: {} as Record<string, unknown>, changes: null as unknown, asked: [] as unknown[] }));
 vi.mock('../../services/api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../services/api')>();
   return {
@@ -15,6 +15,7 @@ vi.mock('../../services/api', async importOriginal => {
       list: async () => ({ connected: true, lanes: [{ id: 'mine', label: 'Mine', rows: mocks.rows }] }),
       overview: async () => { if (mocks.overview instanceof Error) throw mocks.overview; return mocks.overview; },
     },
+    prReceiptsApi: { get: async () => { if (!mocks.receipt) throw new Error('404'); return mocks.receipt; } },
     workstreamsApi: {
       ...actual.workstreamsApi,
       changes: async (...args: unknown[]) => { mocks.asked.push(args); return mocks.changes; },
@@ -63,6 +64,7 @@ beforeEach(() => {
   mocks.flags = {};
   mocks.changes = null;
   mocks.asked = [];
+  mocks.receipt = null;
 });
 
 afterEach(() => {
@@ -106,6 +108,7 @@ describe('SessionContextCard', () => {
     await render();
     const empties = [...host.querySelectorAll('.ctx-empty')].map(e => e.textContent);
     expect(empties).toEqual(['Its pull request’s changes show here.', 'No pull request yet']);
+    expect(host.querySelector('.ctx-pr-state')).toBeNull();
   });
 
   it("lists the PR's changed files with their numstat, and the PR with its gates, which opens the panel's tab", async () => {
@@ -116,9 +119,24 @@ describe('SessionContextCard', () => {
     expect([...host.querySelectorAll('.ctx-files li')].map(li => `${li.querySelector('.ctx-file-kind')!.textContent} ${li.querySelector('.ctx-file-path')!.textContent} ${li.querySelector('.ctx-numstat')!.getAttribute('aria-label')}`))
       .toEqual(['M src/retry.ts 12 added, 3 removed', 'A src/retry.test.ts 2 added, 0 removed']);
     expect(host.querySelector('.ctx-pr-sub')?.textContent).toBe('#42 · 3 of 3 gates clear');
+    expect(host.querySelector('.ctx-pr-state [data-icon="git-pull-request"]')).not.toBeNull();
     expect(host.querySelectorAll('.ctx-gates li').length).toBe(3);
     await act(async () => { (host.querySelector('.ctx-pr') as HTMLElement).click(); });
     expect(onOpenPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the PR's author what it cost under the PR with pr-receipts-enabled (PrReceipt.test.tsx has anyone else's), and nothing with it off", async () => {
+    mocks.rows = [row];
+    mocks.receipt = {
+      repo: 'example-org/webapp', number: 42, state: 'OPEN', mergedAt: null, closedAt: null, settled: false, outcome: 'open', agent: true,
+      cost: { usd: 3.4, byModel: [{ model: 'claude-opus-5-5', usd: 3.4, share: 1 }], byKind: { chat: 3.4 }, chats: [] },
+      signals: null, links: { verifiedFix: false, blameCandidate: false }, leavesOut: [],
+    };
+    await render();
+    expect(host.querySelector('.pr-receipt-chip')).toBeNull();
+    mocks.flags = { 'pr-receipts-enabled': true };
+    await render();
+    expect(host.querySelector('.pr-receipt-card-row .pr-receipt-chip')?.textContent).toBe('This PR: $3.40 · 100% Opus');
   });
 
   it('marks a merged PR as merged, with no gates', async () => {
@@ -128,6 +146,7 @@ describe('SessionContextCard', () => {
     expect(host.querySelector('.ctx-pr-sub')?.textContent).toBe('#42 · merged');
     expect(host.querySelector('.ctx-gates')).toBeNull();
     expect(host.querySelector('.ctx-pr-state')?.getAttribute('data-state')).toBe('merged');
+    expect(host.querySelector('.ctx-pr-state [data-icon="git-pull-request"]')).toBeNull();
   });
 
   it("says GitHub couldn't be read rather than reading for ever, and keeps the PR's row", async () => {
@@ -136,6 +155,7 @@ describe('SessionContextCard', () => {
     await render();
     expect(host.querySelector('.ctx-empty')?.textContent).toBe('Couldn’t read them from GitHub');
     expect(host.querySelector('.ctx-pr-sub')?.textContent).toBe('#42');
+    expect(host.querySelector('.ctx-pr-state [data-icon="git-pull-request"]')).not.toBeNull();
   });
 
   it('reads the overview again each time the list answers, so its gates follow GitHub', async () => {

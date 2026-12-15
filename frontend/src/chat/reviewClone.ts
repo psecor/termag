@@ -95,13 +95,14 @@ export function reviewProjectName(repo: string, taken: Iterable<string>): string
 /**
  * A step before a review starts. The clone's: `waking` its box, `creating` the project, `cloning`, `checkout` (a
  * pane clone's checkout landing). A review chat's in a project that's there (simple-ui-review-chat-enabled):
- * `box` (its box waking) and `session` (the PR checked out for it), which carry the PR's `number`.
+ * `box` (its box waking) and `session` (the PR checked out for it), which carry the PR's `number`. A review chat on
+ * a box whose agent can't run its reviewer yet (untilBoxRunsEngine): `update`, with the reviewer's name (`engine`).
  */
-export type ClonePhase = 'waking' | 'creating' | 'cloning' | 'checkout' | 'box' | 'session';
-export interface CloneProgress { repo: string; box: string; phase: ClonePhase; projectName?: string; number?: number }
+export type ClonePhase = 'waking' | 'creating' | 'cloning' | 'checkout' | 'box' | 'session' | 'update';
+export interface CloneProgress { repo: string; box: string; phase: ClonePhase; projectName?: string; number?: number; engine?: string }
 
 export interface CloneDeps {
-  listBoxes: () => Promise<Pick<Instance, 'id' | 'name' | 'status'>[]>;
+  listBoxes: () => Promise<Pick<Instance, 'id' | 'name' | 'status' | 'chatEngines'>[]>;
   startBox: (id: string) => Promise<unknown>;
   listProjects: () => Promise<ProjectLike[]>;
   createProject: (data: { name: string; instanceId: string; repoUrl: string }) => Promise<Pick<Project, 'id' | 'name'>>;
@@ -119,6 +120,9 @@ const CLONE_WAIT_MS = 31 * 60_000;
 // How long a branch off a pane-route checkout is tried again while the checkout lands.
 const CHECKOUT_WAIT_MS = 15 * 60_000;
 const POLL_MS = 2_000;
+// How long a review chat waits for its box's agent to be updated to one that runs its reviewer: termag asks a box
+// that connects with an older agent to update a minute after it connects, and the update restarts the agent.
+const ENGINE_WAIT_MS = 3 * 60_000;
 
 function message(err: unknown, fallback: string): string {
   const data = (err as { response?: { data?: { error?: unknown } } })?.response?.data;
@@ -158,6 +162,29 @@ export async function wakeProjectBox(instanceId: string | null | undefined, deps
   if (!box || box.status === 'ready') return;
   onWake(box.name);
   await boxUp(box, deps, true);
+}
+
+/**
+ * A review chat whose reviewer's engine the box's agent must run (ReviewMenu REVIEW_CHAT_ENGINES: Cursor's, Devin's),
+ * once its box is up: waited for while the agent says it runs an older set (the box list's `chatEngines`) or is
+ * reconnecting, as it does when termag's box update restarts it on a box that woke with an older agent. `onWait` says
+ * so first. True once the agent runs `engine`; false when the box isn't listed, the box list can't be read, or the
+ * wait runs out. The chat opens either way: its first message says what the box needs (backend chatEngineRefusal).
+ */
+export async function untilBoxRunsEngine(
+  instanceId: string | null | undefined, engine: string, deps: Pick<CloneDeps, 'listBoxes' | 'sleep' | 'now'>, onWait: (boxName: string) => void,
+): Promise<boolean> {
+  if (!instanceId) return false;
+  const until = deps.now() + ENGINE_WAIT_MS;
+  let said = false;
+  for (;;) {
+    const box = await deps.listBoxes().then(list => list.find(b => b.id === instanceId), () => undefined);
+    if (!box) return false;
+    if (box.chatEngines?.includes(engine)) return true;
+    if (!said) { said = true; onWait(box.name); }
+    if (deps.now() > until) return false;
+    await deps.sleep(POLL_MS);
+  }
 }
 
 /**
@@ -297,7 +324,7 @@ const outcomeKey = (repo: string, number: number) => `${key(repo)}#${number}`;
 
 /** The page a review on `repo`'s PR `number` waits on while its project is made. */
 export function cloneStartHref(repo: string, number: number): string {
-  return `/chat/review-start/${repo}/${number}`;
+  return `/review-start/${repo}/${number}`;
 }
 
 /** Records how the clone's review for a PR is going; null forgets it (the page took it). */
@@ -326,6 +353,7 @@ export function cloneProgressText(p: CloneProgress): string {
   if (p.phase === 'creating') return `Making a project for ${p.repo} on ${p.box}…`;
   if (p.phase === 'checkout') return `Waiting for ${p.projectName ?? p.repo}'s checkout to land…`;
   if (p.phase === 'box') return `Waking ${p.box}…`;
+  if (p.phase === 'update') return `Waiting for ${p.box}'s agent to update so it can run ${p.engine ?? 'this review'}…`;
   if (p.phase === 'session') return `Checking out ${prRef(p)} in ${p.projectName ?? 'its project'}…`;
   return `Cloning ${p.repo} into ${p.projectName ?? 'a new project'} on ${p.box}…`;
 }

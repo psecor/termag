@@ -58,15 +58,27 @@ export function showHandoffStrip(h: SessionHandoff | null | undefined, now: numb
 }
 
 /** One line for the strip; an open handoff's reason is why the asked-for mode fell back. */
-export function handoffStateLabel(h: SessionHandoff): string {
-  const line = stateLine(h);
+export function handoffStateLabel(h: SessionHandoff, wakingBox: string | null = null): string {
+  const line = stateLine(h, wakingBox);
   return OPEN.has(h.state) && h.reason ? `${line} (${h.reason})` : line;
 }
 
-function stateLine(h: SessionHandoff): string {
+/** A box not up yet: asleep, or on its way up. */
+const NOT_UP = new Set(['stopped', 'hibernated', 'starting', 'awaiting-agent', 'provisioning']);
+
+/**
+ * The box a requested hand-off is waiting on, by name, or null. With box-wake-on-action-enabled a hand-off on a
+ * sleeping box wakes it and waits (backend routes/handoffs.ts), so the strip says it's waiting for the box, not for
+ * the agent's turn. The caller passes the box only with that flag on.
+ */
+export function handoffWaitsOn(h: SessionHandoff | null | undefined, box: { name: string; status: string } | null | undefined): string | null {
+  return h?.state === 'requested' && box && NOT_UP.has(box.status) ? box.name : null;
+}
+
+function stateLine(h: SessionHandoff, wakingBox: string | null): string {
   const reset = h.mode === 'clear' ? 'clear' : h.mode === 'compact' ? 'compact' : `restart${h.toProvider ? ` on ${PROVIDERS[h.toProvider]?.displayName ?? h.toProvider}` : ''}`;
   switch (h.state) {
-    case 'requested': return `Hand off (${reset}): waiting for the agent to finish its turn`;
+    case 'requested': return wakingBox ? `Hand off (${reset}): waiting for ${wakingBox} to wake` : `Hand off (${reset}): waiting for the agent to finish its turn`;
     case 'writing': return 'Hand off: the agent is writing its handoff';
     case 'written': return `Hand off: handoff saved; will ${reset} when the agent is at its prompt`;
     case 'resetting': return h.mode === 'restart' ? `Hand off: restarting${h.toProvider ? ` on ${PROVIDERS[h.toProvider]?.displayName ?? h.toProvider}` : ''}` : `Hand off: ${h.mode === 'clear' ? 'clearing' : 'compacting'}, then reading the handoff back in`;

@@ -347,7 +347,7 @@ describe('readableLabels', () => {
   });
 });
 
-// The audit's pairs (improve-termag:artifacts/mermaid-a11y/audit.md), for
+// The accessibility audit's pairs, for
 // termag's dark tokens and the light fallback: WCAG AA, 4.5:1 for text and
 // 3:1 for the graphics a reader needs (outlines, edges, arrowheads, lifelines).
 describe('the diagram theme meets WCAG AA', () => {

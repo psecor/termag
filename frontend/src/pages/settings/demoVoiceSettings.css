@@ -1,0 +1,70 @@
+.demo-voice-settings,
+.demo-voice-take,
+.demo-voice-playback {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  min-width: 0;
+}
+.demo-voice-settings {
+  margin-top: 8px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.demo-voice-classic { padding: 14px; }
+.demo-voice-classic .demo-voice-settings { margin-top: 0; }
+.demo-voice-settings p { margin: 0; }
+.demo-voice-language {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.demo-voice-language select {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-base);
+  color: inherit;
+  font: inherit;
+}
+.demo-voice-take {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  width: 100%;
+}
+.demo-voice-take blockquote {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 14px;
+  border-inline-start: 3px solid var(--border);
+  background: var(--bg-base);
+  line-height: 1.5;
+}
+.demo-voice-settings .demo-voice-actions { flex-wrap: wrap; }
+.demo-voice-error { color: var(--danger); }
+.demo-voice-playback { width: 100%; }
+.demo-voice-playback audio { width: min(100%, 320px); }
+.demo-voice-kept-reading { width: min(100%, 320px); margin-top: 10px; }
+
+.demo-voice-recordings summary { cursor: pointer; }
+
+.demo-voice-temperature {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  max-width: 420px;
+  margin-block: 12px;
+}
+
+.demo-voice-temperature p,
+.demo-voice-temperature input {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.demo-voice-temperature button {
+  justify-self: start;
+}

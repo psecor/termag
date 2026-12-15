@@ -13,6 +13,7 @@ import {
   type BrowserPaneTarget, type BrowserShareHandoff, type Suggestion,
 } from '../utils/browserPaneConnection';
 import { edgeDialGate } from '../utils/edgeSession';
+import { recordSocketClosed, recordSocketOpened } from '../observability';
 
 /** The workstream checkout a guest pane shows (agent browser-checkout). */
 export interface PaneCheckout { branch: string; head: string; dirty: number | null }
@@ -252,6 +253,11 @@ export function BrowserPane({ projectId = '', workstream = 'main', share, url, o
       held.current.clear();
       heldReleases.current = [];
       const isCurrent = () => wsRef.current === ws && !disposed;
+      let openedAt: number | null = null;
+      ws.onopen = () => {
+        openedAt = Date.now();
+        recordSocketOpened('browser-pane');
+      };
 
       // Open is not live: the backend is still starting (or reclaiming) the
       // browser on the box and reads nothing until it has. `ready` is the moment.
@@ -343,6 +349,7 @@ export function BrowserPane({ projectId = '', workstream = 'main', share, url, o
       };
       ws.onclose = (ev) => {
         if (!isCurrent()) return;
+        recordSocketClosed('browser-pane', ev, openedAt);
         wsRef.current = null;
         current = null;
         // A dialog belongs to the page this socket showed: the box answers it.

@@ -33,7 +33,7 @@ describe('hitTarget', () => {
   });
 });
 
-describe('which review pane (docs/parallel-reviews.md)', () => {
+describe('which review pane', () => {
   const pane = (session?: string) => ({ state: 'done' as const, pr: 9, url: null, at: 'x', doneAt: 'x', seenAt: null, ...(session ? { session } : {}) });
   it('a row about its review opens the pane that rings', () => {
     expect(rowTarget({ ...row, ring: 'done', review: pane('u-p-review-3') })).toMatchObject({ pane: 'review', session: 'u-p-review-3' });

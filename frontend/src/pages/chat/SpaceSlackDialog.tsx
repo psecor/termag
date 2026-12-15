@@ -126,7 +126,7 @@ function UnlinkDialog({ space, channel, onClose, onUnlinked }: {
   );
 }
 
-function LinkForm({ space, status, onLinked }: { space: string; status: SpaceSlackStatus; onLinked: (note: string) => void }) {
+function LinkForm({ space, project, status, onLinked }: { space: string; project?: string; status: SpaceSlackStatus; onLinked: (note: string) => void }) {
   const [mode, setMode] = useState<'existing' | 'create'>('existing');
   /** What the field shows. */
   const [query, setQuery] = useState('');
@@ -135,7 +135,7 @@ function LinkForm({ space, status, onLinked }: { space: string; status: SpaceSla
   const [picked, setPicked] = useState<string | null>(null);
   /** The picked channel's name, for onInputChange (set synchronously with the pick). */
   const pickedName = useRef<string | null>(null);
-  const [name, setName] = useState(defaultChannelName(space));
+  const [name, setName] = useState(defaultChannelName(space, project));
   const [isPrivate, setPrivate] = useState(false);
   const [invite, setInvite] = useState(false);
   const [box, setBox] = useState<string>(NEW_BOX);
@@ -317,7 +317,8 @@ function LinkForm({ space, status, onLinked }: { space: string; status: SpaceSla
   );
 }
 
-export function SpaceSlackDialog({ space, onClose }: { space: string; onClose: () => void }) {
+/** `project`: the project whose Project files `space` is, when opened from its menu; a new channel's name starts as `trm-<project>`. */
+export function SpaceSlackDialog({ space, project, onClose }: { space: string; project?: string; onClose: () => void }) {
   useEffect(() => { void ensureLaunchPadSprite(); }, []);
   const [status, setStatus] = useState<SpaceSlackStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -414,7 +415,7 @@ export function SpaceSlackDialog({ space, onClose }: { space: string; onClose: (
                 </section>
 
                 {owner
-                  ? <LinkForm space={space} status={status} onLinked={n => { setNote(n); void load(); }} />
+                  ? <LinkForm space={space} project={project} status={status} onLinked={n => { setNote(n); void load(); }} />
                   : <p className="space-slack-text">Only {space}'s owners link and unlink its channels.</p>}
 
                 {status.channels.length > 0 && (

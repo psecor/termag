@@ -17,44 +17,63 @@ import { FLAGS, useFlag } from '../../flags';
 import { ConnectionOverlay } from '../../components/ConnectionOverlay';
 import { boxFeed } from '../../services/boxFeed';
 import { useStartParkedBoxOnOpen } from '../../hooks/useStartParkedBoxOnOpen';
+import { useFlowSample, useTypingBoost } from '../../hooks/useFlowSample';
+import { composerActivityProps } from '../../chat/composerActivity';
+import { computeWarpWithFallback, workstreamStatuses } from '../../utils/warp';
 import { useBrowserShareHandoff } from '../../hooks/useBrowserShareHandoff';
+import { useSidePanelOverlay } from '../../chat/useSidePanelOverlay';
+import { useTrackRouteHistory } from '../../chat/routeHistory';
 import { CHAT_NARROW_QUERY, chatHistoryMode, chatZoomable } from '../../chat/chatLayout';
 import { installedAppMode, MOBILE_MEDIA_QUERY } from '../../mobile/redirect';
 import { useZoomableViewport } from '../../hooks/useZoomableViewport';
-import { recordUiMode } from '../../chat/uiMode';
 import {
   isSidePanelShortcut, readOpenSidePanels, readSidePanel, readSidePanelTabs, sidePanelFileAt, sidePanelPlace, sidePanelTabAt, withSidePanelOpen, withSidePanelTab,
   writeOpenSidePanels, writeSidePanel, writeSidePanelTabs,
   type SidePanelPlaceTab, type SidePanelPrefs, type SidePanelState, type SidePanelTab,
 } from '../../chat/sidePanel';
-import { isNewSessionShortcut } from '../../chat/shortcuts';
+import { focusRegionShortcut, isMacPlatform, isNewSessionShortcut, type ChatRegion } from '../../chat/shortcuts';
+import { focusChatRegion, phoneOverlaysForRegion, regionFocusTarget } from '../../chat/chatRegionFocus';
+import { setSidebarCollapsed } from '../../chat/sidebarRail';
 import { spacePalette } from '../../chat/spaceColors';
 import { ChatSpacesProvider, useChatSpaces } from '../../chat/useChatSpaces';
 import { useChatTurnNotifier } from '../../chat/useChatTurnNotifications';
+import { useNavigateAwayGuard } from '../../chat/navigateAwayGuard';
 import { NAVIGATE_EVENT, routerPathFor } from '../../mobile/push';
 import { InferredNotificationTap, PhoneNotificationUpkeep } from '../../mobile/phoneNotifications';
 import { isSdkChat } from '../../chat/simpleChat';
 import { ChatChromeProvider, useChatChrome } from './chatChrome';
 import { ChatSidebar } from './ChatSidebar';
+import { ShortcutHelp } from './ShortcutHelp';
 import { NewChat } from './NewChat';
 import { ChatRoute } from './ChatRoute';
+import { ChatInviteCard } from './ChatInvites';
+import { useReopenWakes } from './useReopenWakes';
+import { SessionStart } from './SessionStart';
+import { MacThreadRoute } from './MacThreadView';
 import { EnvironmentsPage } from './EnvironmentsPage';
+import { ProcessPage } from './ProcessPage';
+import { ProcessInstancePage } from './ProcessInstancePage';
 import { FileExplorer } from './FileExplorer';
 import { AgentsTab } from './AgentsExplorer';
 import { SpaceFileView } from './SpaceFileView';
+import { fileWindowPath, isFileWindow } from '../../chat/fileWindow';
+import { expandedFrom } from './TabClose';
 import { AutomationDetailRoute } from './automations/AutomationDetail';
+import { AutomationRunStartRoute } from './automations/AutomationRunStart';
 import { AutomationsProvider, useAutomationsEnabled } from '../../chat/useAutomations';
 import { ReviewsPage } from './ReviewsPage';
+import { NeedsYouPage } from './NeedsYouPage';
 import { PrPage } from './PrPage';
+import { DecisionsPage } from './DecisionsPage';
 import { ReviewCloneStart } from './ReviewCloneStart';
 import { ReviewsDataProvider } from './reviewsData';
 import type { PanelToolState } from './reviewLinks';
 import { MarkdownLinkContext } from '../../chat/Markdown';
 import { folderForRoute, folderHref, itemHref, NO_SPACE_EXPLORER, spaceLinkTarget } from '../../chat/openItems';
 import { SimpleDataProvider, useSimpleData } from './simpleData';
+import { NewProjectProvider } from './NewProjectHost';
 import { Tooltips } from './Tooltips';
 import { SidePanel, type SidePanelFiles } from './SidePanel';
-import { OpenFilesHome } from './FilesTool';
 import { useAgentAsk, useToolAsk } from './PanelTabs';
 import type { AgentTabRef } from '../../chat/panelTabs';
 import { LP_THEME } from '../../launchpad/theme';
@@ -64,8 +83,14 @@ import './chat.css';
 import '@launchpad-ui/tokens/fonts.css';
 import './chrome.css';
 import './reviews.css';
+import './needsYou.css';
 import { DailyThemeLayer } from '../../theme/daily/DailyThemeLayer';
 import { NoticeBanner } from '../../notice/NoticeBanner';
+import { DesktopMissingDialog } from './DesktopMissingDialog';
+import { CornerInboxBell } from './InboxBell';
+import { INBOX_NAVIGATED_EVENT } from '../../notifications/bellPlace';
+
+const MAC = typeof navigator !== 'undefined' && isMacPlatform(navigator.platform);
 
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(
@@ -111,10 +136,18 @@ function SpaceFileLinks({ children }: { children: React.ReactNode }) {
   const { sidePanel } = useChatChrome();
   const panelPlace = sidePanel?.place ?? null;
   const showFile = sidePanel?.showFile;
+  // A file's own window (chat/fileWindow.ts) keeps out of the tabs: a file link stays a window there, and a folder
+  // opens in a browser tab of its own (Cursor Bugbot, #2846).
+  const inWindow = isFileWindow(useLocation().search);
   const openLink = useMemo(() => (href: string) => {
     const target = spaceLinkTarget(href, window.location.origin, import.meta.env.BASE_URL);
     if (!target) return false;
     const { ref, dir } = target;
+    if (inWindow) {
+      if (dir == null && ref.kind === 'file') startTransition(() => navigate(fileWindowPath(ref.space, ref.path)));
+      else window.open(href, '_blank', 'noopener');
+      return true;
+    }
     if (dir == null && ref.kind === 'file' && panelPlace && showFile) {
       showFile(openInPanel(ref, panelPlace));
       return true;
@@ -124,27 +157,14 @@ function SpaceFileLinks({ children }: { children: React.ReactNode }) {
       navigate(dir == null ? itemHref(ref, tab) : folderHref(ref.space, dir, tab));
     });
     return true;
-  }, [navigate, pick, activeTab, openInPanel, panelPlace, showFile]);
+  }, [navigate, pick, activeTab, openInPanel, panelPlace, showFile, inWindow]);
   return <MarkdownLinkContext.Provider value={openLink}>{children}</MarkdownLinkContext.Provider>;
-}
-
-function ChatHome() {
-  // The sidebar redesign's files are the side panel's (FilesTool.tsx), and home has none: its open files are here.
-  const { refresh } = useChatChrome();
-  const filesTool = useFlag(FLAGS.userProjects, false) && refresh === true;
-  return (
-    <div className="chat-home">
-      <h1>termag</h1>
-      <p>Pick a session on the left, or start a new session from a repository.</p>
-      {filesTool && <OpenFilesHome />}
-    </div>
-  );
 }
 
 export default function ChatApp() {
   const { user } = useAuth();
   const navigate = useNavigate();
-  const match = useMatch('/chat/p/:projectId');
+  const match = useMatch('/p/:projectId');
   const [params] = useSearchParams();
   const shownWs = params.get('ws') || 'main';
   const shown = useMemo(
@@ -152,13 +172,17 @@ export default function ChatApp() {
     [match?.params.projectId, shownWs],
   );
   useChatTurnNotifier(shown);
+  // Archived chats reopened on a sleeping box: asked until the box is up, whichever page is open.
+  useReopenWakes();
+  // The prompt before leaving with a message still queued in this browser (chat/navigateAwayGuard.ts).
+  useNavigateAwayGuard();
 
   // A notification click (public/sw.js → main.tsx) opens its chat in place.
   useEffect(() => {
     const onNavigate = (e: Event) => {
       const target = (e as CustomEvent<URL>).detail;
       const path = target && routerPathFor(target);
-      if (!path?.startsWith('/chat')) return;
+      if (!path?.startsWith('/')) return;
       e.preventDefault();
       navigate(path);
     };
@@ -169,14 +193,15 @@ export default function ChatApp() {
   const narrow = useMediaQuery(CHAT_NARROW_QUERY);
   // A phone, not a narrow desktop window (mobile/redirect.ts): pinch-zoom and the 16 px fields.
   const phone = useMediaQuery(MOBILE_MEDIA_QUERY);
-  // Under chat-phone-home-enabled phones land here, not on /m, so on a phone
+  // Phones land here, not on /m, so on a phone
   // (or the app installed on a touch device) the chat does /m's notification
   // upkeep: the badge, stale and blocked notifications. Needs-you taps open
   // the chat then, so it infers a tap wherever Apple's installed apps send no
   // click (infersTaps), a Mac's included.
-  const phoneHome = useFlag(FLAGS.chatPhoneHome, false);
-  const phoneClient = phoneHome && (phone || installedAppMode(window));
+  const phoneClient = phone || installedAppMode(window);
   useSimpleUiDocumentMark();
+  // The fallback counter behind the headers' Forward, where a browser has no Navigation API (chat/routeHistory.ts).
+  useTrackRouteHistory();
   const location = useLocation();
   const { pathname } = location;
 
@@ -185,27 +210,33 @@ export default function ChatApp() {
   const chromeRefresh = useFlag(FLAGS.chatChromeRefresh, false);
   // PR reviews, under the refresh: the Reviews page and a PR's page.
   const reviewsOn = useFlag(FLAGS.simpleUiReviews, false) && chromeRefresh;
+  const decisionsOn = useFlag(FLAGS.simpleUiDecisions, false) && chromeRefresh;
   // Files open in the side panel (project-files-enabled), where the Files tool is (the sidebar redesign's).
   const projectFilesOn = useFlag(FLAGS.projectFiles, false);
+  // Needs-you: the page and its sidebar row, only under agent-processes-enabled.
+  const agentProcessesOn = useFlag(FLAGS.agentProcesses, false);
   const userProjectsOn = useFlag(FLAGS.userProjects, false);
   const panelFilesOn = projectFilesOn && userProjectsOn && chromeRefresh;
   useEffect(() => { if (chromeRefresh) void ensureLaunchPadSprite(); }, [chromeRefresh]);
   const mode = chatHistoryMode(pathname, narrow);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const chatRoot = useRef<HTMLDivElement>(null);
 
   // A conversation change closes the drawer; the list is for picking one.
   useEffect(() => { setHistoryOpen(false); }, [pathname]);
+  // So does an inbox item from the bell in it, even one on the page already open (only the query changes).
+  useEffect(() => {
+    const close = () => setHistoryOpen(false);
+    window.addEventListener(INBOX_NAVIGATED_EVENT, close);
+    return () => window.removeEventListener(INBOX_NAVIGATED_EVENT, close);
+  }, []);
   useEffect(() => {
     if (!historyOpen) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setHistoryOpen(false); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [historyOpen]);
-
-  // The next load of the bare workspace URL comes back here (chat/uiMode.ts),
-  // unless chat-ui-nudge-enabled leaves that to an explicit switch.
-  const switchesOnly = useFlag(FLAGS.chatUiNudge, false);
-  useEffect(() => { if (!switchesOnly) recordUiMode('simple'); }, [switchesOnly]);
 
   // The box list drives the setup state of a conversation whose box is
   // still coming up (hooks/useSetupContext), as it does in the workspace.
@@ -218,7 +249,13 @@ export default function ChatApp() {
   // Spaces, the boxes in each and each one's colour, loaded once for the
   // sidebar's groups, the space picker and the chat header's space chip; the
   // set of boxes changing loads them again.
-  const { projects } = useProjects();
+  const { projects, statusMap } = useProjects();
+  const typingBoost = useTypingBoost();
+  const { typing, onActivity } = typingBoost;
+  const username = user?.unixUsername ?? '';
+  const agents = useMemo(() => workstreamStatuses(projects, statusMap, username), [projects, statusMap, username]);
+  const warp = computeWarpWithFallback(agents, typing);
+  useFlowSample(warp.targetWarp, Boolean(user && shown && projects.some(p => p.id === shown.projectId)), typingBoost);
   const boxKey = useMemo(() => [...new Set(projects.map(p => p.instanceId ?? ''))].sort().join(','), [projects]);
   const loadedSpaces = useChatSpaces({ withBoxes: true, reloadKey: boxKey });
   const { loaded: spacesLoaded, spaces, index, current: spacesCurrent, reload: reloadSpaces } = loadedSpaces;
@@ -229,19 +266,20 @@ export default function ChatApp() {
 
   // The side panel: docked on desktop, open or shut and on its tab in each
   // session (and space, automation page, agents in no space) as it was left
-  // there, shut on Terminal where it never was opened (chat/sidePanel.ts sidePanelPlace); an overlay
-  // that starts shut on a phone. For a conversation the project list knows, a new
+  // there, shut on Terminal where it never was opened (chat/sidePanel.ts sidePanelPlace); on a phone an overlay,
+  // open or shut in each session as it was left in this browser tab, shut on each other page. For a conversation the project list knows, a new
   // tab on the agents in no space and, where the user has spaces (its Files
   // tab), a space file and a new tab.
   const automationsOn = useAutomationsEnabled();
-  const fileMatch = useMatch('/chat/f/:space/*');
-  const newTabMatch = useMatch('/chat/files/:space');
+  const automationsRework = useFlag(FLAGS.automationsRework, false);
+  const fileMatch = useMatch('/f/:space/*');
+  const newTabMatch = useMatch('/files/:space');
   // A link to a folder (?dir=, chat/openItems.ts folderHref): its space's new tab, with the folder shown in Files.
   const folderDir = newTabMatch ? folderForRoute(location.search) : null;
   // A new tab on the agents in no space (AgentsExplorer.tsx): with the side panel, spaces or not.
-  const agentsMatch = useMatch('/chat/agents');
+  const agentsMatch = useMatch('/agents');
   // An automation's page, with its space's explorer beside it in Files.
-  const automationMatch = useMatch('/chat/automations/:id');
+  const automationMatch = useMatch('/automations/:id');
   const automationShown = automationsOn && automationMatch ? automationMatch.params.id ?? null : null;
   const shownProject = shown ? projects.find(p => p.id === shown.projectId) : undefined;
   // An SDK chat shows its stored transcript instead of starting a parked box (chat/storedOpen.ts).
@@ -283,7 +321,17 @@ export default function ChatApp() {
     }),
     [prefs, placeTabs, openPlaces, panelPlace, carried, panelFilesOn],
   );
-  const [overlayOpen, setOverlayOpen] = useState(false);
+  // The narrow window's overlay: open or shut in each session as it was last left in this tab.
+  const [overlayOpen, setOverlayOpen] = useSidePanelOverlay(panelPlace, pathname);
+  // Back to panel (TabClose.tsx useBackToPanel) lands here with the panel to show again: the narrow window's overlay
+  // forgot it when the page was left, and a docked one may have been shut since (Devin, #2846). Once, then the mark goes.
+  const reopenPanel = (location.state as { reopenPanel?: boolean } | null)?.reopenPanel === true;
+  useEffect(() => {
+    if (!reopenPanel || !panelPlace) return;
+    if (narrow) setOverlayOpen(true);
+    else if (!openPlacesNow.current.includes(panelPlace)) setPlaceOpen(panelPlace, true);
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [reopenPanel, location.key]); // eslint-disable-line react-hooks/exhaustive-deps
   // A tool asked for by something outside the panel (a share link, a breadcrumb folder, the
   // context card's PR): the panel opens on it, though an empty panel otherwise opens on a launcher.
   // Shown once: the panel says so, and a remount (after a visit to /chat, say) opens as it would.
@@ -317,20 +365,20 @@ export default function ChatApp() {
     forgetToolAsk();
     if (narrow) setOverlayOpen(o => !o);
     else setPanel({ ...panel, open: !panel.open });
-  }, [narrow, panel, setPanel, forgetToolAsk]);
+  }, [narrow, panel, setPanel, forgetToolAsk, setOverlayOpen]);
   const closePanel = useCallback(() => {
     forgetToolAsk();
     if (narrow) setOverlayOpen(false);
     else setPanel({ ...panel, open: false });
-  }, [narrow, panel, setPanel, forgetToolAsk]);
-  const panelAvailable = Boolean(shownProject) || Boolean(agentsMatch) || Boolean(automationShown) || Boolean(fileMatch || newTabMatch);
+  }, [narrow, panel, setPanel, forgetToolAsk, setOverlayOpen]);
+  // A file's own window (Open in new window, chat/fileWindow.ts): just the file, no sidebar and no side panel.
+  const fileWindow = Boolean(fileMatch) && isFileWindow(location.search);
+  const panelAvailable = !fileWindow && (Boolean(shownProject) || Boolean(agentsMatch) || Boolean(automationShown) || Boolean(fileMatch || newTabMatch));
   // Files: the shown agent's space, or the agents in no space beside an agent with none; a file's or new tab's space.
   const panelFiles: SidePanelFiles | null = shownProject ? { agent: shownProject }
     : agentsMatch ? { space: NO_SPACE_EXPLORER }
     : automationShown ? { automation: automationShown }
     : { space: (fileMatch ?? newTabMatch)?.params.space ?? '', path: fileMatch?.params['*'], dir: folderDir ?? undefined };
-  // Another page, or another session of the same project (only ?ws= changes), starts with the overlay shut.
-  useEffect(() => { setOverlayOpen(false); }, [pathname, panelPlace]);
   // A share link its owner opened (chat/uiMode.ts simpleUiShareHandoff): the
   // panel opens on Browser, the overlay on a phone, and that conversation's
   // pane dials the share's app at its page. Only that conversation gets it:
@@ -342,7 +390,7 @@ export default function ChatApp() {
     askTool('browser');
     setPanel({ ...panel, tab: 'browser', file: null, open: narrow ? panel.open : true });
   }, [narrow, panel, setPanel, askTool]);
-  const openOverlay = useCallback(() => setOverlayOpen(true), []);
+  const openOverlay = useCallback(() => setOverlayOpen(true), [setOverlayOpen]);
   const { openShare, consumeOpenShare } = useBrowserShareHandoff({ browserKey, isNarrow: narrow, expandDock: openBrowser, showCtrl: openOverlay });
   // A space's + → New tab opens Files beside the new tab's recents on desktop.
   // On a phone the panel starts shut there too.
@@ -373,7 +421,7 @@ export default function ChatApp() {
     if (narrow) setOverlayOpen(true);
     askTool('files');
     if (panel.tab !== 'files' || panel.file || (!narrow && !panel.open)) setPanel({ ...panel, tab: 'files', file: null, open: narrow ? panel.open : true });
-  }, [narrow, panel, setPanel, askTool]);
+  }, [narrow, panel, setPanel, askTool, setOverlayOpen]);
   // A link to a folder opens Files on it (the overlay on a phone), once per visit, as a breadcrumb's folder does.
   useEffect(() => {
     if (folderDir == null) return;
@@ -416,11 +464,56 @@ export default function ChatApp() {
       if (!isNewSessionShortcut(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!e.repeat) navigate('/chat/new');
+      if (e.repeat) return;
+      // Close the shortcut help too, so the new composer isn't left behind its dialog.
+      setShortcutHelpOpen(false);
+      navigate('/new');
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [navigate]);
+
+  // ⌘⌥1 / ⌘⌥2 / ⌘⌥3 (Ctrl+Shift+1…3 elsewhere) move focus to the sidebar, the
+  // chat or the tools (chat/shortcuts.ts, chat/chatRegionFocus.ts). Caught in
+  // the capture phase, so a key pressed in the terminal or the browser pane
+  // still moves focus out. A region that isn't showing is brought on screen
+  // first: the sidebar's drawer or its rail expanded, and the tools' panel
+  // opened. On a phone only one region shows at a time, so the other overlay
+  // closes rather than keeping the focused region covered.
+  const focusRegion = useCallback((region: ChatRegion) => {
+    if (region === 'tools' && !panelAvailable) return;
+    // A page with no composer or transcript (an automation, Files) has no chat
+    // to focus; don't dismiss the overlay and strand focus by trying.
+    if (region === 'chat' && !regionFocusTarget('chat')) return;
+    if (narrow) {
+      const overlays = phoneOverlaysForRegion(region, mode === 'drawer');
+      setHistoryOpen(overlays.history);
+      setOverlayOpen(overlays.tools);
+    }
+    // A narrow window has no rail; don't clear the desktop's saved collapse.
+    if (region === 'sidebar') { if (!narrow) setSidebarCollapsed(false); }
+    else if (region === 'tools') {
+      forgetToolAsk();
+      if (!narrow && !panel.open) setPanel({ ...panel, open: true });
+    }
+    focusChatRegion(region);
+  }, [mode, narrow, panelAvailable, panel, setPanel, forgetToolAsk, setOverlayOpen]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const region = focusRegionShortcut(e, MAC);
+      if (!region) return;
+      // A dialog holds focus where it is.
+      if (document.activeElement?.closest('[role="dialog"], [role="alertdialog"]')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      focusRegion(region);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [focusRegion]);
 
   const chrome = {
     mode,
@@ -440,7 +533,11 @@ export default function ChatApp() {
         else if (!openPlacesNow.current.includes(panelPlace)) setPlaceOpen(panelPlace, true);
         setPlaceFile(id);
       } : undefined,
-      openInMain: panelFilesOn ? (file: { space: string; path: string }) => startTransition(() => navigate(itemHref({ kind: 'file', ...file }))) : undefined,
+      // Expand: the file's page, which remembers where Expand was pressed for its Back to panel (TabClose.tsx useBackToPanel).
+      openInMain: panelFilesOn ? (file: { space: string; path: string }, opts?: { reusesTab?: boolean }) => {
+        const from = `${location.pathname}${location.search}`;
+        startTransition(() => navigate(itemHref({ kind: 'file', ...file }), { state: expandedFrom(from, !opts?.reusesTab) }));
+      } : undefined,
     } : undefined,
     refresh: chromeRefresh,
   };
@@ -455,42 +552,61 @@ export default function ChatApp() {
     <ChatChromeProvider value={chrome}>
       <ChatSpacesProvider value={sharedSpaces}>
       <SimpleDataProvider>
+      <NewProjectProvider>
       <AutomationsProvider>
       <ReviewsDataProvider>
       <SpaceFileLinks>
-        <div className={chromeRefresh ? `chat-root ${LP_THEME}` : 'chat-root'} data-chrome={chromeRefresh ? 'refresh' : undefined} data-pane={mode} data-history={mode === 'page' || historyOpen ? 'open' : 'closed'}>
+        <div ref={chatRoot} className={chromeRefresh ? `chat-root ${LP_THEME}` : 'chat-root'} data-chrome={chromeRefresh ? 'refresh' : undefined} data-pane={mode} data-history={mode === 'page' || historyOpen ? 'open' : 'closed'} data-window={fileWindow || undefined}>
           <ConnectionOverlay />
-          {phoneHome && <InferredNotificationTap />}
+          <InferredNotificationTap />
           {phoneClient && <PhoneNotificationUpkeep />}
           <Tooltips />
+          <DesktopMissingDialog />
           <DailyThemeLayer />
           {mode === 'drawer' && historyOpen && (
             <button type="button" className="chat-backdrop" aria-label="Close sessions" onClick={() => setHistoryOpen(false)} />
           )}
-          <ChatSidebar />
+          {!fileWindow && <ChatSidebar onShortcutHelp={() => setShortcutHelpOpen(true)} />}
+          <ShortcutHelp root={chatRoot} open={shortcutHelpOpen} onOpenChange={setShortcutHelpOpen} />
           {/* The main pane: the notice banner over the route and the side panel, so the sidebar never moves. */}
           <div className="chat-pane">
           <NoticeBanner className="chat-pane-notice" />
-          <main className="chat-main">
+          <main className="chat-main" {...composerActivityProps(onActivity)}>
             <Routes>
-              <Route index element={<ChatHome />} />
+              {/* A phone's home is the sessions list (data-pane="page" hides this pane), so no launcher mounts behind it. */}
+              <Route index element={mode === 'page' ? null : <NewChat key="chat-home" />} />
               <Route path="new" element={<NewChat />} />
+              <Route path="starting/:id" element={<SessionStart />} />
               <Route path="environments" element={<EnvironmentsPage />} />
               <Route path="environments/:id" element={<EnvironmentsPage />} />
               <Route path="environments/:id/history" element={<EnvironmentsPage history />} />
               <Route path="p/:projectId" element={<ChatRoute />} />
+              {/* An invite into someone's chat (chat-multiplayer-enabled; ChatInvites.tsx), from Join in the sidebar or Slack. */}
+              <Route path="invite/:memberId" element={<ChatInviteCard />} />
+              {/* A Mac-only desktop thread; 404s into its own notice while off. */}
+              <Route path="mac/:id" element={<MacThreadRoute />} />
               <Route path="agents" element={<AgentsTab />} />
+              {agentProcessesOn && <Route path="needs-you" element={<NeedsYouPage />} />}
               {reviewsOn && <Route path="reviews" element={<ReviewsPage />} />}
-              {reviewsOn && <Route path="pr/:owner/:name/:number" element={<PrPage />} />}
+              {(reviewsOn || decisionsOn) && <Route path="pr/:owner/:name/:number" element={<PrPage />} />}
+              {decisionsOn && <Route path="projects/:projectId/decisions" element={<DecisionsPage />} />}
               {/* A review on a repository with no project waits here for its clone (simple-ui-review-clone-enabled). */}
               {reviewsOn && <Route path="review-start/:owner/:name/:number" element={<ReviewCloneStart />} />}
               {/* GitHub's own path, with any tab after it (/files, /commits, /checks), so a URL with the host swapped opens here. */}
               {reviewsOn && <Route path="gh/:owner/:name/pull/:number/*" element={<PrPage />} />}
               <Route path="files/:space" element={<FileExplorer />} />
               <Route path="f/:space/*" element={<SpaceFileView />} />
+              {/* An agent process and one of its instances (agent-processes-enabled; each page sends a flag-off reader home). */}
+              <Route path="processes/:id" element={<ProcessPage />} />
+              <Route path="processes/:id/instances/:pid" element={<ProcessInstancePage />} />
               {automationsOn && <Route path="automations/:id" element={<AutomationDetailRoute />} />}
-              <Route path="*" element={<Navigate to="/chat" replace />} />
+              {/* A Run now's session while its run comes up: it hands over to the run's chat. */}
+              {automationsOn && automationsRework && <Route path="automations/:id/runs/:runId" element={<AutomationRunStartRoute />} />}
+              <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
+            {/* Zero wide, between the page and the side panel: a page with no header has the inbox bell here (InboxBell.tsx). */}
+            {/* Not in a file's own window: an inbox item opened there would replace the file (Devin, #2846). */}
+            {!fileWindow && <div className="inbox-corner-anchor"><CornerInboxBell /></div>}
             {panelAvailable && panelOpen && (
               <SidePanel
                 ask={toolAsk}
@@ -518,6 +634,7 @@ export default function ChatApp() {
       </SpaceFileLinks>
       </ReviewsDataProvider>
       </AutomationsProvider>
+      </NewProjectProvider>
       </SimpleDataProvider>
       </ChatSpacesProvider>
     </ChatChromeProvider>

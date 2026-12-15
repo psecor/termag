@@ -24,7 +24,10 @@ const mocks = vi.hoisted(() => ({
   reloadProjects: vi.fn(async () => {}),
   // Share… (project-files-enabled): the project's Project files and the spaces ChatApp read.
   projectFiles: false,
-  userProjects: [] as Array<{ id: string; filesSpace: { name: string } | null }>,
+  // The redesigned Settings, where Project settings… goes instead of its dialog.
+  settingsRedesign: false,
+  userProjects: [] as Array<{ id: string; filesSpace: { name: string } | null; collectsRepoless?: boolean }>,
+  openNewProject: vi.fn(),
   spaces: [] as Array<{ id: string; name: string; role: string }>,
   reloadSpaces: vi.fn(async () => {}),
   ensureFiles: vi.fn(async (): Promise<unknown> => ({ id: 'up-1', filesSpace: { name: 'termag-files' } })),
@@ -32,15 +35,16 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../../flags', async importOriginal => {
   const actual = await importOriginal<typeof import('../../flags')>();
-  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key === 'project-files-enabled' ? mocks.projectFiles as T : fallback) };
+  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key === 'project-files-enabled' ? mocks.projectFiles as T : key === 'settings-redesign-enabled' ? mocks.settingsRedesign as T : fallback) };
 });
 vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'u-1' } }) }));
 // The real dialog reads the space's people and boxes; this one says what it was given.
 vi.mock('./SpaceShareDialog', () => ({
-  SpaceShareDialog: ({ space, label, onLeft }: { space: { name: string }; label?: string; onLeft: () => void }) => (
-    <div className="share-stub" data-space={space.name}>Share {label}<button type="button" onClick={onLeft}>Leave</button></div>
+  SpaceShareDialog: ({ space, label, warning, onLeft }: { space: { name: string }; label?: string; warning?: React.ReactNode; onLeft: () => void }) => (
+    <div className="share-stub" data-space={space.name}>Share {label}{warning}<button type="button" onClick={onLeft}>Leave</button></div>
   ),
 }));
+vi.mock('./NewProjectHost', () => ({ useNewProject: () => mocks.openNewProject }));
 vi.mock('../../services/api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../services/api')>();
   return {
@@ -49,10 +53,13 @@ vi.mock('../../services/api', async importOriginal => {
     spacesApi: { ...actual.spacesApi, get: mocks.getSpace },
   };
 });
-vi.mock('./simpleData', () => ({ useSimpleDataIfAny: () => ({
-  userProjects: { reload: mocks.reloadUserProjects, list: mocks.userProjects },
-  spaces: { spaces: mocks.spaces, reload: mocks.reloadSpaces },
-}) }));
+vi.mock('./simpleData', () => {
+  const data = () => ({
+    userProjects: { reload: mocks.reloadUserProjects, list: mocks.userProjects },
+    spaces: { spaces: mocks.spaces, reload: mocks.reloadSpaces },
+  });
+  return { useSimpleDataIfAny: data, useProjectsDataIfAny: data };
+});
 vi.mock('../../contexts/ProjectContext', () => ({ useProjects: () => ({ reloadProjects: mocks.reloadProjects }) }));
 vi.mock('../../services/boxFeed', () => ({ boxFeed: { reload: vi.fn(async () => {}) } }));
 
@@ -60,13 +67,15 @@ const project = { id: 'up-1', name: 'termag' };
 let root: Root;
 let host: HTMLDivElement;
 let at = '';
-function Where() { at = useLocation().pathname + useLocation().search; return null; }
+let atHash = '';
+function Where() { const l = useLocation(); at = l.pathname + l.search; atHash = l.hash; return null; }
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   mocks.update.mockReset().mockResolvedValue({ id: 'up-1', name: 'Termag web' });
   mocks.projectFiles = false;
+  mocks.settingsRedesign = false;
   mocks.userProjects = [];
   mocks.spaces = [];
   host = document.createElement('div');
@@ -79,7 +88,7 @@ afterEach(() => {
   host.remove();
 });
 
-const render = (node: React.ReactNode) => act(() => root.render(<MemoryRouter initialEntries={['/chat']}>{node}<Where /></MemoryRouter>));
+const render = (node: React.ReactNode) => act(() => root.render(<MemoryRouter initialEntries={['/']}>{node}<Where /></MemoryRouter>));
 const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
 const press = async (el: Element) => { await act(async () => { (el as HTMLElement).click(); }); };
 const buttonNamed = (name: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === name)!;
@@ -114,28 +123,34 @@ describe('boxFateLine and archiveLeftLines', () => {
 });
 
 describe('ProjectMenu', () => {
-  it('offers New session here, Rename, Change icon and Archive, and New session here opens New session on the project', async () => {
+  it('offers New session here, Project settings… and Archive, and New session here opens New session on the project', async () => {
     let open = true;
     const onDialog = vi.fn();
     const show = () => render(<ProjectMenu project={project} isOpen={open} onOpenChange={o => { open = o; show(); }} onDialog={onDialog} />);
     show();
     const items = [...document.querySelectorAll('[role="menuitem"]')];
-    expect(items.map(i => i.querySelector('[slot="label"]')?.textContent)).toEqual(['New session here', 'Rename project…', 'Change icon…', 'Archive project…']);
+    expect(items.map(i => i.querySelector('[slot="label"]')?.textContent)).toEqual(['New session here', 'Project settings…', 'Archive project…']);
     await press(items[1]);
-    expect(onDialog).toHaveBeenLastCalledWith({ kind: 'rename', project });
+    expect(onDialog).toHaveBeenLastCalledWith({ kind: 'settings', project });
     open = true;
     show();
     await press([...document.querySelectorAll('[role="menuitem"]')][2]);
-    expect(onDialog).toHaveBeenLastCalledWith({ kind: 'icon', project });
-    open = true;
-    show();
-    await press([...document.querySelectorAll('[role="menuitem"]')][3]);
     expect(onDialog).toHaveBeenLastCalledWith({ kind: 'archive', project });
     open = true;
     show();
     await press([...document.querySelectorAll('[role="menuitem"]')][0]);
-    expect(at).toBe('/chat/new?project=up-1');
+    expect(at).toBe('/new?project=up-1');
     expect(host.querySelector('.chat-project-menu')?.getAttribute('aria-label')).toBe('Options for termag');
+  });
+
+  it('opens Project settings in Settings › Projects, on this project, with the redesigned Settings on', async () => {
+    mocks.settingsRedesign = true;
+    const onDialog = vi.fn();
+    render(<ProjectMenu project={project} isOpen onOpenChange={() => {}} onDialog={onDialog} />);
+    await press([...document.querySelectorAll('[role="menuitem"]')][1]);
+    expect(onDialog).not.toHaveBeenCalled();
+    expect(at).toBe('/settings?project=up-1');
+    expect(atHash).toBe('#projects');
   });
 });
 
@@ -145,20 +160,10 @@ describe('Share…', () => {
   const menuLabels = () => [...document.querySelectorAll('[role="menuitem"]')].map(i => i.querySelector('[slot="label"]')?.textContent);
   const showMenu = (onDialog = vi.fn()) => render(<ProjectMenu project={project} isOpen onOpenChange={() => {}} onDialog={onDialog} />);
 
-  it("is in the project's menu under project-files-enabled, beside Slack channels, saying what it shares", async () => {
+  it("is in Project settings now, not the project's menu", () => {
     mocks.projectFiles = true;
-    const onDialog = vi.fn();
-    showMenu(onDialog);
-    expect(menuLabels()).toEqual(['New session here', 'Rename project…', 'Change icon…', 'Use an existing space for files…', 'Share…', 'Archive project…']);
-    const share = [...document.querySelectorAll('[role="menuitem"]')][4];
-    expect(share.querySelector('[slot="description"]')?.textContent).toBe("People and boxes with access to termag's files");
-    await press(share);
-    expect(onDialog).toHaveBeenLastCalledWith({ kind: 'share', project });
-  });
-
-  it('is not there with the flag off', () => {
     showMenu();
-    expect(menuLabels()).not.toContain('Share…');
+    expect(menuLabels()).toEqual(['New session here', 'Project settings…', 'Archive project…']);
   });
 
   it("opens the space share dialog on the project's Project files, called by the project", async () => {
@@ -184,6 +189,28 @@ describe('Share…', () => {
     expect(mocks.reloadSpaces).toHaveBeenCalled();
     expect(mocks.reloadUserProjects).toHaveBeenCalled();
     expect(document.querySelector('.share-stub')?.getAttribute('data-space')).toBe('termag-files');
+  });
+
+  // Scratch's files are every repo-less session's, so its Share files… says so before anyone is added.
+  it('warns, on the project repo-less sessions join, that it shares all of their files, and offers New project', async () => {
+    mocks.userProjects = [{ id: 'up-1', filesSpace: { name: 'pat-scratch' }, collectsRepoless: true }];
+    mocks.spaces = [{ id: 'sp-1', name: 'pat-scratch', role: 'owner' }];
+    const onClose = vi.fn();
+    render(<ProjectShareDialog project={project} onClose={onClose} />);
+    await flush();
+    expect(document.querySelector('.share-stub')?.textContent)
+      .toContain("termag's files are the files of every session you start without a repository, so anyone you add here can open all of them.");
+    await press(buttonNamed('New project…'));
+    expect(onClose).toHaveBeenCalled();
+    expect(mocks.openNewProject).toHaveBeenCalled();
+  });
+
+  it('says nothing more on any other project', async () => {
+    mocks.userProjects = [{ id: 'up-1', filesSpace: { name: 'termag-files' } }];
+    mocks.spaces = [{ id: 'sp-1', name: 'termag-files', role: 'owner' }];
+    render(<ProjectShareDialog project={project} onClose={() => {}} />);
+    await flush();
+    expect(document.querySelector('.share-stub')?.textContent).not.toContain('without a repository');
   });
 
   // Bugbot on #1872: Leave did what the other share dialogs' Leave does only half (no reload, no leaving the screen).
@@ -281,20 +308,65 @@ describe('ArchiveProjectDialog', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("counts the other members' sessions a team project's archive takes too, and says their boxes keep running", async () => {
+    mocks.archivePlan.mockResolvedValueOnce({ id: 'up-1', name: 'termag', archived: false, sessions: 3, otherSessions: 5, checkouts: [], boxes: [] });
+    render(<ArchiveProjectDialog project={project} onClose={() => {}} />);
+    await flush();
+    expect([...document.querySelectorAll('.chat-project-dialog .chat-project-dialog-note')].map(p => p.textContent))
+      .toContain("3 of your sessions and 5 of other members' sessions will be archived. Their boxes keep running.");
+    // None of theirs: no such line.
+    act(() => root.render(<></>));
+    mocks.archivePlan.mockResolvedValueOnce({ id: 'up-1', name: 'termag', archived: false, sessions: 3, otherSessions: 0, checkouts: [], boxes: [] });
+    render(<ArchiveProjectDialog project={project} onClose={() => {}} />);
+    await flush();
+    expect(document.querySelector('.chat-project-dialog')?.textContent).not.toContain('other members');
+  });
+
+  it('says which checkouts run in Lab, under the boxes, without failing to draw', async () => {
+    // Its line was a Text with slot="description", which LaunchPad's Dialog (subtitle only) threw on.
+    mocks.archivePlan.mockResolvedValueOnce({
+      id: 'up-1', name: 'termag', archived: false, sessions: 1,
+      checkouts: [{ projectId: 's', name: 'sample', kind: 'lab', sessions: 1, boxName: 'box-c' }],
+      boxes: [{ boxId: 'c', boxName: 'box-c', fate: 'keeps', why: 'lab-session' }],
+    });
+    render(<ArchiveProjectDialog project={project} onClose={() => {}} />);
+    await flush();
+    expect([...document.querySelectorAll('.chat-project-dialog .chat-project-dialog-note')].map(p => p.textContent))
+      .toContain("sample runs in Lab and reopens from Lab's archive.");
+    expect(buttonNamed('Archive')).toBeTruthy();
+  });
+
   it('leaves the session on screen when its checkout went with the archive, and not otherwise', async () => {
     mocks.update.mockResolvedValueOnce({ id: 'up-1', name: 'termag', archive: { archived: [{ projectId: 'c1', name: 'termag-1' }], failed: [], boxes: [] } });
-    act(() => root.render(<MemoryRouter initialEntries={['/chat/p/c1']}><ArchiveProjectDialog project={project} onClose={() => {}} /><Where /></MemoryRouter>));
+    act(() => root.render(<MemoryRouter initialEntries={['/p/c1']}><ArchiveProjectDialog project={project} onClose={() => {}} /><Where /></MemoryRouter>));
     await flush();
     await press(buttonNamed('Archive'));
     await flush();
-    expect(at).toBe('/chat');
+    expect(at).toBe('/');
     act(() => root.render(<></>));
     mocks.update.mockResolvedValueOnce({ id: 'up-1', name: 'termag', archive: { archived: [{ projectId: 'c1', name: 'termag-1' }], failed: [], boxes: [] } });
-    act(() => root.render(<MemoryRouter initialEntries={['/chat/p/other']}><ArchiveProjectDialog project={project} onClose={() => {}} /><Where /></MemoryRouter>));
+    act(() => root.render(<MemoryRouter initialEntries={['/p/other']}><ArchiveProjectDialog project={project} onClose={() => {}} /><Where /></MemoryRouter>));
     await flush();
     await press(buttonNamed('Archive'));
     await flush();
-    expect(at).toBe('/chat/p/other');
+    expect(at).toBe('/p/other');
+  });
+
+  // : the reload drops the archived checkout, so leaving after it showed "This session is not in your
+  // project list" for a moment before the home.
+  it('leaves the session on screen before the lists reload, so the archived session never shows as missing', async () => {
+    let release = () => {};
+    mocks.reloadProjects.mockImplementationOnce(() => new Promise<void>(r => { release = r; }));
+    mocks.update.mockResolvedValueOnce({ id: 'up-1', name: 'termag', archive: { archived: [{ projectId: 'c1', name: 'termag-1' }], failed: [], boxes: [] } });
+    act(() => root.render(<MemoryRouter initialEntries={['/p/c1']}><ArchiveProjectDialog project={project} onClose={() => {}} /><Where /></MemoryRouter>));
+    await flush();
+    await press(buttonNamed('Archive'));
+    await flush();
+    // The reload is still in flight, and the screen has already left the session.
+    expect(mocks.reloadProjects).toHaveBeenCalledTimes(1);
+    expect(at).toBe('/');
+    await act(async () => { release(); });
+    expect(at).toBe('/');
   });
 
   it('says which checkout is left and why when one would not archive, and stays open', async () => {

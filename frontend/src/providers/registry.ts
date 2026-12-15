@@ -46,7 +46,7 @@ export interface ProviderConfig {
   /** Runs in the simple UI's chat runner, not the agent pane (backend chatRunner). */
   chatRunner?: boolean;
   /** The headless agent the chat runner drives for it (backend chatEngine). */
-  chatEngine?: 'claude' | 'pi' | 'cursor' | 'devin';
+  chatEngine?: 'claude' | 'pi' | 'cursor' | 'devin' | 'codex';
   /** The chatRunner provider its automations run as (backend automationChatProvider). */
   automationChatProvider?: string;
 }
@@ -66,7 +66,7 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     usagePrecision: 'exact',
     // t3:claude: the desktop app's threads on a box.
     statusSources: ['claude-hooks', 't3:claude'],
-    backends: ['fireworks'],
+    backends: ['fireworks', 'vercel'],
     mcpConnectors: true,
   },
 
@@ -78,7 +78,7 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     chatRunner: true,
     chatEngine: 'claude',
     orchestratorSkill: true,
-    backends: ['fireworks'],
+    backends: ['fireworks', 'vercel'],
     badge: 'CC',
     color: { base: 'rgba(31, 111, 235, 0.6)', bright: 'rgba(88, 166, 255, 0.9)' },
     lightColor: { base: 'rgba(9, 105, 218, 0.6)', bright: 'rgba(5, 80, 174, 0.9)' },
@@ -99,16 +99,34 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     mcpConnectors: true,
   },
 
+  // Codex driven headless by the chat runner (backend registry), on a GPT model.
+  'codex-chat': {
+    id: 'codex-chat',
+    displayName: 'Codex (chat)',
+    selectable: false,
+    chatRunner: true,
+    chatEngine: 'codex',
+    orchestratorSkill: true,
+    badge: 'CX',
+    color: { base: 'rgba(35, 170, 100, 0.6)', bright: 'rgba(72, 220, 140, 0.9)' },
+    lightColor: { base: 'rgba(26, 127, 55, 0.6)', bright: 'rgba(17, 99, 41, 0.9)' },
+    usagePrecision: 'estimated',
+    statusSources: ['chat-runner:codex'],
+    mcpConnectors: true,
+  },
+
   cursor: {
     id: 'cursor',
     displayName: 'Cursor',
     selectable: true,
+    handoffModes: ['restart'],
     handoffTarget: true,
+    orchestratorSkill: true,
     badge: 'CR',
     color: { base: 'rgba(160, 80, 220, 0.6)', bright: 'rgba(200, 140, 255, 0.9)' },
     lightColor: { base: 'rgba(130, 80, 223, 0.6)', bright: 'rgba(102, 57, 186, 0.9)' },
     usagePrecision: 'estimated',
-    statusSources: ['tmux-poller', 'tmux-poller:cursor'],
+    statusSources: ['cursor-hooks', 'tmux-poller', 'tmux-poller:cursor'],
     mcpConnectors: true,
   },
 
@@ -212,11 +230,12 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     selectable: false,
     chatRunner: true,
     chatEngine: 'pi',
+    backends: ['selfhost'],
     badge: 'PI',
     color: { base: 'rgba(217, 119, 6, 0.6)', bright: 'rgba(251, 191, 36, 0.9)' },
     lightColor: { base: 'rgba(154, 103, 0, 0.6)', bright: 'rgba(125, 78, 0, 0.9)' },
     usagePrecision: 'exact',
-    statusSources: ['chat-runner'],
+    statusSources: ['chat-runner:pi'],
     mcpConnectors: true,
   },
 
@@ -268,6 +287,8 @@ export type AgentProvider = string;
  *  default (backend MODEL_BACKENDS). */
 export const MODEL_BACKENDS: Record<string, { displayName: string; badge: string }> = {
   fireworks: { displayName: 'Fireworks', badge: 'FW' },
+  vercel: { displayName: 'Vercel AI Gateway', badge: 'VG' },
+  selfhost: { displayName: 'Self-hosted', badge: 'SH' },
 };
 
 /** The simple UI's chat provider (backend CHAT_PROVIDER_ID). */

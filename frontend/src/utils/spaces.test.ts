@@ -65,7 +65,7 @@ describe('spaces helpers', () => {
 
 describe('Slack audit labels and attribution', () => {
   it('labels every slack.* action the space store writes', () => {
-    const actions = ['slack.enable', 'slack.disable', 'slack.channel_link', 'slack.channel_unlink', 'slack.channel_create', 'slack.channel_pause',
+    const actions = ['slack.enable', 'slack.disable', 'slack.channel_link', 'slack.channel_unlink', 'slack.channel_create', 'slack.channel_pause', 'slack.channel_resume',
       'slack.pause', 'slack.resume', 'slack.suspend', 'slack.ask', 'slack.approve', 'slack.deny'];
     for (const a of actions) expect(actionLabel(a), a).not.toBe(a);
     expect(actionLabel('slack.channel_link')).toBe('linked a Slack channel');
@@ -141,7 +141,7 @@ describe('parseSpaceFileLink', () => {
 
   it('refuses other origins, other paths and bad names', () => {
     expect(parseSpaceFileLink('https://evil.example/termag/files/notes/x.md', origin, '/termag/')).toBeNull();
-    expect(parseSpaceFileLink(`${origin}/termag/chat/files`, origin, '/termag/')).toBeNull();
+    expect(parseSpaceFileLink(`${origin}/termag/files`, origin, '/termag/')).toBeNull();
     expect(parseSpaceFileLink(`${origin}/termag/files/notes`, origin, '/termag/')).toBeNull();
     expect(parseSpaceFileLink(`${origin}/termag/files/Bad_Name/x.md`, origin, '/termag/')).toBeNull();
     expect(parseSpaceFileLink(`${origin}/termag/files/notes/a//b`, origin, '/termag/')).toBeNull();

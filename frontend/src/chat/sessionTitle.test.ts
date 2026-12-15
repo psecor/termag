@@ -70,4 +70,12 @@ describe('the orchestrator toggle', () => {
     expect(orchestratorLead(true, 'available')).toBe('On for this session, and for sessions you branch off it later');
     expect(orchestratorLead(false, 'available')).toBe('Act as an orchestrator');
   });
+
+  it("says a worktree session's choice is its own", () => {
+    expect(orchestratorLead(true, 'available', 'session')).toBe('On for this session only');
+    expect(orchestratorLead(false, 'available', 'session')).toBe('Act as an orchestrator');
+    expect(orchestratorLead(true, 'needs-trust', 'session')).toBe('Needs Full access: a read-only session cannot run commands');
+    // Read only off a trusted checkout: the press is kept for when the session is given full access.
+    expect(orchestratorLead(false, 'needs-trust', 'session', true)).toBe('On once this session gets Full access: a read-only session cannot run commands');
+  });
 });

@@ -2,7 +2,7 @@
 // scrolled up; then flag that there is unseen output instead. `resetKey` names
 // the conversation: when it changes (a view that stays mounted switches to
 // another one) the new conversation opens following its latest output.
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useLayoutEffect, useRef, useState } from 'react';
 
 const STICKY_PX = 48; // how close to the bottom still counts as "following"
 
@@ -23,6 +23,13 @@ export function tookFollowBottomScroll(el: Element): boolean {
   followed.delete(el);
   return at === el.scrollTop;
 }
+
+/**
+ * What a transcript that follows its bottom gives what grows inside it after the fact (a reply's file chips,
+ * ReplyFileChips.tsx): the call keeps a follower at the bottom and leaves a reader who scrolled up where they are. A
+ * transcript that doesn't follow (a saved one while its box wakes) gives none, so nothing in it scrolls it.
+ */
+export const FollowBottomContext = createContext<(() => void) | null>(null);
 
 export function useFollowBottom(content: unknown, resetKey: string) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -63,5 +70,12 @@ export function useFollowBottom(content: unknown, resetKey: string) {
     const el = scroller.current;
     if (el) { toBottom(el); following.current = true; setUnseen(false); }
   }, []);
-  return { scroller, onScroll, unseen, jumpToBottom };
+  // Leaves the bottom on purpose (a jump up to a quote's source): new output no longer pulls the view back down.
+  const release = useCallback(() => { following.current = false; }, []);
+  // Something inside grew (FollowBottomContext): a follower stays at the bottom; anyone else is left be.
+  const stay = useCallback(() => {
+    const el = scroller.current;
+    if (el && following.current) toBottom(el);
+  }, []);
+  return { scroller, onScroll, unseen, jumpToBottom, release, stay };
 }

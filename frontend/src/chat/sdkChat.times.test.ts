@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { applyEvent, emptyChat, fromHistory, mergeHistory, type ChatItem, type ChatState } from './sdkChat';
+import { applyEvent, chatCostTotal, emptyChat, fromHistory, mergeHistory, turnMeta, type ChatItem, type ChatState } from './sdkChat';
 
-const fold = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>(applyEvent, from);
+const fold = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>((s, e) => applyEvent(s, e), from);
 const tool = (s: ChatState, id: string) => s.items.find(it => it.kind === 'tool' && it.id === id) as Extract<ChatItem, { kind: 'tool' }>;
 
 const prompt = (uuid: string, text: string, timestamp?: string) => ({ type: 'user', uuid, ...(timestamp && { timestamp }), message: { role: 'user', content: text } });
@@ -11,6 +11,25 @@ const call = (id: string, timestamp?: string, mid = `m-${id}`) => ({
 });
 const result = (id: string, timestamp?: string) => ({
   type: 'user', ...(timestamp && { timestamp }), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+});
+
+it('keeps the measured Ergo turn estimate across live delivery and history reload', () => {
+  const model = 'us.amazon.ergo-1.0';
+  const entry = { model, costUsd: 0.015132128, sessionCostUsd: 0.030264256, durationMs: 1000 };
+  const previous = { ...entry, sessionCostUsd: entry.costUsd };
+  const live = fold([
+    { type: 'turn-start', text: 'First' }, { type: 'turn-end', ...previous },
+    { type: 'turn-start', text: 'Second' }, { type: 'turn-end', ...entry },
+  ]);
+  const replay = fromHistory([prompt('u1', 'First'), prompt('u2', 'Second')], 'sess-1', null, [
+    { ...previous, sessionId: 'sess-1', userUuid: 'u1', turnId: 't1', prompt: 'First' },
+    { ...entry, sessionId: 'sess-1', userUuid: 'u2', turnId: 't2', prompt: 'Second' },
+  ]);
+  for (const chat of [live, replay]) {
+    expect(chatCostTotal(chat)).toBe(0.030264256);
+    expect(chat.sessionCostUsd).toBe(0.030264256);
+    expect(turnMeta(Object.values(chat.costs).at(-1))).toBe('≈$0.02 · 1s');
+  }
 });
 
 describe('times on a live turn', () => {

@@ -5,9 +5,12 @@
 
 export const TERMINAL_HOLDS_CODE = 'terminal-holds';
 
+export function terminalHoldText(agentName = 'Claude'): string {
+  return `${agentName} is open in Lab, so this chat can't send yet.`;
+}
+
 export const TERMINAL_HOLD_VIEW = {
   statusText: 'Idle · open in Lab',
-  text: "Claude is open in Lab, so this chat can't send yet.",
   returnLabel: 'Return it to this chat',
   fullUiLabel: 'Continue in Lab',
 } as const;

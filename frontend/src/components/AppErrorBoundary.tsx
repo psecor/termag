@@ -1,5 +1,6 @@
 import React from 'react';
-import { isChunkLoadError, shouldReloadForStaleChunk } from '../utils/staleChunk';
+import { recordRenderError } from '../observability';
+import { isChunkLoadError, reloadForStaleChunk } from '../utils/staleChunk';
 
 interface State { error: Error | null; stale: boolean }
 
@@ -21,11 +22,9 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
   }
 
   componentDidCatch(error: Error): void {
-    if (isChunkLoadError(error) && shouldReloadForStaleChunk(typeof sessionStorage !== 'undefined' ? sessionStorage : null, Date.now())) {
-      window.location.reload();
-      return;
-    }
+    if (isChunkLoadError(error) && reloadForStaleChunk()) return;
     console.error('[termag] render error', error);
+    recordRenderError(error, 'app');
   }
 
   render(): React.ReactNode {

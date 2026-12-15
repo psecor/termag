@@ -39,7 +39,7 @@ export function historySubagents(history: { entries: unknown[]; sessionId: strin
 
 /** A pane chat's subagents from its box's answer (GET …/chat/pane-subagents); none when it can't say. */
 export function paneAnswerSubagents(answer: PaneSubagentsAnswer): SubagentView[] {
-  return answer.available ? paneSubagentViews(answer.subagents, answer.session != null) : [];
+  return answer.available ? paneSubagentViews(answer.subagents, answer.session != null, answer.session?.startedAt) : [];
 }
 
 /** The asks a session sent (GET …/chat/asks by parent alone), oldest first. */

@@ -7,7 +7,8 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Instance, InstanceStatus, Project } from '../../types';
 import { readQueued } from '../../chat/newChat';
-import { readStoredOpen } from '../../chat/storedOpen';
+import { openStartGate, readStoredOpen } from '../../chat/storedOpen';
+import { forgetSnapshots } from '../../chat/chatSnapshot';
 
 const mocks = vi.hoisted(() => ({
   history: vi.fn(),
@@ -16,7 +17,13 @@ const mocks = vi.hoisted(() => ({
   reload: vi.fn(async () => {}),
   boxes: [] as unknown[],
   listeners: new Set<() => void>(),
+  flags: {} as Record<string, unknown>,
 }));
+
+vi.mock('../../flags', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../flags')>();
+  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key in mocks.flags ? mocks.flags[key] as T : fallback) };
+});
 
 vi.mock('../../services/api', async importOriginal => ({
   ...(await importOriginal<typeof import('../../services/api')>()),
@@ -37,6 +44,7 @@ vi.mock('../../services/boxFeed', () => ({
     isGone: () => false,
     lookFor: () => {},
     reload: mocks.reload,
+    upsert: (b: Instance) => { mocks.boxes = (mocks.boxes as Instance[]).map(x => (x.id === b.id ? b : x)); mocks.listeners.forEach(l => l()); },
   },
 }));
 vi.mock('../../chat/chatEvents', () => ({
@@ -73,18 +81,18 @@ async function flush() {
   await act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 }
 
-async function render() {
+async function render(workstream = 'main') {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root.render(<MemoryRouter><SdkChatView project={project} workstream="main" /></MemoryRouter>);
+    root.render(<MemoryRouter><SdkChatView project={project} workstream={workstream} /></MemoryRouter>);
   });
   await flush();
 }
 
 const statusLine = () => container.querySelector('.chat-status')?.textContent ?? '';
-// Sending is the only way this view wakes the box (#900 review): there is no Start box.
+// Without box-wake-on-action-enabled, sending is the only way this view wakes the box (#900 review); with it, Start box too.
 const startButton = () => [...container.querySelectorAll('button')].find(b => /start box/i.test(b.textContent ?? '')) ?? null;
 const transcript = () => container.textContent ?? '';
 
@@ -109,6 +117,8 @@ async function send(text = 'and the tests?') {
 }
 
 beforeEach(() => {
+  // The tab's kept transcripts are page-load state: a test starts with none, as a fresh page does.
+  forgetSnapshots();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
   sessionStorage.clear();
@@ -117,6 +127,7 @@ beforeEach(() => {
   mocks.start.mockReset().mockResolvedValue({ ok: true, status: 'starting' });
   mocks.reload.mockReset().mockResolvedValue(undefined);
   mocks.boxes = [box('stopped')];
+  for (const key of Object.keys(mocks.flags)) delete mocks.flags[key];
 });
 
 afterEach(() => {
@@ -138,6 +149,119 @@ describe('a stored chat whose box is down', () => {
     expect(mocks.start).not.toHaveBeenCalled();
     // The open-start hook's answer (hooks/useStartParkedBoxOnOpen.ts): leave the box alone.
     expect(readStoredOpen('p1|main')).toBe('stored');
+  });
+
+  it('with box-wake-on-action-enabled, Start box starts the owner\'s box, says it is waking, and the chat goes live once it answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.history.mockResolvedValue(storedHistory);
+    mocks.reload.mockImplementation(async () => { mocks.boxes = [box('starting')]; mocks.listeners.forEach(l => l()); });
+    await render();
+    expect(container.querySelector('.chat-start-box')?.textContent).toContain('cp-tools-10261 is stopped.');
+    expect(mocks.start).not.toHaveBeenCalled();
+    await act(async () => { startButton()!.click(); });
+    await flush();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledWith('b1');
+    expect(statusLine()).toBe('Working · waking cp-tools-10261…');
+    expect(startButton()).toBeNull();
+    // Nothing was sent: the start alone.
+    expect(mocks.send).not.toHaveBeenCalled();
+    // The box comes up and answers the history itself: the chat is live, with nothing sent and no second start.
+    mocks.history.mockResolvedValue(liveHistory);
+    setBox('ready');
+    await act(async () => { vi.advanceTimersByTime(2500); });
+    await flush();
+    expect(statusLine()).not.toMatch(/waking|stopped/);
+    expect(container.querySelector('.chat-start-box')).toBeNull();
+    expect(readStoredOpen('p1|main')).toBe('none');
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+  });
+
+  it("with box-wake-on-action-enabled, a live chat on a self-managed box that goes down doesn't read again: nothing could start it", async () => {
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    const external = (status: string) => ({ ...box(status as never), kind: 'external', ec2InstanceId: null });
+    mocks.boxes = [external('ready')] as never;
+    mocks.history.mockResolvedValue(liveHistory);
+    await render();
+    const reads = mocks.history.mock.calls.length;
+    mocks.boxes = [external('stopped')] as never;
+    mocks.listeners.forEach(l => l());
+    await flush();
+    expect(mocks.history.mock.calls.length).toBe(reads);
+    expect(startButton()).toBeNull();
+  });
+
+  it('with box-wake-on-action-enabled, a box still stopping under a live chat waits for it to stop before reading again', async () => {
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.boxes = [box('ready')];
+    mocks.history.mockResolvedValue(liveHistory);
+    await render();
+    const reads = mocks.history.mock.calls.length;
+    setBox('stopping');
+    await flush();
+    expect(mocks.history.mock.calls.length).toBe(reads);
+    mocks.history.mockResolvedValue(storedHistory);
+    setBox('stopped');
+    await flush();
+    expect(mocks.history.mock.calls.length).toBeGreaterThan(reads);
+    expect(container.querySelector('.chat-start-box')?.textContent).toContain('cp-tools-10261 is stopped.');
+  });
+
+  it('with box-wake-on-action-enabled, an empty chat whose box parks under it offers Start box that starts the box itself, names it waking, and goes live', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.boxes = [box('ready')];
+    mocks.history.mockResolvedValue({ ...liveHistory, entries: [] });
+    await render();
+    // Nothing stored: the box can't answer, and the store has no transcript.
+    mocks.history.mockRejectedValue({ response: { status: 503, data: { error: "Owner's agent is offline", code: 'offline' } } });
+    setBox('stopped');
+    await flush();
+    expect(container.querySelector('.chat-start-box')?.textContent).toContain('cp-tools-10261 is stopped.');
+    mocks.reload.mockImplementation(async () => { mocks.boxes = [box('starting')]; mocks.listeners.forEach(l => l()); });
+    await act(async () => { startButton()!.click(); });
+    await flush();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.start).toHaveBeenCalledWith('b1');
+    expect(startButton()).toBeNull();
+    // The box is named as it wakes: the reopen's coming-up narration, as nothing is stored to show meanwhile.
+    expect(container.textContent).toContain('Box cp-tools-10261 is starting');
+    expect(statusLine()).toBe('Working · setting up · box cp-tools-10261 is starting');
+    // It comes up and answers: the chat is live, with no second start.
+    mocks.history.mockResolvedValue({ ...liveHistory, entries: [] });
+    setBox('ready');
+    await act(async () => { vi.advanceTimersByTime(5000); });
+    await flush();
+    expect(statusLine()).toBe('Idle · no messages yet');
+    expect(container.querySelector('.chat-start-box')).toBeNull();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('with box-wake-on-action-enabled, a box that parks under a live chat reads the history again and offers Start box', async () => {
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.boxes = [box('ready')];
+    mocks.history.mockResolvedValue(liveHistory);
+    await render();
+    expect(startButton()).toBeNull();
+    const reads = mocks.history.mock.calls.length;
+    // The idle stop parks it; the box list hears of it, and the box can no longer answer the history.
+    mocks.history.mockResolvedValue(storedHistory);
+    setBox('stopped');
+    await flush();
+    expect(mocks.history.mock.calls.length).toBeGreaterThan(reads);
+    expect(container.querySelector('.chat-start-box')?.textContent).toContain('cp-tools-10261 is stopped.');
+    expect(mocks.start).not.toHaveBeenCalled();
+  });
+
+  it('a collaborator\'s stored chat offers no Start box (their box list has no box of the owner\'s)', async () => {
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.boxes = [];
+    mocks.history.mockResolvedValue(storedHistory);
+    await render();
+    expect(startButton()).toBeNull();
+    expect(mocks.start).not.toHaveBeenCalled();
   });
 
   it('a hibernated box reads the same, and is left hibernated', async () => {
@@ -171,6 +295,35 @@ describe('a stored chat whose box is down', () => {
     expect(mocks.send.mock.calls[0].slice(0, 3)).toEqual(['p1', 'main', 'and the tests?']);
     expect(mocks.start).toHaveBeenCalledTimes(1);
     expect(readStoredOpen('p1|main')).toBe('none');
+  });
+
+  it('a side thread refuses a send with the box down, without box-wake-on-action-enabled', async () => {
+    mocks.history.mockResolvedValue({ ...storedHistory, chatKey: 'p1--side', workstream: 'side' });
+    mocks.reload.mockImplementation(async () => { mocks.boxes = [box('starting')]; mocks.listeners.forEach(l => l()); });
+    await render('side');
+    await send();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(transcript()).toContain('Starting the box. Send this again once Claude is ready.');
+    expect(readQueued(localStorage, 'p1@side')).toBeNull();
+  });
+
+  it('with box-wake-on-action-enabled, a side thread holds the send as main does, and it goes in once the box answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    mocks.flags['box-wake-on-action-enabled'] = true;
+    mocks.history.mockResolvedValue({ ...storedHistory, chatKey: 'p1--side', workstream: 'side' });
+    mocks.reload.mockImplementation(async () => { mocks.boxes = [box('starting')]; mocks.listeners.forEach(l => l()); });
+    await render('side');
+    await send();
+    expect(mocks.start).toHaveBeenCalledTimes(1);
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(transcript()).not.toContain('Send this again');
+    expect(readQueued(localStorage, 'p1@side')).toBe('and the tests?');
+    mocks.history.mockResolvedValue({ ...liveHistory, chatKey: 'p1--side', workstream: 'side' });
+    setBox('ready');
+    await act(async () => { vi.advanceTimersByTime(2500); });
+    await flush();
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send.mock.calls[0].slice(0, 3)).toEqual(['p1', 'side', 'and the tests?']);
   });
 
   it('a send while the box is still stopping starts it once it has stopped', async () => {
@@ -257,6 +410,28 @@ describe('a stored chat whose box is down', () => {
     mocks.history.mockResolvedValue(liveHistory);
     await render();
     expect(statusLine()).not.toContain('Box is');
+  });
+
+  it('leaves a parked box alone when a live chat this tab kept is reopened: reading is not a start', async () => {
+    // A live reply first (the box is up), so the tab keeps its transcript; the reply omitted `stored`,
+    // as a live reply does.
+    mocks.boxes = [box('ready')];
+    mocks.history.mockResolvedValue(liveHistory);
+    await render();
+    expect(readStoredOpen('p1|main')).toBe('none');
+
+    // The box parks. Reopening the chat draws the kept transcript and asks the box, which is down.
+    await act(async () => { root.unmount(); });
+    container.remove();
+    mocks.boxes = [box('stopped')];
+    mocks.history.mockReturnValue(new Promise(() => {}));
+    await render();
+    expect(transcript()).toContain('what is in the readme?');
+    // Unknown, not "nothing stored": a live reply is no evidence the store has no copy now, and
+    // "none" here would let the open start the box (hooks/useStartParkedBoxOnOpen.ts' gate).
+    expect(readStoredOpen('p1|main')).toBeNull();
+    expect(openStartGate(readStoredOpen('p1|main'))).toBe('wait');
+    expect(mocks.start).not.toHaveBeenCalled();
   });
 });
 

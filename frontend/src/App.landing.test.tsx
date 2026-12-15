@@ -13,11 +13,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-vi.hoisted(() => {
-  // xterm probes a canvas when it is imported, and jsdom has none.
-  HTMLCanvasElement.prototype.getContext = (() => null) as never;
-});
-
 const net = vi.hoisted(() => ({ routes: new Map<string, unknown>() }));
 
 // Answers services/api.ts in memory, as App.routes.test.tsx does: a path with no answer is a 404.
@@ -118,9 +113,9 @@ it('with the chat chosen and a project remembered, a load of / opens the chat, n
   await act(async () => {
     root!.render(<MemoryRouter initialEntries={['/']}><App /><Location /></MemoryRouter>);
   });
-  const inChat = () => where === '/chat' && container.querySelector('.chat-root') != null;
+  const inChat = () => where === '/' && container.querySelector('.chat-root') != null;
   for (let i = 0; i < 300 && !inChat(); i++) await tick();
-  expect(where).toBe('/chat');
+  expect(where).toBe('/');
   expect(container.querySelector('.chat-root')).not.toBeNull();
   expect(errors).toEqual([]);
 });

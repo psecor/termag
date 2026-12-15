@@ -6,7 +6,7 @@
 // reads these instead. projectKind.test.ts checks the traits both files share
 // against the backend's, kind by kind.
 
-export const PROJECT_KINDS = ['normal', 'metaterm', 'automation', 'space-orchestrator'] as const;
+export const PROJECT_KINDS = ['normal', 'metaterm', 'automation', 'automation-checkout', 'space-orchestrator'] as const;
 export type ProjectKind = typeof PROJECT_KINDS[number];
 
 export interface ProjectKindTraits {
@@ -49,6 +49,11 @@ const TRAITS: Record<ProjectKind, ProjectKindTraits> = {
     canHandOff: false, canSwitchAgent: false, hasPaneActions: false, listedAsWork: true, inProjectLists: true, isAutomation: true,
   },
   // Termag's, for a space: Slack drives its main, so nothing a person does to a project applies.
+  'automation-checkout': {
+    runsMainAgent: false, canBranchOff: false, canRenameProject: false, canArchive: false, canShare: false,
+    canHandOff: false, canSwitchAgent: false, hasPaneActions: false, listedAsWork: false, inProjectLists: false,
+    isAutomation: true,
+  },
   'space-orchestrator': {
     runsMainAgent: false, canBranchOff: false, canRenameProject: false, canArchive: false, canShare: false,
     canHandOff: false, canSwitchAgent: false, hasPaneActions: false, listedAsWork: false, inProjectLists: false, isAutomation: false,

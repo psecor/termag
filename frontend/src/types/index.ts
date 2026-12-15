@@ -4,6 +4,8 @@ import type { ProjectKind } from '../utils/projectKind';
 
 /** Where a New session runs when nobody picks a box. */
 export type BoxPlacementPolicy = 'reuse-first' | 'fresh-first';
+/** What Enter does in the chat composer while the agent works: send now, or hold it. */
+export type ChatSendMode = 'steer' | 'queue';
 
 export interface User {
   id: string;
@@ -26,6 +28,16 @@ export interface User {
   boxPlacement?: BoxPlacementPolicy | null;
   /** The org default it beats: what box-placement-policy serves this person. */
   boxPlacementOrg?: BoxPlacementPolicy;
+  /** Settings > Chat: what Enter does while the agent works. */
+  chatSendMode?: ChatSendMode;
+  /** Settings > Chat, Idle compaction. Absent while chat-idle-compaction-enabled is off. */
+  idleCompaction?: boolean;
+  /** Beside idleCompaction: whether it's their own choice (User.idleCompaction set), not chat-idle-compaction-default's. */
+  idleCompactionChosen?: boolean;
+  /** Beside idleCompaction: their Full access chats are compacted too (chat-idle-compaction-full-access-enabled). */
+  idleCompactionFullAccess?: boolean;
+  /** Settings > Lab, Start in Lab: the bare address opens Lab. Absent while start-in-lab-enabled is off. */
+  startInLab?: boolean;
   /**
    * Their My files space's name, null until it's made or chosen.
    * Absent while project-files-enabled is off, as myFilesOnBoxes is.
@@ -47,8 +59,14 @@ export interface User {
    * onboarding-refresh-enabled is on for this user; null until chosen.
    */
   uiMode?: 'simple' | 'full' | null;
-  /** Lab's toast recommending termag's chat was answered; present only under chat-ui-nudge-enabled. */
+  /** Lab's toast recommending termag's chat was answered. */
   chatNudgeDismissed?: boolean;
+  /**
+   * Try early: the opt-in flags this person switched on, and off, for
+   * themselves. Their flag context carries both, as the server's does. Absent on older backends.
+   */
+  earlyAccess?: string[];
+  earlyAccessOff?: string[];
 }
 
 export type WorkflowType = 'agent' | 'data';
@@ -70,27 +88,60 @@ export interface Workflow {
   workstreamId?: string;
 }
 
+/** One repository's checkout (backend chatGitState.ts CheckoutEntry). */
+export interface WorkstreamCheckout {
+  /** Its directory in a multi-repo project; null in a single-repository one. */
+  repo: string | null;
+  /** null: a detached HEAD. */
+  branch: string | null;
+  head: string | null;
+  /** origin's default branch, which aheadOfBase counts against. */
+  base: string | null;
+  /** 0 on a detached HEAD: HEAD is a commit of the default branch. */
+  aheadOfBase: number | null;
+}
+
+export interface SessionIcon {
+  choice: 'auto' | 'emoji' | 'image';
+  imageId: string | null;
+  src: string | null;
+  emoji?: string;
+}
+
 export interface Workstream {
   id: string;
   projectId: string;
   name: string;
+  /** The branch the session was created on (never updated); the branch line shows `checkout` when there is one. */
   branch: string;
+  /**
+   * Each repository's checkout at the chat's last turn end, by position (backend services/chatGitState.ts):
+   * the live branch, or a detached HEAD. Absent before one was recorded and from older orchestrators.
+   */
+  checkout?: WorkstreamCheckout[];
   slackChannelId?: string | null;
   archived: boolean;
   /** Claude's own title for the workstream's chat session, or a person's rename; null before its first. */
   sessionTitle?: string | null;
   /** Who set sessionTitle: `person` (a rename) or `claude`; null from before it was kept (chat/sessionTitle.ts). */
   sessionTitleSource?: string | null;
+  icon?: SessionIcon;
   /** Its chat has a stored transcript; absent from orchestrators before it. */
   hasTranscript?: boolean;
   /** On main: working time was banked for it, an agent's turns or typing in its panes; absent elsewhere and from older orchestrators. */
   hasTurns?: boolean;
+  /** Messages held on the orchestrator for its chat to come up (a new session's first message); absent for none. */
+  heldWaiting?: number;
   /** The space this chat belongs to, fixed when it started (backend services/chatSpace.ts); null for none. */
   spaceId?: string | null;
   /** When that was decided; unset only from an older backend, before the chat's first listing. */
   spaceFixedAt?: string | null;
   /** When its owner archived it from a space's Files (chat-nested-agents-enabled); null or absent: listed there. */
   explorerArchivedAt?: string | null;
+  /** When its owner kept this agent (an ask's chat, a spawned session) as a session of its own; null or absent: it isn't. */
+  keptAsSessionAt?: string | null;
+  /** The ask came from a managed automation checkout outside the regular project list. */
+  automationAsk?: boolean;
   /** The ask thread whose chat this is; absent on every other workstream. */
   askThread?: {
     id: string; title: string | null;
@@ -99,7 +150,13 @@ export interface Workstream {
     /** The workstream and repository the thread asks, which a follow-up names; absent from older orchestrators. */
     workstream?: string; repoName?: string | null;
   } | null;
+  /** When the session was made, despite its name (the server never moves it on activity). */
   lastActiveAt: string;
+  /**
+   * When it last had real activity, by the server (a turn starting, running or ending, a message sent; never a park):
+   * null before any, absent from an orchestrator that doesn't keep it.
+   */
+  lastActivityAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -140,8 +197,17 @@ export interface Project {
   workstreams: Workstream[];
   ownerUsername?: string;
   role?: 'owner' | 'collaborator';
+  /**
+   * Multiplayer chat: this is one chat someone invited the person into, built in the
+   * browser from GET /api/chat-memberships (chat/chatMemberships.ts memberChatProject), never from the project
+   * list. Its role is 'collaborator', so every owner-only control stays hidden; this hides what a project share
+   * has and a member doesn't (Lab, the side panel, the model, the context actions).
+   */
+  chatMember?: { memberId: string; ownerId: string; ownerName: string; canApprove: boolean };
   /** The owner's chat trust tick (Project.chatTrustedAt): only on the owner's own projects. */
   chatTrusted?: boolean;
+  /** Its "Act as an orchestrator" (Project.chatOrchestrator), which a worktree session's switch starts on: only on the owner's own. */
+  chatOrchestrator?: boolean;
   // 'metaterm' = the per-user pinned control-tower singleton; 'automation' = a
   // project whose runs a schedule starts; 'space-orchestrator' =
   // a space's Slack orchestrator, never listed (utils/projectKind.ts); absent/'normal' otherwise.
@@ -204,6 +270,8 @@ export interface Instance {
   // resize to a type with more RAM than it launched with turns it off.
   hibernationConfigured?: boolean;
   hibernatedAt?: string | null;
+  // When the box went down (stopped or hibernated), as Instance.downSince; null while it's up. Absent from older orchestrators.
+  downSince?: string | null;
   // The 60-day refresh resumed this box and will hibernate it again.
   rehibernatePending?: boolean;
   repoPromptDismissedAt?: string | null;
@@ -366,6 +434,12 @@ export interface AgentStatus {
   rateLimited?: string | null;
   /** When the agent last came to rest (working/waiting → idle/not_running); ISO. Drives the unseen-stop marker. */
   stoppedAt?: string | null;
+  /**
+   * When it last had activity by its status (a write while it is, or was, working: a turn starting, running or ending),
+   * never a park; the live counterpart of Workstream.lastActivityAt. Absent from an orchestrator that doesn't send it,
+   * and on an entry restored after a restart until its next turn.
+   */
+  activeAt?: string | null;
   /** When the session entered this status, as the status frame carries it (backend statusSince); ISO. The sidebar card's time in status. */
   statusSince?: string | null;
   /** "Just opened/merged a PR" — the natural moment to compact or clear context. */

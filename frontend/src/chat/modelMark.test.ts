@@ -23,6 +23,8 @@ describe('modelMarkFor', () => {
   it("is the harness's own maker otherwise, Claude included", () => {
     expect(modelMarkFor(project({ provider: 'claude-chat' }), null, 'claude-chat')).toEqual({ maker: 'claude', label: 'Claude' });
     expect(modelMarkFor(project({ provider: 'codex' }), null, 'codex')).toEqual({ maker: 'codex', label: 'Codex' });
+    // A simple-UI chat on Codex's GPT models wears OpenAI's mark too.
+    expect(modelMarkFor(project({ workstreamId: 'w1', provider: 'codex-chat', model: 'gpt-6.2-sol' }), 'w1', 'codex-chat')).toEqual({ maker: 'codex', label: 'Codex' });
     expect(modelMarkFor(project(), null, 'cursor-chat')).toEqual({ maker: 'cursor', label: 'Cursor' });
     expect(modelMarkFor(project(), null, 'devin-chat')).toEqual({ maker: 'devin', label: 'Devin' });
     expect(modelMarkFor(project(), null, 'devin').maker).toBe('devin');

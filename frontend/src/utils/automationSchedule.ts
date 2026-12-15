@@ -45,21 +45,24 @@ export function presetToCron(i: PresetInput): string | null {
 
 /** The preset a stored cron came from, so the edit form opens on it rather than on "Custom". */
 export function cronToPreset(cron: string): PresetInput {
-  const f = cron.trim().split(/\s+/);
-  const time = (h: string, m: string) => `${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
-  if (f.length === 5 && /^\d+$/.test(f[0]) && f[2] === '*' && f[3] === '*') {
-    if (f[1] === '*' && f[0] === '0' && f[4] === '*') return { preset: 'hourly', time: '09:00', weekday: 1, cron };
-    if (/^\d+$/.test(f[1])) {
-      if (f[4] === '*') return { preset: 'daily', time: time(f[1], f[0]), weekday: 1, cron };
-      if (f[4] === '1-5') return { preset: 'weekdays', time: time(f[1], f[0]), weekday: 1, cron };
-      if (/^[0-6]$/.test(f[4])) return { preset: 'weekly', time: time(f[1], f[0]), weekday: Number(f[4]), cron };
+  const fields = cron.trim().split(/\s+/);
+  const [minuteField, hourField, day, month, weekday] = fields;
+  const minute = Number(minuteField);
+  const hour = Number(hourField);
+  if (fields.length === 5 && /^\d+$/.test(minuteField) && minute < 60 && day === '*' && month === '*') {
+    if (hourField === '*' && minute === 0 && weekday === '*') return { preset: 'hourly', time: '09:00', weekday: 1, cron };
+    if (/^\d+$/.test(hourField) && hour < 24) {
+      const time = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+      if (weekday === '*') return { preset: 'daily', time, weekday: 1, cron };
+      if (weekday === '1-5') return { preset: 'weekdays', time, weekday: 1, cron };
+      if (/^[0-6]$/.test(weekday)) return { preset: 'weekly', time, weekday: Number(weekday), cron };
     }
   }
   return { preset: 'custom', time: '09:00', weekday: 1, cron };
 }
 
 /** A cron in words where its shape is a preset's; the expression itself otherwise. */
-export function describeSchedule(cron: string, timezone: string): string {
+export function describeSchedule(cron: string, timezone: string | null): string {
   const p = cronToPreset(cron);
   const tz = timezone ? ` (${timezone})` : '';
   switch (p.preset) {
@@ -77,10 +80,11 @@ export function browserTimezone(): string {
 }
 
 /** "Mon 09:00" (this week) or "20 Oct 09:00": a run or occurrence as the sidebar and the run table name it. */
-export function occurrenceShort(iso: string, timezone: string, now: Date = new Date()): string {
+export function occurrenceShort(iso: string, timezone: string | null | undefined, now: Date = new Date()): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  const opts: Intl.DateTimeFormatOptions = { timeZone: timezone || undefined, hour: '2-digit', minute: '2-digit', hour12: false };
+  // No zone (an automation with no schedule trigger) is UTC, as the server's run names and the sidebar's runLabel read it.
+  const opts: Intl.DateTimeFormatOptions = { timeZone: timezone || 'UTC', hour: '2-digit', minute: '2-digit', hour12: false };
   const near = Math.abs(d.getTime() - now.getTime()) < 6 * 24 * 60 * 60_000;
   try {
     if (near) return new Intl.DateTimeFormat('en-GB', { ...opts, weekday: 'short' }).format(d).replace(',', '');
@@ -108,8 +112,8 @@ export const RUN_STATE_LABEL: Record<string, string> = {
 };
 
 /** The sidebar subtitle under an automation: next run, then the last run's state. */
-export function automationSubtitle(a: { nextRunAt: string | null; enabled: boolean; pausedReason: string | null; lastRun: { state: string; finishedAt: string | null; startedAt: string | null; reasonLabel: string | null } | null }, timezone: string, now: Date = new Date()): string {
-  if (a.pausedReason) return `paused: ${a.pausedReason === 'consecutive_failures' ? 'kept failing' : a.pausedReason === 'box_gone' ? 'the box is gone' : a.pausedReason}`;
+export function automationSubtitle(a: { nextRunAt: string | null; enabled: boolean; pausedReason: string | null; lastRun: { state: string; finishedAt: string | null; startedAt: string | null; reasonLabel: string | null } | null }, timezone: string | null, now: Date = new Date()): string {
+  if (a.pausedReason) return `paused: ${a.pausedReason === 'consecutive_failures' ? 'kept failing' : a.pausedReason === 'box_gone' ? 'the box is gone' : a.pausedReason === 'runner_left' ? 'its creator left the project' : a.pausedReason}`;
   const parts: string[] = [];
   if (!a.enabled) parts.push('off');
   else if (a.nextRunAt) parts.push(`next ${occurrenceShort(a.nextRunAt, timezone, now)}`);
@@ -167,4 +171,19 @@ export function boxStartFailuresLabel(f: { count: number; since: string | null; 
   if (!f || f.count <= 0) return null;
   const times = f.count === 1 ? 'once' : `${f.count} times`;
   return `Couldn't start its box ${times}${f.since ? `, first ${agoLabel(f.since, now)}` : ''}${f.lastError ? ` (${f.lastError})` : ''}`;
+}
+
+type Triggered = { schedule: string | null; timezone: string | null; triggers?: Array<{ kind: string }>; triggersLabel?: string };
+
+/** Whether an automation's triggers are the one schedule the forms edit (always, from a server before triggers). */
+export function oneSchedule(a: Triggered): boolean {
+  if (!a.triggers) return !!a.schedule;
+  // One schedule beside any incoming webhooks, which the form leaves as they are (PATCH keeps webhook triggers).
+  return a.triggers.filter(t => t.kind === 'schedule').length === 1 && a.triggers.every(t => t.kind === 'schedule' || t.kind === 'webhook') && !!a.schedule;
+}
+
+/** What starts an automation, in words: its one schedule as describeSchedule says it, else the server's words for all its triggers. */
+export function triggersWords(a: Triggered): string {
+  if (a.schedule && oneSchedule(a) && (a.triggers?.length ?? 1) === 1) return describeSchedule(a.schedule, a.timezone);
+  return a.triggersLabel || (a.schedule ? describeSchedule(a.schedule, a.timezone) : 'no triggers');
 }

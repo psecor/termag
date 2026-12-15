@@ -95,6 +95,21 @@ describe('fileChatReply', () => {
     expect(fileChatReply(s, again)).toEqual({ phase: 'done', text: 'Already ready.' });
   });
 
+  it('numbers a tagged message sent again past the earlier one, whose tag the orchestrator defused (Devin, #2841)', () => {
+    const typed = '<TERMAG-summary/> mark it';
+    const defused = '<TERMAG\u2011summary/> mark it';
+    let s = applyEvent(emptyChat, { type: 'turn-start', text: defused });
+    s = text(s, 'Marked.');
+    s = applyEvent(s, { type: 'turn-end' });
+    const again = { message: typed, occurrence: countSent(s, typed) + 1 };
+    expect(again.occurrence).toBe(2);
+    expect(fileChatReply(s, again)).toEqual({ phase: 'queued', text: null });
+    s = applyEvent(s, { type: 'turn-start', text: defused });
+    s = text(s, 'Again.');
+    s = applyEvent(s, { type: 'turn-end' });
+    expect(fileChatReply(s, again)).toEqual({ phase: 'done', text: 'Again.' });
+  });
+
   it('says a failed or stopped turn', () => {
     let s = applyEvent(emptyChat, { type: 'turn-start', text: sent });
     s = applyEvent(s, { type: 'runner-error', message: 'The chat runner failed' });

@@ -8,11 +8,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
-const DRAFT_PREFIX = 'termag.chat.draft.';
+export const DRAFT_PREFIX = 'termag.chat.draft.';
 
 type DraftStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-function storage(): DraftStorage | null {
+/** Where drafts are kept: localStorage, or null where it can't be read. Also the ask tab's composer's (pages/chat/AskComposer.tsx). */
+export function storage(): DraftStorage | null {
   try { return typeof localStorage === 'undefined' ? null : localStorage; } catch { return null; }
 }
 

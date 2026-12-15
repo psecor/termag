@@ -7,6 +7,8 @@
 // the project, the box feed, and the full UI's PR pipeline (useSessionPr.ts).
 // With simple-ui-inflight-changes-enabled, Changes also lists what the agent has
 // changed and not committed or not pushed yet, from the box (useSessionChanges.ts).
+// With pr-receipts-enabled, the PR's author also sees what it cost under it, the PR page's receipt chip
+// (PrReceipt.tsx); anyone else sees nothing new.
 import React, { useSyncExternalStore } from 'react';
 import { Button } from '@launchpad-ui/components';
 import { EnvironmentSection } from '../../components/EnvironmentSection';
@@ -22,6 +24,8 @@ import { useSessionPr } from './useSessionPr';
 import { useSessionChanges } from './useSessionChanges';
 import { fileKind, inflightGroups, noPrChangesText } from '../../chat/inflightChanges';
 import { FLAGS, useFlag } from '../../flags';
+import { checkoutLine } from '../../chat/checkoutLabel';
+import { PrReceiptChip } from './PrReceipt';
 
 const CHANGE_KIND: Record<string, string> = { ADDED: 'A', DELETED: 'D', RENAMED: 'R', COPIED: 'C', CHANGED: 'M', MODIFIED: 'M' };
 const BOX_STATE: Record<InstanceStatus, { text: string; status: 'pass' | 'waiting' | 'off' | 'fail' }> = {
@@ -96,7 +100,8 @@ export function SessionContextCard({ project, workstream, onOpenPr, agents }: { 
   const boxState = box ? BOX_STATE[box.status] as (typeof BOX_STATE)[InstanceStatus] | undefined : undefined;
   const repo = repoSlug(project.repoUrl);
   const wsRow = project.workstreams?.find(w => w.name === workstream);
-  const branch = wsRow?.branch ?? null;
+  const branchLine = checkoutLine(wsRow);
+  const branch = branchLine.text;
   const { row, overview, loading, overviewFailed } = useSessionPr(project.id, workstream);
   // Read from the worktree on the PR's branch when there is a PR, else the workstream's checkout.
   const inflightOn = useFlag(FLAGS.inflightChanges, false);
@@ -122,7 +127,12 @@ export function SessionContextCard({ project, workstream, onOpenPr, agents }: { 
           )}
           <div className="ctx-row ctx-row-space"><ChatSpaceChip place={{ instanceId: project.instanceId ?? null, spaceId: wsRow?.spaceId, spaceFixed: wsRow?.spaceFixedAt != null }} /></div>
           {repo && <div className="ctx-row"><Icon name="code" size="medium" aria-hidden="true" /><span>{repo}</span></div>}
-          {branch && <div className="ctx-row"><Icon name="arrow-merge" size="medium" aria-hidden="true" /><code>{branch}</code></div>}
+          {branch && (
+            <div className="ctx-row" data-tip={branchLine.tip ?? undefined}>
+              <Icon name="arrow-merge" size="medium" aria-hidden="true" /><code>{branch}</code>
+              {branchLine.more > 0 && <span className="ctx-branch-more">+{branchLine.more}</span>}
+            </div>
+          )}
         </div>
       </section>
       <EnvironmentSection project={project} workstream={workstream} />
@@ -165,7 +175,12 @@ export function SessionContextCard({ project, workstream, onOpenPr, agents }: { 
           <>
             <Button variant="minimal" className="ctx-pr" onPress={onOpenPr} isDisabled={!onOpenPr}>
               <span className="ctx-pr-state" data-state={overview?.state?.toLowerCase() ?? (row.mergedAt ? 'merged' : 'open')} aria-hidden="true">
-                <Icon name="arrow-merge" size="medium" />
+                {overview?.state === 'MERGED' || (!overview && row.mergedAt) ? <Icon name="arrow-merge" size="medium" /> : (
+                  // LaunchPad has no pull-request icon; use Octicons' git-pull-request shape.
+                  <svg data-icon="git-pull-request" width="20" height="20" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm0 9.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm8.25.75a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Z" />
+                  </svg>
+                )}
               </span>
               <span className="ctx-pr-text">
                 <span className="ctx-pr-title">{overview?.title ?? row.title}</span>
@@ -177,6 +192,7 @@ export function SessionContextCard({ project, workstream, onOpenPr, agents }: { 
               </span>
               <Icon name="chevron-right" size="medium" className="ctx-pr-go" aria-hidden="true" />
             </Button>
+            {row.repo && row.number != null && <div className="pr-receipt-card-row"><PrReceiptChip repo={row.repo} number={row.number} refresh={overview} /></div>}
             {overview && open && <GateList pr={overview} />}
           </>
         ) : <p className="ctx-empty">{loading ? 'Looking for it…' : 'No pull request yet'}</p>}

@@ -3,7 +3,7 @@
 // stand-ins for svg-pan-zoom and Hammer.js that record what reaches them.
 // svg-pan-zoom zooms on any wheel event that reaches its own listener on the
 // SVG, so "the wheel zooms" is "the wheel reached it". The same checks run
-// in Chromium against the e2e stack (improve-termag:artifacts/mermaid/).
+// in Chromium against the e2e stack.
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_DIAGRAM_THEME, diagramDocument, PAN_ZOOM_OPTIONS, type FrameMode } from './mermaid';
 

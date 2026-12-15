@@ -11,6 +11,9 @@ import type { SpaceView, SpaceWriteCondition } from '../services/api';
 import { roleAtLeast, spaceFileLink } from '../utils/spaces';
 import { formatFileSize } from './chatTextFiles';
 
+/** The box's raw upload limit (backend services/chatFiles.ts). Spaces apply their own limits. */
+const MAX_BOX_FILE_BYTES = 20 * 1000 * 1000;
+
 /** The folder of a space that chat attachments go under. */
 export const SPACE_ATTACHMENTS_DIR = 'attachments';
 
@@ -78,6 +81,101 @@ export interface KeptChatFile {
 /** How a file is under way: bytes sent so far, and to which space (null: to the box). */
 export interface UploadProgress { sent: number; space: string | null }
 
+/** The answers a chat gives while it is still coming up (backend routes/chat.ts WAITS_FOR_CODES). */
+const WAITING_CODES = new Set(['offline', 'setup']);
+
+/**
+ * Why a chat will never take a file now, or null while it may come up: its project's setup failed, or its box failed
+ * or is quarantined (backend routes/chat.ts neverUpReason). A setup still cloning answers the same `setup` code, so
+ * this is what tells a retry that will pass from one that never will.
+ */
+export function chatNeverUpMessage(
+  setupStatus: string | null | undefined, setupError: string | null | undefined, boxStatus: string | null | undefined,
+): string | null {
+  if (boxStatus === 'quarantined') return "This chat's box is quarantined, so it can't take messages";
+  if (boxStatus === 'failed') return "This chat's box failed to launch. Start a new session to try again";
+  if (setupStatus === 'failed') return `This project's setup failed${setupError ? `: ${setupError.slice(0, 200)}` : ''}. Start a new session to try again`;
+  return null;
+}
+
+export interface WaitForChatFile<T> {
+  /** A check that the chat can take it, sent without the file's bytes (chatApi.turnStatus): it rejects with the chat's refusal while it can't. */
+  ready: () => Promise<unknown>;
+  /** Sends the file's bytes, once the chat is ready. */
+  put: () => Promise<T>;
+  /** Said when the file has to wait for the chat. */
+  waiting: () => void;
+  /** Why the chat will never take it now (chatNeverUpMessage), or null while it may come up. */
+  never?: () => string | null;
+  /**
+   * Whether the chat's box reports itself ready to take bytes: false while it is stopped, starting or going down, and
+   * null while the box list has no word on it yet. A status route can answer 200 from a stored transcript while the
+   * box is offline, so this is what holds the bytes back until the box can take them (Cursor on #2837).
+   */
+  up?: () => boolean | null;
+  /** Milliseconds between readiness checks (3s in the app). */
+  delayMs?: number;
+  /** Readiness checks before giving up (100: about five minutes). */
+  tries?: number;
+}
+
+/** Whether a box status says it can take a file now; null when the list has no word on the box yet. */
+export function boxTakesFiles(status: string | null | undefined): boolean | null {
+  if (status == null) return null;
+  return status === 'ready';
+}
+
+/** A refusal's code and message, where the request answered with one. */
+function refusalOf(err: unknown): { code?: string; error?: string } | undefined {
+  return (err as { response?: { data?: { code?: string; error?: string } } })?.response?.data;
+}
+
+/**
+ * Waits for a chat to come up on a cheap status check, then sends the file's bytes once. A retryable refusal of the
+ * upload puts the wait back on the status check rather than resending the file (Devin on #2837); a setup that failed,
+ * or a box that is gone, is never retried, and neither is a file resent to a box that is still offline (Cursor on #2837).
+ */
+export async function waitForChatFile<T>({ ready, put, waiting, never, up = () => true, delayMs = 3000, tries = 100 }: WaitForChatFile<T>): Promise<T> {
+  // Once the bytes have been refused, only send them again when the box affirmatively reports ready: a readiness
+  // check alone can keep answering 200 from a stored transcript while the box is offline, and would resend the file
+  // on every poll (Cursor on #2837). A box known to be down is not sent them even once: the wait wakes it instead.
+  let triedPut = false;
+  for (let n = 0; n <= tries; n++) {
+    let refused: { code?: string; error?: string } | undefined;
+    const upNow = up();
+    if (upNow === false) {
+      // The box itself says it isn't up: wait without offering it the bytes.
+      refused = { code: 'offline' };
+    } else {
+      try {
+        await ready();
+      } catch (err) {
+        refused = refusalOf(err);
+        // The readiness check is advisory: only a refusal that says the chat is still coming up holds the bytes back.
+        // A probe failing for a reason of its own (a server without the status route, say) must not stop an upload
+        // the put itself would take (Cursor on #2837).
+        if (!WAITING_CODES.has(refused?.code ?? '')) refused = undefined;
+      }
+      // The first attempt goes (a box with no word saying it is down may take it); a later one waits for the box to
+      // say it is up, so a refused file is not sent again on every poll.
+      if (!refused && (!triedPut || upNow === true)) {
+        triedPut = true;
+        try {
+          return await put();
+        } catch (err) {
+          refused = refusalOf(err);
+          if (!WAITING_CODES.has(refused?.code ?? '')) throw new Error(refused?.error ?? 'the upload failed');
+        }
+      }
+    }
+    const why = never?.();
+    if (why) throw new Error(why);
+    waiting();
+    if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+  throw new Error('The chat did not come up in time');
+}
+
 type ChatFileSpace = Pick<SpaceView, 'name' | 'role' | 'readOnly' | 'usedBytes' | 'quotaBytes'>;
 
 export interface KeepChatFileDeps {
@@ -91,14 +189,25 @@ export interface KeepChatFileDeps {
    * upload is tried and the orchestrator's own checks decide.
    */
   current?: (space: string) => Promise<ChatFileSpace>;
+  /**
+   * Whether the chat's box can read `space` (explicitly granted, inherited or listed: chat/chatSpaces.ts
+   * boxSpaceIndex over the spaces API's box list). A file is named to the agent as `space:path`, which only
+   * works from a box that reaches the space, so where this says no the box keeps the file instead. Absent: asked of no one.
+   */
+  boxReaches?: (space: string) => Promise<boolean>;
   /** services/spaceTransfer.ts uploadFile. */
   toSpace: (space: string, path: string, file: File, onProgress: (sent: number) => void, signal: AbortSignal | undefined, condition: SpaceWriteCondition) => Promise<void>;
   /** Today's upload to the box (POST …/chat/files), which says when it waits for the box to wake. */
-  toBox: (file: File, waiting: () => void) => Promise<{ path: string; name: string; size: number }>;
+  toBox?: (file: File, waiting: () => void) => Promise<{ path: string; name: string; size: number }>;
   /** The page's origin and base (Vite's BASE_URL), for the file's link. */
   origin: string;
   base: string;
   now?: () => Date;
+}
+
+/** Why a file isn't put in a space the chat's box can't read. */
+export function boxCantReach(space: string): string {
+  return `${space} isn't shared with this chat's box`;
 }
 
 /** An upload error's words: the orchestrator's `error`, or the error's message. */
@@ -117,7 +226,9 @@ function reasonOf(err: unknown): string {
 export async function keepChatFile(file: File, waiting: () => void, progress: (p: UploadProgress) => void, deps: KeepChatFileDeps): Promise<KeptChatFile> {
   const space = await deps.space;
   let fellBack: string | undefined;
-  if (space) {
+  const unreached = space != null && deps.boxReaches != null && !(await deps.boxReaches(space.name));
+  if (space && unreached) fellBack = boxCantReach(space.name);
+  if (space && !unreached) {
     let refusal = spaceUploadRefusal(space, file.size);
     // The list's snapshot may be stale (room freed, role raised): its refusal
     // isn't the last word. The space as it is now decides; where that can't be
@@ -141,9 +252,11 @@ export async function keepChatFile(file: File, waiting: () => void, progress: (p
     } else {
       fellBack = refusal;
     }
-    progress({ sent: 0, space: null });
   }
+  if (space && !unreached) progress({ sent: 0, space: null });
   try {
+    if (!deps.toBox) throw new Error('This chat’s box can’t keep files');
+    if (file.size > MAX_BOX_FILE_BYTES) throw new Error(`${formatFileSize(file.size)} exceeds the box’s ${formatFileSize(MAX_BOX_FILE_BYTES)} file limit`);
     const kept = await deps.toBox(file, waiting);
     return fellBack ? { ...kept, fellBack } : kept;
   } catch (err) {

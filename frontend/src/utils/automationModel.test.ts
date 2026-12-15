@@ -1,16 +1,31 @@
 import { describe, expect, it } from 'vitest';
 import { chatModelOptions } from '../chat/composer';
-import { automationModelBody, automationModelId, automationModelOptions } from './automationModel';
+import { automationModelBody, automationModelGroups, automationModelId, automationModelOptions } from './automationModel';
 
 const KIMI = 'accounts/fireworks/models/kimi-k3';
 
 describe('automationModelId', () => {
+  it('reads a saved Codex row and sends the same selection on edit', () => {
+    const id = automationModelId({ chatProvider: 'codex-chat', backend: null, model: 'gpt-6.2-astra' });
+    expect(id).toBe('codex:gpt-6.2-astra');
+    expect(automationModelBody(id)).toEqual({ backend: 'codex', model: 'gpt-6.2-astra' });
+  });
   it('reads the view as the pickers do: no model on Claude is Sonnet, as a run with none starts', () => {
     expect(automationModelId({})).toBe('sonnet');
     expect(automationModelId({ backend: null, model: null })).toBe('sonnet');
     expect(automationModelId({ backend: null, model: 'opus' })).toBe('opus');
     expect(automationModelId({ backend: 'fireworks', model: KIMI })).toBe(`fireworks:${KIMI}`);
     expect(automationModelId({ backend: 'fireworks', model: null })).toBe('fireworks:');
+  });
+  it('round-trips a Gateway model and groups it under Vercel', () => {
+    const model = 'meta/muse-ember';
+    const id = automationModelId({ backend: 'vercel', model });
+    expect(id).toBe(`vercel:${model}`);
+    expect(automationModelBody(id)).toEqual({ backend: 'vercel', model });
+    const options = chatModelOptions([], [], [{ id: model, label: 'Muse Ember' }], 'claude');
+    expect(automationModelGroups(options)).toMatchObject([
+      { label: 'Claude' }, { label: 'Vercel AI Gateway', models: [{ id }] },
+    ]);
   });
 });
 

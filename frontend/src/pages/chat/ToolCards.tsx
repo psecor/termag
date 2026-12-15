@@ -1,19 +1,103 @@
 // Tool calls in an SDK chat: one card per call, led by what the call says it
 // is for, and a run of consecutive calls folded into one row
 // (chat/toolRuns.ts) that opens to its cards.
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@launchpad-ui/components';
 import { RunTime, ToolTime } from './ChatTimes';
-import { toolSummary } from '../../chat/sdkChat';
+import { toolSummary, type ToolResultRef } from '../../chat/sdkChat';
 import { useToolGroupAnswer } from '../../chat/toolGroupHeadings';
 import { alwaysShown, runHeading, runSummary, toolIntent, type ToolItem } from '../../chat/toolRuns';
 import { AgentCallRow, isAgentRow, SubagentsContext } from './Subagents';
 import { AskCallRow, AsksContext, AsksLine, isAskRow } from './Asks';
+import { LP_THEME } from '../../launchpad/theme';
+
+/**
+ * Loads a tool_result's whole body, which a history page carried only a head
+ * of (agent chat-tool-result-v1). SdkChatView provides it from the chat, so a
+ * card can ask for the rest. `found: false` once the transcript no longer has
+ * it; `truncated` when the box's own read limit cut it short.
+ */
+export type ToolResultLoader = (ref: ToolResultRef) => Promise<
+  { found: false } | { found: true; text: string; chars: number; truncated: boolean }
+>;
+export const ToolResultContext = createContext<ToolResultLoader | null>(null);
+
+/** How much of a loaded body a card draws at a time (see `ToolResult`). */
+const WHOLE_STEP = 200_000;
+
+/** A body's size for the button: characters are close enough to bytes at this scale. */
+function sizeLabel(chars: number): string {
+  if (chars >= 1024 * 1024) return `${(chars / (1024 * 1024)).toFixed(1)} MB`;
+  if (chars >= 1024) return `${Math.round(chars / 1024)} KB`;
+  return `${chars} characters`;
+}
+
+/**
+ * A call's result, and, when the page carried only its first 16 KB, the
+ * button that asks the box for the rest. The whole body is kept here, so it
+ * stays loaded while the card is open, but it is drawn `WHOLE_STEP` characters
+ * at a time and "Show more" brings the rest: the box can hand back 4 MiB, and
+ * one text node that big is laid out again on every render of the card, on the
+ * page whose load time this change is about. A short body is drawn whole at
+ * once; nothing is ever cut, only revealed.
+ */
+function ToolResult({ result, resultRef }: { result: string | null; resultRef?: ToolResultRef }) {
+  const load = useContext(ToolResultContext);
+  const [whole, setWhole] = useState<{ text: string; truncated: boolean } | null>(null);
+  const [drawn, setDrawn] = useState(WHOLE_STEP);
+  const [gone, setGone] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const shown = useMemo(() => (whole ? whole.text.slice(0, drawn) : null), [whole, drawn]);
+  const rest = whole ? whole.text.length - (shown?.length ?? 0) : 0;
+  const fetchWhole = () => {
+    if (!load || !resultRef) return;
+    setLoading(true);
+    setFailure(null);
+    load(resultRef)
+      .then(r => {
+        if (r.found) {
+          setWhole({ text: r.text, truncated: r.truncated });
+          setDrawn(WHOLE_STEP);
+        } else setGone(true);
+      })
+      .catch((err: unknown) => setFailure(err instanceof Error ? err.message : String(err)))
+      .finally(() => setLoading(false));
+  };
+  return (
+    <>
+      <pre className="sdk-tool-result">{shown ?? (result || '(no output)')}</pre>
+      {rest > 0 && (
+        <div className="sdk-tool-note sdk-tool-more">
+          <span>
+            Showing the first {shown!.length.toLocaleString()} of {whole!.text.length.toLocaleString()} characters.
+          </span>
+          <Button variant="minimal" size="small" className={LP_THEME} onPress={() => setDrawn(d => d + WHOLE_STEP)}>
+            {`Show ${Math.min(WHOLE_STEP, rest).toLocaleString()} more characters`}
+          </Button>
+        </div>
+      )}
+      {resultRef && load && !whole && !gone && (
+        <div className="sdk-tool-note sdk-tool-more">
+          <span>Only the start of this output came with the chat.</span>
+          {/* Its own lp-theme: the chat root carries one only under the chrome refresh, and an ask's tab is not in it. */}
+          <Button variant="minimal" size="small" className={LP_THEME} onPress={fetchWhole} isDisabled={loading}>
+            {loading ? 'Loading full output…' : `Load full output · ${sizeLabel(resultRef.chars)}`}
+          </Button>
+          {failure && <span role="status">{failure}</span>}
+        </div>
+      )}
+      {resultRef && gone && <div className="sdk-tool-note">The full output is no longer in the transcript.</div>}
+      {whole?.truncated && <div className="sdk-tool-note">Stopped at the box&rsquo;s read limit.</div>}
+    </>
+  );
+}
 
 /**
  * A skill Claude loaded, as one closed row: "Used skill `termag-spaces`".
  * Its instructions (the SKILL.md Claude Code feeds it) open underneath.
  */
-export function SkillCard({ name, text, state = 'done' }: { name: string | null; text: string | null; state?: 'running' | 'error' | 'done' }) {
+export function SkillCard({ name, text, state = 'done', resultRef }: { name: string | null; text: string | null; state?: 'running' | 'error' | 'done'; resultRef?: ToolResultRef }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="sdk-tool sdk-skill" data-state={state}>
@@ -25,7 +109,7 @@ export function SkillCard({ name, text, state = 'done' }: { name: string | null;
       </button>
       {open && (
         <div className="sdk-tool-body">
-          {text ? <pre className="sdk-tool-result">{text}</pre> : <div className="sdk-tool-note">No instructions came back</div>}
+          {text ? <ToolResult result={text} resultRef={resultRef} /> : <div className="sdk-tool-note">No instructions came back</div>}
         </div>
       )}
     </div>
@@ -49,7 +133,7 @@ export function ToolCard({ item }: { item: ToolItem }) {
   if (asks && isAskRow(asks, item)) return <AskCallRow item={item} ui={asks} />;
   const { title, detail } = toolSummary(item.name, item.input);
   const state = !item.done ? 'running' : item.isError ? 'error' : 'done';
-  if (item.name === 'Skill') return <SkillCard name={detail} text={item.skill ?? item.result} state={state} />;
+  if (item.name === 'Skill') return <SkillCard name={detail} text={item.skill ?? item.result} state={state} resultRef={item.skill ? undefined : item.resultRef} />;
   const command = item.name === 'Bash' && detail ? `$ ${detail}` : null;
   // The call's own description leads; the command or path it ran stays beside it.
   const intent = toolIntent(item);
@@ -71,7 +155,7 @@ export function ToolCard({ item }: { item: ToolItem }) {
         <div className="sdk-tool-body">
           {command ? <pre className="sdk-tool-input">{command}</pre>
             : <pre className="sdk-tool-input">{JSON.stringify(item.input, null, 2)}</pre>}
-          {item.result != null && <pre className="sdk-tool-result">{item.result || '(no output)'}</pre>}
+          {item.result != null && <ToolResult result={item.result} resultRef={item.resultRef} />}
           {item.result == null && item.done && <div className="sdk-tool-note">No result (the turn was stopped)</div>}
         </div>
       )}

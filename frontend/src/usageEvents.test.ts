@@ -15,13 +15,13 @@ describe('clientView', () => {
   it('tells the phone client, the simple UI, the workspace and the other pages apart', () => {
     expect(clientView('/m')).toBe('mobile');
     expect(clientView('/m/p/abc')).toBe('mobile');
-    expect(clientView('/chat')).toBe('simple');
-    expect(clientView('/chat/p/abc/main')).toBe('simple');
-    expect(clientView('/')).toBe('full');
-    expect(clientView('/settings')).toBe('full');
-    expect(clientView('/automations')).toBe('other');
+    expect(clientView('/')).toBe('simple');
+    expect(clientView('/p/abc/main')).toBe('simple');
+    expect(clientView('/labs')).toBe('full');
+    expect(clientView('/settings')).toBe('other');
+    expect(clientView('/spawns')).toBe('other');
     expect(clientView('/admin/bugs')).toBe('other');
-    expect(clientView('/mobile-ish')).toBe('full');
+    expect(clientView('/mobile-ish')).toBe('simple');
   });
 });
 

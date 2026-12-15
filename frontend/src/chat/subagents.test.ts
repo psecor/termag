@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { applyEvent, emptyChat, fromHistory, tasksLine, type ChatItem, type ChatState } from './sdkChat';
 import { agentResult, notificationInfo, recentSubagents, reportGist, subagentLine, subagentsOf, subagentsSummary, taskEvent } from './subagents';
 
-const run = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>(applyEvent, from);
+const run = (events: unknown[], from: ChatState = emptyChat) => events.reduce<ChatState>((s, e) => applyEvent(s, e), from);
 const kinds = (items: ChatItem[]) => items.map(i => (i.kind === 'tool' ? `tool:${i.name}` : i.kind));
 
 // Claude Code 2.1.312's own words, from `claude -p --output-format stream-json --verbose` and the session file.

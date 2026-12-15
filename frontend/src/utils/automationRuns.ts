@@ -4,27 +4,28 @@
 // its newest runs, up to RUNS_SHOWN, then "Show all" on its page. Pure, so
 // both UIs share it.
 import type { AgentStatusValue } from '../types';
-import { automationSubtitle, describeSchedule, occurrenceShort } from './automationSchedule';
+import { automationSubtitle, describeSchedule, occurrenceShort, oneSchedule, triggersWords } from './automationSchedule';
 
 /** How many runs an unfolded automation lists before "Show all". */
 export const RUNS_SHOWN = 10;
 
 /** The automation's own page, where every run is. */
 export function automationHref(projectId: string): string {
-  return `/automations/${encodeURIComponent(projectId)}`;
+  return `/labs/automations/${encodeURIComponent(projectId)}`;
 }
 
 /** "Wed 18:00" for `run-20261028-1800` (in the automation's zone), "(2)" after a same-minute rerun; any other name as it is. */
-export function runLabel(name: string, timezone?: string, now?: Date): string {
+export function runLabel(name: string, timezone?: string | null, now?: Date): string {
   const m = /^run-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:-(\d+))?$/.exec(name);
   if (!m) return name;
   const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:00Z`;
   return `${occurrenceShort(iso, timezone ?? 'UTC', now)}${m[6] ? ` (${m[6]})` : ''}`;
 }
 
-/** The folded row's subtitle: the schedule in words, or why it isn't running (paused, off). */
-export function runsSubtitle(a: Parameters<typeof automationSubtitle>[0] & { schedule: string; timezone: string }, now?: Date): string {
+/** The folded row's subtitle: the schedule (or the triggers) in words, or why it isn't running (paused, off). */
+export function runsSubtitle(a: Parameters<typeof automationSubtitle>[0] & Parameters<typeof triggersWords>[0], now?: Date): string {
   if (a.pausedReason || !a.enabled) return automationSubtitle(a, a.timezone, now);
+  if (!a.schedule || !oneSchedule(a) || (a.triggers?.length ?? 1) > 1) return triggersWords(a);
   // An every-N-minutes or every-N-hours cron, which a sidebar row has room to say but describeSchedule spells as cron.
   const every = /^(?:\*\/(\d+) \* |0 \*\/(\d+) )\* \* \*$/.exec(a.schedule.trim().replace(/\s+/g, ' '));
   if (every) return every[1] ? `every ${every[1]} min` : `every ${every[2]} h`;

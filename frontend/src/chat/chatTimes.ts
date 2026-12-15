@@ -1,5 +1,5 @@
-// When things happened in an SDK chat, in the viewer's own timezone: a reply's
-// end ("18:14", "27 Oct 18:14" on another day), a tool call's duration and
+// When things happened in an SDK chat, in the viewer's own timezone: a message's
+// and a reply's stamp (stampParts, in the viewer's locale too), a tool call's duration and
 // end, a run's span, and the live counter on a call still running. The times
 // are the ones the stream and the transcript carry (chat/sdkChat.ts stamps
 // them on the items), never the box's or the server's zone. termag keeps no
@@ -19,9 +19,21 @@ export function timeMs(iso: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/**
+ * Intl formatters by locale and options: constructing one is the costly part, and a streaming reply asks for the
+ * same handful on every update (SdkChatView's TranscriptGroup). A formatter is immutable, so sharing them is safe.
+ */
+const formatters = new Map<string, Intl.DateTimeFormat>();
+function dtf(locale: string | undefined, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${locale ?? ''}\n${JSON.stringify(options)}`;
+  let f = formatters.get(key);
+  if (!f) { f = new Intl.DateTimeFormat(locale, options); formatters.set(key, f); }
+  return f;
+}
+
 function parts(ms: number, timeZone: string, options: Intl.DateTimeFormatOptions): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const p of new Intl.DateTimeFormat('en-GB', { timeZone, hourCycle: 'h23', ...options }).formatToParts(ms)) out[p.type] = p.value;
+  for (const p of dtf('en-GB', { timeZone, hourCycle: 'h23', ...options }).formatToParts(ms)) out[p.type] = p.value;
   return out;
 }
 
@@ -35,7 +47,7 @@ const dayOf = (ms: number, timeZone: string) => {
  * en-US names America's zones, en-GB Europe's; each gives an offset for the rest.
  */
 export function zoneName(ms: number, timeZone: string): string {
-  const name = (locale: string) => new Intl.DateTimeFormat(locale, { timeZone, timeZoneName: 'short' })
+  const name = (locale: string) => dtf(locale, { timeZone, timeZoneName: 'short' })
     .formatToParts(ms).find(p => p.type === 'timeZoneName')?.value ?? '';
   const us = name('en-US');
   if (us && !/^GMT[+-]/.test(us)) return us;
@@ -111,4 +123,57 @@ export function shortSpan(startIso: string, endIso: string, now: number = Date.n
     return `${a}–${p.hour}:${p.minute}`;
   }
   return `${a} – ${b}`;
+}
+
+/**
+ * A message's hover stamp (ChatTimes.tsx MessageStamp), in the viewer's own locale and zone: its date, always, even
+ * today's, and its time, as two parts so a narrow pane can stack them ("Nov 24" over "6:31 PM"); en-GB reads
+ * "24 Nov" and "18:31". The year joins the date when it isn't this year's. `locale` undefined is the browser's.
+ */
+export function stampParts(
+  iso: string, now: number = Date.now(), timeZone: string = viewerTimeZone(), locale?: string,
+): { date: string; time: string } | null {
+  const ms = timeMs(iso);
+  if (ms == null) return null;
+  // Years are compared in the calendar the date is displayed in (fa-IR's Persian year, ja-JP's era), not Gregorian:
+  // a message from the previous Persian year must keep its year even while the Gregorian year is the same.
+  const year = (t: number) => dtf(locale, { timeZone, year: 'numeric' }).format(t);
+  const date = dtf(locale, {
+    timeZone, month: 'short', day: 'numeric', ...(year(ms) !== year(now) && { year: 'numeric' as const }),
+  }).format(ms);
+  const time = dtf(locale, { timeZone, hour: 'numeric', minute: '2-digit' }).format(ms);
+  return { date, time };
+}
+
+/** A stamp's full time on hover, in the same locale: "Tue, Nov 24, 2026, 6:31:08 PM PST". */
+export function fullStamp(iso: string, timeZone: string = viewerTimeZone(), locale?: string): string {
+  const ms = timeMs(iso);
+  if (ms == null) return '';
+  return dtf(locale, {
+    timeZone, weekday: 'short', month: 'short', day: 'numeric', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+  }).format(ms);
+}
+
+/** Just a stamp's clock time, with seconds: "6:34:15 PM", "18:34:15". */
+export function stampClock(iso: string, timeZone: string = viewerTimeZone(), locale?: string): string {
+  const ms = timeMs(iso);
+  return ms == null ? '' : dtf(locale, { timeZone, hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(ms);
+}
+
+/**
+ * Where a transcript draws its stamps, from the width of its scroller's content box (the column is at most
+ * TRANSCRIPT_COLUMN_PX wide with 20 px padding, centred): `gutter` when the room beside the column fits a reply's
+ * stamp, so it goes level with the reply's first line; `footer` when it doesn't, so it opens the reply's footnote;
+ * `narrow` (a phone, a docked pane), where a message's stamp stacks its date over its time too.
+ */
+export type StampLayout = 'gutter' | 'footer' | 'narrow';
+export const TRANSCRIPT_COLUMN_PX = 820;
+/** The room a stamp needs beside the column: "Nov 24, 2025, 6:31 PM" at 11 px, its 16 px gap, and some slack. */
+export const STAMP_GUTTER_PX = 150;
+export const STAMP_NARROW_PX = 560;
+export function stampLayoutFor(contentWidth: number): StampLayout {
+  if (contentWidth < STAMP_NARROW_PX) return 'narrow';
+  const gutter = (contentWidth - Math.min(TRANSCRIPT_COLUMN_PX, contentWidth)) / 2 + 20;
+  return gutter >= STAMP_GUTTER_PX ? 'gutter' : 'footer';
 }

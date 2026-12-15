@@ -7,5 +7,5 @@ import type { MdBlock } from './markdownParse';
 /** A fenced code block as the parser reads it (`open` until its closing fence has streamed in). */
 export type CodeFence = Extract<MdBlock, { type: 'code' }>;
 
-/** Draws a fence some other way: its element, or null for Markdown's usual code block. */
-export const CodeFenceContext = createContext<((block: CodeFence) => ReactNode | null) | null>(null);
+/** Draws a fence at its block position in the reply, or returns null for the usual code block. */
+export const CodeFenceContext = createContext<((block: CodeFence, position: string) => ReactNode | null) | null>(null);

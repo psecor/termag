@@ -57,7 +57,7 @@ beforeEach(() => {
   document.body.appendChild(el);
   root = createRoot(el);
 });
-afterEach(() => { act(() => root.unmount()); el.remove(); });
+afterEach(() => { act(() => root.unmount()); el.remove(); vi.restoreAllMocks(); });
 
 function render(links: PreviewLinkView[], requests: PreviewLinkRequestView[] = [], onChanged = vi.fn(), onAnswer = vi.fn()) {
   act(() => root.render(
@@ -99,12 +99,17 @@ describe('the links list', () => {
   });
 
   it('offers Extend only while it would move the expiry, short of the 30-day cap', () => {
+    // A link at its cap has expiresAt === maxExpiresAt: one instant, read once. Two iso(H) calls a millisecond
+    // apart put the cap 1 ms later, which is room to extend (the CI flake). The clock here ticks on every read.
+    let t = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => t++);
     const now = Date.now();
+    const atCap = iso(H);
     expect(extendable(link(), 24, now)).toBe(true);
     expect(extendable(link({ expiresAt: iso(48 * H) }), 24, now)).toBe(false);
-    expect(extendable(link({ expiresAt: iso(H), maxExpiresAt: iso(H) }), 24, now)).toBe(false);
+    expect(extendable(link({ expiresAt: atCap, maxExpiresAt: atCap }), 24, now)).toBe(false);
     expect(extendable(link({ live: false }), 24, now)).toBe(false);
-    render([link({ expiresAt: iso(H), maxExpiresAt: iso(H) })]);
+    render([link({ expiresAt: atCap, maxExpiresAt: atCap })]);
     expect(button('Extend to 24 h from now')).toBeUndefined();
     expect(button('Revoke')).toBeDefined();
   });

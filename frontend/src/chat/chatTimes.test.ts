@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatElapsed, fullSpan, fullTime, shortSpan, shortTime, spanText, timeMs, viewerTimeZone, zoneName } from './chatTimes';
+import { formatElapsed, fullSpan, fullStamp, fullTime, shortSpan, shortTime, spanText, stampClock, stampLayoutFor, stampParts, timeMs, viewerTimeZone, zoneName } from './chatTimes';
 
 // 28 Oct 2026, 18:14:05 in Los Angeles (PDT, UTC-7) is 01:14:05 UTC on the 29th.
 const END = '2026-10-29T01:14:05.120Z';
@@ -83,5 +83,47 @@ describe('spans and the live counter', () => {
     expect(formatElapsed(12 * 60_000 + 59_000)).toBe('12m');
     expect(formatElapsed(65 * 60_000)).toBe('1h 5m');
     expect(formatElapsed(120 * 60_000)).toBe('2h');
+  });
+});
+
+describe('stampParts: a message’s stamp, in the viewer’s locale and zone', () => {
+  it('keeps the date even today, and follows the locale', () => {
+    expect(stampParts(END, nowAt('2026-10-29T03:00:00Z'), LA, 'en-US')).toEqual({ date: 'Oct 28', time: '6:14 PM' });
+    expect(stampParts(END, nowAt('2026-10-29T03:00:00Z'), LA, 'en-GB')).toEqual({ date: '28 Oct', time: '18:14' });
+  });
+
+  it('is the viewer’s zone, not UTC, and adds the year only for another year', () => {
+    expect(stampParts(END, nowAt('2026-10-29T03:00:00Z'), 'UTC', 'en-US')).toEqual({ date: 'Oct 29', time: '1:14 AM' });
+    expect(stampParts(END, nowAt('2027-01-02T16:00:00Z'), LA, 'en-US')).toEqual({ date: 'Oct 28, 2026', time: '6:14 PM' });
+  });
+
+  it('compares years in the displayed calendar, so a previous Persian year keeps its year', () => {
+    // 1 Mar 2026 is 10 Esfand 1404; 1 Jun 2026 is 11 Khordad 1405: the same Gregorian year, a new Persian one.
+    const old = stampParts('2026-03-01T12:00:00Z', nowAt('2026-06-01T12:00:00Z'), 'UTC', 'fa-IR')!;
+    const persianYear = new Intl.DateTimeFormat('fa-IR', { timeZone: 'UTC', year: 'numeric' }).format(Date.parse('2026-03-01T12:00:00Z'));
+    expect(old.date).toContain(persianYear);
+    // Still this year in Persian, so no year, as before.
+    const thisYear = stampParts('2026-05-01T12:00:00Z', nowAt('2026-06-01T12:00:00Z'), 'UTC', 'fa-IR')!;
+    expect(thisYear.date).toBe(new Intl.DateTimeFormat('fa-IR', { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(Date.parse('2026-05-01T12:00:00Z')));
+  });
+
+  it('is none for a time that doesn’t parse', () => {
+    expect(stampParts('not a time', Date.now(), LA, 'en-US')).toBeNull();
+    expect(fullStamp('not a time', LA, 'en-US')).toBe('');
+  });
+
+  it('has a full form for the hover, with seconds and the zone', () => {
+    expect(fullStamp(END, LA, 'en-US')).toBe('Wed, Oct 28, 2026, 6:14:05 PM PDT');
+    expect(stampClock(END, LA, 'en-US')).toBe('6:14:05 PM');
+  });
+});
+
+describe('stampLayoutFor: where a transcript puts its stamps', () => {
+  it('is the gutter only when the room beside the 820 px column fits a stamp', () => {
+    expect(stampLayoutFor(1400)).toBe('gutter');
+    expect(stampLayoutFor(1080)).toBe('gutter');
+    expect(stampLayoutFor(1000)).toBe('footer');
+    expect(stampLayoutFor(700)).toBe('footer');
+    expect(stampLayoutFor(390)).toBe('narrow');
   });
 });

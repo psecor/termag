@@ -39,6 +39,7 @@ vi.mock('../../chat/ClaudeLoginCard', () => ({ ClaudeLoginCard: () => null }));
 
 import { SdkChatView } from './SdkChatView';
 import { resetBackendChoicesForTests } from '../../providers/useBackendChoices';
+import { forgetChrome } from '../../chat/composerChrome';
 
 const project = {
   id: 'p1', name: 'web', instanceId: null, repoUrl: null, setupStatus: 'ready', setupError: null, role: 'owner', workflows: [], workstreams: [],
@@ -105,6 +106,8 @@ beforeEach(() => {
   mocks.models.mockReset();
   mocks.models.mockResolvedValue({ providers: {} });
   resetBackendChoicesForTests();
+  // A cold open: no remembered chrome, or the seed shows an earlier test's model before the history reports.
+  forgetChrome();
 });
 afterEach(() => { if (container?.isConnected) unmount(); });
 
@@ -158,10 +161,8 @@ describe('SdkChatView effort', () => {
     expect(modelButton().textContent).toBe('Opus 5.5 · High');
     await closeMenu();
     await typeAndSend('think about it');
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'think about it', [], null, 'high');
-    await typeAndSend('and this');
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'and this', [], null, 'high');
-    expect(localStorage.getItem('termag.chatEffort.p1|main')).toBe('high');
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'think about it', [], null, 'high', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});    await typeAndSend('and this');
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'and this', [], null, 'high', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});    expect(localStorage.getItem('termag.chatEffort.p1|main')).toBe('high');
   });
 
   it('says a change waits for the next message once one has gone at another effort', async () => {
@@ -173,8 +174,7 @@ describe('SdkChatView effort', () => {
     await closeMenu();
     expect(document.querySelector('.chat-composer-bar')?.textContent).toContain('From your next message');
     await typeAndSend('second');
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'second', [], null, 'max');
-    expect(document.querySelector('.chat-composer-bar')?.textContent).not.toContain('From your next message');
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'second', [], null, 'max', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});    expect(document.querySelector('.chat-composer-bar')?.textContent).not.toContain('From your next message');
   });
 
   it('counts the queued first message (New session\'s) as sent at its effort', async () => {
@@ -183,7 +183,8 @@ describe('SdkChatView effort', () => {
     mocks.history.mockResolvedValue({ ...historyOn('opus'), effortInput: true });
     await render();
     await flush();
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'first from New session', [], null, 'high', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/));
+    // A queued send asks to wait for a chat that isn't up yet (chat/firstSend.ts).
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'first from New session', [], null, 'high', expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), { holdUntilReady: true });
     expect(document.querySelector('.chat-composer-bar')?.textContent).not.toContain('From your next message');
     await pickEffort('Max');
     await closeMenu();
@@ -209,8 +210,7 @@ describe('SdkChatView effort', () => {
     await closeMenu();
     expect(modelButton().textContent).toBe('Opus 5.5');
     await typeAndSend('plain');
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'plain', [], null);
-  });
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'plain', [], null, undefined, expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});  });
 
   it('offers none, and sends none, where the history does not say effortInput', async () => {
     localStorage.setItem('termag.chatEffort.p1|main', 'max');
@@ -222,6 +222,5 @@ describe('SdkChatView effort', () => {
     expect(effortRange()).toBeNull();
     await act(async () => { modelButton().click(); });
     await typeAndSend('no effort here');
-    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'no effort here', [], null);
-  });
+    expect(mocks.send).toHaveBeenLastCalledWith('p1', 'main', 'no effort here', [], null, undefined, expect.stringMatching(/^[A-Za-z0-9-]{8,64}$/), {});  });
 });

@@ -1,12 +1,14 @@
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import { lazyChunk } from '../utils/staleChunk';
+import { Link, useLocation } from 'react-router-dom';
+import { settingsHref } from '../pages/settings/backLink';
 import { briefingsApi, BriefingDismissal, BriefingLatest, BriefingView } from '../services/api';
 import {
   activeMarks, browserTz, cardState, CardState, groupWorkedOn, KIND_LABEL, LinkMode, markLabel, MarkOverride, overlayMarks, pendingProblem, pollInterval,
   prHref, prLabel, sessionHref, sessionLabel, splitMarked, statTiles, windowHeading, finishedLabel } from './briefing';
 // Lazy: recharts stays on the /dashboard chunk. The workspace home view
 // mounts the compact card, which never draws charts.
-const BriefingCharts = lazy(() => import('./BriefingCharts').then(m => ({ default: m.BriefingCharts })));
+const BriefingCharts = lazyChunk(() => import('./BriefingCharts').then(m => ({ default: m.BriefingCharts })));
 
 function apiError(err: unknown, fallback: string): string {
   return (err as { response?: { data?: { error?: string } } })?.response?.data?.error || fallback;
@@ -55,6 +57,7 @@ interface CardProps {
 }
 
 export function BriefingCard({ variant, linkMode = 'desktop' }: CardProps) {
+  const location = useLocation();
   const { data, state, error, refresh, setData, fetchedFrom } = useBriefingLatest();
   const [overrides, setOverrides] = useState<MarkOverride[]>([]);
   const [busy, setBusy] = useState(false);
@@ -173,7 +176,7 @@ export function BriefingCard({ variant, linkMode = 'desktop' }: CardProps) {
               It runs a short headless Claude on one of your boxes.
             </p>
             <p className="usage-dim">
-              Press Run now, or <Link to="/settings#briefing">schedule one</Link> for every morning.
+              Press Run now, or <Link to={settingsHref(location.pathname, '#briefing')}>schedule one</Link> for every morning.
             </p>
           </div>
         )}

@@ -80,7 +80,7 @@ describe('the panel tabs', () => {
   });
 });
 
-describe('agent tabs (docs/simple-ui-subagents.md)', () => {
+describe('agent tabs', () => {
   const agent = { chat: 'p1|main', id: 'toolu_1', title: 'Run the test suite' };
   it('are kept with their subagent, one per subagent, and nothing else of theirs', () => {
     const raw = JSON.stringify([
@@ -154,23 +154,49 @@ describe('the subagent tab each chat had on screen', () => {
 
 describe('fitPanelTabs', () => {
   const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
-  // + and its gap, and the tab on screen (150 px) and its gap: 182 px before the other tabs.
-  const before = 28 + 2 + 150 + 2;
+  // Each tab's width with its whole label: the tab on screen 150 px, the others 120.
+  const tabs = (n: number, active: string) => ids.slice(0, n).map(id => ({ id, content: id === active ? 150 : 120 }));
+  // + and its gap: 30 px besides the tabs. Short of room, the tab on screen and its gap at their narrowest: 106 px.
+  const add = 28 + 2;
+  const shown = 104 + 2;
 
-  it('labels every tab while the others each have room for a label', () => {
-    expect(fitPanelTabs(ids.slice(0, 3), 'b', before + 2 * 98, 150)).toEqual({ compact: false, hidden: [] });
-    expect(fitPanelTabs(ids.slice(0, 3), 'b', before + 2 * 98 - 1, 150)).toEqual({ compact: true, hidden: [] });
+  it('gives every tab its own width while they all have room', () => {
+    const fit = fitPanelTabs(tabs(3, 'b'), 'b', add + 152 + 2 * 122);
+    expect(fit).toEqual({ shrink: false, basis: { a: 120, b: 150, c: 120 }, shownMin: 104, icons: [], hidden: [] });
   });
 
-  it('shows the others as icons, then the ones that still do not fit in the menu, keeping the tab on screen', () => {
-    expect(fitPanelTabs(ids, 'g', before + 7 * 34, 150)).toEqual({ compact: true, hidden: [] });
+  it('keeps a labeled tab between 96 and 176 px, and the tab on screen within half the strip', () => {
+    const fit = fitPanelTabs([{ id: 'a', content: 60 }, { id: 'b', content: 400 }, { id: 'c', content: 400 }], 'c', 300);
+    expect(fit.basis).toEqual({ a: 96, b: 176, c: 150 });
+  });
+
+  it('shrinks every tab, still labeled, while each of the others has room for its icon and a few characters', () => {
+    // One px short of room: they shrink, in proportion to their widths (`basis`, chrome.css's flex-basis).
+    expect(fitPanelTabs(tabs(3, 'b'), 'b', add + 152 + 2 * 122 - 1)).toEqual({ shrink: true, basis: { a: 120, b: 150, c: 120 }, shownMin: 104, icons: [], hidden: [] });
+    // Down to 80 px each, the tab on screen to 104.
+    expect(fitPanelTabs(tabs(3, 'b'), 'b', add + shown + 2 * 82).icons).toEqual([]);
+  });
+
+  it('shrinks the tab on screen no narrower than its own width', () => {
+    expect(fitPanelTabs([{ id: 'a', content: 90 }, { id: 'b', content: 120 }], 'a', 400).shownMin).toBe(90);
+  });
+
+  it('turns the others to icons from the right, one at a time, once they would be too narrow for a label', () => {
+    // a, c and d at 80 px is one px too many: d is an icon, then c, never b (on screen).
+    expect(fitPanelTabs(tabs(4, 'b'), 'b', add + shown + 3 * 82 - 1)).toMatchObject({ shrink: true, icons: ['d'], hidden: [] });
+    expect(fitPanelTabs(tabs(4, 'b'), 'b', add + shown + 82 + 2 * 34)).toMatchObject({ icons: ['c', 'd'], hidden: [] });
+    expect(fitPanelTabs(tabs(4, 'b'), 'b', add + shown + 82 + 2 * 34 - 1)).toMatchObject({ icons: ['a', 'c', 'd'], hidden: [] });
+  });
+
+  it('puts the icons that still do not fit in the menu, keeping the tab on screen', () => {
+    expect(fitPanelTabs(tabs(8, 'g'), 'g', add + shown + 7 * 34)).toMatchObject({ icons: ['a', 'b', 'c', 'd', 'e', 'f', 'h'], hidden: [] });
     // Room for "N more" and two icons: the first two others stay, the rest go, never g.
-    expect(fitPanelTabs(ids, 'g', before + 46 + 2 * 34, 150)).toEqual({ compact: true, hidden: ['c', 'd', 'e', 'f', 'h'] });
-    expect(fitPanelTabs(ids, 'a', 100, 150)).toEqual({ compact: true, hidden: ['b', 'c', 'd', 'e', 'f', 'g', 'h'] });
+    expect(fitPanelTabs(tabs(8, 'g'), 'g', add + shown + 46 + 2 * 34)).toMatchObject({ icons: ['a', 'b'], hidden: ['c', 'd', 'e', 'f', 'h'] });
+    expect(fitPanelTabs(tabs(8, 'a'), 'a', 100)).toMatchObject({ icons: [], hidden: ['b', 'c', 'd', 'e', 'f', 'g', 'h'] });
   });
 
   it('labels every tab before the strip is measured', () => {
-    expect(fitPanelTabs(ids, 'a', 0, 0)).toEqual({ compact: false, hidden: [] });
+    expect(fitPanelTabs(tabs(8, 'a'), 'a', 0)).toEqual({ shrink: false, basis: {}, shownMin: 0, icons: [], hidden: [] });
   });
 });
 

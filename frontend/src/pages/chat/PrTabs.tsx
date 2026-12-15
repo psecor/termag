@@ -11,14 +11,18 @@ import { apiErrorText } from '../../utils/prPipeline';
 import { PrConversation } from './PrConversation';
 import { GateList } from './PrTab';
 import { PrFilesView, type DraftComment } from './PrFilesView';
+import { DecisionsView } from './DecisionsView';
+import { FLAGS, useFlag } from '../../flags';
+import { useLocation } from 'react-router-dom';
 
-export type PrTabKey = 'conversation' | 'files' | 'checks';
+export type PrTabKey = 'conversation' | 'files' | 'checks' | 'decisions';
 
 const CHECK_ICON = { passed: 'check-circle', failed: 'cancel-circle', pending: 'clock' } as const;
 
-export function PrTabs({ row, prs, onChanged, drafts, focus, tab, onTab }: {
+export function PrTabs({ row, prs, onChanged, drafts, focus, tab, onTab, projectId }: {
   row: PrRow & { repo: string; number: number };
   prs: PrPipelineResponse | null;
+  projectId?: string;
   onChanged: () => void;
   drafts?: DraftComment[];
   /** The line to show; `at` changes when it's asked for again. */
@@ -28,7 +32,17 @@ export function PrTabs({ row, prs, onChanged, drafts, focus, tab, onTab }: {
   onTab?: (tab: PrTabKey) => void;
 }) {
   const [own, setOwn] = useState<PrTabKey>('conversation');
+  const decisionsFlag = useFlag(FLAGS.simpleUiDecisions, false);
+  const chromeRefreshFlag = useFlag(FLAGS.chatChromeRefresh, false);
+  const decisionsOn = decisionsFlag && chromeRefreshFlag;
+  const { hash } = useLocation();
   const shown = tab ?? own;
+  useEffect(() => {
+    if (decisionsOn && /^#decision-D-\d{3,}$/.test(hash)) {
+      setOwn('decisions');
+      onTab?.('decisions');
+    }
+  }, [decisionsOn, hash, onTab]);
   // The overview read for this PR only: on the first paint after a switch, the last PR's checks and file count
   // aren't shown while this one's is read (a pipeline re-read keeps the overview until it answers).
   const pr = `${row.repo}#${row.number}`;
@@ -54,6 +68,7 @@ export function PrTabs({ row, prs, onChanged, drafts, focus, tab, onTab }: {
         <Tab id="conversation">Conversation</Tab>
         <Tab id="files">Files changed{fileCount != null && <span className="rv-tab-count">{fileCount}</span>}</Tab>
         <Tab id="checks">Checks{checks.length > 0 && <span className="rv-tab-count">{checks.length}</span>}</Tab>
+        {decisionsOn && <Tab id="decisions">Decisions</Tab>}
       </TabList>
       <TabPanel id="conversation" className="rv-tabpanel">
         <PrConversation key={pr} row={row} pr={overview} error={failed && failed.pr === pr ? failed.error : null} now={Date.now()}
@@ -63,6 +78,7 @@ export function PrTabs({ row, prs, onChanged, drafts, focus, tab, onTab }: {
         {/* Keyed by the PR, as PrConversation is: another PR's diff and threads start empty, not on the last one's. */}
         <PrFilesView key={pr} repo={row.repo} number={row.number} drafts={drafts} focus={focus} />
       </TabPanel>
+      {decisionsOn && <TabPanel id="decisions" className="rv-tabpanel"><DecisionsView key={pr} repo={row.repo} number={row.number} projectId={projectId} /></TabPanel>}
       <TabPanel id="checks" className="rv-tabpanel">
         {overview && overview.state === 'OPEN' && (
           <section className="pr-panel-gates rv-gates-box">

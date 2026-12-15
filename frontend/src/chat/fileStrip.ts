@@ -31,7 +31,7 @@
 // as it was (FileChat keeps them for the page's life).
 import { useSyncExternalStore } from 'react';
 import { fileChatReply, type FileChatPhase } from './fileChat';
-import type { ChatState } from './sdkChat';
+import { typedText, type ChatState } from './sdkChat';
 
 export interface StripMessage {
   id: number;
@@ -163,7 +163,7 @@ export type StripState =
 /** The bubble a sent message is: its counted occurrence, or the last one with its text when that is not known. */
 function replyOf(chat: ChatState, m: StripMessage): { phase: FileChatPhase; text: string | null } {
   if (m.occurrence > 0) return fileChatReply(chat, { message: m.text, occurrence: m.occurrence });
-  const count = chat.items.filter(it => it.kind === 'user' && it.text.trim() === m.text.trim()).length;
+  const count = chat.items.filter(it => it.kind === 'user' && typedText(it.text).trim() === typedText(m.text).trim()).length;
   return count ? fileChatReply(chat, { message: m.text, occurrence: count }) : { phase: 'queued', text: null };
 }
 
@@ -197,12 +197,12 @@ export function stripState(model: StripModel, chat: ChatState): StripState {
 }
 
 /** The strip's status words after the session's name. `live`: a message sent now goes into the running turn. */
-export function stripStatusText(s: StripState, live: boolean): string {
+export function stripStatusText(s: StripState, live: boolean, agentName = 'Claude'): string {
   const many = (n: number) => (n > 1 ? `${n} messages · ` : '');
   switch (s.kind) {
     case 'hidden': return '';
     case 'sending': return 'Sending…';
-    case 'queued': return s.where === 'browser' ? `${many(s.count)}sent as soon as Claude is ready`
+    case 'queued': return s.where === 'browser' ? `${many(s.count)}sent as soon as ${agentName} is ready`
       : live ? `${many(s.count)}Sent · it reads this at its next step` : `${many(s.count)}Queued · sent after the current turn`;
     case 'working': return 'Working…';
     case 'done': return s.outcome === 'stopped' ? 'Stopped' : s.outcome === 'failed' ? 'Failed' : 'Done';
@@ -247,7 +247,7 @@ export interface FileLine {
 }
 
 export function fileLine(strip: StripState, ctx: {
-  name: string; status: { tone: string; text: string }; running: boolean; live: boolean; unsent: number;
+  name: string; agentName?: string; status: { tone: string; text: string }; running: boolean; live: boolean; unsent: number;
   away: ReadonlyArray<{ key: string; name: string; error: string }>;
 }): FileLine {
   const base = { unsent: ctx.unsent, away: ctx.away[0] ?? null, awayMore: Math.max(0, ctx.away.length - 1) };
@@ -259,7 +259,7 @@ export function fileLine(strip: StripState, ctx: {
       return named({ ...base, status: at(ctx.status.text), tone, spinner: ctx.running && ctx.status.tone === 'working', retry: false, dismiss: false });
     }
     case 'sending': return named({ ...base, status: at('sending…'), tone: 'working', spinner: true, retry: false, dismiss: true });
-    case 'queued': return named({ ...base, status: at(stripStatusText(strip, ctx.live)), tone: 'working', spinner: false, retry: false, dismiss: true });
+    case 'queued': return named({ ...base, status: at(stripStatusText(strip, ctx.live, ctx.agentName)), tone: 'working', spinner: false, retry: false, dismiss: true });
     case 'working': return named({ ...base, status: at('working…'), tone: 'working', spinner: true, retry: false, dismiss: true });
     case 'done': {
       const first = replyFirstLine(strip.text);

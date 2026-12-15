@@ -57,8 +57,8 @@ describe('noSpaceRecents', () => {
 describe('a new tab on the agents in no space', () => {
   const none = { kind: 'explorer' as const, space: NO_SPACE_EXPLORER };
   it('is at /chat/agents, and no space has its name', () => {
-    expect(itemForRoute('/chat/agents', '?tab=k3')).toEqual(none);
-    expect(itemHref(none, 'k3')).toBe('/chat/agents?tab=k3');
+    expect(itemForRoute('/agents', '?tab=k3')).toEqual(none);
+    expect(itemHref(none, 'k3')).toBe('/agents?tab=k3');
     expect(/^[a-z0-9-]{2,40}$/.test(NO_SPACE_EXPLORER)).toBe(false);
   });
 

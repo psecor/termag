@@ -4,6 +4,7 @@ import {
   BoxParkedNotice,
   FAILED_AFTER_ATTEMPTS,
   initialPaneLoop,
+  MAX_EXIT_RETRIES,
   PaneEffects,
   PaneEvent,
   PaneLoop,
@@ -125,6 +126,78 @@ describe('a pane on a starting box', () => {
     expect(r.written).toBe(2);
     expect(r.lastPane).toBe('connected');
     expect(r.loop.parked).toBe(null);
+  });
+});
+
+describe('an exited tmux attach on an open viewer socket', () => {
+  it('retries after no-sessions output even if ready was already reported', () => {
+    const r = run([
+      ...refusedParked(starting),
+      { type: 'box-status', instanceId: 'box-1', status: 'ready', ownBox: true },
+      ...attached,
+      { type: 'exit' },
+    ]);
+    expect(r.loop.parked).toBe(null);
+    expect(r.lastPane).toBe('reconnecting');
+    expect(r.retries).toEqual([STARTING_POLL_MS, STARTING_POLL_MS]);
+    // Once output cleared the parked state, a later ready event cannot rescue it.
+    expect(step(r.loop, { type: 'box-status', instanceId: 'box-1', status: 'ready', ownBox: true }).fx).toEqual({});
+    const recovered = run([...attached, { type: 'output' }], r.loop);
+    expect(recovered.announced).toBe(1);
+    expect(recovered.written).toBe(2);
+    expect(recovered.retries).toEqual([]);
+    expect(recovered.lastPane).toBe('connected');
+  });
+
+  it('retries an attach that exits without any output', () => {
+    const r = run([{ type: 'dial' }, { type: 'open' }, { type: 'exit' }]);
+    expect(r.written).toBe(0);
+    expect(r.retries).toEqual([STARTING_POLL_MS]);
+    expect(r.lastPane).toBe('reconnecting');
+  });
+
+  it('keeps retrying slowly if session creation takes several attempts', () => {
+    const r = run(Array.from({ length: 3 }, () => [...attached, { type: 'exit' } as PaneEvent]).flat());
+    expect(r.retries).toEqual(Array(3).fill(STARTING_POLL_MS));
+    expect(r.lastPane).toBe('reconnecting');
+  });
+
+  it('uses ordinary backoff if the viewer socket also drops', () => {
+    const r = run([...attached, { type: 'exit' }, { type: 'close', code: 1006 }]);
+    expect(r.retries).toEqual([STARTING_POLL_MS, RECONNECT_DELAYS_MS[2]]);
+    expect(r.lastPane).toBe('reconnecting');
+  });
+
+  it('stops after three minutes of exited attaches, without resetting on error output or open', () => {
+    const r = run(Array.from({ length: MAX_EXIT_RETRIES + 1 }, () => [...attached, { type: 'exit' } as PaneEvent]).flat());
+    expect(r.retries).toEqual(Array(MAX_EXIT_RETRIES).fill(STARTING_POLL_MS));
+    expect(MAX_EXIT_RETRIES * STARTING_POLL_MS).toBe(180_000);
+    expect(r.lastPane).toBe('connected');
+    expect(step(r.loop, { type: 'exit' }).fx.retryInMs).toBeUndefined();
+  });
+
+  it('does not retry an exit after a stable attach, for primary ctrl or extra tabs', () => {
+    const r = run([...attached, { type: 'attached' }, { type: 'exit' }]);
+    expect(r.retries).toEqual([]);
+    expect(r.lastPane).toBe('connected');
+    expect(r.loop.stable).toBe(true);
+  });
+
+  it('uses ordinary backoff when a stable session socket closes', () => {
+    const r = run([...attached, { type: 'attached' }, { type: 'close', code: 1006 }]);
+    expect(r.retries).toEqual([RECONNECT_DELAYS_MS[1]]);
+    expect(r.lastPane).toBe('reconnecting');
+  });
+
+  it('replenishes the exit budget after a stable attach or an explicit retry, and resets stability on dial', () => {
+    const exhausted = { ...initialPaneLoop, exitAttempts: MAX_EXIT_RETRIES };
+    const stable = run([...attached, { type: 'attached' }, { type: 'exit' }], exhausted);
+    expect(stable.retries).toEqual([]);
+    expect(stable.loop.exitAttempts).toBe(0);
+    const r = run([...attached, { type: 'exit' }], stable.loop);
+    expect(r.retries).toEqual([STARTING_POLL_MS]);
+    expect(r.loop.exitAttempts).toBe(1);
+    expect(step(exhausted, { type: 'retry' }).loop.exitAttempts).toBe(0);
   });
 });
 

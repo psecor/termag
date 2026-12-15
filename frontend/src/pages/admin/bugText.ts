@@ -17,7 +17,7 @@ export function eventText(e: Pick<BugEvent, 'status' | 'duplicateOfId' | 'linkUr
 export function sessionHref(r: Pick<BugReport, 'projectId' | 'workstream'>): string | null {
   if (!r.projectId) return null;
   const ws = r.workstream && r.workstream !== 'main' ? `?ws=${encodeURIComponent(r.workstream)}` : '';
-  return `/chat/p/${encodeURIComponent(r.projectId)}${ws}`;
+  return `/p/${encodeURIComponent(r.projectId)}${ws}`;
 }
 
 /** "#912" for a GitHub PR or issue URL, else the URL. */

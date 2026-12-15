@@ -30,11 +30,12 @@ import React, { startTransition, useEffect, useLayoutEffect, useMemo, useRef, us
 import { Link, useNavigate } from 'react-router-dom';
 import { rowKey as inboxRowKey, type InboxRow } from '../../mobile/inbox';
 import { nestInOrder, readFoldedAgents, toggleFoldedAgent, type TreeRow } from '../../chat/agentTree';
+import { agentsUnder, agentsWaiting, asAgent, foldAgentsOut, withAgents } from '../../chat/agentsOutOfSidebar';
 import { useBoxOf } from '../../chat/useBoxOf';
 import { chatLiveKey } from '../../chat/chatLiveStatus';
 import { canStartChatIn, chatHomeSpace, groupKey, readCollapsedSpaces, toggleCollapsedSpace } from '../../chat/chatSpaces';
 import { workstreamTip } from '../../chat/explorerAgents';
-import { itemHref, itemKey, newTabId, NO_SPACE_EXPLORER, type OpenItem } from '../../chat/openItems';
+import { itemHref, itemKey, newTabId, NO_SPACE_EXPLORER, type OpenItem, type OpenItemGroup } from '../../chat/openItems';
 import { moveShown, useIncrementalWindows, type IncrementalList } from '../../chat/incrementalList';
 import { chatRowName, sidebarLine } from '../../chat/simpleChat';
 import { noteSettledBoxes } from '../../chat/noSpaceAgents';
@@ -43,6 +44,7 @@ import { spaceHeaderContextActions } from '../../chat/spaceHeaderActions';
 import { spaceCreateActions, spaceHeadMenuActions } from '../../chat/spaceMenu';
 import { isMenuKey, MenuButton, useCoarsePointer, useContextMenu, useLongPress, type MenuTrigger } from './ContextMenu';
 import { useSimpleData } from './simpleData';
+import { SharedChatsGroup } from './ChatInvites';
 import { ShowMoreRow } from './ShowMoreRow';
 import { SpaceSwatch } from './SpaceSwatch';
 import { SpaceShareDialog } from './SpaceShareDialog';
@@ -53,6 +55,7 @@ import { spaceShareActions } from '../../chat/spaceShare';
 import { useChatChrome } from './chatChrome';
 import { StatusMark } from './StatusMark';
 import { FoldedCount, StandardRowBody } from './StandardRow';
+import { RowSpend, useRowSpendTip } from './SessionSpend';
 import { chatRowState, type RowState } from '../../chat/rowState';
 import { stateSince } from '../../mobile/inbox';
 import { fmtAge } from '../../utils/format';
@@ -151,13 +154,67 @@ export function OpenItemsGroups() {
   const boxOf = useBoxOf();
   // A session's tab dragged into a composer puts a reference to it in the message (chat/sessionRef.ts).
   const refsOn = useFlag(FLAGS.chatSessionReferences, false);
+  // Each session row's figure tip, for the row's own tip (SessionSpend.tsx useRowSpendTip); null while off.
+  const spendTip = useRowSpendTip();
   const recentOrder = useFlag(FLAGS.chatSidebarRecentOrder, false);
   // The chrome refresh: a state mark and the age on each agent, the title alone, and a count per space.
   const { refresh } = useChatChrome();
   const navigate = useNavigate();
   const byKey = useMemo(() => new Map(rows.map(r => [rowKey(r), r])), [rows]);
+  const activeItem = items.state.items.find(i => i.id === activeTab);
+  const activeChatKey = activeItem ? chatTreeKey(activeItem) : null;
+  // Under chat-agents-panel-enabled: a session's asks and spawned agents are on its card, not
+  // tabs under it. A tab of one whose session's tab is open too leaves the list (the open tab stays), and a
+  // session's state counts what all its agents are doing (agentsOutOfSidebar.ts withAgents).
+  const agentsOut = useFlag(FLAGS.chatAgentsPanel, false);
+  const { hiddenTabs, hiddenUnder, hiddenAlone, agentsOfRow } = useMemo(() => {
+    if (!agentsOut) return { hiddenTabs: null, hiddenUnder: null, hiddenAlone: null, agentsOfRow: null };
+    const chats = items.state.items.flatMap(i => i.kind === 'chat'
+      ? [{ ...byKey.get(itemKey(i)), key: chatTreeKey(i)!, projectId: i.projectId, workstream: i.workstream, id: i.id }]
+      : []);
+    // A row's state as its view reads it, so a quiet ask folds away only when neither it nor anything under it works
+    // or waits, and one whose project is still setting up (Working) stays.
+    const needsKeys = new Set(rows.filter(r => {
+      const st = chatRowState(r, live.get(chatLiveKey(r.projectId, r.workstream)), setupOf.get(r.projectId), unseen.has(r.key));
+      return st.kind !== 'done' && st.kind !== 'off';
+    }).map(r => r.key));
+    // The tabs are `rows`; `rows` (every session) tells whether an agent that isn't a tab itself keeps its tab.
+    const fold = foldAgentsOut(chats, links, c => c.key === activeChatKey, rows, needsKeys);
+    const shownTabs = new Set(fold.rows.map(c => c.id));
+    const underShown = new Set([...fold.agentsOf.values()].flat().map(c => c.id));
+    const hidden = chats.filter(c => !shownTabs.has(c.id));
+    // Each shown tab's agents, open as tabs or not, under the nearest shown tab, so the tab that stands for them says.
+    return {
+      hiddenTabs: new Set(hidden.map(c => c.id)),
+      // Each shown tab's session and hidden agent tabs, so a close that takes the session's last tab takes them too (closeTabs).
+      hiddenUnder: new Map(fold.rows.map(c => [c.id, { key: c.key, agents: (fold.agentsOf.get(c.key) ?? []).map(a => a.id) }])),
+      // A hidden tab with no shown tab above it (a quiet automation ask's) stays open unless a close names it: Close
+      // all tabs must, or closing its parent (none is shown) never would.
+      hiddenAlone: new Set(hidden.filter(c => !underShown.has(c.id)).map(c => c.id)),
+      agentsOfRow: agentsUnder(rows, links, new Set(fold.rows.map(c => c.key))),
+    };
+  }, [agentsOut, items.state.items, rows, byKey, links, activeChatKey, live, setupOf, unseen]);
+  const ownStateOf = (r: InboxRow): RowState => chatRowState(r, live.get(chatLiveKey(r.projectId, r.workstream)), setupOf.get(r.projectId), unseen.has(r.key));
+  const agentStatesOf = (r: InboxRow): RowState[] | undefined => agentsOfRow?.get(r.key)?.map(a => asAgent(ownStateOf(a), a));
+  const stateOf = (r: InboxRow): RowState => {
+    const agents = agentStatesOf(r);
+    return agents ? withAgents(ownStateOf(r), agents) : ownStateOf(r);
+  };
+  /** A tab's row needs you, for a folded space's count: its own (the attention band), or one of its hidden agents'. */
+  const needsYou = (r: InboxRow | undefined): boolean => r != null && (r.band === 'attention' || agentsWaiting(agentStatesOf(r) ?? []) > 0);
   // By space, with review sessions in Reviews instead (TabClose.tsx).
-  const groups = useTabGroups();
+  const tabGroups = useTabGroups();
+  const groups = useMemo(() => (hiddenTabs?.size
+    ? tabGroups.map(g => ({ ...g, items: g.items.filter(i => !hiddenTabs.has(i.id)) }))
+    : tabGroups), [tabGroups, hiddenTabs]);
+  /**
+   * A space's tabs that Close all closes: the ones it shows, and a hidden automation ask's (hiddenAlone), which no
+   * shown tab stands for. A hidden agent tab of a shown one isn't named: closeTabs takes it with its session.
+   */
+  const closeAllTargets = (g: OpenItemGroup): OpenItem[] => {
+    const all = tabGroups.find(x => x.space === g.space)?.items ?? g.items;
+    return all.filter(i => !hiddenTabs?.has(i.id) || hiddenAlone?.has(i.id));
+  };
   // Under the refresh, the view options (chat/sidebarView.ts): Compact or Standard rows,
   // by space (filtered), by project or by state; off, the spaces' groups as they are.
   const view = useSidebarView();
@@ -166,7 +223,7 @@ export function OpenItemsGroups() {
     ? viewGroups(groups, view, i => {
       if (i.kind !== 'chat') return null;
       const r = byKey.get(itemKey(i));
-      return r ? chatRowState(r, live.get(chatLiveKey(r.projectId, r.workstream)), setupOf.get(r.projectId), unseen.has(r.key)).kind : null;
+      return r ? stateOf(r).kind : null;
     }, activeTab, i => byKey.get(itemKey(i))?.projectName ?? null,
     // Under user-projects-enabled, Group by Project is by the person's project.
     userProjectOf ? i => userProjectOf(i.projectId) : undefined)
@@ -204,8 +261,6 @@ export function OpenItemsGroups() {
   const slackChannelsOn = useFlag(FLAGS.spaceChannels, false);
   const [slackFor, setSlackFor] = useState<string | null>(null);
   const shareActions = (space: string | null) => [...spaceShareActions(space, setSharing), ...spaceSlackActions(space, slackChannelsOn, setSlackFor)];
-  const activeItem = items.state.items.find(i => i.id === activeTab);
-  const activeChatKey = activeItem ? chatTreeKey(activeItem) : null;
   const unfoldedRuns = useUnfoldedRuns();
   // Every run of each automation, by project id, from the session list the explorers read (so it grows as runs
   // start): an automation's row lists its runs, not only the ones open as tabs. A run's own asks and spawns aren't runs.
@@ -272,7 +327,9 @@ export function OpenItemsGroups() {
 
   const nameOf = (space: string | null) => space ?? 'No space';
 
-  const close = useCloseTabs(groups);
+  // A hidden agent's tab is still open: closing another tab may go back to it, if it was shown more recently (Bugbot).
+  const hiddenItems = useMemo(() => (hiddenTabs?.size ? tabGroups.flatMap(g => g.items.filter(i => hiddenTabs.has(i.id))) : undefined), [tabGroups, hiddenTabs]);
+  const close = useCloseTabs(groups, hiddenItems);
   /**
    * Closes `ids`, from `groupName`. When that closes the open tab, it goes to
    * `stay` (the tab acted on, when it stays open), else the tab shown most
@@ -282,7 +339,17 @@ export function OpenItemsGroups() {
    */
   function closeTabs(ids: readonly string[], groupName: string, stay?: OpenItem): OpenItem | undefined {
     if (ids.length > 1) setAnnounce(`Closed ${ids.length} tabs in ${groupName}`);
-    return close(ids, { stay });
+    // Under chat-agents-panel-enabled a closed session's hidden agent tabs go with it, or they'd come back as tabs
+    // of their own once it's gone. Only the closed ones': the tab that stays keeps its agents, and so does a
+    // session open in another tab that stays.
+    if (!hiddenUnder) return close(ids, { stay });
+    const closing = new Set(ids);
+    const staying = new Set([...hiddenUnder].filter(([id]) => !closing.has(id)).map(([, t]) => t.key));
+    const agents = ids.flatMap(id => {
+      const t = hiddenUnder.get(id);
+      return t && !staying.has(t.key) ? t.agents : [];
+    });
+    return close([...ids, ...agents], { stay });
   }
 
   // Each group's whole order, its window, and what is on screen (only the open tab
@@ -390,12 +457,15 @@ export function OpenItemsGroups() {
     // The session a drag of this tab references, with the flag on.
     let refRow: InboxRow | null = null;
     let desktopHref: string | null = null;
+    // The session's own spend, behind session-spend-enabled (SessionSpend.tsx RowSpend); nothing while it's off.
+    let spend: React.ReactNode = null;
     if (item.kind === 'chat') {
       const r = byKey.get(itemKey(item))!;
+      spend = <RowSpend id={r.workstreamId} createdAt={r.workstreamCreatedAt} />;
       if (refsOn) refRow = r;
       desktopHref = desktopSessionHref(r);
       const line = sidebarLine(r, live.get(chatLiveKey(r.projectId, r.workstream)), setupOf.get(r.projectId));
-      state = refresh ? chatRowState(r, live.get(chatLiveKey(r.projectId, r.workstream)), setupOf.get(r.projectId), unseen.has(r.key)) : null;
+      state = refresh ? stateOf(r) : null;
       const since = refresh ? stateSince(r) : null;
       age = since ? fmtAge(Date.now() - new Date(since).getTime()) : null;
       icon = state ? <StatusMark kind={state.kind} unseen={state.unseen} /> : <AgentIcon status={line.glyph} />;
@@ -408,7 +478,7 @@ export function OpenItemsGroups() {
       // Under the refresh, the state's words, which say when it is unseen.
       status = state?.text ?? line.state;
       const box = boxOf(r);
-      tip = [label, box && `on ${box}`, workstreamTip(r), status, line.message].filter(Boolean).join('\n');
+      tip = [label, box && `on ${box}`, workstreamTip(r), status, line.message, spendTip(r.workstreamId, r.workstreamCreatedAt)].filter(Boolean).join('\n');
       band = r.band;
     } else if (item.kind === 'file') {
       // Under the refresh, LaunchPad's icons at their drawn 20px, in the state mark's column.
@@ -484,11 +554,12 @@ export function OpenItemsGroups() {
           }}>
           {icon}
           {standard ? (
-            <StandardRowBody name={name} age={age} where={item.kind === 'file' ? `${item.space}:${item.path}` : where} state={state} folded={foldedCount} />
+            <StandardRowBody name={name} age={age} where={item.kind === 'file' ? `${item.space}:${item.path}` : where} state={state} folded={foldedCount} spend={spend} />
           ) : (
             <>
               <span className="chat-item-name">{name}</span>
               {foldedCount !== null && <FoldedCount n={foldedCount} />}
+              {spend}
               {age && <span className="chat-item-age" aria-hidden="true">{age}</span>}
             </>
           )}
@@ -517,6 +588,7 @@ export function OpenItemsGroups() {
     const age = since ? fmtAge(Date.now() - new Date(since).getTime()) : null;
     const label = `${r.projectName} · ${name}`;
     const status = state?.text ?? line.state;
+    const spend = <RowSpend id={r.workstreamId} createdAt={r.workstreamCreatedAt} />;
     const menu = (e: MenuTrigger) => ctx.open(e, label, [
       { label: 'Open', onSelect: () => startTransition(() => navigate(href)) },
       { label: 'Open in new browser tab', onSelect: () => openInBrowserTab(href) },
@@ -524,12 +596,13 @@ export function OpenItemsGroups() {
     return (
       <li key={`run:${r.key}`} className="chat-item-li chat-tree-li" style={{ '--chat-depth': 1 } as React.CSSProperties} onContextMenu={menu}>
         <Link to={href} className="chat-item chat-run-link" data-focus-key={`run:${r.key}`} data-kind="chat" data-band={r.band} data-state={state?.kind} data-unseen={state?.unseen || undefined}
-          data-density={standard ? 'standard' : undefined} data-tip={[label, status, line.message].filter(Boolean).join('\n')}
+          data-density={standard ? 'standard' : undefined} data-tip={[label, status, line.message, spendTip(r.workstreamId, r.workstreamCreatedAt)].filter(Boolean).join('\n')}
           onKeyDown={e => { if (isMenuKey(e)) menu(e); }}>
           {state ? <StatusMark kind={state.kind} unseen={state.unseen} /> : <AgentIcon status={line.glyph} />}
-          {standard ? <StandardRowBody name={name} age={age} where={null} state={state} /> : (
+          {standard ? <StandardRowBody name={name} age={age} where={null} state={state} spend={spend} /> : (
             <>
               <span className="chat-item-name">{name}</span>
+              {spend}
               {age && <span className="chat-item-age" aria-hidden="true">{age}</span>}
             </>
           )}
@@ -625,7 +698,7 @@ export function OpenItemsGroups() {
             const left = groups.find(g => g.space === sharedSpace.name);
             setSharing(null);
             spaces.reload?.();
-            if (left?.items.some(i => i.id === activeTab)) navigate('/chat');
+            if (left?.items.some(i => i.id === activeTab)) navigate('/');
           }} />
       )}
       <ul ref={list} className="chat-list chat-items">
@@ -660,7 +733,7 @@ export function OpenItemsGroups() {
           // the window when the space is open, only the open tab when it is folded.
           const shownIds = onScreenRows.map(e => (e.n ? e.n.item.id : runSlot(e.runs.projectId)));
           shownOf.set(id, { all: allPlaces, expand, win, onScreen: shownIds, more: !folded && win.hidden > 0, folded });
-          const needYou = g.items.filter(i => i.kind === 'chat' && byKey.get(itemKey(i))?.band === 'attention').length;
+          const needYou = g.items.filter(i => i.kind === 'chat' && needsYou(byKey.get(itemKey(i)))).length;
           const listId = g.status ? `chat-items-state-${g.status.key}` : g.space ? `chat-items-s-${g.space}` : 'chat-items-none';
           // The head's one menu, from its ⋮ or from the head itself, always hung from the ⋮.
           // Only for the head: the menu is portaled, but its events still bubble here.
@@ -671,15 +744,15 @@ export function OpenItemsGroups() {
             const actions = spaceHeadMenuActions({
               create: spaceCreateActions(space, {
                 canStart: space === null || canStartChatIn(space, spaces.spaces),
-                newAgent: () => navigate(space ? `/chat/new?space=${encodeURIComponent(space)}` : '/chat/new'),
+                newAgent: () => navigate(space ? `/new?space=${encodeURIComponent(space)}` : '/new'),
                 newTab: () => openNewTab(space ?? NO_SPACE_EXPLORER),
                 newAutomation: automationPages
-                  ? () => navigate(space ? `/chat/new?schedule=1&space=${encodeURIComponent(space)}` : '/chat/new?schedule=1')
+                  ? () => navigate(space ? `/new?schedule=1&space=${encodeURIComponent(space)}` : '/new?schedule=1')
                   : undefined,
               }),
               space: shareActions(space),
-              // Every tab in the space, the view's filters notwithstanding.
-              tabs: spaceHeaderContextActions(groups.find(x => x.space === g.space)?.items ?? g.items, gone => closeTabs(gone, name)),
+              // Every tab in the space, the view's filters and a quiet ask's fold notwithstanding.
+              tabs: spaceHeaderContextActions(closeAllTargets(g), gone => closeTabs(gone, name)),
             });
             const dots = (e.currentTarget as HTMLElement).closest('.chat-group-head')?.querySelector<HTMLElement>('.chat-group-menu');
             ctx.open(e, name, actions, `group:${id}`, dots);
@@ -717,6 +790,8 @@ export function OpenItemsGroups() {
             </li>
           );
         })}
+        {/* The chats other people invited you into (chat-multiplayer-enabled): not tabs, and not in the project list. */}
+        <SharedChatsGroup />
       </ul>
       {ctx.menu}
       <span id="chat-space-menu-hint" className="chat-sr">Shift+F10 opens the space's menu, the same as its ⋮.</span>

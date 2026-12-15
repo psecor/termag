@@ -27,8 +27,25 @@ export function showStarfield(theme: ThemeSettings): boolean {
   return theme.background.mode === 'hyperspace' && themePalette(theme) === 'dark';
 }
 
-export function themePalette(theme: ThemeSettings): ThemePalette {
+/**
+ * The palette that applies. Match my computer ('system') follows the device's
+ * prefers-color-scheme, dark when it can't be read; `prefersLight` is that
+ * reading, passed in by tests.
+ */
+export function themePalette(theme: ThemeSettings, prefersLight: boolean = systemPrefersLight()): ThemePalette {
+  if (theme.palette === 'system') return prefersLight ? 'light' : 'dark';
   return theme.palette === 'light' ? 'light' : 'dark';
+}
+
+/** The media query Match my computer follows. index.html's pre-paint script reads the same one. */
+export const PREFERS_LIGHT_QUERY = '(prefers-color-scheme: light)';
+
+export function systemPrefersLight(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(PREFERS_LIGHT_QUERY).matches;
+  } catch {
+    return false;
+  }
 }
 
 export interface StyleRoot {
@@ -61,7 +78,8 @@ export function applyTheme(
   root.style.setProperty('color-scheme', palette);
   doc?.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_COLOR[palette]);
   try {
-    storage?.setItem(PALETTE_STORAGE_KEY, palette);
+    // Match my computer is cached as 'system', so the next first paint asks the device again.
+    storage?.setItem(PALETTE_STORAGE_KEY, theme.palette === 'system' ? 'system' : palette);
   } catch {
     // Storage full or blocked: the next first paint is dark until /auth/me answers.
   }

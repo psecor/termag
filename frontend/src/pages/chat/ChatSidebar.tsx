@@ -7,6 +7,7 @@
 // starts with no space chosen, so the session lands under "No space" unless
 // one is picked, while each space's + starts one in that space or opens a tab.
 // The data it reads is loaded once for the page (simpleData.tsx).
+import { UsageWidget } from './UsageWidget';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Link, useMatch, useNavigate, useSearchParams } from 'react-router-dom';
 import { useEnvironmentSelection } from '../../hooks/useEnvironments';
@@ -26,16 +27,21 @@ import { ChatSearch } from './ChatSearch';
 import { useChatChrome } from './chatChrome';
 import { OpenItemsGroups } from './OpenItems';
 import { ProjectsList } from './ProjectsList';
+import { ChatInvitesList } from './ChatInvites';
+import { MacThreadsGroup } from './MacThreads';
 import { useSidebarView } from '../../chat/sidebarView';
-import { ReviewsSidebar } from './ReviewsSidebar';
+import { useSidebarFrameTelemetry } from '../../chat/sidebarPerformance';
+import { ReviewsSidebar, sidebarCount } from './ReviewsSidebar';
 import { useReviewsData } from './reviewsData';
 import { ReviewAsksRow, ReviewsButton } from './ReviewAsks';
+import { NeedsYouRow } from './NeedsYouRow';
 import { agentReviewRepo, reviewAsks } from '../../chat/reviews';
 import { useProjects } from '../../contexts/ProjectContext';
 import { useSimpleData, WithSimpleData } from './simpleData';
 import { SidebarResize, useSidebarWidth } from './SidebarResize';
 import { AccountFoot, DocsSiteLink, SidebarTop } from './SidebarChrome';
 import { focusSoon, RAIL_KEYS, RAIL_MAC, SidebarRail } from './SidebarRail';
+import { ShortcutHelpButton } from './ShortcutHelp';
 import { isRailShortcut, setSidebarCollapsed, toggleSidebarCollapsed, useSidebarCollapsed } from '../../chat/sidebarRail';
 import { WhatsNewFootLink } from '../../whatsNew/WhatsNewLinks';
 import { newSessionShortcutLabel } from '../../chat/shortcuts';
@@ -44,9 +50,7 @@ import { FLAGS, useFlag } from '../../flags';
 
 const NEW_SESSION_KEYS = newSessionShortcutLabel(typeof navigator !== 'undefined' ? navigator.platform : undefined);
 
-const FULL_UI_TITLE = 'Switch to Lab. termag opens in the UI you used last.';
-// Under chat-ui-nudge-enabled only a switch changes where termag opens (chat/uiMode.ts), as the account menu says.
-const FULL_UI_SWITCH_TITLE = 'Switch to Lab. termag opens in Lab from now on.';
+const FULL_UI_TITLE = 'Open Lab. termag home always opens your sessions.';
 
 /** New session: a pencil on a page, the usual "compose" mark, so it reads apart from each space's +. */
 function NewSessionIcon() {
@@ -62,11 +66,11 @@ function NewSessionIcon() {
 const subscribeWindowPhoneView = (cb: () => void) => subscribePhoneView(typeof window === 'undefined' ? undefined : window, cb);
 const windowOffersPhoneView = () => typeof window !== 'undefined' && offersPhoneView(window);
 
-export function ChatSidebar() {
-  return <WithSimpleData><Sidebar /></WithSimpleData>;
+export function ChatSidebar({ onShortcutHelp }: { onShortcutHelp?: () => void }) {
+  return <WithSimpleData><Sidebar onShortcutHelp={onShortcutHelp} /></WithSimpleData>;
 }
 
-function Sidebar() {
+function Sidebar({ onShortcutHelp }: { onShortcutHelp?: () => void }) {
   const { closeHistory, mode, historyOpen, refresh } = useChatChrome();
   const reviewsData = useReviewsData();
   const reviewsOn = reviewsData.on;
@@ -83,12 +87,13 @@ function Sidebar() {
     if (listHidden) nav.setAttribute('inert', '');
     else nav.removeAttribute('inert');
   }, [listHidden]);
-  const { rows } = useSimpleData();
+  const { rows, items } = useSimpleData();
   // View options → Show (chat/sidebarView.ts), read only under the refresh, where the options are.
-  const showProjects = useSidebarView().show === 'projects' && refresh === true;
+  const sidebarView = useSidebarView();
+  const showProjects = sidebarView.show === 'projects' && refresh === true;
   const navigate = useNavigate();
   const environmentsOn = useEnvironmentSelection();
-  const fullUiTitle = useFlag(FLAGS.chatUiNudge, false) ? FULL_UI_SWITCH_TITLE : FULL_UI_TITLE;
+  const fullUiTitle = FULL_UI_TITLE;
   // The sidebar redesign rides on user-projects-enabled until it's on for everyone.
   const sidebarUx = useFlag(FLAGS.userProjects, false) && refresh === true;
   // The redesign's reviews: the blue row for the asks you haven't started, else a
@@ -97,9 +102,25 @@ function Sidebar() {
   const asks = sidebarUx && reviewsOn ? reviewAsks(reviewsData.queue, reviewsData.agentReviews.map(a => ({
     number: a.number, repo: agentReviewRepo(a.url, checkouts.find(p => p.id === a.projectId)?.repoKeys),
   }))) : null;
+  // The dot on the Reviews row (or its button): the PRs waiting on you, from the reviews data already read here (ReviewsSidebar.tsx sidebarCount).
+  const waitingReviews = asks ? sidebarCount(reviewsData.queue, reviewsData.prs, Date.now()).count : 0;
   // Collapsed to the rail (SidebarRail.tsx, chat/sidebarRail.ts): the redesign's, on a desktop width only.
   const collapsible = sidebarUx && mode === 'docked';
   const collapsed = useSidebarCollapsed() && collapsible;
+  // The left nav's own responsiveness: bucketed by how many chats it draws and
+  // how they are arranged, so a large list can be told apart from a slow box.
+  useSidebarFrameTelemetry({
+    chats: rows.length,
+    openTabs: items.state.items.reduce((n, item) => n + (item.kind === 'chat' ? 1 : 0), 0),
+    view: showProjects ? 'projects' : 'tabs',
+    groupBy: sidebarView.groupBy,
+    density: sidebarView.density,
+    collapsed,
+    hidden: listHidden,
+    showFiles: sidebarView.showFiles,
+    showIdle: sidebarView.showIdle,
+    redesigned: sidebarUx,
+  });
   useEffect(() => {
     if (!collapsible) return undefined;
     // In the capture phase, so it works from a terminal pane too (xterm takes its keys).
@@ -115,7 +136,7 @@ function Sidebar() {
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [collapsible]);
-  const match = useMatch('/chat/p/:projectId');
+  const match = useMatch('/p/:projectId');
   const [params] = useSearchParams();
   const activeId = match?.params.projectId ?? null;
   const activeWs = params.get('ws') || 'main';
@@ -125,8 +146,7 @@ function Sidebar() {
   const phoneView = onPhone ? phoneViewHref(activeId, activeWs) : null;
   const activeRecovery = useSyncExternalStore(subscribeRunningBoxes, () => (activeId ? readRunningBox(activeId) : null));
   // The refresh's account menu goes to Lab the way the Lab link below does.
-  // Lab, from the account menu, ⌘K or the foot link: a switch, so Lab is
-  // where termag opens from now on (chat/uiMode.ts). `from` is for lab.opened (chat/labOpened.ts).
+  // `from` is for lab.opened (chat/labOpened.ts).
   const openFullUi = (from: LabOpenedFrom) => {
     recordLabOpened(from);
     recordUiMode('full');
@@ -144,6 +164,7 @@ function Sidebar() {
   const boxNameOf = useMemo(() => new Map(boxes.map(b => [b.id, b.name])), [boxes]);
   const boxOfRow = useCallback((r: InboxRow) => boxLabel(r, r.instanceId ? boxNameOf.get(r.instanceId) : null), [boxNameOf]);
 
+  const shortcutHelp = onShortcutHelp && <ShortcutHelpButton onPress={onShortcutHelp} />;
   return (
     <nav
       ref={navRef}
@@ -162,16 +183,16 @@ function Sidebar() {
     >
       {/* The rail over the sidebar, which stays mounted under it (hidden by sessionCard.css): its list keeps its pins,
           folds, reveal and any Undo in flight, and ⌘K's palette still opens from the rail's Search. */}
-      {collapsed && <SidebarRail />}
+      {collapsed && <SidebarRail shortcutHelp={shortcutHelp} />}
       {refresh && <SidebarTop newSessionKeys={NEW_SESSION_KEYS} search={<ChatSearch rows={rows} now={now} boxNameOf={boxOfRow} actions={commands} />}
         collapse={collapsible ? { onPress: () => { setSidebarCollapsed(true); focusSoon('.sb-rail-show'); }, keys: RAIL_KEYS } : undefined}
-        besideNew={asks && asks.count === 0 ? <ReviewsButton /> : undefined} />}
+        besideNew={asks && asks.count === 0 ? <ReviewsButton waiting={waitingReviews} /> : undefined} />}
       {!refresh && <div className="chat-sidebar-head">
-        <Link to="/chat" className="chat-brand">termag</Link>
+        <Link to="/" className="chat-brand">termag</Link>
         <span className="chat-new-wrap">
           {/* The button's title names the shortcut for screen readers; this is the sighted hint. */}
           <kbd className="chat-new-kbd" aria-hidden="true">{NEW_SESSION_KEYS}</kbd>
-          <Link to="/chat/new" className="btn-primary chat-new" aria-label="New session" title={`New session (${NEW_SESSION_KEYS})`}>
+          <Link to="/new" className="btn-primary chat-new" aria-label="New session" title={`New session (${NEW_SESSION_KEYS})`}>
             <NewSessionIcon />
           </Link>
         </span>
@@ -180,21 +201,31 @@ function Sidebar() {
         <ChatSearch rows={rows} now={now} boxNameOf={boxOfRow} />
       </div>}
       {reviewsOn && !sidebarUx && <ReviewsSidebar />}
-      {asks && asks.count > 0 && <ReviewAsksRow count={asks.count} requesters={asks.requesters} />}
+      {asks && asks.count > 0 && <ReviewAsksRow count={asks.count} requesters={asks.requesters} waiting={waitingReviews} />}
+      {/* What agent processes wait on you for, with its count (agent-processes-enabled; it renders nothing while off). */}
+      <NeedsYouRow />
+      {/* Invites into someone's chat (chat-multiplayer-enabled), above every view of the list. */}
+      <ChatInvitesList />
       {showProjects ? <ProjectsList /> : <OpenItemsGroups />}
+      <MacThreadsGroup />
       {/* The redesign's Archived is a section of the Projects view's bottom row (ProjectsList.tsx). */}
       {!(sidebarUx && showProjects) && <ArchivedChats />}
       <ChatNotifyHint />
       {resizable && <SidebarResize {...sidebarWidth} />}
-      {refresh && <div className="chat-sidebar-foot"><AccountFoot openFullUi={() => openFullUi('account-menu')} phoneView={phoneView} /></div>}
+      {/* The spend-pace widget sits above the account row; it renders nothing while it's off. */}
+      {refresh && <UsageWidget />}
+      {refresh && <div className="chat-sidebar-foot">
+        <AccountFoot openFullUi={() => openFullUi('account-menu')} phoneView={phoneView} onShortcutHelp={onShortcutHelp} />
+      </div>}
       {!refresh && <div className="chat-sidebar-foot">
         {phoneView && <Link to={phoneView} className="chat-foot-link" data-analytics="chat-phone-view" onClick={optBackIntoMobile}>Phone view</Link>}
         {activeRecovery
           ? <button type="button" className="chat-foot-link" title={fullUiTitle} onClick={() => openFullUi('account-menu')}>Lab</button>
           : <Link to={fullUiHref(activeId, activeWs)} className="chat-foot-link" title={fullUiTitle} onClick={() => { recordLabOpened('account-menu'); recordUiMode('full'); }}>Lab</Link>}
-        {environmentsOn && <Link to="/chat/environments" className="chat-foot-link">Environments</Link>}
+        {environmentsOn && <Link to="/environments" className="chat-foot-link">Environments</Link>}
         <DocsSiteLink className="chat-foot-link chat-docs-link" />
         <WhatsNewFootLink />
+        {shortcutHelp}
         <Link to="/settings?from=chat" className="chat-foot-link">Settings</Link>
       </div>}
     </nav>

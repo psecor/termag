@@ -1,3 +1,5 @@
+import { FLAGS } from '../flags';
+import { tabEntries } from './view';
 import { describe, expect, it } from 'vitest';
 import {
   BODY_MAX, ENTRY_FILES, compareEntries, copyProblems, entryId, isIsoDay, parseEntries, parseEntry, validEntries,
@@ -17,7 +19,7 @@ const entry = (over: Partial<WhatsNewEntry>): WhatsNewEntry => ({
 });
 
 describe('every entry in ./entries', () => {
-  // The rule in docs/whats-new.md, held for each file the dialog bundles.
+  // The entry rule, held for each file the dialog bundles.
   for (const [path, raw] of Object.entries(ENTRY_FILES)) {
     it(`${entryId(path)} parses and follows the copy rules`, () => {
       const p = parseEntry(entryId(path), raw);
@@ -162,4 +164,12 @@ describe('ordering and loading', () => {
     expect(isIsoDay('2026-13-01')).toBe(false);
     expect(isIsoDay('2026-10-28T00:00')).toBe(false);
   });
+});
+
+
+it('publishes the demo voice announcement only when the shared flag is on', () => {
+  const entries = validEntries(parseEntries(ENTRY_FILES));
+  const visible = (isOn: (key: string) => boolean) => tabEntries(entries, 'termag', isOn, '2026-12-07').some(entry => entry.id === 'demo-voice');
+  expect(visible(() => false)).toBe(false);
+  expect(visible(key => key === FLAGS.demoVoice)).toBe(true);
 });

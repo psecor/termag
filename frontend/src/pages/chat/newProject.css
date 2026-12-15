@@ -1,0 +1,89 @@
+/* New project (NewProjectDialog.tsx). LaunchPad's Modal, in termag's
+   colours (launchpad/theme.css) and the UI font: a header, one scrolling body, and a foot that stays in view. */
+.lp-theme .chat-np-modal { width: min(600px, calc(100vw - 32px)); max-width: none; max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); padding: 0; display: flex; flex-direction: column; border-radius: 12px; }
+.chat-np-dialog { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; outline: none; padding: 0; font-family: var(--font-ui); }
+.chat-np-form { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.chat-np-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 16px 4px 22px; }
+.chat-np-heading { flex: 1; min-width: 0; }
+.chat-np-heading h2 { margin: 0; }
+.chat-np-sub { margin: 2px 0 0; color: var(--text-secondary); font-size: 13.5px; line-height: 20px; }
+.chat-np-body { padding: 10px 22px 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; min-height: 0; flex: 1 1 auto; }
+.chat-np-foot { display: flex; align-items: center; gap: 12px; padding: 12px 18px 16px 22px; border-top: 1px solid var(--border); }
+.chat-np-foot-note { flex: 1; margin: 0; display: flex; gap: 8px; align-items: flex-start; color: var(--text-muted); font-size: 12.5px; line-height: 18px; }
+.chat-np-foot-note svg { flex-shrink: 0; fill: currentColor; margin-top: 0; }
+.chat-np-buttons { flex-shrink: 0; }
+.chat-np-alert p { margin: 0; }
+
+/* What it works on: LaunchPad's RadioGroup, its two Radios drawn as tiles. */
+.lp-theme .chat-np-kinds { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lp-theme .chat-np-kinds > div { display: contents; }
+.lp-theme .chat-np-kind { align-items: flex-start; gap: 10px; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--bg-base); cursor: pointer; }
+.lp-theme .chat-np-kind:hover { border-color: color-mix(in srgb, var(--text-primary) 18%, transparent); }
+.lp-theme .chat-np-kind[data-selected] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--bg-base)); }
+.lp-theme .chat-np-kind[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chat-np-kind-text { display: flex; flex-direction: column; min-width: 0; }
+.chat-np-kind-title { font-weight: 600; font-size: 14px; line-height: 20px; color: var(--text-primary); }
+.chat-np-kind-note { color: var(--text-secondary); font-size: 12.5px; line-height: 18px; margin-top: 1px; }
+
+.chat-np-label { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.chat-np-aside { margin-left: auto; font-weight: 400; color: var(--text-muted); font-size: 12px; }
+.chat-np-help { margin: 6px 0 0; font-size: 12.5px; line-height: 18px; color: var(--text-muted); }
+.chat-np-error { margin: 6px 0 0; font-size: 12.5px; line-height: 18px; color: var(--danger); }
+.chat-np-muted { color: var(--text-muted); }
+.lp-theme .chat-np-inline { height: auto; min-height: 0; padding: 0 2px; vertical-align: baseline; color: var(--accent); font-weight: 500; }
+
+/* The repositories: chips, one search (which also takes a pasted URL), one list with LaunchPad's check boxes. */
+.chat-np-chips { margin-bottom: 8px; }
+.lp-theme.chat-np-search[data-invalid] .chat-env-search-group { border-color: var(--danger); }
+.chat-np-list { margin-top: 8px; height: 204px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-base); padding: 4px; outline: none; }
+.lp-theme .chat-np-row { min-height: 34px; border-radius: 6px; padding: 0 8px; display: flex; align-items: center; gap: 10px; font-size: 13.5px; }
+.chat-np-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-np-owner { color: var(--text-muted); }
+.chat-np-repo { font-weight: 500; color: var(--text-primary); }
+.chat-np-row-end { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.chat-np-tag { font-size: 11px; font-weight: 500; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; line-height: 16px; white-space: nowrap; }
+.chat-np-lock { fill: var(--text-muted); }
+.lp-theme .chat-np-paste { min-height: 44px; padding-top: 6px; padding-bottom: 6px; align-items: flex-start; }
+.chat-np-paste-body { display: flex; gap: 10px; align-items: flex-start; min-width: 0; }
+.chat-np-paste-sub { display: block; color: var(--text-muted); font-size: 12.5px; line-height: 18px; margin-top: 1px; }
+.chat-np-paste-refused { color: var(--text-primary); }
+.chat-np-warn { fill: var(--danger); flex-shrink: 0; }
+.chat-np-spin { flex-shrink: 0; margin-top: 2px; }
+.chat-np-empty { padding: 24px 16px; text-align: center; color: var(--text-secondary); font-size: 13px; line-height: 20px; }
+.chat-np-paste-note { display: flex; gap: 10px; align-items: flex-start; text-align: left; padding: 10px 10px; color: var(--text-primary); }
+
+/* The name, with the project's icon beside it (its picker in a popover). */
+.chat-np-name-row { display: flex; gap: 10px; align-items: center; }
+.lp-theme .chat-np-icon-btn { width: 36px; height: 36px; min-width: 36px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-base); display: inline-flex; align-items: center; justify-content: center; }
+.chat-np-name-field { flex: 1; min-width: 0; }
+.lp-theme .chat-np-name-field input { height: 36px; font-size: 15px; font-weight: 500; width: 100%; }
+.chat-np-icon-popover { width: 280px; }
+.chat-np-icon-dialog { padding: 10px; outline: none; }
+
+/* Phones: a full-screen sheet, Create at the bottom where the thumb is, no keyboard hints. */
+@media (max-width: 767px) {
+  .lp-theme .chat-np-modal { width: 100vw; height: 100vh; height: 100dvh; max-height: none; border-radius: 0; border: 0; }
+  .chat-np-head { padding: 12px 10px 4px 16px; }
+  .chat-np-sub { display: none; }
+  .chat-np-body { padding: 8px 16px; }
+  .chat-np-foot { flex-direction: column; align-items: stretch; padding: 12px 16px calc(16px + env(safe-area-inset-bottom)); }
+  .chat-np-foot-note { order: 2; }
+  .chat-np-buttons { display: flex; flex-direction: column-reverse; gap: 8px; }
+  .lp-theme .chat-np-buttons button { width: 100%; height: 44px; }
+  .chat-np-list { height: 260px; }
+  .lp-theme .chat-np-row { min-height: 42px; font-size: 14.5px; }
+}
+
+/* First run (FirstProject.tsx): what a project is, and the two ways to start, as two cards over the composer. */
+.chat-first-project { width: 100%; margin: 0 0 16px; font-family: var(--font-ui); }
+.chat-first-project-title { margin: 0 0 6px; font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.015em; color: var(--text-primary); }
+.chat-first-project-note { margin: 0 0 14px; color: var(--text-secondary); font-size: 14px; line-height: 21px; }
+.chat-first-project-starts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lp-theme .chat-first-project-start { height: auto; min-height: 0; display: flex; align-items: flex-start; justify-content: flex-start; gap: 12px; padding: 14px;
+  text-align: left; white-space: normal; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); color: var(--text-primary); }
+.lp-theme .chat-first-project-start:is([data-hovered], :hover) { border-color: color-mix(in srgb, var(--text-primary) 18%, transparent); background: color-mix(in srgb, var(--bg-surface) 70%, var(--bg-active)); }
+.lp-theme .chat-first-project-start svg { fill: var(--accent); flex-shrink: 0; margin-top: 1px; }
+.chat-first-project-start-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.chat-first-project-start-title { font-weight: 600; font-size: 14px; line-height: 20px; }
+.chat-first-project-start-note { color: var(--text-secondary); font-weight: 400; font-size: 13px; line-height: 19px; }
+@media (max-width: 767px) { .chat-first-project-starts { grid-template-columns: 1fr; } }

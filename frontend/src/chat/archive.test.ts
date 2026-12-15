@@ -235,7 +235,7 @@ describe('runningBoxRecovery', () => {
 
 describe('stillRunningWorkspaceHref', () => {
   it('opens the workspace home, not the archived project', () => {
-    expect(stillRunningWorkspaceHref()).toBe('/');
+    expect(stillRunningWorkspaceHref()).toBe('/labs');
     expect(stillRunningWorkspaceHref()).not.toContain('project=');
   });
 

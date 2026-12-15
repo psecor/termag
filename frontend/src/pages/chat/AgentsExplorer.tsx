@@ -21,12 +21,14 @@ import { chatLiveKey } from '../../chat/chatLiveStatus';
 import { sidebarLine } from '../../chat/simpleChat';
 import type { InboxRow } from '../../mobile/inbox';
 import { ChatHistoryButton, ChatMoreButton, SidePanelButton, useChatChrome } from './chatChrome';
-import { CloseAndBackButton } from './TabClose';
+import { ChatNavButtons } from './ChatNavButtons';
+import { CloseTabButton } from './TabClose';
 import { AgentIcon, plainClick } from './OpenItems';
 import { useSimpleData, WithSimpleData } from './simpleData';
 import { SearchIcon, sessionKey, useAgentTree, type AgentKey } from './ExplorerTree';
 import { useAutomations } from '../../chat/useAutomations';
 import { automationsIn, searchAutomations } from '../../chat/automationPlaces';
+import { PaneInboxBell } from './InboxBell';
 
 /** Agents whose started agents are folded away, for the page's life (FileExplorer keeps a space's the same way). */
 const shut = new Set<string>();
@@ -128,13 +130,15 @@ function NewTab() {
     <div className="chat-view">
       <section className="chat-conv">
         <header className="chat-header">
-          <CloseAndBackButton />
           <ChatHistoryButton />
+          <ChatNavButtons />
           <div className="chat-title"><span className="chat-title-name">New tab</span><span className="chat-title-repo">{name}</span></div>
           <div className="chat-header-actions">
+            <PaneInboxBell />
             {mode === 'drawer'
               ? sidePanel && <ChatMoreButton label="New tab: actions" actions={[{ label: sidePanel.open ? 'Hide tools' : 'Show tools', onSelect: sidePanel.toggle }]} />
               : <SidePanelButton />}
+            <CloseTabButton />
           </div>
         </header>
         <div className="chat-transcript">

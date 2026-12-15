@@ -15,6 +15,7 @@ import { prDescription } from '../../utils/prDescription';
 import { checksSummary, reviewStateLabel, reviewerRoster, type RosterEntry } from '../../utils/prPipeline';
 import { CHANGE_GLYPH, PrActions, ago } from '../dashboard/PrOverviewDialog';
 import { initials } from './reviewText';
+import { PersonAvatar } from '../../components/PersonAvatar';
 
 /** The files listed under the description; Files changed has them all. */
 const FILES_SHOWN = 8;
@@ -46,7 +47,9 @@ function Reviewer({ e }: { e: RosterEntry }) {
   const mark = REVIEWER_MARK[e.state] ?? REVIEWER_MARK.COMMENTED;
   return (
     <li className="prc-person">
-      <span className="rv-comment-av" aria-hidden="true">{e.kind === 'team' ? <Icon name="person" size="small" /> : initials(e.name)}</span>
+      {e.kind === 'team'
+        ? <span className="rv-comment-av" aria-hidden="true"><Icon name="person" size="small" /></span>
+        : <PersonAvatar githubLogin={e.name} look="plain" className="rv-comment-av" initials={initials(e.name)} />}
       <span className="prc-person-name">{e.kind === 'team' ? `team ${e.name}` : e.name}</span>
       <span className="prc-mark" data-tone={mark.tone} title={e.pending ? 'asked, not answered yet' : reviewStateLabel(e.state)}>
         <Icon name={mark.icon} size="small" aria-hidden="true" />
@@ -157,7 +160,7 @@ export function PrConversation({ row, pr, error, now, onChanged, onShowFiles }: 
         <div className="prc-main">
           <article className="prc-card">
             <header className="prc-card-head">
-              <span className="rv-comment-av" aria-hidden="true">{initials(author)}</span>
+              <PersonAvatar githubLogin={pr.author} look="plain" className="rv-comment-av" initials={initials(author)} />
               <strong>{author}</strong>
               <span className="prc-quiet">opened {ago(pr.createdAt, now) || 'this'}</span>
               {state === 'open' || state === 'draft' ? null : <span className="prc-quiet">· {STATE[state].label.toLowerCase()}</span>}

@@ -26,4 +26,28 @@ describe('useBoxSizePick: a size pick belongs to the repository it was made with
     expect(api[0]).toBe('repo');
     act(() => root.unmount());
   });
+
+  it('takes a pick kept from an earlier visit once its repository is picked, and never for another one', () => {
+    let api: ReturnType<typeof useBoxSizePick> = [null, () => {}];
+    const kept = { for: 'https://github.com/acme/web', value: 'large' as const };
+    function Probe({ repo }: { repo: string | null }) { api = useBoxSizePick(repo, null, kept); return null; }
+    const el = document.createElement('div');
+    const root = createRoot(el);
+    // Still loading: no repository yet, so nothing shows, and the kept pick waits.
+    act(() => root.render(<Probe repo={null} />));
+    expect(api[0]).toBeNull();
+    act(() => root.render(<Probe repo="https://github.com/acme/web" />));
+    expect(api[0]).toBe('large');
+    act(() => root.render(<Probe repo="https://github.com/acme/api" />));
+    expect(api[0]).toBeNull();
+    act(() => root.render(<Probe repo="https://github.com/acme/web" />));
+    expect(api[0]).toBeNull();
+    act(() => root.unmount());
+    // Another repository first: the kept pick is dropped for good.
+    const root2 = createRoot(el);
+    act(() => root2.render(<Probe repo="https://github.com/acme/api" />));
+    act(() => root2.render(<Probe repo="https://github.com/acme/web" />));
+    expect(api[0]).toBeNull();
+    act(() => root2.unmount());
+  });
 });

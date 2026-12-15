@@ -10,6 +10,14 @@ export const MAX_CHAT_IMAGE_BYTES = Math.floor((5 * 1024 * 1024 * 3) / 4);
 export const MAX_IMAGE_EDGE = 2000;
 export const CHAT_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
 export const CHAT_IMAGE_ACCEPT = CHAT_IMAGE_TYPES.join(',');
+/**
+ * The two of those Fireworks' Anthropic endpoint refuses with a 400 ("Invalid
+ * image or video input"; checked against glm-5p3-flash through the gateway on
+ * 2026-11-24: a WebP and an animated GIF are refused, PNG, JPEG and a static
+ * GIF pass), while Claude's own Messages API reads all four. A chat on the
+ * Fireworks backend sends these re-encoded (adaptImagesForBackend).
+ */
+export const FIREWORKS_REFUSED_IMAGE_TYPES = ['image/webp', 'image/gif'] as const;
 /** A PDF goes as it is, to Claude as a document (agent/chat-images.js, chat-pdfs-v1). */
 export const CHAT_PDF_TYPE = 'application/pdf';
 
@@ -28,9 +36,9 @@ export function filesOf(list: { readonly length: number; [i: number]: File } | n
   return out;
 }
 
-/** A PDF by its type, or by its name when the browser gives none. */
+/** A PDF by its type, or by its name when the browser gives no specific type. */
 export function isPdfFile(file: Pick<File, 'type' | 'name'>): boolean {
-  return file.type === CHAT_PDF_TYPE || (!file.type && /\.pdf$/i.test(file.name));
+  return file.type === CHAT_PDF_TYPE || ((!file.type || file.type === 'application/octet-stream') && /\.pdf$/i.test(file.name));
 }
 
 
@@ -132,6 +140,43 @@ export async function preparePdf(file: File): Promise<PreparedImage> {
   const read = await readDataUrl(file);
   const data = read.slice(read.indexOf(',') + 1);
   return { id: `pdf${++nextId}`, mediaType: CHAT_PDF_TYPE, data, src: `data:${CHAT_PDF_TYPE};base64,${data}`, name };
+}
+
+/**
+ * One image a Fireworks chat can take: a WebP or GIF (an animated one decodes
+ * to its first frame, which is all Fireworks would see of it anyway)
+ * re-encoded as a PNG with its transparency, a JPEG on white when the PNG
+ * busts the per-image cap, as prepareImage's attempts do. A re-encode that
+ * fails (no canvas, an undecodable src) or never fits returns the original,
+ * so the send still carries something and the turn's error names it.
+ */
+export async function convertForFireworks(image: PreparedImage): Promise<PreparedImage> {
+  if (!(FIREWORKS_REFUSED_IMAGE_TYPES as readonly string[]).includes(image.mediaType)) return image;
+  try {
+    const img = await loadImage(image.src);
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return image;
+    ctx.drawImage(img, 0, 0);
+    const attempts: Array<[string, number | undefined]> = [['image/png', undefined], ['image/jpeg', 0.9], ['image/jpeg', 0.75]];
+    for (const [type, quality] of attempts) {
+      if (type === 'image/jpeg') { ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+      const src = canvas.toDataURL(type, quality);
+      const data = src.slice(src.indexOf(',') + 1);
+      if (base64Bytes(data) <= MAX_CHAT_IMAGE_BYTES) return { ...image, mediaType: type, data, src };
+    }
+    return image;
+  } catch {
+    return image;
+  }
+}
+
+/** Which backend a send carries (`chatModelWire`): only Fireworks needs the re-encode, and Claude and Codex read every format as they are. */
+export async function adaptImagesForBackend(images: readonly PreparedImage[], backend: string | null | undefined): Promise<PreparedImage[]> {
+  if (backend !== 'fireworks') return [...images];
+  return Promise.all(images.map(convertForFireworks));
 }
 
 /** An admitted file, made ready to send: a PDF as it is, an image by prepareImage. */

@@ -30,10 +30,12 @@ import { FLAGS, useFlag } from '../../flags';
 import { CHAT_PROVIDER_ID } from '../../providers/registry';
 import {
   cloneFor, cloneOutcomeFor, cloneProgressText, cloneReady, cloneStartHref, noteCloneOutcome, useCloneOutcome, noteCloneStep, repoOfCloneUrl, reviewCloneBox, unreadyCloneOf,
-  untilCheckedOut, useReviewClone, wakeProjectBox, type ClonedProject, type CloneDeps,
+  untilBoxRunsEngine, untilCheckedOut, useReviewClone, wakeProjectBox, type ClonedProject, type CloneDeps,
 } from '../../chat/reviewClone';
 import { suggestPrPrompt, suggestWorkstreamName } from '../../utils/workstreamChoices';
 import { queueKey, uniqueName, writeQueued } from '../../chat/newChat';
+import { handOffQueued } from '../../chat/useQueuedMessage';
+import { queuedSender } from '../../chat/firstSend';
 import { REVIEW_SEND_MAX, reviewDiffBlock, reviewFormatInstruction } from '../../chat/reviewCard';
 import { groupReviewBody, groupReviewPlan, toReview } from '../../utils/prReviewGroups';
 import { renderReviewTemplate, reviewPromptHeader, templateForRepo } from '../../utils/review';
@@ -41,7 +43,7 @@ import { apiErrorText } from '../../utils/prPipeline';
 import { chatHref } from '../../chat/simpleChat';
 import { prShort } from '../../chat/reviews';
 import { useProjects } from '../../contexts/ProjectContext';
-import type { Instance, Project } from '../../types';
+import type { Project } from '../../types';
 import { markReviewSession, useReviewsData } from './reviewsData';
 
 export type ReviewerId = 'devin' | 'claude' | 'cursor';
@@ -89,26 +91,17 @@ export const CHAT_REVIEW_NOTE = 'A chat on a checkout of the PR: you talk it thr
 export const REVIEW_CHAT_PROVIDERS: Readonly<Partial<Record<ReviewerId, string>>> = { claude: CHAT_PROVIDER_ID, cursor: 'cursor-chat', devin: 'devin-chat' };
 
 /**
- * The reviewers whose chat needs every box it runs on to say its agent can run their engine (the box list's
- * `chatEngines`, backend chatEnginesOf). Devin's engine is new on boxes (agent chat-devin-v1, after a bake and an agent
- * restart), so Devin's review is a chat only there; anywhere else, a box whose agent isn't connected (asleep, waking)
- * included, it keeps its review pane, as with review chats off.
+ * The reviewers whose chat names its engine to the box's runner (the box list's `chatEngines`, backend chatEnginesOf):
+ * Cursor's (agent chat-cursor-v1) and Devin's (chat-devin-v1). Their review is a chat wherever review chats go, as
+ * Claude's is, on a box asleep, waking or with an older agent too, never their review pane: the review-start page
+ * wakes the box, then waits a while for an older agent's update (untilBoxRunsEngine), and the chat's first message
+ * says what the box needs if it still can't run the reviewer (backend chatEngineRefusal).
  */
-export const REVIEW_CHAT_ENGINES: Readonly<Partial<Record<ReviewerId, string>>> = { devin: 'devin' };
+export const REVIEW_CHAT_ENGINES: Readonly<Partial<Record<ReviewerId, string>>> = { cursor: 'cursor', devin: 'devin' };
 
-/** A reviewer's line in the page-wide picker while its review is a chat only on a box that can run it (REVIEW_CHAT_ENGINES). */
-export const CHAT_REVIEW_NOTE_WHERE_IT_RUNS = 'A chat on a checkout of the PR, on a box that can run it; else its review pane';
-
-/**
- * Whether `who`'s review can be a chat on the boxes it would run on: always for a reviewer whose engine every
- * box's runner has; for one in REVIEW_CHAT_ENGINES, only when there is a box and each one says it runs that engine.
- */
-export function reviewChatOnBoxes(
-  who: ReviewerId, boxIds: ReadonlyArray<string | null | undefined>, boxes: ReadonlyArray<Pick<Instance, 'id' | 'chatEngines'>>,
-): boolean {
-  const engine = REVIEW_CHAT_ENGINES[who];
-  if (!engine) return true;
-  return boxIds.length > 0 && boxIds.every(id => !!id && !!boxes.find(b => b.id === id)?.chatEngines?.includes(engine));
+/** Whether `who`'s review is a chat: with review chats going here (reviewChatsHere), any reviewer that has a chat. */
+export function reviewIsChat(who: ReviewerId, reviewChats: boolean): boolean {
+  return reviewChats && !!REVIEW_CHAT_PROVIDERS[who];
 }
 
 const browserStore = () => (typeof localStorage !== 'undefined' ? localStorage : null);
@@ -350,7 +343,7 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
               {REVIEWERS.map(r => (
                 <MenuItem key={r.id} id={r.id} textValue={r.name}>
                   <Text slot="label">{r.name}</Text>
-                  <Text slot="description">{reviewChatOn && REVIEW_CHAT_PROVIDERS[r.id] ? (REVIEW_CHAT_ENGINES[r.id] ? CHAT_REVIEW_NOTE_WHERE_IT_RUNS : CHAT_REVIEW_NOTE) : r.note}</Text>
+                  <Text slot="description">{reviewChatOn && REVIEW_CHAT_PROVIDERS[r.id] ? CHAT_REVIEW_NOTE : r.note}</Text>
                 </MenuItem>
               ))}
             </Menu>
@@ -396,14 +389,11 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
   // REVIEW_CHAT_PROVIDERS), wherever Review is: a PR's, beside a session on its own PR (`here`, the Review tab too),
   // and each member of a group, one chat each, since a review card posts to its own session's PR (chatPlaces). Where
   // no chat can go but a pane can (a multi-repo project's session, whose branch-off spans its repositories), the
-  // pane, as with review chats off (Bugbot).
+  // pane, as with review chats off (Bugbot). Devin's too, whatever its box's agent says (REVIEW_CHAT_ENGINES).
   const reviewChats = reviewChatsHere(reviewChatOn, places.length, clonePick, !!target);
-  // The boxes the chats would run on: each place's project's, else the clone's (the project still cloning, or the box
-  // picked for one). Devin's review is a chat only where each one's agent says it runs Devin (REVIEW_CHAT_ENGINES).
-  const chatBoxes = places.length > 0
-    ? places.map(p => projects.find(x => x.id === p.at?.projectId)?.instanceId)
-    : clonePick ? [unready?.instanceId ?? boxPick?.box.id] : [];
-  const chats = (id: ReviewerId) => reviewChats && !!REVIEW_CHAT_PROVIDERS[id] && reviewChatOnBoxes(id, chatBoxes, boxes);
+  const chats = (id: ReviewerId) => reviewIsChat(id, reviewChats);
+  // The box a clone's chat runs on: the project still cloning's, or the one picked for a new project.
+  const cloneBoxId = unready?.instanceId ?? boxPick?.box.id ?? null;
   // A chat with nowhere to check the PR out: its button and menu items are off, never a click that does nothing.
   const chatNowhere = reviewChats && places.length === 0 && !clonePick;
   // The reviewer Review starts: a stored "A review session" is Claude while review chats are on, everywhere (as the
@@ -522,13 +512,22 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
         const before = key ? madeReviewChats.get(key) : undefined;
         if (key && before) { madeNow.push(key); if (!opened) opened = { link: before, state: { panelTool: 'pr' } }; continue; }
         try {
-          if (reviewChats && !fresh) {
-            // A project that's there, on a box that may be asleep: woken first (the create route refuses a parked box).
-            const boxId = projects.find(p => p.id === at.projectId)?.instanceId;
+          if (reviewChats) {
+            const boxId = fresh ? cloneBoxId : projects.find(p => p.id === at.projectId)?.instanceId;
             if (boxId && !woken.has(boxId)) {
               woken.add(boxId);
               try {
-                await wakeProjectBox(boxId, CLONE_DEPS, box => { stepShown = true; noteCloneStep(r, { repo: r, box, phase: 'box', number: n }); });
+                // A project that's there, on a box that may be asleep: woken first (the create route refuses a parked
+                // box). A clone's box was woken for the clone.
+                if (!fresh) await wakeProjectBox(boxId, CLONE_DEPS, box => { stepShown = true; noteCloneStep(r, { repo: r, box, phase: 'box', number: n }); });
+                // A reviewer whose engine the box's agent must run (Cursor's, Devin's) on a box that woke with an older
+                // agent: termag's box update restarts it with one that does, waited for a while. Then the chat opens.
+                const engine = REVIEW_CHAT_ENGINES[who];
+                if (engine) {
+                  await untilBoxRunsEngine(boxId, engine, CLONE_DEPS, box => {
+                    stepShown = true; noteCloneStep(r, { repo: r, box, phase: 'update', number: n, engine: nameOf(who) });
+                  });
+                }
               } catch (err) { wakeFailed.set(boxId, err); }
             }
             // A box that wouldn't wake: every member on it fails for that reason, not the create route's parked box.
@@ -542,8 +541,13 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
           // Where the PR's branch is checked out in the project already, the chat gets a branch of its own (copyOf), since
           // git allows a branch in one worktree only: known only now for a PR the pipeline lists no branch for (pasted,
           // ⌘K), whose place chatPlaces chose before GitHub said.
-          const inProject = projects.find(p => p.id === at.projectId)?.workstreams ?? [];
-          const copyOf = copyOfAt(job.copyOf, branch, inProject);
+          // The list read before a session's last branch switch can miss it: the server's, read now, before none. A
+          // copy is a review chat's only (the route refuses one without a provider): Review in a new session checks out.
+          const cached = projects.find(p => p.id === at.projectId)?.workstreams ?? [];
+          const listed = provider && !fresh && branch && !copyOfAt(job.copyOf, branch, cached)
+            ? await projectsApi.list().then(all => all.find(p => p.id === at.projectId)?.workstreams ?? null, () => null) : null;
+          const inProject = listed ?? cached;
+          const copyOf = provider ? copyOfAt(job.copyOf, branch, inProject) : null;
           // The next free name in the project: a second session on the PR, or one after an archived one, would hit the
           // create route's conflict (names stay taken while archived). A branch of its own off a session's says so.
           const taken = inProject.map(w => w.name);
@@ -551,11 +555,12 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
           const name = uniqueName(copyOf ? `${base}-review` : base, taken);
           // A copy of your own PR's session leaves the PR's link on that session (its PR tab, merge panel and Review tab
           // are the PR's), as a review of your own PR is never a review session. Someone else's moves to this review.
+          // The same for a review the box gives a branch of its own where the PR's is already there (prWorkstreamOwnBranch).
           const author = job.row?.author ?? read?.author ?? null;
           const yours = !!author && !!queue.viewer && author.toLowerCase() === queue.viewer.toLowerCase();
           // A box that types the clone into its pane says it's done before the checkout lands: the branch off it waits.
           const created = await untilCheckedOut(
-            () => prsApi.newWorkstream(job.repo, job.number, at.projectId, name, undefined, provider, copyOf ?? undefined, !!copyOf && yours), fresh?.pane ?? false, CLONE_DEPS,
+            () => prsApi.newWorkstream(job.repo, job.number, at.projectId, name, undefined, provider, copyOf ?? undefined, yours), fresh?.pane ?? false, CLONE_DEPS,
             () => noteCloneStep(r, { repo: r, box: '', phase: 'checkout', projectName: at.projectName }));
           // The chat runner drops a workstream's first prompt (it has no promptLaunch). It waits in the chat's own
           // first-message queue, as New session's does (chat/newChat.ts): the session's view sends it once, when
@@ -568,6 +573,13 @@ export function ReviewMenu({ repo, number, row, group, defaults, here, agentOnly
           // Never past what a send takes (REVIEW_SEND_MAX): a prompt that long goes without the diff rather than not at all.
           const prompt = diff && asked.length + diff.length <= REVIEW_SEND_MAX ? `${asked}${diff}` : asked;
           const held = writeQueued(browserStore(), queueKey(at.projectId, created.name), prompt);
+          // On the orchestrator at once, as New session's first message is: leaving now loses nothing.
+          if (held) {
+            handOffQueued({
+              key: queueKey(at.projectId, created.name), projectId: at.projectId, workstream: created.name, raw: true,
+              send: queuedSender,
+            });
+          }
           markReviewSession(
             { projectId: at.projectId, projectName: at.projectName, workstream: created.name },
             {
@@ -769,11 +781,19 @@ export function reviewChatsHere(on: boolean, places: number, clonePick: boolean,
 /**
  * The workstream a review chat's checkout copies (`copyOf`, a branch of its own) once the PR's branch is known: the
  * one chatPlaces chose, else the project's workstream on that branch already (git allows a branch in one worktree
- * only), else none (a checkout of the PR's branch).
+ * only), else none (a checkout of the PR's branch). On it already: created on it, or a single repository's checkout
+ * on it at the chat's last turn end (`checkout`), since a session's `branch` never moves when it switches (a stack of
+ * PRs worked in one worktree).
  */
-export function copyOfAt(chosen: string | null, branch: string, workstreams: ReadonlyArray<{ name: string; branch?: string | null }>): string | null {
+export function copyOfAt(
+  chosen: string | null, branch: string,
+  workstreams: ReadonlyArray<{ name: string; branch?: string | null; checkout?: ReadonlyArray<{ repo: string | null; branch: string | null }> }>,
+): string | null {
   if (chosen) return chosen;
-  return branch ? workstreams.find(w => w.branch === branch)?.name ?? null : null;
+  if (!branch) return null;
+  return workstreams.find(w => w.branch === branch)?.name
+    ?? workstreams.find(w => w.checkout?.some(c => c.repo === null && c.branch === branch))?.name
+    ?? null;
 }
 
 /** A review chat in the menu: where its checkout goes, and that you post. `where`: a project, or a branch off a session's. */

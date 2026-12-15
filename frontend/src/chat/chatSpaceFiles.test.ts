@@ -1,10 +1,101 @@
 import { describe, expect, it, vi } from 'vitest';
-import { keepChatFile, spaceAttachmentPath, spaceFileName, spaceUploadRefusal, type KeepChatFileDeps, type UploadProgress } from './chatSpaceFiles';
+import { boxCantReach, boxTakesFiles, chatNeverUpMessage, keepChatFile, spaceAttachmentPath, spaceFileName, spaceUploadRefusal, waitForChatFile, type KeepChatFileDeps, type UploadProgress } from './chatSpaceFiles';
 import { SPACE_ATTACHMENT_PATH_RE } from './chatTextFiles';
 
 const NOW = new Date('2026-11-07T10:15:00.123Z');
 const editor = { name: 'team-alpha', role: 'editor' as const, readOnly: false, usedBytes: 0, quotaBytes: 1_000_000_000 };
 const file = (name: string, bytes = 10) => new File([new Uint8Array(bytes)], name);
+
+const setupRefusal = Object.assign(new Error('still setting up'), { response: { status: 409, data: { code: 'setup', error: 'The project is still being set up' } } });
+
+describe('waitForChatFile', () => {
+  it('waits on the status check instead of resending the file while the chat comes up', async () => {
+    let ready = 0;
+    const put = vi.fn(async () => 'kept');
+    const result = await waitForChatFile({
+      ready: async () => { if (ready++ < 2) throw setupRefusal; },
+      put, waiting: () => {}, delayMs: 0,
+    });
+    expect(result).toBe('kept');
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(ready).toBe(3);
+  });
+
+  it('returns to the status check, not the file bytes, when an upload refuses while coming up', async () => {
+    let puts = 0;
+    const put = vi.fn(async () => { if (puts++ === 0) throw setupRefusal; return 'kept'; });
+    await waitForChatFile({ ready: async () => {}, put, waiting: () => {}, delayMs: 0 });
+    expect(put).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends the bytes once, only after the box itself reports ready, not on every status poll', async () => {
+    // The status route can answer 200 from a stored transcript while the box is off: the box's own status is what
+    // keeps the bytes home (Cursor on #2837).
+    let polls = 0;
+    const ready = vi.fn(async () => {});
+    const put = vi.fn(async () => 'kept');
+    await expect(waitForChatFile({
+      ready, put, waiting: () => {}, delayMs: 0,
+      up: () => polls++ < 2 ? false : true,
+    })).resolves.toBe('kept');
+    // Two polls saw the box down: neither asked the status route nor sent a byte.
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not resend the bytes after an offline refusal until the box is affirmatively up', async () => {
+    let polls = 0;
+    let puts = 0;
+    const put = vi.fn(async () => {
+      if (puts++ === 0) throw Object.assign(new Error('box offline'), { response: { status: 503, data: { code: 'offline', error: 'box offline' } } });
+      return 'kept';
+    });
+    await expect(waitForChatFile({
+      ready: async () => {}, put, waiting: () => {}, delayMs: 0,
+      // No word on the box for a while: the refused bytes must not go again on each poll.
+      up: () => polls++ < 3 ? null : true,
+    })).resolves.toBe('kept');
+    expect(put).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to the upload when the readiness route is missing, instead of aborting it', async () => {
+    // A server without GET …/chat/status answers 404. That probe failing says nothing about the put, which is the
+    // real test (Cursor on #2837).
+    const put = vi.fn(async () => 'kept');
+    const noRoute = Object.assign(new Error('Not Found'), { response: { status: 404 } });
+    await expect(waitForChatFile({
+      ready: async () => { throw noRoute; }, put, waiting: () => {}, delayMs: 0,
+    })).resolves.toBe('kept');
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails a setup that is already broken instead of retrying it as transient', async () => {
+    const put = vi.fn(async () => 'kept');
+    await expect(waitForChatFile({
+      ready: async () => { throw setupRefusal; },
+      put, waiting: () => {}, delayMs: 0,
+      never: () => chatNeverUpMessage('failed', 'clone refused', null),
+    })).rejects.toThrow(/setup failed: clone refused/);
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it('says when a box is gone, and when one is quarantined', () => {
+    expect(chatNeverUpMessage('none', null, 'failed')).toMatch(/box failed to launch/);
+    expect(chatNeverUpMessage('none', null, 'quarantined')).toMatch(/quarantined/);
+    expect(chatNeverUpMessage('cloning', null, 'ready')).toBeNull();
+  });
+});
+
+describe('boxTakesFiles', () => {
+  it('is true only for a ready box, and unknown while the list has no word on it', () => {
+    expect(boxTakesFiles('ready')).toBe(true);
+    expect(boxTakesFiles('starting')).toBe(false);
+    expect(boxTakesFiles('stopped')).toBe(false);
+    expect(boxTakesFiles('failed')).toBe(false);
+    expect(boxTakesFiles(undefined)).toBeNull();
+    expect(boxTakesFiles(null)).toBeNull();
+  });
+});
 
 describe('spaceFileName', () => {
   it('keeps a plain name and makes any other one safe to name in a shell', () => {
@@ -94,6 +185,46 @@ describe('keepChatFile', () => {
     expect(condition).toEqual({ ifNoneMatch: '*' });
     expect(kept).toEqual({ path, name: 'logs.zip', size: 10, space: 'team-alpha', url: `https://app.example/termag/files/team-alpha/${path}` });
     expect(seen).toEqual([{ sent: 0, space: 'team-alpha' }, { sent: 10, space: 'team-alpha' }]);
+  });
+
+  it('puts the file in the space when the chat\'s box reaches it', async () => {
+    const d = deps({ boxReaches: vi.fn(async () => true) });
+    const kept = await keepChatFile(file('logs.zip'), () => {}, () => {}, d);
+    expect(d.boxReaches).toHaveBeenCalledWith('team-alpha');
+    expect(d.toBox).not.toHaveBeenCalled();
+    expect(kept.space).toBe('team-alpha');
+    expect(kept.fellBack).toBeUndefined();
+  });
+
+  it('uses the Space quota for uploads larger than the box limit', async () => {
+    const large = file('report.pdf', 20_000_001);
+    const d = deps();
+    expect((await keepChatFile(large, () => {}, () => {}, d)).space).toBe('team-alpha');
+    const withoutSpace = deps({ space: null });
+    await expect(keepChatFile(large, () => {}, () => {}, withoutSpace)).rejects.toThrow('file limit');
+    expect(withoutSpace.toBox).not.toHaveBeenCalled();
+  });
+
+  it('keeps it in the box\'s checkout, saying why, when the chat\'s box does not reach the space', async () => {
+    const progress: UploadProgress[] = [];
+    const d = deps({ boxReaches: vi.fn(async () => false) });
+    const kept = await keepChatFile(file('logs.zip'), () => {}, p => progress.push(p), d);
+    expect(d.toSpace).not.toHaveBeenCalled();
+    expect(kept).toEqual({ path: '.termag-attachments/0123456789abcdef/logs.zip', name: 'logs.zip', size: 10, fellBack: "team-alpha isn't shared with this chat's box" });
+    expect(kept.fellBack).toBe(boxCantReach('team-alpha'));
+    expect(progress).toEqual([]);
+  });
+
+  it('says both reasons when the box does not reach the space and the box upload fails', async () => {
+    const d = deps({ boxReaches: async () => false, toBox: vi.fn(async () => { throw new Error('the box is gone'); }) });
+    await expect(keepChatFile(file('logs.zip'), () => {}, () => {}, d)).rejects.toThrow("the box is gone (and team-alpha isn't shared with this chat's box)");
+  });
+
+  it('does not ask whether the box reaches a space when the chat has none', async () => {
+    const d = deps({ space: null, boxReaches: vi.fn(async () => false) });
+    await keepChatFile(file('logs.zip'), () => {}, () => {}, d);
+    expect(d.boxReaches).not.toHaveBeenCalled();
+    expect(d.toBox).toHaveBeenCalled();
   });
 
   it('keeps it on the box, as before, in a chat with no space', async () => {

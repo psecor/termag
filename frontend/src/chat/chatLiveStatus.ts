@@ -7,7 +7,8 @@ import { useSyncExternalStore } from 'react';
 
 export interface ChatLiveStatus {
   /** `off`: no agent runs for it (its box is down), so its row is Not running too. */
-  tone: 'idle' | 'working' | 'error' | 'setup' | 'off';
+  /** `approval`: the turn waits on the person's Allow or Deny (sdkChat.ts chatStatus). */
+  tone: 'idle' | 'working' | 'error' | 'setup' | 'off' | 'approval';
   text: string;
   /** The last assistant text, one line; null before Claude has said anything. */
   preview: string | null;

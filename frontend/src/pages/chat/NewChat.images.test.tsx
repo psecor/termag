@@ -28,13 +28,19 @@ const mocks = vi.hoisted(() => ({
   openTab: vi.fn(),
   projects: [] as Array<Record<string, unknown>>,
   createWorkstream: vi.fn(),
+  listWorkstreams: vi.fn(),
+  spaceBoxes: vi.fn(),
+  upload: vi.fn(),
+  putFile: vi.fn(),
   warmPool: vi.fn(async () => ({ warm: 0, warming: 0, target: 0 })),
 }));
 
-vi.mock('react-router-dom', () => ({
+vi.mock('react-router-dom', async () => ({
+  // The real context, empty here: the chrome's Needs you count reads the route through it (chatChrome.tsx).
+  UNSAFE_LocationContext: (await vi.importActual<typeof import('react-router-dom')>('react-router-dom')).UNSAFE_LocationContext,
   useNavigate: () => mocks.navigate,
   useSearchParams: () => [new URLSearchParams(mocks.search)],
-  useLocation: () => ({ pathname: '/chat/new', search: '', hash: '', state: null, key: 'visit' }),
+  useLocation: () => ({ pathname: '/new', search: '', hash: '', state: null, key: 'visit' }),
   Link: ({ to, children, ...rest }: { to: string; children: React.ReactNode }) => <a href={to} {...rest}>{children}</a>,
 }));
 vi.mock('../../flags', async () => {
@@ -48,6 +54,7 @@ vi.mock('../../services/boxFeed', () => ({
   boxFeed: {
     subscribe: () => () => {},
     getSnapshot: () => feed.list,
+    hasLoaded: () => true,
     upsert: mocks.upsert,
     reload: mocks.reloadBoxes,
   },
@@ -57,12 +64,16 @@ vi.mock('../../services/api', () => ({
   githubReposApi: { list: mocks.list },
   instancesApi: { create: mocks.createBox, start: mocks.startBox, sizes: mocks.sizes },
   projectsApi: { create: mocks.createProject },
-  workstreamsApi: { create: mocks.createWorkstream },
+  workstreamsApi: { create: mocks.createWorkstream, list: mocks.listWorkstreams },
+  chatApi: { putFile: mocks.putFile, turnStatus: vi.fn(async () => ({ running: false })) },
   automationsApi: { create: mocks.createAutomation, preview: mocks.previewSchedule },
-  spacesApi: { list: mocks.listSpaces, create: vi.fn(), addBox: mocks.addSpaceBox },
+  spacesApi: { list: mocks.listSpaces, create: vi.fn(), addBox: mocks.addSpaceBox, boxes: mocks.spaceBoxes },
   warmPoolApi: { get: mocks.warmPool },
   environmentsApi: { list: async () => [], resolved: async () => ({ repos: [], size: null, warnings: [] }) },
+  // GET /api/providers/models: Codex's GPT model too, for the GPT pick's case.
+  providersApi: { models: async () => ({ providers: { 'codex-chat': [{ id: null, label: 'Default', models: [{ id: 'gpt-5.5', label: 'GPT-5.5', efforts: ['low', 'medium', 'high'] }] }] } }) },
 }));
+vi.mock('../../services/spaceTransfer', () => ({ uploadFile: mocks.upload }));
 // jsdom decodes no images: an image's preparation is the composer's own but for the decode (chat/chatImageData.ts).
 const prep = vi.hoisted(() => ({ gate: null as Promise<void> | null }));
 vi.mock('../../chat/chatImageData', async () => {
@@ -165,6 +176,10 @@ beforeEach(() => {
   mocks.createBox.mockReset();
   mocks.createProject.mockReset();
   mocks.createWorkstream.mockReset();
+  mocks.listWorkstreams.mockReset();
+  mocks.spaceBoxes.mockReset();
+  mocks.upload.mockReset();
+  mocks.putFile.mockReset();
   mocks.credentials.mockResolvedValue({ github: { boxGate: 'clear' } });
   mocks.list.mockResolvedValue(catalog);
   mocks.listSpaces.mockResolvedValue({ spaces: [] });
@@ -218,7 +233,7 @@ describe('NewChat images for the first message', () => {
     mocks.createProject.mockResolvedValue({ id: 'proj-2' });
     await render();
     await chooseRepo();
-    const trigger = document.querySelector('.chat-launch-trigger') as HTMLButtonElement;
+    const trigger = document.querySelector('.chat-launch-box-trigger') as HTMLButtonElement;
     await act(async () => { trigger.click(); });
     const dev = [...document.querySelectorAll('.chat-launch-box')].find(b => b.textContent?.startsWith('dev')) as HTMLButtonElement;
     await act(async () => { dev.click(); });
@@ -257,6 +272,91 @@ describe('NewChat images for the first message', () => {
     await flush();
     expect(tiles()).toEqual(['slow.png']);
     expect(button.disabled).toBe(false);
+  });
+
+  it('takes a pasted screenshot and an inline text file for the first Codex message', async () => {
+    localStorage.setItem('termag-chat-last-pick', JSON.stringify({ model: 'codex:gpt-5.5' }));
+    await render();
+    expect(attachButton()).not.toBeNull();
+    const input = document.querySelector('textarea')!;
+    const paste = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+    paste.clipboardData = { files: [png('screenshot.png')], getData: () => '' };
+    await act(async () => { input.dispatchEvent(paste); });
+    await flush();
+    expect(tiles()).toEqual(['screenshot.png']);
+    await pick(new File(['hello'], 'notes.txt', { type: 'text/plain' }));
+    await until(() => textChips().length > 0);
+    expect(textChips()).toEqual(['notes.txt']);
+    // A long paste stays text in the message: no text file for a GPT model.
+    const long = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+    long.clipboardData = { files: [], getData: () => 'a log line\n'.repeat(40) };
+    await act(async () => { input.dispatchEvent(long); });
+    expect(long.defaultPrevented).toBe(false);
+    await type('what is in this screenshot?');
+    await chooseRepo();
+    await send();
+    expect(mocks.createProject).toHaveBeenCalledWith(expect.objectContaining({ initialAgent: expect.objectContaining({ provider: 'codex-chat', model: 'gpt-5.5' }) }));
+    expect(firstImages(localStorage, 'proj-1').images.map(i => [i.name, i.mediaType])).toEqual([['screenshot.png', 'image/png']]);
+  });
+
+  it('uploads a PDF and a ZIP to the new Codex session’s Space before queueing its first message', async () => {
+    mocks.flags['chat-file-attachments-enabled'] = true;
+    localStorage.setItem('termag-chat-last-pick', JSON.stringify({ model: 'codex:gpt-5.5' }));
+    mocks.listSpaces.mockResolvedValue({ spaces: [{ id: 'space-1', name: 'team-files', description: null, createdAt: '', usedBytes: 0, quotaBytes: 1000, role: 'owner', readOnly: false }] });
+    mocks.listWorkstreams.mockResolvedValue([{ name: 'main', id: 'ws-1', spaceId: 'space-1' }]);
+    mocks.spaceBoxes.mockResolvedValue({ boxes: [{ id: 'box-1', status: 'ready', children: [] }] });
+    mocks.upload.mockResolvedValue(undefined);
+    await render();
+    await chooseRepo();
+    const pdf = new File(['%PDF-1.7 test'], 'spec.pdf', { type: 'application/pdf' });
+    const zip = new File([new Uint8Array([0x50, 0x4b, 0, 0])], 'build.zip');
+    await pick(pdf, zip);
+    expect(mocks.upload).not.toHaveBeenCalled();
+    expect(document.querySelectorAll('[data-box-file="pending"]')).toHaveLength(2);
+    await send();
+    expect(mocks.upload.mock.calls.map(([space, path, file, , , condition]) => [space, path, file, condition])).toEqual([
+      ['team-files', expect.stringMatching(/^attachments\/ws-1\/.*\/spec\.pdf$/), pdf, { ifNoneMatch: '*' }],
+      ['team-files', expect.stringMatching(/^attachments\/ws-1\/.*\/build\.zip$/), zip, { ifNoneMatch: '*' }],
+    ]);
+    expect(mocks.putFile).not.toHaveBeenCalled();
+    expect(firstImages(localStorage, 'proj-1').images).toEqual([]);
+    expect(splitTextFiles(readQueued(localStorage, 'proj-1') ?? '').boxFiles).toMatchObject([
+      { space: 'team-files', name: 'spec.pdf' }, { space: 'team-files', name: 'build.zip' },
+    ]);
+  });
+
+  it('opens the created session with a draft when an attachment could not be stored', async () => {
+    mocks.flags['chat-file-attachments-enabled'] = true;
+    mocks.listWorkstreams.mockResolvedValue([{ name: 'main', id: 'ws-1', spaceId: null }]);
+    mocks.putFile.mockResolvedValueOnce({ path: '.termag-attachments/0123456789abcdef/notes.pdf', name: 'notes.pdf', size: 12 });
+    mocks.putFile.mockRejectedValueOnce({ response: { data: { error: 'The box did not keep the file' } } });
+    await render();
+    await chooseRepo();
+    await type('Summarize both documents');
+    await pick(new File(['%PDF-1.7 one'], 'notes.pdf'), new File(['%PDF-1.7 two'], 'spec.pdf'));
+    await send();
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(readQueued(localStorage, 'proj-1')).toBeNull();
+    expect(mocks.navigate).toHaveBeenCalledWith(expect.any(String), { state: {
+      draft: expect.stringContaining('Attached file on the box: .termag-attachments/0123456789abcdef/notes.pdf'),
+      draftError: expect.stringContaining("spec.pdf wasn't attached: The box did not keep the file"),
+    } });
+    // The draft is kept under the chat it opens too, so a reload before sending keeps it (Devin on #2837).
+    expect(localStorage.getItem('termag.chat.draft.proj-1|main')).toContain('Summarize both documents');
+    expect(localStorage.getItem('termag.chat.draft.proj-1|main')).toContain('Attached file on the box: .termag-attachments/0123456789abcdef/notes.pdf');
+  });
+
+  it('chat-codex-images-v1: a long message a GPT pick keeps as text is not cut at the pane\'s 4,000', async () => {
+    localStorage.setItem('termag-chat-last-pick', JSON.stringify({ model: 'codex:gpt-5.5' }));
+    await render();
+    const long = Array.from({ length: 40 }, (_, i) => `${i}:00 ${'Uhm, so this radio button component here is like the toggle group. '.repeat(2)}`).join('\n');
+    expect(long.length).toBeGreaterThan(MAX_KEYS);
+    await type(long);
+    expect(document.querySelector('textarea')!.value).toBe(long);
+    await chooseRepo();
+    await send();
+    // The whole message goes: a Claude pick's long paste is a text file instead (NewChat.images, the test above).
+    expect(readQueued(localStorage, 'proj-1')).toBe(long);
   });
 
   it('takes an image pasted into the message', async () => {

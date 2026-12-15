@@ -38,10 +38,11 @@ describe('context popover rows', () => {
 const appCss = readFileSync(join(__dirname, '../App.css'), 'utf8');
 const decl = (body: string, prop: string) => new RegExp(`(^|;|\\s)${prop}:\\s*([^;]+)`).exec(body)?.[2].trim() ?? null;
 
-describe('context action buttons: one enabled look, one disabled look (review on #738)', () => {
+// The popover's own row is LaunchPad's Buttons, whose looks are LaunchPad's; the divider's Resume stays btn-tiny.
+describe('the divider\'s Resume: one enabled look, one disabled look (review on #738)', () => {
   it('shows an enabled button in btn-tiny\'s own hover look at rest, so hovering adds no third look', () => {
     const hover = /(?:^|\n)\.btn-tiny:hover\s*\{([^}]*)\}/.exec(appCss)?.[1] ?? '';
-    const enabled = rule('.chat-ring-actions .btn-tiny:not(:disabled), .sdk-divider .btn-tiny:not(:disabled)');
+    const enabled = rule('.sdk-divider .btn-tiny:not(:disabled)');
     expect(enabled, 'the enabled rule').not.toBe('');
     expect(decl(enabled, 'color')).toBe(decl(hover, 'color'));
     expect(decl(enabled, 'border-color')).toBe(decl(hover, 'border-color'));
@@ -49,7 +50,7 @@ describe('context action buttons: one enabled look, one disabled look (review on
 
   it('keeps a disabled button in btn-tiny\'s resting colours even under the pointer (btn-tiny:hover would brighten it: a third look)', () => {
     const rest = /(?:^|\n)\.btn-tiny\s*\{([^}]*)\}/.exec(appCss)?.[1] ?? '';
-    const disabled = rule('.chat-ring-actions .btn-tiny:disabled, .sdk-divider .btn-tiny:disabled');
+    const disabled = rule('.sdk-divider .btn-tiny:disabled');
     expect(disabled, 'the disabled rule').not.toBe('');
     expect(decl(disabled, 'color')).toBe(decl(rest, 'color'));
     expect(decl(disabled, 'border-color')).toBeTruthy();

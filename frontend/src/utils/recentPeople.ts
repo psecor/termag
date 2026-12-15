@@ -30,14 +30,18 @@ export function readRecentPeople(storage: StorageLike | null): RecentPerson[] {
   } catch { return []; /* corrupt or unavailable: none */ }
 }
 
-/** Puts `email` first (replacing an older entry for it), keeping a name already known when none is given. */
+/**
+ * Puts `email` first (replacing an older entry for it in any casing), keeping a name already known for exactly that
+ * address when none is given. One differing only by casing may be another account (the invite matches the exact
+ * casing first, backend routes/chatMembers.ts inviteeOf), so its name isn't carried over (Devin, #2705).
+ */
 export function rememberPerson(storage: StorageLike | null, person: { email: string; displayName?: string }, now = Date.now()): void {
   const email = person.email.trim();
   if (!email.includes('@')) return;
   const all = readRecentPeople(storage);
   const before = all.find(p => p.email.toLowerCase() === email.toLowerCase());
   const next = [
-    { email, displayName: person.displayName?.trim() || before?.displayName || '', at: now },
+    { email, displayName: person.displayName?.trim() || (before?.email === email ? before.displayName : '') || '', at: now },
     ...all.filter(p => p !== before),
   ].slice(0, RECENT_PEOPLE_MAX);
   try { storage?.setItem(RECENT_PEOPLE_KEY, JSON.stringify(next)); } catch { /* full or unavailable */ }

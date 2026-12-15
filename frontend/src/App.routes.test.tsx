@@ -9,11 +9,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, useLocation, useNavigate, type NavigateFunction } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.hoisted(() => {
-  // xterm probes a canvas when it is imported, and jsdom has none.
-  HTMLCanvasElement.prototype.getContext = (() => null) as never;
-});
-
 const net = vi.hoisted(() => ({ routes: new Map<string, unknown>() }));
 
 // Every request from services/api.ts goes through axios' default adapter, set
@@ -145,8 +140,10 @@ async function open(path: string, landed: () => boolean, what: string, from?: st
     );
   });
   // Well inside the test timeout, so a page that never lands fails here and
-  // leaves no act() running into the next test.
-  for (let i = 0; i < 300 && !landed(); i++) await tick();
+  // leaves no act() running into the next test. The first test to reach a lazy
+  // page pays its cold import (seconds on a shared CI runner, which sharding
+  // makes the first test of a worker more often), so the wait is by the clock.
+  for (const until = Date.now() + 12_000; Date.now() < until && !landed();) await tick();
   if (!landed()) throw new Error(`${path} never showed ${what}; at ${where}: ${container.textContent?.slice(0, 200)}`);
   for (let i = 0; i < 5; i++) await tick();
 }
@@ -155,21 +152,46 @@ const has = (selector: string) => () => container.querySelector(selector) != nul
 const heading = (text: string) => () => [...container.querySelectorAll('h1')].some(h => h.textContent?.trim() === text);
 const currentTab = () => container.querySelector('.admin-tabs [aria-current="page"]')?.textContent?.trim();
 
-describe('top-level routes', { timeout: 10_000 }, () => {
-  it('/ opens the workspace', async () => {
-    await open('/', has('.app-layout'), 'the workspace layout');
+describe('top-level routes', { timeout: 20_000 }, () => {
+  for (const chatAutomations of [false, true]) {
+    it(`opens Lab automation links with chat automations ${chatAutomations ? 'on' : 'off'}`, async () => {
+      const flags = { 'automations-enabled': true, 'simple-ui-automations-enabled': chatAutomations };
+      net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
+      setFlagValues(flags);
+      await open('/labs/automations/p1', heading('Automation'), 'the standalone automation page');
+      expect(where).toBe('/labs/automations/p1');
+      expect(container.querySelector('.chat-root')).toBeNull();
+      expect(errors).toEqual([]);
+    });
+  }
+
+  it('/labs opens the workspace', async () => {
+    await open('/labs', has('.app-layout'), 'the workspace layout');
+    expect(where).toBe('/labs');
+    expect(errors).toEqual([]);
+  });
+
+  it('/ opens the simple UI', async () => {
+    await open('/', has('.chat-root .chat-new-page'), 'the simple UI home');
     expect(where).toBe('/');
     expect(errors).toEqual([]);
   });
 
-  it('/chat opens the simple UI', async () => {
-    await open('/chat', has('.chat-root .chat-home'), 'the simple UI home');
-    expect(where).toBe('/chat');
+  it('redirects legacy chat URLs to the root UI', async () => {
+    await open('/chat', has('.chat-root .chat-new-page'), 'the simple UI home');
+    expect(where).toBe('/');
+    expect(errors).toEqual([]);
+  });
+
+  it('redirects old workspace project links to Lab', async () => {
+    await open('/?project=p1&ws=feat', has('.app-layout'), 'Lab');
+    expect(where).toBe('/labs');
+    expect(visited).toContain('/labs?project=p1&ws=feat');
     expect(errors).toEqual([]);
   });
 
   it('the simple UI carries no chrome refresh with its flag off, and loads no icon sprite', async () => {
-    await open('/chat', has('.chat-root .chat-home'), 'the simple UI home');
+    await open('/', has('.chat-root .chat-new-page'), 'the simple UI home');
     const chatRoot = container.querySelector('.chat-root')!;
     expect(chatRoot.className).toBe('chat-root');
     expect(chatRoot.hasAttribute('data-chrome')).toBe(false);
@@ -182,7 +204,7 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     const flags = { ...SIMPLE_UI, 'simple-ui-chrome-refresh-enabled': true };
     net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
     setFlagValues(flags);
-    await open('/chat', has('.chat-root[data-chrome="refresh"].lp-theme .chat-home'), 'the refreshed simple UI home');
+    await open('/', has('.chat-root[data-chrome="refresh"].lp-theme .chat-new-page'), 'the refreshed simple UI home');
     for (const el of [document.documentElement, document.body]) {
       expect(el.hasAttribute('data-chrome')).toBe(false);
       expect(el.hasAttribute('data-theme')).toBe(false);
@@ -197,7 +219,7 @@ describe('top-level routes', { timeout: 10_000 }, () => {
       const flags = { ...SIMPLE_UI, 'simple-ui-chrome-refresh-enabled': refresh, 'notice-banner': notice };
       net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
       setFlagValues(flags);
-      await open('/chat', has('.chat-root .chat-pane > .chat-pane-notice [role="alert"]'), 'the notice banner');
+      await open('/', has('.chat-root .chat-pane > .chat-pane-notice [role="alert"]'), 'the notice banner');
       const pane = container.querySelector('.chat-root > .chat-pane')!;
       expect([...pane.children].map(c => c.className.split(' ')[0])).toEqual(['notice-slot', 'chat-main']);
       expect(pane.querySelector('.chat-sidebar')).toBeNull();
@@ -206,21 +228,33 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     });
   }
 
-  it('⌘⇧O / Ctrl+Shift+O in the simple UI opens New session', async () => {
-    await open('/chat', has('.chat-root .chat-home'), 'the simple UI home');
+  it('⌘⇧O / Ctrl+Shift+O in the simple UI opens New session, closing the shortcut help over it', async () => {
+    await open('/', has('.chat-root .chat-new-page'), 'the simple UI home');
+    const shortcutHelp = () => document.querySelector('.chat-shortcut-dialog');
+    // Open the help first, as someone reading it would: the shortcut has to dismiss the dialog
+    // instead of navigating to a composer left behind it.
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyO', key: 'O', shiftKey: true, ctrlKey: true, bubbles: true }));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }));
     });
-    for (let i = 0; i < 300 && !(where === '/chat/new' && has('.chat-compose-box')()); i++) await tick();
-    expect(where).toBe('/chat/new');
-    // …with the cursor in its message, ready to type.
-    expect(document.activeElement).toBe(container.querySelector('textarea.chat-compose-input'));
+    await vi.waitFor(() => expect(shortcutHelp()).not.toBeNull());
+    // From inside the dialog (its control), not the window: the chord must work there too.
+    const dialog = shortcutHelp()!;
+    const inDialog = (dialog.querySelector('button, [href], [tabindex]') as HTMLElement | null) ?? dialog;
+    await act(async () => {
+      inDialog.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyO', key: 'O', shiftKey: true, ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    for (let i = 0; i < 300 && !(where === '/new' && has('.chat-compose-box')()); i++) await tick();
+    expect(where).toBe('/new');
+    expect(shortcutHelp()).toBeNull();
+    // …with the cursor in its message, ready to type (once the closed dialog has given focus back).
+    const composer = container.querySelector('textarea.chat-compose-input');
+    await vi.waitFor(() => expect(document.activeElement).toBe(composer));
     expect(errors).toEqual([]);
   });
 
-  it('/chat/new opens the new-session form', async () => {
-    await open('/chat/new', has('.chat-root .chat-compose-box'), 'the new-session composer');
-    expect(where).toBe('/chat/new');
+  it('/new opens the new-session form', async () => {
+    await open('/new', has('.chat-root .chat-compose-box'), 'the new-session composer');
+    expect(where).toBe('/new');
     expect(errors).toEqual([]);
   });
 
@@ -261,7 +295,7 @@ describe('top-level routes', { timeout: 10_000 }, () => {
   });
 
   it('an unknown simple UI path goes to /chat', async () => {
-    await open('/chat/no-such-page', () => where === '/chat' && has('.chat-home')(), '/chat');
+    await open('/no-such-page', () => where === '/' && has('.chat-new-page')(), '/');
     expect(errors).toEqual([]);
   });
 
@@ -300,42 +334,11 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     expect(errors).toEqual([]);
   });
 
-  it('a share link its owner opened goes to the simple UI\'s side panel when that UI was last', async () => {
-    const flags = { ...SIMPLE_UI };
-    net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
-    setFlagValues(flags);
+  it('an explicit Lab share link stays in Lab even when simple mode was last', async () => {
     localStorage.setItem('termag-ui-mode', 'simple');
-    const handoff = 'browser=open&browserShare=cshare0000000001&browserAt=%2Fprojects%2Fx';
-    await open(`/?project=p1&ws=feature-x&${handoff}`, () => where === '/chat/p/p1' || where === '/chat', 'the simple UI');
-    expect(visited).toContain(`/chat/p/p1?ws=feature-x&${handoff}`);
-    expect(visited.some(v => v.startsWith('/?') && v !== `/?project=p1&ws=feature-x&${handoff}`)).toBe(false);
+    await open('/labs?project=p1&browser=open', has('.app-layout'), 'Lab');
+    expect(where).toBe('/labs');
     expect(errors).toEqual([]);
-  });
-
-  it('a share link its owner opened dials the share from a side panel already open on Browser', async () => {
-    const flags = { ...SIMPLE_UI };
-    net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
-    setFlagValues(flags);
-    net.routes.set('/api/projects', [{
-      id: 'p1', name: 'sample', archived: false, instanceId: null, setupStatus: null, role: 'owner', ownerUsername: 'e2e',
-      workflows: [{ id: 'w1', type: 'agent', provider: 'claude', workstreamId: 'ws1' }], workstreams: [{ id: 'ws1', name: 'main' }],
-    }]);
-    localStorage.setItem('termag-ui-mode', 'simple');
-    localStorage.setItem('termag-chat-side-panel-tabs', JSON.stringify([{ place: 'session:p1|main', tab: 'browser' }]));
-    localStorage.setItem('termag-chat-side-panel-open', JSON.stringify(['session:p1|main']));
-    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-    const browserDials = () => dialled.filter(u => u.includes('/ws/browser?'));
-    // The page's own URL, which the handoff is read from (the memory router leaves it alone).
-    const link = '/?project=p1&ws=main&browser=open&browserShare=cshare0000000001&browserAt=%2Fprojects%2Fx';
-    window.history.replaceState(null, '', `/termag${link}`);
-    await open(link, () => browserDials().length > 0, 'a browser dial');
-    expect(where).toBe('/chat/p/p1');
-    const first = new URL(browserDials()[0]).searchParams;
-    expect(first.get('projectId')).toBe('p1');
-    expect(first.get('openShare')).toBe('cshare0000000001');
-    expect(first.get('at')).toBe('/projects/x');
-    expect(window.location.search).toBe('?project=p1&ws=main');
-    window.history.replaceState(null, '', '/');
   });
 
   it('the simple UI\'s side panel is open or shut in each session as it was left there, and shut in one it never was opened in', async () => {
@@ -351,21 +354,21 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     const panel = () => container.querySelector('#chat-side-panel');
     const toggle = () => act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyB', ctrlKey: true, altKey: true, bubbles: true })); });
     const visit = async (to: string) => { await act(async () => { await go(to); }); await tick(); };
-    await open('/chat/p/p1', has('.chat-root .chat-main'), 'the session');
+    await open('/p/p1', has('.chat-root .chat-main'), 'the session');
     expect(panel()).toBeNull();
     toggle();
     expect(panel()).not.toBeNull();
     // Another session starts shut, and opening it there leaves the first as it was.
-    await visit('/chat/p/p1?ws=feature-x');
+    await visit('/p/p1?ws=feature-x');
     expect(panel()).toBeNull();
     toggle();
     toggle();
     expect(panel()).toBeNull();
-    await visit('/chat/p/p1?ws=main');
+    await visit('/p/p1?ws=main');
     expect(panel()).not.toBeNull();
     // A page with no panel and back.
-    await visit('/chat');
-    await visit('/chat/p/p1');
+    await visit('/');
+    await visit('/p/p1');
     expect(panel()).not.toBeNull();
     expect(JSON.parse(localStorage.getItem('termag-chat-side-panel-open')!)).toEqual(['session:p1|main']);
     expect(errors).toEqual([]);
@@ -387,21 +390,21 @@ describe('top-level routes', { timeout: 10_000 }, () => {
       [...container.querySelectorAll<HTMLElement>('#chat-side-panel [role="tab"]')].find(t => t.textContent === name)!.click();
     });
     const visit = async (to: string) => { await act(async () => { await go(to); }); await tick(); };
-    await open('/chat/p/p1', has('#chat-side-panel'), 'the panel');
+    await open('/p/p1', has('#chat-side-panel'), 'the panel');
     expect(selected()).toBe('Terminal');
     pick('Browser');
     expect(selected()).toBe('Browser');
     // Another session keeps its own: Terminal, never picked there. Its pick leaves the first as it was.
-    await visit('/chat/p/p1?ws=feature-x');
+    await visit('/p/p1?ws=feature-x');
     expect(selected()).toBe('Terminal');
     pick('Share');
-    await visit('/chat/p/p1?ws=main');
+    await visit('/p/p1?ws=main');
     expect(selected()).toBe('Browser');
-    await visit('/chat/p/p1?ws=feature-x');
+    await visit('/p/p1?ws=feature-x');
     expect(selected()).toBe('Share');
     // A page with no panel and back.
-    await visit('/chat');
-    await visit('/chat/p/p1');
+    await visit('/');
+    await visit('/p/p1');
     expect(selected()).toBe('Browser');
     expect(JSON.parse(localStorage.getItem('termag-chat-side-panel-tabs')!)).toEqual([
       { place: 'session:p1|main', tab: 'browser' }, { place: 'session:p1|feature-x', tab: 'share' },
@@ -420,7 +423,7 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     localStorage.setItem('termag-chat-side-panel-open', JSON.stringify(['session:p1|main']));
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
     const row = (name: string) => [...container.querySelectorAll<HTMLElement>('#chat-side-panel .fx-row')].find(r => r.querySelector('.fx-name')?.textContent === name);
-    await open('/chat/p/p1', has('#chat-side-panel'), 'the panel');
+    await open('/p/p1', has('#chat-side-panel'), 'the panel');
     for (let i = 0; i < 100 && !row('second'); i++) await tick();
     // The panel stays mounted through the pick, never shut for a render, so the explorer keeps its search and scroll.
     const before = container.querySelector('#chat-side-panel');
@@ -428,9 +431,9 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     const watch = new MutationObserver(() => { if (!container.contains(before)) shut = true; });
     watch.observe(container, { childList: true, subtree: true });
     await act(async () => { row('second')!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
-    for (let i = 0; i < 5 && where !== '/chat/p/p2'; i++) await tick();
+    for (let i = 0; i < 5 && where !== '/p/p2'; i++) await tick();
     watch.disconnect();
-    expect(where).toBe('/chat/p/p2');
+    expect(where).toBe('/p/p2');
     expect(shut).toBe(false);
     expect(container.querySelector('#chat-side-panel')).toBe(before);
     expect(JSON.parse(localStorage.getItem('termag-chat-side-panel-open')!)).toEqual(['session:p2|main', 'session:p1|main']);
@@ -440,9 +443,9 @@ describe('top-level routes', { timeout: 10_000 }, () => {
       { place: 'session:p2|main', tab: 'files' }, { place: 'session:p1|main', tab: 'files' },
     ]);
     // Any other way to a session (the sidebar, a link) leaves it as it was: shut, here.
-    await act(async () => { await go('/chat/p/p3'); });
+    await act(async () => { await go('/p/p3'); });
     await tick();
-    expect(where).toBe('/chat/p/p3');
+    expect(where).toBe('/p/p3');
     expect(container.querySelector('#chat-side-panel')).toBeNull();
     expect(JSON.parse(localStorage.getItem('termag-chat-side-panel-open')!)).toEqual(['session:p2|main', 'session:p1|main']);
     expect(errors).toEqual([]);
@@ -452,13 +455,13 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     const flags = { ...SIMPLE_UI };
     net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
     setFlagValues(flags);
-    await open('/?project=p1&ws=main&browser=open&browserShare=cshare0000000001', has('.app-layout'), 'the workspace');
-    expect(where).toBe('/');
-    expect(visited.some(v => v.startsWith('/chat'))).toBe(false);
+    await open('/labs?project=p1&ws=main&browser=open&browserShare=cshare0000000001', has('.app-layout'), 'the workspace');
+    expect(where).toBe('/labs');
+    expect(visited.some(v => v.startsWith('/p/'))).toBe(false);
     expect(errors).toEqual([]);
   });
 
-  describe('a phone landing (chat-phone-home-enabled)', () => {
+  describe('a phone landing', () => {
     const PHONE_QUERIES = new Set(['(max-width: 767px) and (pointer: coarse)', '(pointer: coarse)']);
     function asPhone(more: string[] = []) {
       const matching = new Set([...PHONE_QUERIES, ...more]);
@@ -467,8 +470,8 @@ describe('top-level routes', { timeout: 10_000 }, () => {
         addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
       }));
     }
-    function phoneHome(on: boolean) {
-      const flags = { ...SIMPLE_UI, 'chat-phone-home-enabled': on };
+    function phoneHome() {
+      const flags = { ...SIMPLE_UI };
       net.routes.set('/api/example-org/bootstrap', { clientSideId: null, context: null, bootstrap: null, overrides: flags });
       setFlagValues(flags);
     }
@@ -478,139 +481,133 @@ describe('top-level routes', { timeout: 10_000 }, () => {
     });
     const LIST = [project('p1', 'normal', ['main', 'feat']), project('mt', 'metaterm', ['main']), project('auto', 'automation', ['main', 'run-1'])];
     const onPhoneClient = () => where.startsWith('/m') && has('.m-root')();
-    const inChat = () => where.startsWith('/chat') && has('.chat-root')();
+    const inChat = () => where.startsWith('/') && has('.chat-root')();
 
-    it('flag off: / goes to the phone client, as before', async () => {
+    it('the root opens chat on phones', async () => {
       asPhone();
-      phoneHome(false);
-      await open('/', onPhoneClient, 'the phone client');
-      expect(where).toBe('/m');
-      expect(visited.some(v => v.startsWith('/chat'))).toBe(false);
-      expect(errors).toEqual([]);
-    });
-
-    it('flag off: a link to a session goes to its phone conversation, as before', async () => {
-      asPhone();
-      phoneHome(false);
-      net.routes.set('/api/projects', LIST);
-      await open('/?project=p1&ws=feat', onPhoneClient, 'the phone conversation');
-      expect(visited).toContain('/m/p/p1?ws=feat');
-      expect(visited.some(v => v.startsWith('/chat'))).toBe(false);
-    });
-
-    it('flag on: / opens the chat', async () => {
-      asPhone();
-      phoneHome(true);
+      phoneHome();
+      localStorage.setItem('termag:lastActiveProject', 'p1');
       await open('/', inChat, 'the chat');
-      expect(where).toBe('/chat');
-      expect(visited.some(v => v.startsWith('/m'))).toBe(false);
+      expect(where).toBe('/');
       expect(errors).toEqual([]);
     });
 
-    // The project restore seeds ?project=<last> on / in the same commit as the
-    // gate's redirect, which sent the page back to / under a gate that had
-    // already decided: a blank page (App.landing.test.tsx).
-    for (const on of [false, true]) {
-      it(`flag ${on ? 'on' : 'off'}: / with a project remembered goes where / goes, not to a blank page`, async () => {
+    it('Lab home with a remembered project redirects on phones', async () => {
+      asPhone();
+      phoneHome();
+      net.routes.set('/api/projects', LIST);
+      localStorage.setItem('termag:lastActiveProject', 'p1');
+      window.history.replaceState({}, '', '/termag/labs');
+      try {
+        await open('/labs', inChat, 'chat');
+        expect(where).toBe('/');
+        expect(errors).toEqual([]);
+      } finally {
+        window.history.replaceState({}, '', '/');
+      }
+    });
+
+    it('a phone opted out of mobile keeps Lab', async () => {
+      asPhone();
+      phoneHome();
+      localStorage.setItem('termag-mobile-opt-out', '1');
+      await open('/labs?project=p1&ws=feat', has('.app-layout'), 'Lab');
+      expect(where).toBe('/labs');
+      expect(errors).toEqual([]);
+    });
+
+    for (const path of ['/labs?project=p1&ws=feat', '/?project=p1&ws=feat']) {
+      it(`${path} opens the appropriate conversation`, async () => {
         asPhone();
-        phoneHome(on);
+        phoneHome();
         net.routes.set('/api/projects', LIST);
-        localStorage.setItem('termag:lastActiveProject', 'p1');
-        await open('/', on ? inChat : onPhoneClient, on ? 'the chat' : 'the phone client');
-        expect(where).toBe(on ? '/chat' : '/m');
+        await open(path, inChat, 'the conversation');
+        expect(visited).toContain('/p/p1?ws=feat');
         expect(errors).toEqual([]);
       });
     }
 
-    it('flag on: a link to a chat session shows Loading… while the list loads, then opens its chat', async () => {
+    it('waits for the list before opening a linked chat', async () => {
       asPhone();
-      phoneHome(true);
+      phoneHome();
       let answer: (list: unknown) => void = () => {};
       net.routes.set('/api/projects', new Promise(resolve => { answer = resolve; }));
-      await open('/?project=p1&ws=feat', () => container.textContent?.includes('Loading…') === true, 'Loading…');
-      expect(where).toBe('/');
+      await open('/labs?project=p1&ws=feat', () => container.textContent?.includes('Loading…') === true, 'Loading…');
+      expect(where).toBe('/labs');
       await act(async () => { answer(LIST); });
       for (let i = 0; i < 300 && !inChat(); i++) await tick();
-      expect(visited).toContain('/chat/p/p1?ws=feat');
+      expect(visited).toContain('/p/p1?ws=feat');
       expect(visited.some(v => v.startsWith('/m'))).toBe(false);
     });
 
-    it('flag on: an automation\'s run opens its chat; its main and MetaTerm stay on the phone client', async () => {
-      asPhone();
-      phoneHome(true);
-      net.routes.set('/api/projects', LIST);
-      await open('/?project=auto&ws=run-1', inChat, 'the run\'s chat');
-      expect(visited).toContain('/chat/p/auto?ws=run-1');
-      act(() => root?.unmount());
-      visited = [];
-      await open('/?project=auto&ws=main', onPhoneClient, 'the phone conversation');
-      expect(visited).toContain('/m/p/auto');
-      act(() => root?.unmount());
-      visited = [];
-      await open('/?project=mt', onPhoneClient, 'the phone conversation');
-      expect(visited).toContain('/m/p/mt');
-      expect(visited.some(v => v.startsWith('/chat'))).toBe(false);
-    });
+    for (const list of [[], null]) {
+      it(`uses the phone conversation when the project list is ${list ? 'empty' : 'unavailable'}`, async () => {
+        asPhone();
+        phoneHome();
+        if (list) net.routes.set('/api/projects', list);
+        else net.routes.delete('/api/projects');
+        await open('/labs?project=p1&ws=feat', onPhoneClient, 'the phone conversation');
+        expect(visited).toContain('/m/p/p1?ws=feat');
+      });
+    }
 
-    it('flag on: a link the list can\'t be read for goes to the phone conversation', async () => {
-      asPhone();
-      phoneHome(true);
-      net.routes.delete('/api/projects');
-      await open('/?project=p1&ws=feat', onPhoneClient, 'the phone conversation');
-      expect(visited).toContain('/m/p/p1?ws=feat');
-      expect(visited.some(v => v.startsWith('/chat'))).toBe(false);
-    });
+    for (const [query, target] of [
+      ['project=auto&ws=run-1', '/p/auto?ws=run-1'],
+      ['project=auto', '/m/p/auto'],
+      ['project=mt', '/m/p/mt'],
+      ['project=p1&ws=feat&lab=1', '/m/p/p1?ws=feat'],
+      ['prs=checks', '/m'],
+    ]) {
+      it(`preserves phone landing behavior for ${query}`, async () => {
+        asPhone();
+        phoneHome();
+        net.routes.set('/api/projects', LIST);
+        await open(`/labs?${query}`, target.startsWith('/m') ? onPhoneClient : inChat, 'the phone landing');
+        expect(visited).toContain(target);
+      });
+    }
 
-    it('flag on: in-app navigation to Lab (the chat\'s Open Lab) still goes to the phone client', async () => {
+    it('in-app Lab navigation uses the phone client rather than a chat landing', async () => {
       asPhone();
-      phoneHome(true);
+      phoneHome();
       net.routes.set('/api/projects', LIST);
-      await open('/', onPhoneClient, 'the phone client', '/chat');
-      expect(where).toBe('/m');
-      act(() => root?.unmount());
-      visited = [];
-      await open('/?project=p1&ws=feat&lab=1', onPhoneClient, 'the phone conversation', '/chat/p/p1?ws=feat');
+      await open('/labs?project=p1&ws=feat', onPhoneClient, 'the phone conversation', '/p/p1');
       expect(visited).toContain('/m/p/p1?ws=feat');
     });
 
-    it('flag on: a phone that pressed Lab keeps the workspace', async () => {
-      asPhone();
-      phoneHome(true);
+    it('an installed touch device redirects even at a tablet width', async () => {
+      vi.stubGlobal('matchMedia', (media: string) => ({
+        matches: media === '(pointer: coarse)' || media === '(display-mode: standalone)', media, onchange: null,
+        addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+      }));
+      phoneHome();
       localStorage.setItem('termag-mobile-opt-out', '1');
-      await open('/', has('.app-layout'), 'the workspace');
+      await open('/labs', inChat, 'the chat');
       expect(where).toBe('/');
-      expect(visited.some(v => v.startsWith('/chat') || v.startsWith('/m'))).toBe(false);
     });
 
-    it('flag on: /m stays the phone client', async () => {
+    it('an installed phone that pressed Lab keeps Lab for that window', async () => {
+      asPhone(['(display-mode: standalone)']);
+      phoneHome();
+      sessionStorage.setItem('termag-mobile-opt-out', '1');
+      await open('/labs', has('.app-layout'), 'Lab');
+      expect(where).toBe('/labs');
+    });
+
+    it('a desktop keeps Lab', async () => {
+      phoneHome();
+      await open('/labs', has('.app-layout'), 'Lab');
+      expect(where).toBe('/labs');
+    });
+
+    it('a phone tab at the app start URL opens chat', async () => {
       asPhone();
-      phoneHome(true);
-      await open('/m', has('.m-root'), 'the phone client');
-      expect(where).toBe('/m');
-      expect(errors).toEqual([]);
-    });
-
-    it('flag on: a desktop keeps the workspace', async () => {
-      phoneHome(true);
-      await open('/', has('.app-layout'), 'the workspace');
-      expect(where).toBe('/');
-      expect(visited.some(v => v.startsWith('/chat') || v.startsWith('/m'))).toBe(false);
-    });
-
-    it('a phone tab at the app icon\'s start URL lands as a load of / does', async () => {
-      asPhone();
-      phoneHome(false);
-      await open('/app', onPhoneClient, 'the phone client');
-      expect(where).toBe('/m');
-      act(() => root?.unmount());
-      visited = [];
-      phoneHome(true);
+      phoneHome();
       await open('/app', inChat, 'the chat');
-      expect(where).toBe('/chat');
-      expect(visited.some(v => v.startsWith('/m'))).toBe(false);
+      expect(where).toBe('/');
     });
 
-    describe("the chat does /m's notification upkeep on a phone under the flag", () => {
+    describe("the chat does /m's notification upkeep on a phone", () => {
       // syncAttention's badge call stands for PhoneNotificationUpkeep being mounted.
       let clearAppBadge: ReturnType<typeof vi.fn>;
       beforeEach(() => {
@@ -619,43 +616,33 @@ describe('top-level routes', { timeout: 10_000 }, () => {
       });
       afterEach(() => { delete (navigator as { clearAppBadge?: unknown }).clearAppBadge; });
 
-      it('on a phone with the flag on', async () => {
+      it('on a phone', async () => {
         asPhone();
-        phoneHome(true);
-        await open('/chat', inChat, 'the chat');
+        phoneHome();
+        await open('/', inChat, 'the chat');
         expect(clearAppBadge).toHaveBeenCalled();
         expect(errors).toEqual([]);
       });
 
-      it('not with the flag off, nor on a desktop', async () => {
-        asPhone();
-        phoneHome(false);
-        await open('/chat', inChat, 'the chat');
-        act(() => root?.unmount());
-        root = null;
+      it('not on a desktop', async () => {
         vi.stubGlobal('matchMedia', (media: string) => ({
           matches: false, media, onchange: null,
           addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
         }));
-        phoneHome(true);
-        await open('/chat', inChat, 'the chat');
+        phoneHome();
+        await open('/', inChat, 'the chat');
         expect(clearAppBadge).not.toHaveBeenCalled();
       });
 
-      it("infers a tap in a Mac's installed Safari app under the flag, and not with it off", async () => {
+      it("infers a tap in a Mac's installed Safari app", async () => {
         // Apple's WebKit, installed (infersTaps); the worker lookup stands for the inferred tap looking.
         const getRegistration = vi.fn(async () => undefined);
         Object.defineProperty(navigator, 'vendor', { value: 'Apple Computer, Inc.', configurable: true });
         Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
         Object.defineProperty(navigator, 'serviceWorker', { value: { getRegistration }, configurable: true });
         try {
-          phoneHome(false);
-          await open('/chat', inChat, 'the chat');
-          expect(getRegistration).not.toHaveBeenCalled();
-          act(() => root?.unmount());
-          root = null;
-          phoneHome(true);
-          await open('/chat', inChat, 'the chat');
+          phoneHome();
+          await open('/', inChat, 'the chat');
           expect(getRegistration).toHaveBeenCalled();
           // A desktop: none of the phone's badge upkeep.
           expect(clearAppBadge).not.toHaveBeenCalled();
@@ -665,15 +652,11 @@ describe('top-level routes', { timeout: 10_000 }, () => {
       });
     });
 
-    it('the installed app on a touch device opens /m, and the chat with the flag on', async () => {
+    it('the installed app on a touch device opens the chat', async () => {
       asPhone(['(display-mode: standalone)']);
-      phoneHome(false);
-      await open('/app', onPhoneClient, 'the phone client');
-      expect(where).toBe('/m');
-      act(() => root?.unmount());
-      phoneHome(true);
+      phoneHome();
       await open('/app', inChat, 'the chat');
-      expect(where).toBe('/chat');
+      expect(where).toBe('/');
     });
   });
 

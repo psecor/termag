@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { continuationPolls, continuationStatus, heldToShow } from './continuation';
 
-describe('a chat coming back on its box (docs/chat-resume.md)', () => {
+describe('a chat coming back on its box', () => {
   it('the status line says starting a new box, then restoring, then nothing of its own', () => {
     expect(continuationStatus({ phase: 'starting-box' })?.text).toBe('Working · starting a new box for this chat…');
     expect(continuationStatus({ phase: 'restoring' })?.text).toBe('Working · restoring this conversation…');

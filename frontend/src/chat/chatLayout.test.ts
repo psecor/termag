@@ -3,22 +3,22 @@ import { CHAT_NARROW_QUERY, chatHistoryMode, chatZoomable, historyListHidden } f
 
 describe('chatHistoryMode', () => {
   it('keeps the list docked beside the chat on a wide screen', () => {
-    expect(chatHistoryMode('/chat', false)).toBe('docked');
-    expect(chatHistoryMode('/chat/p/abc', false)).toBe('docked');
-    expect(chatHistoryMode('/chat/new', false)).toBe('docked');
+    expect(chatHistoryMode('/', false)).toBe('docked');
+    expect(chatHistoryMode('/p/abc', false)).toBe('docked');
+    expect(chatHistoryMode('/new', false)).toBe('docked');
   });
 
   it('makes the list the page at /chat on a phone', () => {
-    expect(chatHistoryMode('/chat', true)).toBe('page');
-    expect(chatHistoryMode('/chat/', true)).toBe('page');
-    expect(chatHistoryMode('/termag/chat', true)).toBe('page');
+    expect(chatHistoryMode('/', true)).toBe('page');
+    expect(chatHistoryMode('/', true)).toBe('page');
+    expect(chatHistoryMode('/termag/', true)).toBe('page');
   });
 
   it('overlays the list on a conversation or new chat so the thread keeps the width', () => {
-    expect(chatHistoryMode('/chat/p/abc', true)).toBe('drawer');
-    expect(chatHistoryMode('/chat/p/abc/', true)).toBe('drawer');
-    expect(chatHistoryMode('/termag/chat/p/abc', true)).toBe('drawer');
-    expect(chatHistoryMode('/chat/new', true)).toBe('drawer');
+    expect(chatHistoryMode('/p/abc', true)).toBe('drawer');
+    expect(chatHistoryMode('/p/abc/', true)).toBe('drawer');
+    expect(chatHistoryMode('/termag/p/abc', true)).toBe('drawer');
+    expect(chatHistoryMode('/new', true)).toBe('drawer');
   });
 
   it('hides a closed phone drawer from keyboard and assistive tech', () => {

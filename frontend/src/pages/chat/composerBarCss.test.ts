@@ -48,6 +48,21 @@ describe("New session's bar", () => {
     sets(css, '.chat-compose-pills > .chat-compose-extras', /flex:\s*1 0 100%/, at);
     sets(css, '.chat-compose-pills > .chat-compose-model', /flex:\s*1 1 0/, at);
   });
+
+  it('keeps them beside the model on a desktop-wide bar: no wider breakpoint for the worktree pill', async () => {
+    const css = await read('chat.css');
+    expect(css).not.toContain("data-extras='wide'");
+    expect(css.indexOf('@container compose-bar (max-width: 780px)')).toBe(-1);
+  });
+});
+
+describe("New session's drawer", () => {
+  it('floats the box (Runs on) to the far right and sizes the worktree pill as its neighbours', async () => {
+    const css = await read('chat.css');
+    sets(css, '.chat-launch-strip', /flex-wrap:\s*wrap/);
+    sets(css, '.chat-launch-strip > .chat-launch-box-trigger', /margin-left:\s*auto/);
+    for (const decl of [/height:\s*28px/, /font-size:\s*12\.5px/]) sets(css, '.chat-launch-strip > .chat-worktree-btn', decl);
+  });
 });
 
 describe("a session's composer bar", () => {

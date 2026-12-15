@@ -452,12 +452,26 @@ function memberSubject(m: PrGroupMember): FilterSubject {
  * while the queue loads, failed or GitHub isn't connected: those say so themselves.
  */
 export function queueNote(
-  all: ReviewQueue, shown: ReviewQueue, f: QueueFilters, state: { loading: boolean; failed: boolean; disconnected: boolean },
+  all: ReviewQueue, shown: ReviewQueue, f: QueueFilters, state: { loading: boolean; failed: boolean; disconnected: boolean; short?: boolean },
 ): 'nothing' | 'no-match' | null {
   if (state.loading || state.failed || state.disconnected) return null;
-  if (all.items.length === 0 && all.groups.length === 0) return 'nothing';
+  // GitHub didn't answer the review search this time: an empty queue is unknown, not "nothing asks for your review".
+  if (all.items.length === 0 && all.groups.length === 0) return state.short ? null : 'nothing';
   const any = shown.items.length + shown.groups.length + shown.deferred.length + shown.reviewed.length > 0;
   return hasFilters(f) && !any ? 'no-match' : null;
+}
+
+/** Whether GitHub left the review requests unread in this answer (GET /api/prs `incomplete`), so the queue may be short. */
+export function reviewsShort(prs: PrPipelineResponse | null | undefined): boolean {
+  return !!prs && prs.connected && (prs.incomplete ?? []).includes('review');
+}
+
+/**
+ * Whether this answer named any part GitHub did not answer (GET /api/prs `incomplete`): the list
+ * may be short, and the next read should ask GitHub again rather than serve the memo's partial one.
+ */
+export function prsPartial(prs: PrPipelineResponse | null | undefined): boolean {
+  return !!prs && prs.connected && (prs.incomplete ?? []).length > 0;
 }
 
 /** Each section's count as the page shows it: its rows, and in To review its group cards. */
@@ -553,12 +567,12 @@ export function writeRememberedFilters(storage: FilterStorage | null, user: stri
 /** A PR's page in the simple UI. */
 export function prPath(repo: string, number: number): string {
   const [owner, name] = repo.split('/');
-  return `/chat/pr/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
+  return `/pr/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${number}`;
 }
 
 /**
  * A PR named the ways people paste one: a GitHub URL, owner/name#N, or a
- * termag path that mirrors GitHub's (`/chat/gh/<owner>/<name>/pull/<n>`, so
+ * termag path that mirrors GitHub's (`/gh/<owner>/<name>/pull/<n>`, so
  * swapping github.com for termag in the address bar opens the review here).
  */
 export function parsePrRef(raw: string): { repo: string; number: number } | null {
@@ -607,12 +621,22 @@ export function reviewAsks(
   return { count: asks.length, requesters };
 }
 
-/** The review sessions that are your call (Your call, Pushed since your review), by their session's row key: they sit in Needs you. */
-export function yourCallSessions(queue: Pick<ReviewQueue, 'items'>, keyOf: (projectId: string, workstream: string) => string): Set<string> {
-  return new Set(queue.items.filter(i => NEEDS_YOU.includes(i.section) && i.session).map(i => keyOf(i.session!.projectId, i.session!.workstream)));
+/**
+ * The review sessions that are your call (Your call, Pushed since your review), by their session's row key: they sit in
+ * Needs you. Not one you `archived` (its row key): Needs you keeps a session in the list, so an archived review that
+ * stayed your call could never leave it for Archived. The PR is still on the Reviews page.
+ */
+export function yourCallSessions(
+  queue: Pick<ReviewQueue, 'items'>,
+  keyOf: (projectId: string, workstream: string) => string,
+  archived: ReadonlySet<string> = new Set(),
+): Set<string> {
+  return new Set(queue.items.filter(i => NEEDS_YOU.includes(i.section) && i.session)
+    .map(i => keyOf(i.session!.projectId, i.session!.workstream))
+    .filter(k => !archived.has(k)));
 }
 
-/** Two letters for an avatar: a login's first two parts' initials (peter-secor → PS), else its first two letters. */
+/** Two letters for an avatar: a login's first two parts' initials (ada-lovelace → AL), else its first two letters. */
 export function loginInitials(login: string): string {
   const parts = login.split(/[-_.\s]+/).filter(Boolean);
   const letters = parts.length >= 2 ? parts[0][0] + parts[1][0] : login.slice(0, 2);

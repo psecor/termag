@@ -42,7 +42,7 @@ export function retryDelay(failures: number, retryMs: number, maxRetryMs: number
   return Math.min(retryMs * 2 ** Math.max(0, failures - 1), Math.max(retryMs, maxRetryMs));
 }
 
-export function usePolled<T>(fetcher: () => Promise<T>, intervalMs: number, opts: number | PolledOptions = {}): Polled<T> & { refresh: () => void } {
+export function usePolled<T>(fetcher: (signal: AbortSignal) => Promise<T>, intervalMs: number, opts: number | PolledOptions = {}): Polled<T> & { refresh: () => void } {
   const { retryMs = intervalMs, maxRetryMs = intervalMs, deps = [] } = typeof opts === 'number' ? { retryMs: opts } : opts;
   const [state, setState] = useState<Polled<T>>({ data: null, error: null, fetchedAt: null, loading: true });
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -61,6 +61,8 @@ export function usePolled<T>(fetcher: () => Promise<T>, intervalMs: number, opts
   const pending = useRef(-1);
   // Errors in a row, for the backoff; a success resets it.
   const failures = useRef(0);
+  // The fetch in flight, aborted when a newer generation (new inputs, a refresh) or an unmount drops it.
+  const inflight = useRef<AbortController | null>(null);
   const depsKey = JSON.stringify(deps);
 
   const schedule = useCallback((ms: number) => {
@@ -76,8 +78,11 @@ export function usePolled<T>(fetcher: () => Promise<T>, intervalMs: number, opts
     if (timer.current) clearTimeout(timer.current);
     pending.current = gen;
     setState(s => ({ ...s, loading: true }));
+    inflight.current?.abort();
+    const ctl = new AbortController();
+    inflight.current = ctl;
     try {
-      const data = await fetcherRef.current();
+      const data = await fetcherRef.current(ctl.signal);
       if (!alive.current || gen !== generation.current) return;
       failures.current = 0;
       setState({ data, error: null, fetchedAt: Date.now(), loading: false });
@@ -96,6 +101,9 @@ export function usePolled<T>(fetcher: () => Promise<T>, intervalMs: number, opts
     alive.current = true;
     generation.current++;
     failures.current = 0;
+    // The error belongs to the old inputs: a 7-day timeout must not stay on screen under a
+    // 30-day view. The last good data is kept (and shown stale) until the new inputs answer.
+    setState(s => (s.error === null ? s : { ...s, error: null }));
     // A page opened in a background tab waits to be looked at: dueAt 0 makes
     // the visibility handler fetch as soon as it is.
     dueAt.current = 0;
@@ -113,6 +121,7 @@ export function usePolled<T>(fetcher: () => Promise<T>, intervalMs: number, opts
     document.addEventListener('visibilitychange', onVis);
     return () => {
       alive.current = false;
+      inflight.current?.abort();
       document.removeEventListener('visibilitychange', onVis);
       if (timer.current) clearTimeout(timer.current);
     };

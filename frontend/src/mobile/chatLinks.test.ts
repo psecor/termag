@@ -7,12 +7,12 @@ const media = (matching: string[]) => (q: string) => ({ matches: matching.includ
 
 describe('the way between /m and /chat', () => {
   it('opens the simple UI at its home', () => {
-    expect(CHAT_HOME_HREF).toBe('/chat');
+    expect(CHAT_HOME_HREF).toBe('/');
   });
 
   it("opens one session at its chat URL, carrying a workstream other than main", () => {
-    expect(openInChatHref({ projectId: 'p1', workstream: 'main' })).toBe('/chat/p/p1');
-    expect(openInChatHref({ projectId: 'p 1', workstream: 'feat/x' })).toBe('/chat/p/p%201?ws=feat%2Fx');
+    expect(openInChatHref({ projectId: 'p1', workstream: 'main' })).toBe('/p/p1');
+    expect(openInChatHref({ projectId: 'p 1', workstream: 'feat/x' })).toBe('/p/p%201?ws=feat%2Fx');
   });
 
   it('offers Open in Chat only for sessions the simple UI lists', () => {

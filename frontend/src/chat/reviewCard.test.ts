@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inlineOf, readReviewFence, reviewFormatInstruction, REVIEW_FORMAT_MARK, summaryOf, type ReviewFindings, reviewDiffBlock, REVIEW_DIFF_MARK } from './reviewCard';
+import { checkoutAt, followUpMessage, inlineOf, readReviewFence, reviewFormatInstruction, REVIEW_FORMAT_MARK, REVIEW_SEND_MAX, summaryOf, type ReviewFindings, reviewDiffBlock, REVIEW_DIFF_MARK } from './reviewCard';
 
 const FINDINGS = {
   kind: 'findings', round: 1, head: '9c3e1f2', verdict: 'REQUEST_CHANGES', take: 'Two regressions.', summary: 'Two cases are cut.',
@@ -73,17 +73,41 @@ describe("a review chat's diff (reviewDiffBlock)", () => {
     const big = file('big.ts', 'x'.repeat(2000));
     const out = reviewDiffBlock('termag#12', { files: [big, file('c.ts', 'tiny')], truncated: true }, 1500)!;
     expect(out).toContain('# … (cut)');
+    expect(out).toContain('A file\'s patch was cut for length, where it says "(cut)".');
     // A PR's author picks file names: they stay inside the fence, never in termag's words after it.
     expect(out).toContain('# Left out for length:\n# c.ts\n');
     const after = out.slice(out.lastIndexOf('`'.repeat(4)));
     expect(after).not.toContain('c.ts');
     expect(after).toContain('Some files were left out for length');
     expect(out).toContain("termag's read of this PR was cut short");
+    // At the head, what's left out is in the checkout as the head leaves it, never what a patch removes (Devin): once.
+    const atHead = "The checkout has the files as this head leaves them, not the lines it removes: say what you couldn't check.";
+    expect(out.trimEnd().endsWith(atHead)).toBe(true);
+    expect(out.split(atHead)).toHaveLength(2);
     expect(out.length).toBeLessThanOrEqual(1500);
+    // A later round, by where its checkout is: behind (couldn't move), ahead (commits of its own), or not
+    // known (a refusal): never more than termag knows of it (Bugbot, Devin).
+    const at = (checkout: 'ahead' | 'behind' | 'unknown') => reviewDiffBlock('termag#12', { files: [big, file('c.ts', 'tiny')], truncated: true }, 1500, { checkout })!;
+    for (const [checkout, line] of [
+      ['behind', "This session's checkout isn't at this head, so its files aren't this head's: say what you couldn't check."],
+      ['ahead', "This session's checkout has commits of its own after this head, so its files may not be the PR's: don't take them for the PR's code, and say what you couldn't check."],
+      ['unknown', "termag couldn't tell where this session's checkout is, so its files may not be this head's: say what you couldn't check."],
+    ] as const) {
+      const block = at(checkout);
+      expect(block.trimEnd().endsWith(line)).toBe(true);
+      expect(block).not.toContain('The checkout has the files');
+      expect(block.length).toBeLessThanOrEqual(1500);
+    }
+    // Nothing left out: nothing said.
+    expect(reviewDiffBlock('termag#12', { files: [file('a.ts', 'tiny')], truncated: false }, 1500, { checkout: 'behind' })!.trimEnd().endsWith('````')).toBe(true);
     const more = reviewDiffBlock('termag#12', { files: [file('new.ts', null, { previousPath: 'old.ts', status: 'renamed' }), file('img.png', null, { capped: true })], truncated: false })!;
     expect(more).toContain('diff --git a/old.ts b/new.ts');
     expect(more).toContain('# no patch: binary, or too large for GitHub');
     expect(more).toContain("# no patch: past termag's cap");
+    // A file with no patch, though everything fits: said so, and where the rest might be read (Devin).
+    expect(more).toContain('Some files have no patch here, where it says "no patch".');
+    expect(more.trimEnd().endsWith("The checkout has the files as this head leaves them, not the lines it removes: say what you couldn't check.")).toBe(true);
+    expect(reviewDiffBlock('termag#12', { files: [file('img.png', null)], truncated: false }, undefined, { checkout: 'unknown' })!.trimEnd().endsWith("termag couldn't tell where this session's checkout is, so its files may not be this head's: say what you couldn't check.")).toBe(true);
     expect(reviewDiffBlock('termag#12', { files: [], truncated: false })).toBeNull();
  
   });
@@ -135,5 +159,58 @@ describe("a review chat's diff: what a PR's author controls stays in the fence",
     const close = out.lastIndexOf(`\n${fence}`);
     expect(out.indexOf(evil)).toBeGreaterThan(out.indexOf(`${fence}diff`));
     expect(out.lastIndexOf(evil)).toBeLessThan(close);
+  });
+});
+
+describe('checkoutAt', () => {
+  it('is head at the head, ahead with commits of its own on it, behind when left behind or diverged, unknown after a refusal', () => {
+    const head = 'b'.repeat(40);
+    expect(checkoutAt({ at: head, head, moved: true })).toBe('head');
+    expect(checkoutAt({ at: head, head, moved: false })).toBe('head');
+    expect(checkoutAt({ at: 'c'.repeat(40), head, moved: false, kept: 'ahead' })).toBe('ahead');
+    expect(checkoutAt({ at: 'a'.repeat(40), head, moved: false, kept: 'changes' })).toBe('behind');
+    expect(checkoutAt({ at: 'a'.repeat(40), head, moved: false, kept: 'diverged' })).toBe('behind');
+    expect(checkoutAt({ error: "termag couldn't reach it" })).toBe('unknown');
+  });
+});
+
+describe('followUpMessage', () => {
+  const OLD = '509593b'.padEnd(40, 'a');
+  const NEW = '54c4d1d'.padEnd(40, 'b');
+  const base = { author: 'author-x', prKey: 'webapp#80246', head: NEW, round: 1, askedAgain: true };
+
+  it("never asks a read-only reviewer to fetch: it says where termag left the checkout, and the next round's shape", () => {
+    const text = followUpMessage({ ...base, checkout: { at: NEW, head: NEW, moved: true } });
+    const [line, ask] = text.split(REVIEW_FORMAT_MARK);
+    expect(line).toBe('[termag] author-x asked for your review of webapp#80246 again (now 54c4d1d).');
+    expect(ask).not.toMatch(/fetch/i);
+    expect(ask).toContain("termag moved this session's checkout to 54c4d1d, the PR's head now");
+    expect(ask).toContain('"round":2');
+    expect(ask).toContain('comments I posted in round 1');
+  });
+
+  it("says why the checkout stayed, or couldn't move, and points at the diff where it carries one", () => {
+    const diff = `${REVIEW_DIFF_MARK}the diff`;
+    expect(followUpMessage({ ...base, checkout: { at: OLD, head: NEW, moved: false, kept: 'changes' }, diff }))
+      .toContain("termag left this session's checkout at 509593b, since it has changes of its own. The PR's head is 54c4d1d: take what the head does from the diff below.");
+    expect(followUpMessage({ ...base, checkout: { at: OLD, head: NEW, moved: false, kept: 'diverged' } }))
+      .toContain('a commit the PR never had. The PR\'s head is 54c4d1d: say so, and name the head you read.');
+    const failed = followUpMessage({ ...base, checkout: { error: "This box's agent can't move a review's checkout yet" }, diff });
+    expect(failed).toContain("termag couldn't move this session's checkout to the PR's head, 54c4d1d (This box's agent can't move a review's checkout yet)");
+    expect(failed.endsWith(diff)).toBe(true);
+  });
+
+  it('carries the diff only within what a send takes, and says nothing of a diff it left out', () => {
+    const big = `${REVIEW_DIFF_MARK}${'x'.repeat(REVIEW_SEND_MAX)}`;
+    const text = followUpMessage({ ...base, checkout: { error: 'offline' }, diff: big });
+    expect(text.length).toBeLessThan(REVIEW_SEND_MAX);
+    expect(text).not.toContain(REVIEW_DIFF_MARK);
+    expect(text).not.toContain('diff below');
+  });
+
+  it("checking again names the head the last check read", () => {
+    const text = followUpMessage({ ...base, checkout: { at: NEW, head: NEW, moved: false }, lastRead: OLD });
+    expect(text.split(REVIEW_FORMAT_MARK)[0]).toBe('[termag] Check the fixes again at 54c4d1d: the last check read 509593b.');
+    expect(text).toContain("This session's checkout is at 54c4d1d, the PR's head now");
   });
 });

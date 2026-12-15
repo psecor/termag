@@ -33,6 +33,8 @@ function input(rows: InboxRow[], o: {
   openTab?: string | null;
   userProjects?: GroupedUserProject[];
   openPrs?: SessionOpenPr[];
+  keepAutomationRuns?: boolean;
+  keptIn?: (row: InboxRow) => string | null;
 } = {}): ProjectGroupsInput {
   return {
     rows,
@@ -46,6 +48,8 @@ function input(rows: InboxRow[], o: {
     openTab: o.openTab ?? null,
     userProjects: o.userProjects,
     openPrs: o.openPrs,
+    keepAutomationRuns: o.keepAutomationRuns,
+    keptIn: o.keptIn,
   };
 }
 
@@ -140,6 +144,14 @@ describe('projectGroups', () => {
     ]);
   });
 
+  // ("sometimes I lose the automations, because of the filter"): runs mostly finish in the background.
+  it("keeps an automation's runs listed when sessions that aren't running are hidden, under automations-rework-enabled", () => {
+    const rows = [row('auto', 'run-20261110-0900', { kind: 'automation' }), row('t1'), row('bob', 'main', { shared: true, kind: 'automation' })];
+    const o = { projects: { t1: termag, bob: termag, auto: {} }, showIdle: false, states: { 't1|main': 'off' as const, 'auto|run-20261110-0900': 'off' as const, 'bob|main': 'off' as const } };
+    expect(shape(input(rows, o))).toEqual([]);
+    expect(shape(input(rows, { ...o, keepAutomationRuns: true }))).toEqual([['Automations', ['auto|run-20261110-0900'], 1]]);
+  });
+
   it('puts an ask or a spawn in the group of the session that started it, so it nests there', () => {
     const rows = [row('t1'), row('g', 'ask-th1'), row('g'), row('g', 'spawned')];
     const links: SpawnLink[] = [
@@ -151,6 +163,9 @@ describe('projectGroups', () => {
       ['webapp', ['g|main'], 1],
       ['termag', ['t1|main', 'g|ask-th1', 'g|spawned'], 3],
     ]);
+    // Those from another project are the group's guests, so their cards keep their project's icon.
+    const groups = projectGroups(input(rows, { projects, links, active: { 'g|main': 9 } }));
+    expect(groups.map(g => [g.name, [...(g.guests ?? [])]])).toEqual([['webapp', []], ['termag', ['g|ask-th1', 'g|spawned']]]);
     // A child whose parent is up in Needs you stays in its own group; a loop leaves each where it is.
     const up = shape(input(rows, { projects, links, states: { 't1|main': 'approval' } }));
     expect(up.find(g => g[0] === 'webapp')?.[1]).toEqual(['g|ask-th1', 'g|main', 'g|spawned']);
@@ -298,6 +313,25 @@ describe("projectGroups by the person's projects", () => {
     // Desktop's only session is up in Needs you, so it has no group of its own to carry the count.
     expect(groups.some(g => g.name === 'Desktop')).toBe(false);
     expect(projectGroups(input([row('t1')], { projects, userProjects: own })).find(g => g.name === 'Termag web')?.prs).toBeUndefined();
+  });
+});
+
+describe('Keep in project', () => {
+  it("lists a kept run with its automation's project, and its other runs under Automations", () => {
+    const termagProject = { id: 'up1', name: 'termag', repos: [], lastActiveAt: at(0) } as unknown as GroupedUserProject;
+    const rows = [row('auto', 'run-20261110-0900', { kind: 'automation' }), row('auto', 'run-20261109-0900', { kind: 'automation' })];
+    const groups = projectGroups(input(rows, {
+      projects: { auto: {} }, userProjects: [termagProject],
+      keptIn: r => (r.workstream === 'run-20261109-0900' ? 'up1' : null),
+    }));
+    expect(groups.find(g => g.name === 'termag')?.rows.map(r => r.key)).toEqual(['auto|run-20261109-0900']);
+    expect(groups.find(g => g.name === 'Automations')?.rows.map(r => r.key)).toEqual(['auto|run-20261110-0900']);
+  });
+
+  it('keeps a run under Automations when its project is not one of the person’s live ones', () => {
+    const rows = [row('auto', 'run-20261109-0900', { kind: 'automation' })];
+    const groups = projectGroups(input(rows, { projects: { auto: {} }, userProjects: [], keptIn: () => 'gone' }));
+    expect(groups.map(g => g.name)).toEqual(['Automations']);
   });
 });
 

@@ -15,6 +15,8 @@ import { AdminCloud } from './admin/AdminCloud';
 import { AdminSettings } from './admin/AdminSettings';
 import { AdminSoftware } from './admin/AdminSoftware';
 import { AdminPrs } from './admin/AdminPrs';
+import { AdminRunLedger } from './admin/AdminRunLedger';
+import { AdminPreviews } from './admin/AdminPreviews';
 import { AdminSpend } from './admin/AdminSpend';
 import { AdminBugs, BugsBadge } from './admin/AdminBugs';
 import { AdminFeedback, FeedbackBadge } from './admin/AdminFeedback';
@@ -32,6 +34,8 @@ const TABS = [
   { to: '/admin/spend', label: 'Spend' },
   { to: '/admin/cloud', label: 'Cloud sessions' },
   { to: '/admin/prs', label: 'PRs' },
+  { to: '/admin/runs', label: 'Run ledger' },
+  { to: '/admin/previews', label: 'Previews' },
   { to: '/admin/software', label: 'Software' },
   { to: '/admin/bugs', label: 'Bugs' },
   { to: '/admin/feedback', label: 'Feedback' },
@@ -81,6 +85,8 @@ export default function Admin() {
           <Route path="spend" element={<AdminSpend />} />
           <Route path="cloud" element={<><RangePicker value={range} onChange={setRange} /><AdminCloud range={range} now={now} /></>} />
           <Route path="prs" element={<AdminPrs now={now} />} />
+          <Route path="runs" element={<AdminRunLedger />} />
+          <Route path="previews" element={<><RangePicker value={range} onChange={setRange} /><AdminPreviews range={range} now={now} /></>} />
           <Route path="software" element={<AdminSoftware now={now} />} />
           <Route path="bugs" element={<AdminBugs now={now} />} />
           <Route path="bugs/:id" element={<AdminBugs now={now} />} />
@@ -92,7 +98,7 @@ export default function Admin() {
         </Routes>
         </TableReset>
         <footer className="dash-footer usage-dim">
-          Aggregates and metadata only; no terminal contents. Token days are UTC, working-time days are server-local. Every view here is audited.
+          Event charts use your time zone. Token totals and billing use UTC. Working time uses each contributor’s recorded date. Every view here is audited.
         </footer>
       </div>
     </div>

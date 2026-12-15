@@ -22,7 +22,7 @@ import { OLDER_DAYS, type OlderDays } from '../../chat/sidebarLayout';
 import { SIDEBAR_SORTS, type SidebarSort } from '../../chat/sidebarSort';
 import { FLAGS, useFlag } from '../../flags';
 
-const GROUPINGS: Record<SidebarGroupBy, [string, IconName]> = {
+export const GROUPINGS: Record<SidebarGroupBy, [string, IconName]> = {
   space: ['Space', 'folders'],
   project: ['Project', 'code'],
   status: ['Status', 'progress-check'],
@@ -54,9 +54,9 @@ function Segment<K extends string>({ label, value, options, onChange }: {
   );
 }
 
-const OLDER_WORDS: Record<OlderDays, string> = { 1: '1 day', 3: '3 days', 7: '7 days', 0: 'Never' };
+export const OLDER_WORDS: Record<OlderDays, string> = { 1: '1 day', 3: '3 days', 7: '7 days', 0: 'Never' };
 /** Created: newest session first, as the list has always been. Recent activity: each session by its own. */
-const SORTS: Record<SidebarSort, [string, IconName]> = { created: ['Created', 'calendar'], recent: ['Recent activity', 'clock'] };
+export const SORTS: Record<SidebarSort, [string, IconName]> = { created: ['Created', 'calendar'], recent: ['Recent activity', 'clock'] };
 
 export function ViewOptions() {
   const view = useSidebarView();

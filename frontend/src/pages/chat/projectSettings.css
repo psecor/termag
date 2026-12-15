@@ -1,0 +1,33 @@
+/* Project settings (ProjectSettings.tsx): LaunchPad's Modal in termag's colours and the UI font; a header, one
+   scrolling body of sections (each a group of rows), and a foot with Done. */
+.lp-theme .chat-ps-modal { width: min(660px, calc(100vw - 32px)); max-width: none; max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); padding: 0; display: flex; flex-direction: column; border-radius: 12px; }
+.chat-ps-dialog { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; outline: none; padding: 0; font-family: var(--font-ui); }
+.chat-ps-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 16px 4px 22px; }
+.chat-ps-heading { flex: 1; min-width: 0; }
+.chat-ps-heading h2 { margin: 0; }
+.chat-ps-sub { margin: 2px 0 0; color: var(--text-secondary); font-size: 13.5px; line-height: 20px; }
+.chat-ps-body { padding: 10px 22px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; min-height: 0; flex: 1 1 auto; }
+.chat-ps-foot { display: flex; justify-content: flex-end; padding: 12px 18px 16px 22px; border-top: 1px solid var(--border); }
+.chat-ps-alert p { margin: 0; }
+.chat-ps-section { display: flex; flex-direction: column; gap: 8px; }
+.chat-ps-section-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.chat-ps-section-note { margin: -4px 0 0; color: var(--text-muted); font-size: 12.5px; line-height: 18px; }
+.chat-ps-actions .chat-ps-section-note { margin: 0; }
+.chat-ps-group { border: 1px solid var(--border); border-radius: 8px; background: var(--bg-base); overflow: hidden; }
+.chat-ps-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 10px; font-size: 13.5px; }
+.chat-ps-row + .chat-ps-row { border-top: 1px solid var(--border); }
+.chat-ps-row-icon { fill: var(--text-secondary); flex-shrink: 0; }
+.chat-ps-glyph { display: inline-flex; flex-shrink: 0; }
+.chat-ps-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat-ps-row-title { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-ps-row-note { color: var(--text-muted); font-size: 12px; line-height: 16px; }
+.chat-ps-owner { color: var(--text-muted); }
+.chat-ps-mono { font-family: var(--font-mono); font-size: 11.5px; }
+.chat-ps-actions { display: flex; align-items: center; gap: 10px; }
+.chat-ps-actions svg { fill: currentColor; }
+.chat-ps-add { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; padding: 14px 14px 12px; }
+.chat-ps-add .chat-repo-step-list { max-height: min(360px, 50vh); }
+@media (max-width: 767px) {
+  .lp-theme .chat-ps-modal { width: 100vw; height: 100vh; height: 100dvh; max-height: none; border-radius: 0; border: 0; }
+  .chat-ps-row { flex-wrap: wrap; }
+}

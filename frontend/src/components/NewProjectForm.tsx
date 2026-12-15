@@ -1,10 +1,15 @@
+import { AutomationModelField } from '../components/AutomationModelField';
+import { automationModelBody } from '../utils/automationModel';
+import { isCodexModel } from '../chat/composer';
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
+import { settingsHref } from '../pages/settings/backLink';
 import { useAuth } from '../contexts/AuthContext';
 import { useProjects } from '../contexts/ProjectContext';
 import { automationsApi, credentialsApi, environmentsApi, instancesApi, projectsApi, warmPoolApi, WarmPoolStatus, type EnvironmentRepoView } from '../services/api';
 import { useEnvironmentPool } from '../hooks/useEnvironmentPool';
 import { poolHasBox, POOL_READY_HINT } from '../utils/environmentPool';
+import { AutomationBoxSelect } from './AutomationBoxSelect';
 import { AutomationFields } from './AutomationFields';
 import { draftBody, draftCron, emptyDraft, type AutomationDraft } from '../utils/automationDraft';
 import { isSetupOff } from '../utils/boxSetup';
@@ -128,8 +133,12 @@ function boxTakesProjectNow(b: Pick<Instance, 'status'>): boolean {
 }
 
 export function NewProjectForm({ onCreated, submitLabel = 'Create project', actions, autoFocus, onGithubRequired, initialBoxId, defaultBoxId, onBranchOff, mode = 'project', quiet = false }: NewProjectFormProps) {
+  const location = useLocation();
   const automation = mode === 'automation';
-  const [draft, setDraft] = useState<AutomationDraft>(emptyDraft);
+  const [automationModel, setAutomationModel] = useState('sonnet');
+  // A new automation wakes its box by default under the rework, here in Lab as in New session (Devin, #2312).
+  const automationsRework = useFlag(FLAGS.automationsRework, false);
+  const [draft, setDraft] = useState<AutomationDraft>(() => emptyDraft({ wakeBox: automationsRework }));
   // The full tier is the owner's trust tick (it sets chatTrustedAt): Create waits for the checkbox AutomationFields shows for it.
   const [fullTierTicked, setFullTierTicked] = useState(false);
   const { user } = useAuth();
@@ -171,7 +180,7 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
   const pick = pickerPick;
   // An environment names the repositories itself: picked, the
   // repository fields give way, and the project and its new box are made from it.
-  const environments = useEnvironments(!automation);
+  const [environments] = useEnvironments(!automation);
   const [environmentName, setEnvironmentName] = useState('');
   const environment = environments.find(e => e.name === environmentName) ?? null;
   // Its checkouts now (a pointer's file is read on the server), each repository at its branch: listed under the
@@ -224,10 +233,9 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
   // The model backend the agent runs on and the model it starts on;
   // null is the default. Both go back to the default
   // whenever the agent changes.
-  const backendChoices = useBackendChoices(provider);
+  const offeredBackends = useBackendChoices(provider);
   const [backend, setBackend] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
-  const chosen = offeredChoice(backendChoices, backend, model);
 
   // ── Box ─────────────────────────────────────────────────────────────────
   const allBoxes = useSyncExternalStore(boxFeed.subscribe, boxFeed.getSnapshot);
@@ -280,6 +288,8 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
     setBoxChoice(NEW_BOX);
   }, [boxesLoaded, feedLoaded, boxes, initialBoxId, defaultBoxId]);
   const choice = boxChoice ?? '';
+  const backendChoices = choice === THIS_HOST ? offeredBackends.filter(option => option.id !== 'vercel') : offeredBackends;
+  const chosen = offeredChoice(backendChoices, backend, model);
   const chosenBox = boxes.find(b => b.id === choice) ?? null;
   const boxReady = choice === THIS_HOST || chosenBox?.status === 'ready';
   // The server holds a project for a box on its way up (waitsForBoxAgent).
@@ -326,7 +336,7 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
   const sizeRepos = environment ? null : (multiRepoOn ? selectionRepos({ pick, more }, extraRepos) : null)?.map(r => r.url) ?? createBody(pick)?.repoUrl;
   const { sizes: boxSizes, disk: boxDisk } = useBoxSizes(choice === NEW_BOX, sizeRepos, environment?.name);
   const [boxSize, setBoxSize] = useBoxSizePick(sizeRepos, environment?.name);
-  // The new box's disk: what the person typed, else the repository's diskGiB or 120 (utils/boxDisk.ts).
+  // The new box's disk: what the person typed, else the repository's diskGiB or the configured default (utils/boxDisk.ts).
   const [diskTyped, setDiskTyped] = useBoxDiskPick(sizeRepos, environment?.name);
   const diskError = choice === NEW_BOX ? diskInputError(boxDisk, diskTyped) : null;
   const environmentPool = useEnvironmentPool(choice === NEW_BOX && environment?.visibility === 'shared' ? environment.id : null);
@@ -385,7 +395,7 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
   const workspaceRepos = !environment && multiRepoOn ? selectionRepos({ pick, more }, extraRepos) : null;
   const newBoxOk = choice === NEW_BOX && !!newBoxName.trim() && !boxNameError && !diskError && !addBoxBlocked && !conflictError && !nameError;
   const retryOk = boxAdvice === 'try-again' && !addBoxBlocked;
-  const automationOk = !automation || (!!draft.prompt.trim() && draftCron(draft) !== null && !!draft.timezone && (draft.tier !== 'full' || fullTierTicked));
+  const automationOk = !automation || ((!isCodexModel(automationModel) || draft.tier === 'full') && !!draft.prompt.trim() && draftCron(draft) !== null && !!draft.timezone && (draft.tier !== 'full' || fullTierTicked));
   // An automation runs on a box (the chat runner needs one): "this host" is not offered.
   const canSubmit = !busy && !nameError && (boxReady || boxBooting || newBoxOk || retryOk) && !!name.trim() && body !== null && automationOk && !(automation && choice === THIS_HOST)
     && (!environment || environmentRepos !== null);
@@ -431,6 +441,7 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
           defaultBranch: 'defaultBranch' in body ? body.defaultBranch ?? null : null,
           replaySessionId: await replaySessionId(),
           ...draftBody(draft),
+          ...automationModelBody(automationModel),
         });
         project = created.project;
       } else {
@@ -515,8 +526,9 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
             )}
             {automation ? (
               <div className="npf-field">
-                <label>Agent</label>
-                <span className="npf-static">Claude, headless, in the chat runner</span>
+                <label>Model</label>
+                <AutomationModelField value={automationModel} full={draft.tier === 'full'} vercelBox={retryOk ? undefined : chosenBox?.id} fallbackUnavailable onPick={setAutomationModel} />
+                {isCodexModel(automationModel) && draft.tier !== 'full' && <span>Choose Full access for Codex.</span>}
               </div>
             ) : (
               <div className="npf-field">
@@ -590,7 +602,7 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
         <div className="error-text">
           {onGithubRequired
             ? <>{CONNECT_GITHUB_TO_ADD_BOX.replace(' in Settings', '')}: <button type="button" className="recents-link" onClick={onGithubRequired}>back to the GitHub step</button></>
-            : <Link to="/settings">{CONNECT_GITHUB_TO_ADD_BOX}</Link>}
+            : <Link to={settingsHref(location.pathname)}>{CONNECT_GITHUB_TO_ADD_BOX}</Link>}
         </div>
       )}
       {chosenBox && (
@@ -643,6 +655,8 @@ export function NewProjectForm({ onCreated, submitLabel = 'Create project', acti
           {onBranchOff && <button type="button" className="btn-ghost" onClick={() => onBranchOff(project.id)}>Branch off instead</button>}
         </div>
       ))}
+      {automation && <AutomationBoxSelect boxes={boxes} value={draft.runBox} onChange={runBox => setDraft({ ...draft, runBox })}
+        homeLabel={chosenBox?.name ?? 'Selected creation box'} />}
       {automation && <AutomationFields draft={draft} onChange={setDraft} showEnabled idPrefix="npf-af" onFullTierTick={setFullTierTicked} />}
       {!quiet && !environment && <div className="usage-dim npf-note">
         {automation

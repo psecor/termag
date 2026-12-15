@@ -256,21 +256,24 @@ export function surfaceIdsIn(text: string): string[] {
 /** `${reply item key}|${surfaceId}`: where a surface is drawn. */
 export const surfaceKey = (itemKey: string, surfaceId: string) => `${itemKey}|${surfaceId}`;
 
+/** Pending answers lock the surface while the send is in flight. */
+export type SurfaceAnswer = ActionPayload & { pending?: boolean };
+
 /**
  * The surfaces already answered, by surfaceKey: each action message belongs to
  * the latest reply before it that drew a surface with its id, so the same spec
  * sent twice locks only the copy that was answered.
  */
-export function sentSurfaces(items: ReadonlyArray<{ kind: string; key: string; text?: string }>): Map<string, ActionPayload> {
+export function sentSurfaces(items: ReadonlyArray<{ kind: string; key: string; text?: string; pending?: boolean }>): Map<string, SurfaceAnswer> {
   const latest = new Map<string, string>();
-  const sent = new Map<string, ActionPayload>();
+  const sent = new Map<string, SurfaceAnswer>();
   for (const it of items) {
     if (it.kind === 'text' && it.text) {
       for (const id of surfaceIdsIn(it.text)) latest.set(id, it.key);
     } else if (it.kind === 'user' && it.text) {
       const p = parseActionMessage(it.text);
       const at = p && latest.get(p.surfaceId);
-      if (p && at && !sent.has(surfaceKey(at, p.surfaceId))) sent.set(surfaceKey(at, p.surfaceId), p);
+      if (p && at && !sent.has(surfaceKey(at, p.surfaceId))) sent.set(surfaceKey(at, p.surfaceId), it.pending ? { ...p, pending: true } : p);
     }
   }
   return sent;

@@ -1,9 +1,10 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const api = vi.hoisted(() => ({ startUpload: vi.fn(), uploaded: vi.fn(), partUrls: vi.fn(), completeUpload: vi.fn(), abortUpload: vi.fn(async () => ({})) }));
+const api = vi.hoisted(() => ({ startUpload: vi.fn(), uploaded: vi.fn(), partUrls: vi.fn(), completeUpload: vi.fn(), abortUpload: vi.fn(async () => ({})), download: vi.fn() }));
 vi.mock('./api', async importOriginal => ({ ...(await importOriginal<typeof import('./api')>()), spacesApi: api }));
 
-import { UploadConflict, conflictOf, uploadConditionFor, uploadFile } from './spaceTransfer';
+import { UploadConflict, conflictOf, downloadFile, uploadConditionFor, uploadFile } from './spaceTransfer';
 
 /** An XMLHttpRequest that answers every PUT with `status` (and an ETag). */
 function fakeXhr(status: number, etag = '"new"') {
@@ -18,7 +19,28 @@ function fakeXhr(status: number, etag = '"new"') {
 }
 const changed = (data: Record<string, unknown>) => Object.assign(new Error('412'), { response: { status: 412, data: { code: 'changed', ...data } } });
 
-afterEach(() => { vi.unstubAllGlobals(); for (const f of Object.values(api)) f.mockReset(); });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  for (const f of Object.values(api)) f.mockReset();
+  document.querySelectorAll('iframe').forEach(f => f.remove());
+});
+
+describe('downloadFile', () => {
+  it('starts the download in a hidden frame, not a navigation of this page', async () => {
+    vi.useFakeTimers();
+    api.download.mockResolvedValue({ url: 'https://s3.example/x?y', expiresAt: '', size: 3, contentType: 'text/plain' });
+    await downloadFile('team', 'a/b.txt');
+    expect(api.download).toHaveBeenCalledWith('team', 'a/b.txt');
+    // An <a> click would be this page's navigation, and the leave prompt with it.
+    expect(document.querySelector('a')).toBeNull();
+    const frame = document.querySelector('iframe');
+    expect(frame?.hidden).toBe(true);
+    expect(frame?.getAttribute('src')).toBe('https://s3.example/x?y');
+    vi.advanceTimersByTime(60_000);
+    expect(document.querySelector('iframe')).toBeNull();
+  });
+});
 
 describe('uploadConditionFor', () => {
   const files = [{ path: 'a/notes.md', etag: '"v1"' }, { path: 'a/old.md' }];

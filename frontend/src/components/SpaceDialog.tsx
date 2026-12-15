@@ -15,6 +15,7 @@ import {
 import type { DropEntry, DroppedFile } from '../utils/spaces';
 import { MermaidBlock } from '../chat/MermaidBlock';
 import { isMermaidPath } from '../chat/mermaidFence';
+import { managedNote } from '../chat/spaceShare';
 
 export type SpaceTab = 'files' | 'members' | 'activity';
 
@@ -438,13 +439,16 @@ function MembersTab({ space, myBoxes, userId, setConfirm, onRenamed, onGone }: {
   onRenamed: (s: SpaceView) => void;
   onGone: () => void;
 }) {
-  const { members, invites, boxes, error, note, setError, setNote, act } = useSpaceMembers(space.name);
+  const { loaded, members, invites, boxes, managedBy, error, note, setError, setNote, act } = useSpaceMembers(space.name);
   const [email, setEmail] = useState('');
   const [pickedName, setPickedName] = useState<string | undefined>();
   const [role, setRole] = useState<string>('editor');
   const [boxToAdd, setBoxToAdd] = useState('');
   const [newName, setNewName] = useState<string | null>(null);
+  // A team project's Project files: its people are the project's, changed there (chat/spaceShare.ts managedNote);
+  // its boxes and the space itself (rename, delete) stay its owners'. Not known until the members load.
   const isOwner = space.role === 'owner' && !space.readOnly;
+  const managesPeople = isOwner && loaded && !managedBy;
   const canAddBox = roleAtLeast(space.role, 'editor') && !space.readOnly;
 
   const granted = new Set(boxes.map(b => b.id));
@@ -457,12 +461,13 @@ function MembersTab({ space, myBoxes, userId, setConfirm, onRenamed, onGone }: {
       {note && <div className="space-note" role="status">{note}</div>}
 
       <h4>People</h4>
+      {managedBy && <div className="space-note" role="status">{managedNote(managedBy.name)}</div>}
       <ul className="space-member-list">
         {members.map(m => (
           <li key={m.userId} className="space-member">
             <span className="space-member-name" title={m.email}>{m.displayName || m.email}{m.userId === userId ? ' (you)' : ''}</span>
             <span className="space-member-email">{m.email}</span>
-            {isOwner ? (
+            {managesPeople ? (
               <select
                 aria-label={`Role of ${m.email}`}
                 value={m.role}
@@ -471,7 +476,7 @@ function MembersTab({ space, myBoxes, userId, setConfirm, onRenamed, onGone }: {
                 {SPACE_ROLES.map(r => <option key={r} value={r}>{r}</option>)}
               </select>
             ) : <span className="space-role">{m.role}</span>}
-            {(isOwner || m.userId === userId) && (
+            {(managesPeople || (m.userId === userId && !managedBy)) && (
               <button
                 type="button"
                 className="btn-tiny btn-danger"
@@ -492,11 +497,11 @@ function MembersTab({ space, myBoxes, userId, setConfirm, onRenamed, onGone }: {
             <span className="space-member-name">{i.email}</span>
             <span className="space-member-email">not signed in to termag yet</span>
             <span className="space-role">{i.role}</span>
-            {isOwner && <button type="button" className="btn-tiny btn-danger" onClick={() => void act(() => spacesApi.removeInvite(space.name, i.id), 'Could not cancel the invite')}>Cancel</button>}
+            {managesPeople && <button type="button" className="btn-tiny btn-danger" onClick={() => void act(() => spacesApi.removeInvite(space.name, i.id), 'Could not cancel the invite')}>Cancel</button>}
           </li>
         ))}
       </ul>
-      {isOwner && (
+      {managesPeople && (
         <form
           className="inline-form space-inline-form"
           onSubmit={e => {

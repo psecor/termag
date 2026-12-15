@@ -143,17 +143,17 @@ export function historyFailureIsSetup(code: string | null, comingUp: boolean): b
 
 /**
  * Where to send someone whose chat is archived but whose box is still running.
- * `/?project=<id>` cannot show that chat: live project fetches omit archived
+ * `/labs?project=<id>` cannot show that chat: live project fetches omit archived
  * rows and session access 404s them, so the workspace has no project and no
  * path to the box menu. The workspace home lists boxes.
  */
 export function stillRunningWorkspaceHref(): string {
-  return '/';
+  return '/labs';
 }
 
 /**
  * Drop the workspace's last-active project when it is this archived chat.
- * A fresh workspace restores that id onto `/?project=`, which is the same
+ * A fresh workspace restores that id onto `/labs?project=`, which is the same
  * dead end as linking the archived project directly.
  */
 export function dropLastActiveProject(

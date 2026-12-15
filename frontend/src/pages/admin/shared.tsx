@@ -4,6 +4,13 @@ import { fmtAge, fmtDurationShort, fmtK } from '../../utils/format';
 import type { Signal, SignalSeverity } from '../../services/adminApi';
 import { usePolled, type Polled, type PolledOptions } from '../dashboard/useDashboardData';
 
+/** Format the report cutoff in the browser's time zone. Date keys use shortDate instead. */
+export function chartAsOf(at: number | string | null): string {
+  if (at == null) return '';
+  const date = new Date(at);
+  return ` · as of ${date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })}`;
+}
+
 /** After a failed fetch the admin pages re-try this soon, not after the full poll interval. */
 export const ADMIN_RETRY_MS = 15_000;
 

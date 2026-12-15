@@ -55,16 +55,23 @@ export interface SplitInput<R> {
 const busy = (k: RowStateKind) => k === 'working' || k === 'approval' || k === 'unread' || k === 'error';
 const key = (projectId: string, workstream: string) => `${projectId}|${workstream}`;
 
-export function splitSidebar<R extends LayoutRow>(rows: readonly R[], input: SplitInput<R>): SidebarSplit<R> {
-  const { links, stateOf, touchedAt, now, olderDays, pinOrder, openKey = null } = input;
-  const byKey = new Map(rows.map(r => [r.key, r]));
-  const order = new Map(rows.map((r, i) => [r.key, i]));
+/** Who started whom among `rows` (asks and spawns), child key to parent key; a link to a session not listed is left out. */
+export function parentsAmong(rows: readonly LayoutRow[], links: readonly SpawnLink[]): Map<string, string> {
+  const listed = new Set(rows.map(r => r.key));
   const parentOf = new Map<string, string>();
   for (const l of links) {
     const child = key(l.projectId, l.workstream);
     const parent = key(l.parentProjectId, l.parentWorkstream);
-    if (child !== parent && byKey.has(child) && byKey.has(parent) && !parentOf.has(child)) parentOf.set(child, parent);
+    if (child !== parent && listed.has(child) && listed.has(parent) && !parentOf.has(child)) parentOf.set(child, parent);
   }
+  return parentOf;
+}
+
+export function splitSidebar<R extends LayoutRow>(rows: readonly R[], input: SplitInput<R>): SidebarSplit<R> {
+  const { links, stateOf, touchedAt, now, olderDays, pinOrder, openKey = null } = input;
+  const byKey = new Map(rows.map(r => [r.key, r]));
+  const order = new Map(rows.map((r, i) => [r.key, i]));
+  const parentOf = parentsAmong(rows, links);
   // The sessions above a row, nearest first, through those listed; a loop ends the walk.
   const ancestors = (k: string): string[] => {
     const out: string[] = [];
@@ -155,11 +162,41 @@ const STATUS_SECTIONS: ReadonlyArray<{ key: string; name: string; tone: StatusSe
 /**
  * Working, Idle and Not running, in that order, each most recently touched
  * first, leaving out what's empty. Rows that need you are left to Needs you.
+ * A session and what it started (`links`: its asks and spawns, and theirs)
+ * stay in one section, the most active one any of them is in (Working, else
+ * Idle, else Not running), so they nest there as under Group by Project and
+ * each card still shows its own status. Filed one by one, a working ask sat
+ * alone at the top of Working while its idle parent and siblings nested in
+ * Idle, or folded away in Not running. A link loop leaves each
+ * member on its own.
  */
-export function sectionsByStatus<R>(rows: readonly R[], stateOf: (row: R) => RowStateKind, touchedAt: (row: R) => number | null): Array<StatusSection<R>> {
+export function sectionsByStatus<R extends LayoutRow>(
+  rows: readonly R[], stateOf: (row: R) => RowStateKind, touchedAt: (row: R) => number | null, links: readonly SpawnLink[] = [],
+): Array<StatusSection<R>> {
   const at = (r: R) => touchedAt(r) ?? -Infinity;
-  return STATUS_SECTIONS.flatMap(s => {
-    const list = rows.filter(r => s.kinds.includes(stateOf(r))).sort((a, b) => at(b) - at(a));
+  const sectionOf = (r: R) => STATUS_SECTIONS.findIndex(s => s.kinds.includes(stateOf(r)));
+  const parentOf = parentsAmong(rows, links);
+  const rootOf = (k: string): string => {
+    const seen = new Set([k]);
+    let top = k;
+    for (let p = parentOf.get(top); p; p = parentOf.get(top)) {
+      if (seen.has(p)) return k;
+      seen.add(p);
+      top = p;
+    }
+    return top;
+  };
+  // Each tree's section: the first, in STATUS_SECTIONS' order, that one of its members is in.
+  const treeSection = new Map<string, number>();
+  for (const r of rows) {
+    const i = sectionOf(r);
+    if (i < 0) continue;
+    const top = rootOf(r.key);
+    const was = treeSection.get(top);
+    if (was === undefined || i < was) treeSection.set(top, i);
+  }
+  return STATUS_SECTIONS.flatMap((s, i) => {
+    const list = rows.filter(r => sectionOf(r) >= 0 && treeSection.get(rootOf(r.key)) === i).sort((a, b) => at(b) - at(a));
     return list.length ? [{ key: `status:${s.key}`, name: s.name, tone: s.tone, rows: list }] : [];
   });
 }

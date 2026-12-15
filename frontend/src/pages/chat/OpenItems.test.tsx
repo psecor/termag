@@ -50,6 +50,8 @@ const mocks = vi.hoisted(() => ({
   /** chat-session-references-enabled. */
   refs: false,
   recentOrder: false,
+  /** chat-agents-panel-enabled. */
+  agentsPanel: false,
   members: vi.fn(),
   status: {} as Record<string, { status: string; updatedAt?: string }>,
   /** Review sessions (reviewsData's sessionKeys), by mobile/inbox rowKey. */
@@ -96,7 +98,7 @@ vi.mock('../../flags', async () => {
   const actual = await vi.importActual<typeof import('../../flags')>('../../flags');
   return {
     ...actual,
-    useFlag: <T,>(key: string, fallback: T) => (key === 'chat-sidebar-recent-order-enabled' ? mocks.recentOrder as T : key === 'chat-session-references-enabled' ? mocks.refs as T : fallback),
+    useFlag: <T,>(key: string, fallback: T) => (key === 'chat-sidebar-recent-order-enabled' ? mocks.recentOrder as T : key === 'chat-session-references-enabled' ? mocks.refs as T : key === 'chat-agents-panel-enabled' ? mocks.agentsPanel as T : fallback),
   };
 });
 
@@ -127,10 +129,10 @@ function CommitProbe() {
 
 /** The side panel open on Files, given what ChatApp gives it for the route. */
 function FilesPanel() {
-  const file = useMatch('/chat/f/:space/*');
-  const newTab = useMatch('/chat/files/:space');
-  const agents = useMatch('/chat/agents');
-  const chat = useMatch('/chat/p/:projectId');
+  const file = useMatch('/f/:space/*');
+  const newTab = useMatch('/files/:space');
+  const agents = useMatch('/agents');
+  const chat = useMatch('/p/:projectId');
   const project = chat ? mocks.projects.find(p => p.id === chat.params.projectId) : undefined;
   const files = project ? { agent: project } : agents ? { space: '(none)' } : (file ?? newTab) ? { space: (file ?? newTab)!.params.space!, path: file?.params['*'] } : null;
   if (!files) return null;
@@ -165,16 +167,16 @@ const groupNames = () => [...host.querySelectorAll('.chat-group .chat-item-name'
 const settle = () => act(async () => { for (let i = 0; i < 3; i++) await new Promise(r => setTimeout(r, 0)); });
 /** React Aria moves focus a frame late: into a menu a virtual click opened, and back out of one that closed. */
 const nextFrame = () => act(async () => { await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(null)))); });
-async function render(path = '/chat') {
+async function render(path = '/') {
   await act(async () => root.render(
     <MemoryRouter initialEntries={[path]}>
       <SimpleDataProvider>
         <ChatSidebar />
         <Routes>
-          <Route path="/chat/files/:space" element={<FileExplorer />} />
-          <Route path="/chat/agents" element={<AgentsTab />} />
-          <Route path="/chat/f/:space/*" element={<SpaceFileView />} />
-          <Route path="/chat/p/:projectId" element={<ChatRoute />} />
+          <Route path="/files/:space" element={<FileExplorer />} />
+          <Route path="/agents" element={<AgentsTab />} />
+          <Route path="/f/:space/*" element={<SpaceFileView />} />
+          <Route path="/p/:projectId" element={<ChatRoute />} />
           <Route path="*" element={null} />
         </Routes>
         <FilesPanel />
@@ -226,6 +228,79 @@ const rightClick = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent(
 const stored = () => JSON.parse(localStorage.getItem(openItemsKey('u1'))!) as { items: Array<{ id: string; kind: string; path?: string }> };
 
 describe('tabs sidebar', () => {
+  it('folds quiet managed automation asks from the tabs while showing one opened by link', async () => {
+    mocks.agentsPanel = true;
+    const source = fixedTo(project('repo', '2026-12-10T16:00:00Z'), null);
+    const [main] = source.workstreams;
+    const helper = (id: string, title: string) => ({
+      ...main, id, name: `ask-${id}`, automationAsk: true,
+      askThread: { id, title, parentProjectId: 'hidden-run', parentWorkstream: 'run-1' },
+    });
+    mocks.projects = [{
+      ...source,
+      workstreams: [{ ...main, hasTurns: true }, helper('opened', 'Opened helper'), helper('idle', 'Idle helper')],
+    }];
+    try {
+      await render('/p/repo?ws=ask-opened');
+      expect(groupNames()).toContain('Opened helper');
+      expect(groupNames()).not.toContain('Idle helper');
+    } finally {
+      mocks.agentsPanel = false;
+    }
+  });
+
+  it('keeps a quiet automation ask\'s tab while an agent under it, which is no tab, waits on you', async () => {
+    mocks.agentsPanel = true;
+    const source = fixedTo(project('repo', '2026-12-10T16:00:00Z'), null);
+    const [main] = source.workstreams;
+    const helper = {
+      ...main, id: 'ws-helper', name: 'ask-helper', automationAsk: true,
+      askThread: { id: 't1', title: 'Quiet helper', parentProjectId: 'hidden-run', parentWorkstream: 'run-1' },
+    };
+    const nested = { ...main, id: 'ws-nested', name: 'nested' };
+    mocks.projects = [{ ...source, workstreams: [{ ...main, hasTurns: true }, helper, nested] }];
+    localStorage.setItem(openItemsKey('u1'), JSON.stringify({ v: 2, seeded: true, items: [
+      { kind: 'chat', projectId: 'repo', workstream: 'ask-helper', id: 'h1', openedAt: 2 },
+      { kind: 'chat', projectId: 'repo', workstream: 'main', id: 'm1', openedAt: 1 },
+    ] }));
+    mocks.links = [{ projectId: 'repo', workstream: 'nested', parentProjectId: 'repo', parentWorkstream: 'ask-helper' }];
+    mocks.status = { [statusKey('box-repo', sessionName('ada', 'repo', 'agent', 'nested'))]: { status: 'waiting', updatedAt: '2026-12-10T16:05:00Z' } };
+    try {
+      await render('/p/repo?ws=main');
+      expect(groupNames()).toContain('Quiet helper');
+    } finally {
+      mocks.agentsPanel = false;
+      mocks.links = [];
+      mocks.status = {};
+    }
+  });
+
+  it('closes a quiet automation ask\'s folded tab with Close all tabs', async () => {
+    mocks.agentsPanel = true;
+    const source = fixedTo(project('repo', '2026-12-10T16:00:00Z'), null);
+    const [main] = source.workstreams;
+    const helper = {
+      ...main, id: 'ws-helper', name: 'ask-helper', automationAsk: true,
+      askThread: { id: 't1', title: 'Quiet helper', parentProjectId: 'hidden-run', parentWorkstream: 'run-1' },
+    };
+    mocks.projects = [{ ...source, workstreams: [{ ...main, hasTurns: true }, helper] }];
+    localStorage.setItem(openItemsKey('u1'), JSON.stringify({ v: 2, seeded: true, items: [
+      { kind: 'chat', projectId: 'repo', workstream: 'ask-helper', id: 'h1', openedAt: 2 },
+      { kind: 'chat', projectId: 'repo', workstream: 'main', id: 'm1', openedAt: 1 },
+    ] }));
+    mocks.links = [];
+    try {
+      await render('/p/repo?ws=main');
+      expect(groupNames()).not.toContain('Quiet helper');
+      openMenu('No space');
+      act(() => menuItem('Close all tabs').click());
+      await settle();
+      expect(stored().items).toEqual([]);
+    } finally {
+      mocks.agentsPanel = false;
+    }
+  });
+
   it('automatically sorts by session activity and disables manual reorder when enabled', async () => {
     mocks.recentOrder = true;
     mocks.projects = ['a', 'b', 'c'].map((id, index) => ({
@@ -291,7 +366,7 @@ describe('tabs sidebar', () => {
     expect(start.getAttribute('aria-label')).toBe('New session');
     // The shortcut is in the title too, as well as muted beside the button.
     expect(start.getAttribute('title')).toMatch(/^New session \((Ctrl\+Shift\+O|⌘⇧O)\)$/);
-    expect(start.getAttribute('href')).toBe('/chat/new');
+    expect(start.getAttribute('href')).toBe('/new');
     expect(host.querySelector('button[aria-label="New in No space"]')).toBeNull();
     expect(stored().items.every(i => /^[a-z0-9]+$/.test(i.id))).toBe(true);
   });
@@ -311,7 +386,7 @@ describe('tabs sidebar', () => {
     expect(menuItem('New agent').getAttribute('aria-disabled') === 'true').toBe(false);
     act(() => menuItem('New tab').click());
     await settle();
-    expect(location).toMatch(/^\/chat\/files\/notes\?tab=[a-z0-9]+$/);
+    expect(location).toMatch(/^\/files\/notes\?tab=[a-z0-9]+$/);
     expect(groups()).toContainEqual(['notes', ['New tab', 'a']]);
     expect(tab('New tab').getAttribute('aria-current')).toBe('page');
     openMenu('notes');
@@ -340,14 +415,14 @@ describe('tabs sidebar', () => {
     expect(menuLabels()).toEqual(['Duplicate tab', 'Open in new browser tab', 'Open in termag desktop', 'Close tab', 'Close other tabs', 'Close tabs below']);
     expect(menuItem('Close other tabs').getAttribute('aria-disabled') === 'true').toBe(true);
     expect(menuItem('Close tabs below').getAttribute('aria-disabled') === 'true').toBe(true);
-    expect(location).toBe('/chat');
+    expect(location).toBe('/');
     act(() => menuItem('Close tab').click());
     expect(groups()).toEqual([['assets', []], ['notes', []]]);
   });
 
   it('gives every tab an X right after its ⋮, named for the tab; space heads keep only their ⋮', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat/f/notes/README.md');
+    await render('/f/notes/README.md');
     expect(groups()).toContainEqual(['notes', ['README.md', 'a']]);
     for (const name of ['README.md', 'a']) {
       const li = tab(name).closest('li')!;
@@ -363,18 +438,18 @@ describe('tabs sidebar', () => {
   it('closes a tab from its X as Close tab does: with no tab shown before, the open one goes to the next tab in its space; the session and file stay', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-10T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']]]);
-    await render('/chat/f/notes/README.md');
+    await render('/f/notes/README.md');
     expect(groups()).toContainEqual(['notes', ['README.md', 'a', 'b']]);
     // A tab that isn't open: it goes, and the route stays.
     act(() => close('b').click());
     await settle();
     expect(groups()).toContainEqual(['notes', ['README.md', 'a']]);
-    expect(location).toBe('/chat/f/notes/README.md');
+    expect(location).toBe('/f/notes/README.md');
     // The open file's tab: it goes, and the sidebar goes to a, the first left in its space.
     act(() => close('README.md').click());
     await settle();
     expect(groups()).toContainEqual(['notes', ['a']]);
-    expect(location).toMatch(/^\/chat\/p\/a\?tab=/);
+    expect(location).toMatch(/^\/p\/a\?tab=/);
     expect(document.querySelector('.chat-ctx-menu')).toBeNull();
     expect(stored().items.map(i => i.kind)).toEqual(['chat']);
     expect(mocks.projects.map(p => p.id)).toEqual(['a', 'b']);
@@ -542,7 +617,7 @@ describe('tabs sidebar', () => {
     mocks.projects = [...names.map((n, i) => project(n, `2026-10-${String(30 - i).padStart(2, '0')}T00:00:00Z`)), project('kid', '2026-10-01T00:00:00Z')];
     mocks.index = new Map([...names, 'kid'].map(n => [`box-${n}`, ['notes']]));
     mocks.links = [{ projectId: 'kid', workstream: 'main', parentProjectId: 'p09', parentWorkstream: 'main' }];
-    await render('/chat');
+    await render('/');
     // Ten places: p00..p09, with kid under p09 although it is stored last; p10 waits behind Show more.
     expect(groups()).toContainEqual(['notes', [...names.slice(0, 10), 'kid']]);
     expect(host.querySelector('.chat-group-more .chat-sr')!.textContent).toBe(': 1 of 1 more in notes');
@@ -574,9 +649,76 @@ describe('tabs sidebar', () => {
     mocks.links = [];
   });
 
+  describe('with chat-agents-panel-enabled', () => {
+    const tree = () => {
+      mocks.agentsPanel = true;
+      mocks.projects = [project('boss', '2026-10-20T00:00:00Z'), project('x', '2026-10-19T00:00:00Z'), project('kid', '2026-10-18T00:00:00Z')];
+      mocks.index = new Map([['box-boss', ['notes']], ['box-x', ['notes']], ['box-kid', ['notes']]]);
+      mocks.links = [{ projectId: 'kid', workstream: 'main', parentProjectId: 'boss', parentWorkstream: 'main' }];
+    };
+    afterEach(() => { mocks.agentsPanel = false; mocks.links = []; });
+
+    it("hides a session's agent tab, and closing the session closes it too", async () => {
+      tree();
+      await render();
+      expect(groups()).toContainEqual(['notes', ['boss', 'x']]);
+      rightClick(tab('boss'));
+      act(() => menuItem('Close tab').click());
+      // Its ask went with it, rather than coming back as a tab of its own.
+      expect(groups()).toContainEqual(['notes', ['x']]);
+    });
+
+    it("keeps the agents of the tab that stays: Close other tabs and Close tabs below take only the others'", async () => {
+      tree();
+      await render();
+      rightClick(tab('boss'));
+      act(() => menuItem('Close tabs below').click());
+      expect(groups()).toContainEqual(['notes', ['boss']]);
+      // boss is the last row now: nothing below it, its own hidden ask included.
+      rightClick(tab('boss'));
+      expect(menuItem('Close tabs below').getAttribute('aria-disabled') === 'true').toBe(true);
+      expect(menuItem('Close other tabs').getAttribute('aria-disabled') === 'true').toBe(true);
+      // Its ask is still open, under it: with the flag off it is listed again.
+      key(document.activeElement!, 'Escape');
+      mocks.agentsPanel = false;
+      await render();
+      expect(groups()).toContainEqual(['notes', ['boss', 'kid']]);
+    });
+
+    it('goes back to a hidden agent tab shown more recently when the open tab closes (Bugbot)', async () => {
+      tree();
+      await render('/p/kid');
+      // The open ask stays listed, under its session.
+      expect(groups()).toContainEqual(['notes', ['boss', 'kid', 'x']]);
+      act(() => tab('x').click());
+      await settle();
+      expect(groups()).toContainEqual(['notes', ['boss', 'x']]);
+      rightClick(tab('x'));
+      act(() => menuItem('Close tab').click());
+      await settle();
+      expect(location).toMatch(/^\/p\/kid\?tab=/);
+    });
+
+    it('keeps the agents while another tab of the same session stays (Bugbot)', async () => {
+      tree();
+      await render();
+      rightClick(tab('boss'));
+      act(() => menuItem('Duplicate tab').click());
+      await settle();
+      expect(groups()).toContainEqual(['notes', ['boss', 'boss', 'x']]);
+      rightClick(tab('boss'));
+      act(() => menuItem('Close tab').click());
+      expect(groups()).toContainEqual(['notes', ['boss', 'x']]);
+      // The copy that stays still stands for its ask: with the flag off it is listed again.
+      mocks.agentsPanel = false;
+      await render();
+      expect(groups()).toContainEqual(['notes', ['boss', 'kid', 'x']]);
+    });
+  });
+
   it('opens a tab\'s menu with Shift+F10: Duplicate tab puts a copy below it and shows it', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat/f/notes/README.md');
+    await render('/f/notes/README.md');
     expect(groups()).toContainEqual(['notes', ['README.md', 'a']]);
     act(() => tab('README.md').focus());
     key(tab('README.md'), 'F10', { shiftKey: true });
@@ -594,23 +736,23 @@ describe('tabs sidebar', () => {
     await settle();
     expect(groups()).toContainEqual(['notes', ['README.md', 'README.md', 'a']]);
     const [first, copy] = stored().items;
-    expect(location).toBe(`/chat/f/notes/README.md?tab=${copy.id}`);
+    expect(location).toBe(`/f/notes/README.md?tab=${copy.id}`);
     expect(first.id).not.toBe(copy.id);
     const tabs = [...host.querySelectorAll<HTMLAnchorElement>('a.chat-item')];
     expect(tabs[1].getAttribute('aria-current')).toBe('page');
     expect(tabs[0].getAttribute('aria-current')).toBeNull();
     act(() => { tabs[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 60 })); });
     act(() => menuItem('Open in new browser tab').click());
-    expect(mocks.open).toHaveBeenCalledWith('/chat/f/notes/README.md', '_blank', 'noopener');
+    expect(mocks.open).toHaveBeenCalledWith('/f/notes/README.md', '_blank', 'noopener');
   });
 
   it('opens a tab\'s menu from ⋮ on a touch screen, without following the tab, and Close tab closes it', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-10T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']]]);
-    await render('/chat');
+    await render('/');
     expect(groups()).toContainEqual(['notes', ['a', 'b']]);
     tap(dots('b'));
-    expect(location).toBe('/chat');
+    expect(location).toBe('/');
     const menu = document.querySelector<HTMLElement>('.chat-ctx-menu')!;
     expect(menu.getAttribute('aria-label')).toBe('b');
     await nextFrame();
@@ -622,17 +764,17 @@ describe('tabs sidebar', () => {
   it('opens nothing on a held finger: ⋮ is the menu on a touch screen, and there is no drag', async () => {
     vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(pointer: coarse)', media: q, addEventListener: () => {}, removeEventListener: () => {} }));
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat/f/notes/README.md');
+    await render('/f/notes/README.md');
     await holdFinger(tab('a'));
     expect(document.querySelector('.chat-ctx-menu')).toBeNull();
-    expect(location).toMatch(/^\/chat\/p\/a\?tab=/);
+    expect(location).toMatch(/^\/p\/a\?tab=/);
     expect(tab('a').closest('li')!.getAttribute('draggable')).toBe('false');
   });
 
   it('closes the tabs below one, or the others in its space, going to the one acted on; never the session or file', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-19T00:00:00Z'), project('c', '2026-10-18T00:00:00Z'), project('d', '2026-10-17T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']], ['box-c', ['notes']], ['box-d', ['notes']]]);
-    await render('/chat');
+    await render('/');
     act(() => tab('d').click());
     expect(groups()).toContainEqual(['notes', ['a', 'b', 'c', 'd']]);
     act(() => dots('b').click());
@@ -641,13 +783,13 @@ describe('tabs sidebar', () => {
     await settle();
     expect(groups()).toContainEqual(['notes', ['a', 'b']]);
     // d was open, so the sidebar goes to b, the tab acted on.
-    expect(location).toMatch(/^\/chat\/p\/b\?tab=/);
+    expect(location).toMatch(/^\/p\/b\?tab=/);
     expect(host.querySelector('[aria-live="polite"]')!.textContent).toBe('Closed 2 tabs in notes');
     rightClick(tab('a'));
     act(() => menuItem('Close other tabs').click());
     await settle();
     expect(groups()).toContainEqual(['notes', ['a']]);
-    expect(location).toMatch(/^\/chat\/p\/a\?tab=/);
+    expect(location).toMatch(/^\/p\/a\?tab=/);
     // Only the tabs went: every session is still there to open again.
     expect(stored().items.map(i => i.kind)).toEqual(['chat']);
     expect(mocks.projects.map(p => p.id)).toEqual(['a', 'b', 'c', 'd']);
@@ -659,7 +801,7 @@ describe('tabs sidebar', () => {
       { kind: 'file', space: 'notes', path: 'docs/q3.pdf', id: 'f1', openedAt: 2 },
       { kind: 'file', space: 'notes', path: 'README.md', id: 'f2', openedAt: 1 },
     ] }));
-    await render('/chat');
+    await render('/');
     expect(groups()).toContainEqual(['notes', ['q3.pdf', 'README.md', 'a']]);
     const head = host.querySelector<HTMLElement>('.chat-group[data-group="notes"] .chat-group-head')!;
     const toggle = head.querySelector<HTMLButtonElement>('.chat-group-toggle')!;
@@ -694,7 +836,7 @@ describe('tabs sidebar', () => {
 
   it('opens a long press\'s menu in touch mode, as a tap on the ⋮ does: the menu has focus, and a pick moves no focus', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const head = host.querySelector<HTMLElement>('.chat-group[data-group="notes"] .chat-group-head')!;
     await holdFinger(head);
     const menu = document.querySelector<HTMLElement>('.chat-ctx-menu')!;
@@ -711,13 +853,13 @@ describe('tabs sidebar', () => {
 
   it('opens the same ⋮ menu on a long press on the head, without following the click its lift makes', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const head = host.querySelector<HTMLElement>('.chat-group[data-group="notes"] .chat-group-head')!;
     await holdFinger(head);
     expect(document.querySelector('.chat-ctx-menu')!.getAttribute('aria-label')).toBe('notes');
     expect(menuLabels()).toEqual(SPACE_MENU);
     expect(groupDots('notes').getAttribute('aria-expanded')).toBe('true');
-    expect(location).toBe('/chat');
+    expect(location).toBe('/');
     await nextFrame();
     key(document.activeElement!, 'Escape');
     // A short tap is no long press.
@@ -728,7 +870,7 @@ describe('tabs sidebar', () => {
   it('leaves the next tap alone after a long press whose lift makes no click (iOS, Android)', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-19T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']]]);
-    await render('/chat');
+    await render('/');
     const head = host.querySelector<HTMLElement>('.chat-group[data-group="notes"] .chat-group-head')!;
     act(() => touch(head, 'pointerdown'));
     await act(async () => { await new Promise(r => setTimeout(r, 700)); });
@@ -742,7 +884,7 @@ describe('tabs sidebar', () => {
 
   it('captures the held finger once a long press fires, and not for a tap', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const head = host.querySelector<HTMLElement>('.chat-group[data-group="notes"] .chat-group-head')!;
     const capture = vi.fn();
     Object.defineProperty(head, 'setPointerCapture', { value: capture, configurable: true });
@@ -763,7 +905,7 @@ describe('tabs sidebar', () => {
 
   it('gives focus back to the ⋮ when Shift+F10 or the menu key on the focused ⋮ opened its menu', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const dots = groupDots('notes');
     act(() => dots.focus());
     key(dots, 'F10', { shiftKey: true });
@@ -781,14 +923,14 @@ describe('tabs sidebar', () => {
 
   it('names the ⋮ neutrally, so its tooltip stays right whatever the menu holds', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('loose', '2026-10-10T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     expect(groupDots('notes').getAttribute('data-tip')).toBe('Options for notes');
     expect(groupDots('No space').getAttribute('data-tip')).toBe('Options for No space');
   });
 
   it('gives No space the ⋮ of a space without Share space: New agent, New tab (its agents) and the tab actions', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('loose', '2026-10-10T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const head = host.querySelector<HTMLElement>('.chat-group[data-space="none"] .chat-group-head')!;
     expect([...head.querySelectorAll('button')].map(b => b.className)).toEqual(['chat-group-toggle', 'item-menu-btn chat-group-menu']);
     openMenu('No space');
@@ -803,14 +945,14 @@ describe('tabs sidebar', () => {
     openMenu('notes');
     act(() => menuItem('New agent').click());
     await settle();
-    expect(location).toBe('/chat/new?space=notes');
+    expect(location).toBe('/new?space=notes');
   });
 
   it('shows a space\'s first 10 tabs, Show more 10 at a time, and the row goes once all show; hidden tabs stay open', async () => {
     const names = Array.from({ length: 25 }, (_, i) => `p${String(i).padStart(2, '0')}`);
     mocks.projects = names.map((n, i) => project(n, new Date(Date.UTC(2026, 9, 30) - i * 3600_000).toISOString()));
     mocks.index = new Map(names.map(n => [`box-${n}`, ['notes']]));
-    await render('/chat');
+    await render('/');
     const more = () => host.querySelector<HTMLButtonElement>('.chat-group[data-group="notes"] .chat-group-more');
     expect(groups()).toContainEqual(['notes', names.slice(0, 10)]);
     expect(stored().items).toHaveLength(25);
@@ -831,7 +973,7 @@ describe('tabs sidebar', () => {
     act(() => tab('p22').click());
     act(() => root.unmount());
     root = createRoot(host);
-    await render('/chat/p/p22');
+    await render('/p/p22');
     expect(groups()).toContainEqual(['notes', [...names.slice(0, 10), 'p22']]);
     expect(more()!.firstChild!.textContent).toBe('Show more');
     expect(stored().items).toHaveLength(25);
@@ -841,7 +983,7 @@ describe('tabs sidebar', () => {
     const names = Array.from({ length: 15 }, (_, i) => `p${String(i).padStart(2, '0')}`);
     mocks.projects = names.map((n, i) => project(n, new Date(Date.UTC(2026, 9, 30) - i * 3600_000).toISOString()));
     mocks.index = new Map(names.map(n => [`box-${n}`, ['notes']]));
-    await render('/chat');
+    await render('/');
     act(() => host.querySelector<HTMLButtonElement>('.chat-group[data-group="notes"] .chat-group-more')!.click());
     expect(groups()).toContainEqual(['notes', names]);
     expect(host.querySelector('.chat-group-more')).toBeNull();
@@ -852,7 +994,7 @@ describe('tabs sidebar', () => {
     const names = Array.from({ length: 25 }, (_, i) => `p${String(i).padStart(2, '0')}`);
     mocks.projects = names.map((n, i) => project(n, new Date(Date.UTC(2026, 9, 30) - i * 3600_000).toISOString()));
     mocks.index = new Map(names.map(n => [`box-${n}`, ['notes']]));
-    await render('/chat/p/p22');
+    await render('/p/p22');
     const head = () => host.querySelector<HTMLButtonElement>('.chat-group[data-group="notes"] .chat-group-toggle')!;
     const live = () => host.querySelector('[aria-live]')!.textContent;
     const order = () => stored().items.map((i: { id: string }) => i.id);
@@ -873,7 +1015,7 @@ describe('tabs sidebar', () => {
     const names = Array.from({ length: 25 }, (_, i) => `p${String(i).padStart(2, '0')}`);
     mocks.projects = names.map((n, i) => project(n, new Date(Date.UTC(2026, 9, 30) - i * 3600_000).toISOString()));
     mocks.index = new Map(names.map(n => [`box-${n}`, ['notes']]));
-    await render('/chat');
+    await render('/');
     const shown = () => groups().find(g => g[0] === 'notes')![1];
     const live = () => host.querySelector('[aria-live]')!.textContent;
     // The 10th shown tab can't go down into the hidden ones by itself.
@@ -889,7 +1031,7 @@ describe('tabs sidebar', () => {
     // Back to the first 10 is a reload, with p22 open.
     act(() => root.unmount());
     root = createRoot(host);
-    await render('/chat/p/p22');
+    await render('/p/p22');
     expect(shown()).toEqual([...names.slice(0, 10), 'p22']);
     act(() => tab('p22').focus());
     key(tab('p22'), 'ArrowUp', { altKey: true });
@@ -918,7 +1060,7 @@ describe('tabs sidebar', () => {
     const names = Array.from({ length: 12 }, (_, i) => `loose${String(i).padStart(2, '0')}`);
     mocks.projects = [project('a', '2026-10-30T00:00:00Z'), ...names.map((n, i) => project(n, new Date(Date.UTC(2026, 9, 29) - i * 3600_000).toISOString()))];
     mocks.index = new Map([['box-a', ['notes']]]);
-    await render('/chat');
+    await render('/');
     expect(groups()).toContainEqual(['No space', names.slice(0, 10)]);
     expect(host.querySelector('.chat-group[data-group="notes"] .chat-group-more')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('.chat-group[data-space="none"] .chat-group-more')!.click());
@@ -928,7 +1070,7 @@ describe('tabs sidebar', () => {
   it('folds a space from its head by click or arrow keys, remembers it, and keeps the open tab showing', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-10T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']]]);
-    await render('/chat');
+    await render('/');
     const head = () => host.querySelector<HTMLButtonElement>('.chat-group[data-group="notes"] .chat-group-toggle')!;
     expect(head().getAttribute('aria-expanded')).toBe('true');
     // No tab count on the head, folded or not.
@@ -946,7 +1088,7 @@ describe('tabs sidebar', () => {
     // A reload keeps it folded; the tab on screen still shows in its folded space.
     act(() => root.unmount());
     root = createRoot(host);
-    await render('/chat/p/b');
+    await render('/p/b');
     expect(head().getAttribute('aria-expanded')).toBe('false');
     expect(groups()).toContainEqual(['notes', ['b']]);
     act(() => head().click());
@@ -960,7 +1102,7 @@ describe('tabs sidebar', () => {
     const waiting = (id: string) => [statusKey(`box-${id}`, sessionName('ada', id, 'agent', 'main')), { status: 'waiting' }] as const;
     mocks.status = Object.fromEntries([waiting('a'), waiting('b')]);
     try {
-      await render('/chat');
+      await render('/');
       const head = () => host.querySelector<HTMLButtonElement>('.chat-group[data-group="notes"] .chat-group-toggle')!;
       expect(head().querySelector('.chat-group-attn')).toBeNull();
       act(() => head().click());
@@ -973,7 +1115,7 @@ describe('tabs sidebar', () => {
 
   it('folds No space the same way: its head, the arrow keys, and across a reload', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('loose', '2026-10-10T00:00:00Z')];
-    await render('/chat');
+    await render('/');
     const head = () => host.querySelector<HTMLButtonElement>('.chat-group[data-space="none"] .chat-group-toggle')!;
     expect(head().getAttribute('aria-expanded')).toBe('true');
     expect(head().querySelector('.chat-group-caret')).not.toBeNull();
@@ -988,7 +1130,7 @@ describe('tabs sidebar', () => {
     key(head(), 'ArrowLeft');
     act(() => root.unmount());
     root = createRoot(host);
-    await render('/chat');
+    await render('/');
     expect(head().getAttribute('aria-expanded')).toBe('false');
     expect(groups()).toContainEqual(['No space', []]);
   });
@@ -1063,7 +1205,7 @@ describe('tabs sidebar', () => {
       act(() => root.unmount());
       root = createRoot(host);
       resetUnfoldedRuns();
-      await render('/chat/p/babysit?ws=run-20261028-1730');
+      await render('/p/babysit?ws=run-20261028-1730');
       expect(head().getAttribute('aria-expanded')).toBe('true');
     } finally {
       mocks.status = {};
@@ -1112,7 +1254,7 @@ describe('tabs sidebar', () => {
   it('gives focus to the tab that takes the open one\'s place in a folded space when its X closes it', async () => {
     mocks.projects = [project('a', '2026-10-20T00:00:00Z'), project('b', '2026-10-10T00:00:00Z')];
     mocks.index = new Map([['box-a', ['notes']], ['box-b', ['notes']]]);
-    await render('/chat');
+    await render('/');
     act(() => tab('a').click());
     await settle();
     const toggle = [...host.querySelectorAll<HTMLButtonElement>('.chat-group-toggle')].find(b => b.textContent?.includes('notes'))!;
@@ -1122,7 +1264,7 @@ describe('tabs sidebar', () => {
     press(close('a'), 'Enter');
     await settle();
     expect(groups()).toContainEqual(['notes', ['b']]);
-    expect(location).toMatch(/^\/chat\/p\/b\?tab=/);
+    expect(location).toMatch(/^\/p\/b\?tab=/);
     expect(document.activeElement).toBe(tab('b'));
   });
 
@@ -1157,7 +1299,7 @@ describe('tabs sidebar', () => {
     const newest = host.querySelector<HTMLAnchorElement>('a.chat-run-link')!;
     act(() => newest.click());
     await settle();
-    expect(location).toMatch(/^\/chat\/p\/babysit\?ws=run-20261028-1900/);
+    expect(location).toMatch(/^\/p\/babysit\?ws=run-20261028-1900/);
     expect(stored().items.map(i => (i as { workstream?: string }).workstream)).toContain('run-20261028-1900');
     expect(head().querySelector('.chat-group-count')!.textContent).toBe('5');
   });
@@ -1264,7 +1406,7 @@ describe('the agents explorer, for no space', () => {
     openMenu('No space');
     act(() => menuItem('New tab').click());
     await settle();
-    expect(location).toMatch(/^\/chat\/agents\?tab=/);
+    expect(location).toMatch(/^\/agents\?tab=/);
     expect(groups()).toEqual([['No space', ['New tab', 'boss', 'kid', 'solo']]]);
     expect(host.querySelector('.chat-title-name')!.textContent).toBe('New tab');
     expect([...host.querySelectorAll('.nt-list .nt-name')].map(n => n.textContent)).toEqual(['boss', 'kid', 'solo']);
@@ -1276,26 +1418,26 @@ describe('the agents explorer, for no space', () => {
   });
 
   it('finds a session started elsewhere, which is no tab yet, and opens it as a tab in the new tab', async () => {
-    await render('/chat/agents?tab=e1');
+    await render('/agents?tab=e1');
     act(() => root.unmount());
     root = createRoot(host);
     mocks.projects = [...mocks.projects, project('late', '2026-10-21T00:00:00Z')];
-    await render('/chat/agents?tab=e1');
+    await render('/agents?tab=e1');
     expect(groups()[0][1]).not.toContain('late');
     act(() => panelRow('late').click());
     await settle();
-    expect(location).toBe('/chat/p/late?tab=e1');
+    expect(location).toBe('/p/late?tab=e1');
     expect(groups()[0][1][0]).toBe('late');
     expect(host.querySelector('.chat-item.active .chat-item-name')!.textContent).toBe('late');
   });
 
   it('keeps every agent in Agents for someone with no spaces while a new box\'s spaces reload', async () => {
-    await render('/chat/agents?tab=e1');
+    await render('/agents?tab=e1');
     expect(panelNames()).toEqual(['boss', 'solo']);
     mocks.projects = [...mocks.projects, { ...project('late', '2026-10-21T00:00:00Z'), instanceId: 'box-new' } as Project];
     mocks.current = false;
     try {
-      await render('/chat/agents?tab=e1');
+      await render('/agents?tab=e1');
       expect(panelNames()).toEqual(['boss', 'late', 'solo']);
       expect([...host.querySelectorAll('.nt-list .nt-name')].map(n => n.textContent)).toContain('boss');
     } finally {
@@ -1306,17 +1448,17 @@ describe('the agents explorer, for no space', () => {
   it('keeps the agents in no space, and leaves out only the new box, while a new box\'s spaces reload for someone with spaces', async () => {
     mocks.list = [space('notes')];
     mocks.index = new Map([['box-boss', ['notes']]]);
-    await render('/chat/agents?tab=e1');
+    await render('/agents?tab=e1');
     expect(panelNames()).toEqual(['kid', 'solo']);
     mocks.projects = [...mocks.projects, { ...project('fresh', '2026-10-21T00:00:00Z'), instanceId: 'box-fresh' } as Project];
     mocks.current = false;
     try {
-      await render('/chat/agents?tab=e1');
+      await render('/agents?tab=e1');
       expect(panelNames()).toEqual(['kid', 'solo']);
       // The reload has it in notes: still not in Agents.
       mocks.index = new Map([['box-boss', ['notes']], ['box-fresh', ['notes']]]);
       mocks.current = null;
-      await render('/chat/agents?tab=e1');
+      await render('/agents?tab=e1');
       expect(panelNames()).toEqual(['kid', 'solo']);
     } finally {
       mocks.current = null;
@@ -1328,13 +1470,13 @@ describe('the agents explorer, for no space', () => {
     mocks.projects = [project('p-in', '2026-10-20T00:00:00Z'), project('p-out', '2026-10-19T00:00:00Z')];
     mocks.index = new Map([['box-p-in', ['notes']]]);
     mocks.links = [];
-    await render('/chat');
+    await render('/');
     act(() => root.unmount());
     root = createRoot(host);
     mocks.projects = [...mocks.projects, project('p-new', '2026-10-21T00:00:00Z')];
     mocks.current = false;
     try {
-      await render('/chat/agents?tab=e1');
+      await render('/agents?tab=e1');
       expect(panelNames()).toEqual(['p-out']);
     } finally {
       mocks.current = null;
@@ -1344,7 +1486,7 @@ describe('the agents explorer, for no space', () => {
   it('is the Agents tab beside an agent with no space, for someone with spaces too, listing only the agents in no space', async () => {
     mocks.list = [space('notes')];
     mocks.index = new Map([['box-boss', ['notes']]]);
-    await render('/chat/p/solo');
+    await render('/p/solo');
     expect(host.querySelector('[role="tab"][aria-selected="true"]')!.textContent).toBe('Agents');
     expect(host.querySelector('.fx-panel-title')!.textContent).toBe('No space');
     expect(panelNames()).toEqual(['kid', 'solo']);
@@ -1355,7 +1497,7 @@ describe('the agents explorer, for no space', () => {
     mocks.list = [space('notes')];
     mocks.index = new Map([['box-boss', ['notes']], ['box-kid', ['notes']]]);
     mocks.tree = null;
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     expect(host.querySelector('[role="tab"][aria-selected="true"]')!.textContent).toBe('Files');
     expect(host.querySelector('.fx-panel-title')!.textContent).toBe('notes');
     expect(host.querySelector('.fx-panel')!.textContent).not.toContain('solo');
@@ -1387,7 +1529,7 @@ describe('the explorer', () => {
       { ...project('far', '2026-10-18T00:00:00Z'), workstreams: [{ id: 'a2', name: 'ask-cmvpvqyum19sbex4axk6m62o8', archived: false, askThread: { id: 'cmvpvqyum19sbex4axk6m62o8', title: 'Members-only file composer (#765)', parentProjectId: 'boss', parentWorkstream: 'main' } }] },
     ] as unknown as Project[];
     mocks.index = new Map([['box-boss', ['notes']], ['box-kid', ['notes']], ['box-far', ['notes']]]);
-    await render('/chat');
+    await render('/');
     const names = [...host.querySelectorAll('.chat-item-name')].map(n => n.textContent);
     expect(names).toContain('ask-cmvpvqxse19rwex4apfh334ld');
     expect(names).toContain('Members-only file composer (#765)');
@@ -1395,7 +1537,7 @@ describe('the explorer', () => {
 
   // The person on #743: a nested tab is the same one-line row as any tab (icon and name), indented.
   it('shows a nested agent as the same one-line tab, indented', async () => {
-    await render('/chat');
+    await render('/');
     const li = (name: string) => tab(name).closest('li')!;
     expect(li('kid').style.getPropertyValue('--chat-depth')).toBe('1');
     for (const name of ['boss', 'kid']) {
@@ -1410,7 +1552,7 @@ describe('the explorer', () => {
   // its caret must say what is shown (open), not what is stored.
   it("a folded parent kept open for the open child's tab shows as open", async () => {
     localStorage.setItem('termag.chat.foldedAgents', JSON.stringify(['boss|main']));
-    await render('/chat/p/kid');
+    await render('/p/kid');
     const twisty = host.querySelector<HTMLButtonElement>('.chat-items .chat-twisty')!;
     expect(tab('kid')).toBeDefined();
     expect(twisty.getAttribute('aria-expanded')).toBe('true');
@@ -1418,7 +1560,7 @@ describe('the explorer', () => {
   });
 
   it('lists the space\'s agents beside its files, a subagent under the agent that started it, and no agent from elsewhere', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     const names = () => [...host.querySelectorAll('.fx-panel .fx-tree > li > .fx-row .fx-name, .fx-panel .fx-tree > li > a.fx-row .fx-name')].map(n => n.textContent);
     expect(names()).toEqual(['boss', 'docs', 'README.md']);
     expect(panelRow('boss').querySelector('.chat-agent-icon')).not.toBeNull();
@@ -1441,7 +1583,7 @@ describe('the explorer', () => {
     mocks.tree = () => new Promise<SpaceTree>(r => { replies.push(r); });
     const listing = (name: string): SpaceTree => ({ prefix: '', nextCursor: null, dirs: [], files: [{ name, path: name, size: 1, modifiedAt: null }] });
     try {
-      await render('/chat/files/fresh?tab=e1');
+      await render('/files/fresh?tab=e1');
       act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Refresh fresh"]')!.click());
       await settle();
       expect(replies).toHaveLength(2);
@@ -1457,11 +1599,11 @@ describe('the explorer', () => {
 
   it('shows a pick instead of the new tab it came from, opens a tab for the next, and goes back to a file\'s tab on top', async () => {
     const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     expect(groups()).toContainEqual(['notes', ['New tab', 'boss', 'kid']]);
     click(panelRow('README.md'));
     await settle();
-    expect(location).toBe('/chat/f/notes/README.md?tab=e1');
+    expect(location).toBe('/f/notes/README.md?tab=e1');
     expect(groups()).toContainEqual(['notes', ['README.md', 'boss', 'kid']]);
     expect(stored().items.filter(i => i.id === 'e1')).toEqual([expect.objectContaining({ kind: 'file', path: 'README.md' })]);
     if (panelRow('docs').getAttribute('aria-expanded') !== 'true') act(() => panelRow('docs').click());
@@ -1469,17 +1611,17 @@ describe('the explorer', () => {
     const fresh = nextTabId();
     click(panelRow('q3.pdf'));
     await settle();
-    expect(location).toBe(`/chat/f/notes/docs/q3.pdf?tab=${fresh}`);
+    expect(location).toBe(`/f/notes/docs/q3.pdf?tab=${fresh}`);
     expect(groups()).toContainEqual(['notes', ['q3.pdf', 'README.md', 'boss', 'kid']]);
     click(panelRow('README.md'));
     await settle();
-    expect(location).toBe('/chat/f/notes/README.md?tab=e1');
+    expect(location).toBe('/f/notes/README.md?tab=e1');
     expect(groups()).toContainEqual(['notes', ['README.md', 'q3.pdf', 'boss', 'kid']]);
   });
 
   it('moves a picked tab to the top and highlights it in the same commit', async () => {
     const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     click(panelRow('README.md'));
     await settle();
     if (panelRow('docs').getAttribute('aria-expanded') !== 'true') act(() => panelRow('docs').click());
@@ -1514,7 +1656,7 @@ describe('the explorer', () => {
 
   it('keeps a tab moved by hand where it is on sidebar clicks, until the explorer opens it again', async () => {
     const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     click(panelRow('README.md'));
     await settle();
     expect(groups()).toContainEqual(['notes', ['README.md', 'boss', 'kid']]);
@@ -1526,7 +1668,7 @@ describe('the explorer', () => {
     await settle();
     click(tab('README.md'));
     await settle();
-    expect(location).toBe('/chat/f/notes/README.md?tab=e1');
+    expect(location).toBe('/f/notes/README.md?tab=e1');
     expect(groups()).toContainEqual(['notes', ['boss', 'kid', 'README.md']]);
     click(panelRow('README.md'));
     await settle();
@@ -1534,7 +1676,7 @@ describe('the explorer', () => {
   });
 
   it('opens an item in a new tab from its menu, leaving this tab as it is', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     act(() => panelRow('README.md').focus());
     key(panelRow('README.md'), 'ContextMenu');
     expect(menuLabels()).toEqual(['Open', 'Open in new tab', 'Open in new browser tab']);
@@ -1542,14 +1684,14 @@ describe('the explorer', () => {
     act(() => menuItem('Open in new tab').click());
     await settle();
     expect(groups()).toContainEqual(['notes', ['README.md', 'New tab', 'boss', 'kid']]);
-    expect(location).toBe(`/chat/f/notes/README.md?tab=${fresh}`);
+    expect(location).toBe(`/f/notes/README.md?tab=${fresh}`);
     expect(stored().items.find(i => i.id === 'e1')).toMatchObject({ kind: 'explorer', space: 'notes' });
   });
 
   it('opens an item\'s menu from its ⋮ without opening the item, the same menu as a right click', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     tap(dots('README.md'));
-    expect(location).toBe('/chat/files/notes?tab=e1');
+    expect(location).toBe('/files/notes?tab=e1');
     expect(dots('README.md').getAttribute('aria-expanded')).toBe('true');
     expect(menuLabels()).toEqual(['Open', 'Open in new tab', 'Open in new browser tab']);
     key(document.activeElement!, 'Escape');
@@ -1561,7 +1703,7 @@ describe('the explorer', () => {
   });
 
   it('closes a menu on a press outside it without opening what was pressed', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     rightClick(panelRow('README.md'));
     const docs = panelRow('docs');
     const was = docs.getAttribute('aria-expanded');
@@ -1571,7 +1713,7 @@ describe('the explorer', () => {
     await settle();
     expect(document.querySelector('.chat-ctx-menu')).toBeNull();
     expect(docs.getAttribute('aria-expanded')).toBe(was);
-    expect(location).toBe('/chat/files/notes?tab=e1');
+    expect(location).toBe('/files/notes?tab=e1');
     act(() => docs.click());
     expect(docs.getAttribute('aria-expanded')).not.toBe(was);
   });
@@ -1584,10 +1726,10 @@ describe('the explorer', () => {
       // `far2`'s box reaches notes too, so notes' explorer lists it; the chat belongs to design.
       mocks.projects = [...mocks.projects, fixedTo(project('far2', '2026-10-17T00:00:00Z'), 'id-design')];
       mocks.index = new Map([...mocks.index, ['box-far2', ['notes', 'design']]]);
-      await render('/chat/files/notes?tab=e1');
+      await render('/files/notes?tab=e1');
       act(() => { panelRow('far2').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
       await settle();
-      expect(location).toMatch(/^\/chat\/p\/far2\?tab=/);
+      expect(location).toMatch(/^\/p\/far2\?tab=/);
       const design = groups().find(g => g[0] === 'design')!;
       expect(design[1]).toContain('far2');
       // The New tab it was picked from stays notes', as it was.
@@ -1610,10 +1752,10 @@ describe('the explorer', () => {
     });
 
     it('opens under this space, in the new tab it was picked from or a tab of its own, with this space\'s Files beside it', async () => {
-      await render('/chat/files/notes?tab=e1');
+      await render('/files/notes?tab=e1');
       click('ask1');
       await settle();
-      expect(location).toBe('/chat/p/ask1?tab=e1');
+      expect(location).toBe('/p/ask1?tab=e1');
       click('ask2');
       await settle();
       expect(groups()).toEqual([['design', []], ['notes', ['ask2', 'ask1']]]);
@@ -1621,27 +1763,27 @@ describe('the explorer', () => {
     });
 
     it('stays under No space when opened from No space\'s explorer, and opening it again from a space moves no tab', async () => {
-      await render('/chat/agents?tab=a1');
+      await render('/agents?tab=a1');
       click('ask1');
       await settle();
       expect(groupOf('ask1')).toBe('No space');
       act(() => root.unmount());
       root = createRoot(host);
-      await render('/chat/files/notes?tab=e1');
+      await render('/files/notes?tab=e1');
       click('ask1');
       await settle();
-      expect(location).toBe('/chat/p/ask1?tab=a1');
+      expect(location).toBe('/p/ask1?tab=a1');
       expect(groupOf('ask1')).toBe('No space');
       // And the other way round: one opened in notes stays there when No space's explorer opens it.
       act(() => root.unmount());
       root = createRoot(host);
-      await render('/chat/files/notes?tab=e2');
+      await render('/files/notes?tab=e2');
       click('ask2');
       await settle();
       expect(groupOf('ask2')).toBe('notes');
       act(() => root.unmount());
       root = createRoot(host);
-      await render('/chat/agents?tab=a2');
+      await render('/agents?tab=a2');
       click('ask2');
       await settle();
       expect(groupOf('ask2')).toBe('notes');
@@ -1666,13 +1808,13 @@ describe('the explorer', () => {
   });
 
   it('goes to an agent\'s tab from the explorer without moving it, the explorer beside it with the agent highlighted and its starter open', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     const tabOf = (projectId: string) => stored().items.find(i => i.kind === 'chat' && (i as { projectId?: string }).projectId === projectId)!.id;
     const twisty = host.querySelector<HTMLButtonElement>('.fx-twisty')!;
     if (twisty.getAttribute('aria-expanded') !== 'true') act(() => twisty.click());
     act(() => { panelRow('kid').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
     await settle();
-    expect(location).toBe(`/chat/p/kid?tab=${tabOf('kid')}`);
+    expect(location).toBe(`/p/kid?tab=${tabOf('kid')}`);
     expect(groups()).toContainEqual(['notes', ['New tab', 'boss', 'kid']]);
     expect(host.querySelector('[data-testid=chat]')).not.toBeNull();
     expect(host.querySelector('.fx-panel')!.getAttribute('aria-label')).toBe('Explorer for notes');
@@ -1680,13 +1822,13 @@ describe('the explorer', () => {
     expect(panelRow('kid').closest('.fx-children')).not.toBeNull();
     act(() => { panelRow('boss').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
     await settle();
-    expect(location).toBe(`/chat/p/boss?tab=${tabOf('boss')}`);
+    expect(location).toBe(`/p/boss?tab=${tabOf('boss')}`);
     expect(panelRow('boss').getAttribute('aria-current')).toBe('page');
     expect(groups()).toContainEqual(['notes', ['New tab', 'boss', 'kid']]);
   });
 
   it('shows Files on an agent\'s box\'s space when it was opened from the sidebar, and no column beside the chat', async () => {
-    await render('/chat/p/boss');
+    await render('/p/boss');
     expect(host.querySelector('[data-testid=chat]')).not.toBeNull();
     expect(host.querySelectorAll('.fx-panel')).toHaveLength(1);
     expect(host.querySelector('.fx-panel')!.closest('#chat-side-panel')).not.toBeNull();
@@ -1694,7 +1836,7 @@ describe('the explorer', () => {
   });
 
   it('searches agents and files together', async () => {
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     const input = host.querySelector<HTMLInputElement>('.fx-search input')!;
     expect(input.placeholder).toBe('Search agents and files');
     await act(async () => {
@@ -1715,7 +1857,7 @@ describe('the explorer', () => {
 
   it('a viewer can\'t start agents in a space', async () => {
     mocks.list = [space('notes', 'viewer')];
-    await render('/chat/files/notes?tab=e1');
+    await render('/files/notes?tab=e1');
     openMenu('notes');
     expect(menuItem('New agent').getAttribute('aria-disabled') === 'true').toBe(true);
     expect(menuItem('New agent').textContent).toContain("You can't start agents in notes");
@@ -1741,7 +1883,7 @@ describe('the explorer', () => {
       await settle();
       const dialog = document.querySelector('.chat-share-dialog')!;
       expect(dialog.querySelector('.chat-share-title')!.textContent).toBe('Share notes');
-      expect(dialog.querySelector<HTMLInputElement>('.chat-share-link input')!.value).toBe(`${window.location.origin}/chat/files/notes`);
+      expect(dialog.querySelector<HTMLInputElement>('.chat-share-link input')!.value).toBe(`${window.location.origin}/files/notes`);
     });
 
     it('opens the same five items from a right click on the head; no other share control', async () => {
@@ -1796,55 +1938,53 @@ describe('closing the open tab goes back to the tab shown before it', () => {
       { kind: 'chat', projectId: 'b', workstream: 'main', id: 'tb', openedAt: 1 },
     ] }));
   });
-  const headerBack = () => host.querySelector<HTMLButtonElement>('header.chat-header button.chat-page-back')!;
+  const headerBack = () => host.querySelector<HTMLButtonElement>('header.chat-header button.chat-page-close')!;
 
-  it('is a back arrow, the first control of the header, before its title, named Close and go back', async () => {
-    await render('/chat/f/notes/README.md?tab=tf');
-    const back = headerBack();
-    const header = back.closest('header')!;
-    expect(header.firstElementChild).toBe(back);
-    expect(back.compareDocumentPosition(header.querySelector('.chat-title')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(back.getAttribute('aria-label')).toBe('Close and go back');
-    expect(back.getAttribute('data-tip')).toBe('Close and go back');
-    expect(back.getAttribute('aria-keyshortcuts')).toBeNull();
-    // No X in the actions any more.
-    expect(header.querySelector('.chat-header-actions .chat-page-close, .chat-header-actions .chat-page-back')).toBeNull();
+  it("is an X named Close at the right of the header, the header's Back its only back control", async () => {
+    await render('/f/notes/README.md?tab=tf');
+    const x = headerBack();
+    const header = x.closest('header')!;
+    expect(x.getAttribute('aria-label')).toBe('Close');
+    expect(x.closest('.chat-header-actions')).not.toBeNull();
+    expect(x.compareDocumentPosition(header.querySelector('.chat-title')!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    // Nothing clickable after it.
+    expect([...header.querySelectorAll('button')].pop()).toBe(x);
+    expect(header.querySelector('.chat-page-back')).toBeNull();
+    expect(x.getAttribute('aria-keyshortcuts')).toBeNull();
   });
 
-  it('is the same button as Reload in the header: the element, its classes but Reload\'s own, and a 14px icon', async () => {
-    await render('/chat/f/notes/README.md?tab=tf');
-    const back = headerBack();
-    const reload = host.querySelector<HTMLButtonElement>('header.chat-header button.fv-reload')!;
-    expect(back.tagName).toBe(reload.tagName);
-    const classes = (b: Element, own: string) => [...b.classList].filter(c => c !== own).sort();
-    expect(classes(back, 'chat-page-back')).toEqual(classes(reload, 'fv-reload'));
-    const icon = (b: Element) => b.querySelector('svg')!;
-    for (const a of ['width', 'height', 'viewBox']) expect(icon(back).getAttribute(a)).toBe(icon(reload).getAttribute(a));
-    expect(back.childElementCount).toBe(1);
-  });
-
-  it.each([['a space\'s explorer', '/chat/files/notes'], ['No space\'s explorer', '/chat/agents']])('is the first control of %s\'s header too, before its title', async (_name, path) => {
+  it.each([['a space\'s explorer', '/files/notes'], ['No space\'s explorer', '/agents']])('is the X at the right of %s\'s header too', async (_name, path) => {
     await render(path);
-    const back = headerBack();
-    expect(back.closest('header')!.firstElementChild).toBe(back);
-    expect(back.nextElementSibling!.classList.contains('chat-title')).toBe(true);
-    expect([...back.classList].sort()).toEqual(['btn-ghost', 'chat-page-back', 'fv-icon-btn']);
+    const x = headerBack();
+    expect(x.closest('.chat-header-actions')).not.toBeNull();
+    expect([...x.closest('header')!.querySelectorAll('button')].pop()).toBe(x);
+    expect(x.closest('header')!.querySelector('.chat-page-back')).toBeNull();
+  });
+
+  it('goes Home when no tab is left to go back to', async () => {
+    localStorage.setItem(openItemsKey('u1'), JSON.stringify({ v: 2, seeded: true, items: [
+      { kind: 'file', space: 'notes', path: 'README.md', id: 'tf', openedAt: 3 },
+    ] }));
+    await render('/f/notes/README.md?tab=tf');
+    act(() => headerBack().click());
+    await settle();
+    expect(location).toBe('/');
   });
 
   it('closes a space file\'s tab and goes back to the chat tab shown before it, not the next in its space', async () => {
-    await render('/chat/p/b?tab=tb');
+    await render('/p/b?tab=tb');
     act(() => tab('README.md').click());
     await settle();
-    expect(location).toBe('/chat/f/notes/README.md?tab=tf');
+    expect(location).toBe('/f/notes/README.md?tab=tf');
     act(() => headerBack().click());
     await settle();
-    expect(location).toBe('/chat/p/b?tab=tb');
+    expect(location).toBe('/p/b?tab=tb');
     expect(groups()).toContainEqual(['notes', ['a', 'b']]);
     expect(stored().items.map(i => i.id)).toEqual(['ta', 'tb']);
   });
 
   it('goes back past a tab closed since', async () => {
-    await render('/chat/p/b?tab=tb');
+    await render('/p/b?tab=tb');
     act(() => tab('a').click());
     await settle();
     act(() => tab('README.md').click());
@@ -1853,27 +1993,27 @@ describe('closing the open tab goes back to the tab shown before it', () => {
     await settle();
     act(() => headerBack().click());
     await settle();
-    expect(location).toBe('/chat/p/b?tab=tb');
+    expect(location).toBe('/p/b?tab=tb');
   });
 
   it('closed from the sidebar\'s X, goes back to the tab shown before it too', async () => {
-    await render('/chat/p/b?tab=tb');
+    await render('/p/b?tab=tb');
     act(() => tab('README.md').click());
     await settle();
     act(() => close('README.md').click());
     await settle();
-    expect(location).toBe('/chat/p/b?tab=tb');
+    expect(location).toBe('/p/b?tab=tb');
     expect(stored().items.map(i => i.id)).toEqual(['ta', 'tb']);
   });
 
   it('closed from the tab\'s menu, Close tab goes back to the tab shown before it too', async () => {
-    await render('/chat/p/b?tab=tb');
+    await render('/p/b?tab=tb');
     act(() => tab('README.md').click());
     await settle();
     rightClick(tab('README.md'));
     act(() => menuItem('Close tab').click());
     await settle();
-    expect(location).toBe('/chat/p/b?tab=tb');
+    expect(location).toBe('/p/b?tab=tb');
   });
 
   it('goes back to an open review session, which is in Reviews rather than its space', async () => {
@@ -1883,33 +2023,33 @@ describe('closing the open tab goes back to the tab shown before it', () => {
     const raw = JSON.parse(localStorage.getItem(openItemsKey('u1'))!) as { items: unknown[] };
     localStorage.setItem(openItemsKey('u1'), JSON.stringify({ ...raw, items: [...raw.items, { kind: 'chat', projectId: 'r', workstream: 'main', id: 'tr', openedAt: 0 }] }));
     try {
-      await render('/chat/p/r?tab=tr');
+      await render('/p/r?tab=tr');
       act(() => tab('README.md').click());
       await settle();
       act(() => headerBack().click());
       await settle();
-      expect(location).toBe('/chat/p/r?tab=tr');
+      expect(location).toBe('/p/r?tab=tr');
     } finally {
       mocks.reviewKeys = new Set();
     }
   });
 
   it('with no tab shown before, goes where the tab strip\'s X goes: the first left in its space', async () => {
-    await render('/chat/f/notes/README.md?tab=tf');
+    await render('/f/notes/README.md?tab=tf');
     act(() => headerBack().click());
     await settle();
-    expect(location).toBe('/chat/p/a?tab=ta');
+    expect(location).toBe('/p/a?tab=ta');
   });
 
   it('is on a space\'s explorer tab too, and closes it', async () => {
-    await render('/chat/p/b?tab=tb');
+    await render('/p/b?tab=tb');
     act(() => groupDots('notes').click());
     act(() => menuItem('New tab').click());
     await settle();
-    expect(location).toMatch(/^\/chat\/files\/notes\?tab=/);
+    expect(location).toMatch(/^\/files\/notes\?tab=/);
     act(() => headerBack().click());
     await settle();
-    expect(location).toBe('/chat/p/b?tab=tb');
+    expect(location).toBe('/p/b?tab=tb');
     expect(stored().items.some(i => i.kind === 'explorer')).toBe(false);
   });
 });

@@ -1,0 +1,52 @@
+/* A BPMN diagram (BpmnDiagram.tsx): a bar with View source, the bpmn-js canvas, and an instance's legend below it.
+   The canvas's bpmn.io watermark (.bjs-powered-by) is left exactly as bpmn-js draws it: never hide, move or cover it. */
+/* The run path's colours, also for the instance page's step table (.ap-page, pages/chat/processPages.css). */
+.bpmnv, .ap-page {
+  --ap-completed: var(--success, #2e9d57);
+  --ap-completed-tint: rgba(var(--success-rgb, 46, 157, 87), 0.16);
+  --ap-timer: var(--warning, #d9822b);
+  --ap-timer-tint: rgba(var(--warning-rgb, 217, 130, 43), 0.2);
+  /* termag's themes have no blue of their own; current is always this one. */
+  --ap-current: #2f7de1;
+  --ap-current-tint: rgba(47, 125, 225, 0.18);
+  --ap-canceled: var(--text-secondary, #888);
+}
+.bpmnv {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  background: var(--bg-surface); font-family: var(--font-ui);
+}
+.bpmnv-file { flex: 1; min-height: 0; border: 0; border-radius: 0; }
+.bpmnv-bar {
+  display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-shrink: 0;
+  padding: 4px 8px 4px 12px; border-bottom: 1px solid var(--border); background: var(--bg-surface);
+}
+.bpmnv-note { margin-right: auto; color: var(--text-secondary); font-size: 12px; }
+.bpmnv-error { color: var(--danger); }
+.bpmnv-canvas { position: relative; height: min(60vh, 560px); min-height: 280px; background: var(--bg-surface); }
+.bpmnv-file .bpmnv-canvas { flex: 1; height: auto; min-height: 0; }
+.bpmnv-drawing { padding: 16px; color: var(--text-secondary); font-size: 13px; }
+.bpmnv[data-state='drawing'] .bpmnv-canvas { visibility: hidden; }
+.bpmnv-file .fv-code-view, .bpmnv-file > :last-child { min-height: 0; }
+
+/* The run path: bpmn-js writes stroke and fill as inline styles, so the marks need !important. */
+.bpmnv .djs-element.ap-mark-completed .djs-visual > :first-child { stroke: var(--ap-completed) !important; fill: var(--ap-completed-tint) !important; stroke-width: 2.5px !important; }
+.bpmnv .djs-element.ap-mark-timer .djs-visual > :first-child { stroke: var(--ap-timer) !important; fill: var(--ap-timer-tint) !important; stroke-width: 2.5px !important; }
+.bpmnv .djs-element.ap-mark-current .djs-visual > :first-child { stroke: var(--ap-current) !important; fill: var(--ap-current-tint) !important; stroke-width: 3px !important; }
+.bpmnv .djs-element.ap-mark-canceled .djs-visual > :first-child { stroke: var(--ap-canceled) !important; stroke-dasharray: 4 3; }
+.bpmnv .djs-connection.ap-flow-taken .djs-visual > path { stroke: var(--ap-completed) !important; stroke-width: 2.5px !important; }
+.bpmnv .ap-count {
+  display: inline-block; padding: 0 6px; border-radius: 9px; font: 600 11px/18px var(--font-ui);
+  color: #fff; background: var(--ap-completed); white-space: nowrap;
+}
+
+.bpmnv-legend {
+  display: flex; flex-wrap: wrap; gap: 16px; margin: 0; padding: 8px 12px; list-style: none; flex-shrink: 0;
+  border-top: 1px solid var(--border); font-size: 12px; color: var(--text-secondary);
+}
+.bpmnv-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.bpmnv-swatch { width: 14px; height: 10px; border-radius: 3px; border: 2px solid; }
+.ap-swatch-completed { border-color: var(--ap-completed); background: var(--ap-completed-tint); }
+.ap-swatch-timer { border-color: var(--ap-timer); background: var(--ap-timer-tint); }
+.ap-swatch-current { border-color: var(--ap-current); background: var(--ap-current-tint); }
+.ap-swatch-canceled { border-color: var(--ap-canceled); border-style: dashed; }

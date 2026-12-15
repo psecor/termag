@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { credentialsApi, CredentialsStatus } from '../../services/api';
 import { GithubCredential } from './GithubCredential';
+import { VercelCredential } from './VercelCredential';
 import { FireworksCredential } from './FireworksCredential';
 import { DocsLink } from './DocsLink';
 
@@ -30,7 +31,7 @@ export function CredentialsSection() {
   }
 
   return (
-    <section className="dash-section" aria-labelledby="credentials-h">
+    <section className="dash-section" id="credentials" aria-labelledby="credentials-h">
       <div className="dash-section-title" id="credentials-h">
         Credentials on your boxes
         <DocsLink anchor="credentials-on-your-boxes" topic="Credentials on your boxes" />
@@ -59,6 +60,7 @@ export function CredentialsSection() {
           </div>
 
           <GithubCredential status={status.github} onChanged={load} onError={setError} />
+          {status.vercel && <VercelCredential available={status.vercel.available} stored={status.vercel.key} onChanged={load} />}
           {status.fireworks?.available && <FireworksCredential status={status.fireworks} onChanged={load} />}
         </>
       )}

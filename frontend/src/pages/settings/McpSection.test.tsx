@@ -53,6 +53,21 @@ describe('Settings → MCP catalog', () => {
     expect(buttons).toContain('Delete');
   });
 
+  it("says when termag's tool policy limits a connector's tools, or blocks them all, and says nothing otherwise", async () => {
+    api.list.mockResolvedValue(page({ connectors: [
+      { ...connector, toolPolicy: 'limited' },
+      { ...connector, id: 'c8', name: 'closed', displayName: 'closed', toolPolicy: 'blocked' },
+      { ...connector, id: 'c9', name: 'other', displayName: 'other' },
+    ] }));
+    act(() => root.render(<McpSection focus={false} search="" />));
+    await flush();
+    const rows = [...el.querySelectorAll('.mcp-row')].map(r => r.textContent);
+    expect(rows[0]).toContain("Some tools are limited by termag's policy");
+    expect(rows[1]).toContain("This server's tools are blocked by termag's policy");
+    expect(rows[1]).not.toContain('Some tools are limited');
+    expect(rows[2]).not.toContain('policy');
+  });
+
   it('shows the connector name under a display name that differs from it, and names the tool prefix on hover', async () => {
     api.list.mockResolvedValue(page({
       connectors: [{ ...connector, name: 'claude-docs', displayName: 'Claude Docs' }],

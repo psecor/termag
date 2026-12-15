@@ -11,9 +11,6 @@ import { admitImages, dragHasFiles, filesOf, isChatImageType, isPdfFile, MAX_CHA
 import type { KeptChatFile, UploadProgress } from './chatSpaceFiles';
 import { formatFileSize, MAX_TEXT_FILE_CHARS, noRoom, pastedTextFile, pastesAsFile, prepareTextFile, TextFileRefusal, textFilesChars, type BoxFile, type TextFile } from './chatTextFiles';
 
-/** The largest file the box keeps (backend services/chatFiles.ts MAX_CHAT_FILE_BYTES). */
-export const MAX_BOX_FILE_BYTES = 20 * 1000 * 1000;
-
 /**
  * Uploads one file to the chat's box, or its space (chat/chatSpaceFiles.ts keepChatFile), saying meanwhile when it is
  * waiting for the box to wake and how much has gone where; answers where it was kept.
@@ -44,6 +41,8 @@ export interface ComposerAttachments {
   /** The images held now, for a callback that must not wait for a render. */
   imagesRef: React.MutableRefObject<PreparedImage[]>;
   attach: (files: File[]) => Promise<void>;
+  /** Resolves files held for a new session once its Space and box are known. */
+  uploadStaged: (upload: BoxFileUpload) => Promise<{ kept: KeptChatFile[]; errors: string[] }>;
   /** An image, PDF or text file goes, by its id. */
   remove: (id: string) => void;
   /** The images, the text files and their note go, as after a send. */
@@ -63,6 +62,15 @@ export interface ComposerAttachmentOptions {
   upload?: BoxFileUpload;
   /** Why this chat's box can't take other files, said of one it refuses (GET …/chat fileRefusal). */
   uploadRefusal?: string;
+  /** Keep file bytes in the composer until New session knows where to upload them. */
+  stageFiles?: boolean;
+  /** Upload selected files even when they would fit inline as text. */
+  preferUploads?: boolean;
+  /**
+   * The model takes no images (a text-only Fireworks one, fireworks-models imageInput: false): an image among what
+   * arrives can still go through the file upload, or is refused with this note.
+   */
+  noImages?: string;
 }
 
 let boxId = 0;
@@ -79,10 +87,11 @@ function dropSelection(box: EventTarget) {
   box.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-export function useComposerAttachments({ pdfs = false, coming, upload, uploadRefusal }: ComposerAttachmentOptions = {}): ComposerAttachments {
+export function useComposerAttachments({ pdfs = false, coming, upload, uploadRefusal, stageFiles, preferUploads, noImages }: ComposerAttachmentOptions = {}): ComposerAttachments {
   const [images, setImages] = useState<PreparedImage[]>([]);
   const [files, setFiles] = useState<TextFile[]>([]);
   const [boxFiles, setBoxFiles] = useState<BoxFile[]>([]);
+  const staged = useRef(new Map<string, File>());
   const [note, setNote] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [preparing, setPreparing] = useState(0);
@@ -90,15 +99,10 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
   imagesRef.current = images;
   const filesRef = useRef(files);
   filesRef.current = files;
-  // One file to the box: its chip shows at once, says when it waits for the box to wake, and gets its path,
-  // or goes with a note saying why. One removed meanwhile stays gone.
-  const sendToBox = useCallback(async (f: File, notes: string[]) => {
-    const name = f.name || 'file';
-    if (f.size > MAX_BOX_FILE_BYTES) { notes.push(`${name} is ${formatFileSize(f.size)}: files can be up to ${formatFileSize(MAX_BOX_FILE_BYTES)}`); setNote(notes.join('. ')); return; }
-    const id = `box${++boxId}`;
-    setBoxFiles(held => [...held, { id, name, size: f.size, path: null, status: 'uploading' }]);
+  const sendFile = useCallback(async (id: string, file: File, put: BoxFileUpload) => {
+    setBoxFiles(held => held.map(b => b.id === id ? { ...b, status: 'uploading' } : b));
     try {
-      const kept = await upload!(f,
+      const kept = await put(file,
         () => setBoxFiles(held => held.map(b => (b.id === id ? { ...b, status: 'waking' } : b))),
         // To the chat's space, with how much has gone; to the box (space: null), once the space didn't take it.
         ({ sent, space }) => setBoxFiles(held => held.map(b => (b.id !== id ? b : space ? { ...b, space, sent } : { id: b.id, name: b.name, size: b.size, path: null, status: b.status }))));
@@ -107,21 +111,38 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
         ...(kept.space && kept.url ? { space: kept.space, url: kept.url } : {}),
         ...(kept.fellBack ? { fellBack: kept.fellBack } : {}),
       } : b)));
+      return kept;
     } catch (err) {
       setBoxFiles(held => held.filter(b => b.id !== id));
-      setNote(`${name} wasn't attached: ${(err as Error).message}`);
+      throw new Error(`${file.name || 'That file'} wasn't attached: ${(err as Error).message}`);
     }
-  }, [upload]);
-  // Dropped, pasted or picked files: the images (and, where taken, PDFs) among them, made small enough
-  // to send; anything else, as text when it is, within MAX_TEXT_FILE_CHARS in all.
+  }, []);
+  const uploadStaged = useCallback(async (put: BoxFileUpload) => {
+    const files = [...staged.current];
+    staged.current.clear();
+    const kept: KeptChatFile[] = [];
+    const errors: string[] = [];
+    for (const [id, file] of files) {
+      try { kept.push(await sendFile(id, file, put)); }
+      catch (err) { errors.push((err as Error).message); }
+    }
+    return { kept, errors };
+  }, [sendFile]);
+  // Prepare native media and inline text, and keep other files for upload.
   const attach = useCallback(async (dropped: File[]) => {
     if (!dropped.length) return;
     const reserved = coming?.current ?? 0;
-    const media = dropped.filter(f => isChatImageType(f.type) || (pdfs && isPdfFile(f)));
-    const refusedPdfs = pdfs ? [] : dropped.filter(f => !isChatImageType(f.type) && isPdfFile(f));
-    const others = dropped.filter(f => !isChatImageType(f.type) && !isPdfFile(f));
-    const { take, note: left } = admitImages(imagesRef.current.length + reserved, media, pdfs);
-    const notes = [...(refusedPdfs.length ? ["This chat can't take PDFs"] : []), ...(left ? [left] : [])];
+    const canUpload = !!upload || !!stageFiles;
+    const nativePdfs = pdfs && !canUpload;
+    const media = dropped.filter(f => isChatImageType(f.type) ? !noImages : nativePdfs && isPdfFile(f));
+    const refusedImages = !canUpload && noImages && dropped.some(f => isChatImageType(f.type));
+    const refusedPdfs = !canUpload && !nativePdfs && dropped.some(isPdfFile);
+    const { take, note: left } = admitImages(imagesRef.current.length + reserved, media, nativePdfs);
+    const notes = [
+      ...(refusedImages ? [noImages] : []),
+      ...(refusedPdfs ? [uploadRefusal ?? "This chat can't take PDFs"] : []),
+      ...(left ? [left] : []),
+    ];
     setNote(notes.length ? notes.join('. ') : null);
     const ready: PreparedImage[] = [];
     const texts: TextFile[] = [];
@@ -131,14 +152,18 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
         try { ready.push(await prepareAttachment(f)); } catch (err) { notes.push((err as Error).message); }
       }
       if (ready.length) setImages(held => [...held, ...ready].slice(0, Math.max(held.length, MAX_CHAT_IMAGES - (coming?.current ?? 0))));
-      const toBox: File[] = [];
-      for (const f of others) {
+      const toUpload: File[] = [];
+      const native = new Set(media);
+      for (const f of dropped) {
+        if (native.has(f)) continue;
+        if (canUpload && (preferUploads || isPdfFile(f) || isChatImageType(f.type))) { toUpload.push(f); continue; }
+        if (isPdfFile(f) || isChatImageType(f.type)) continue;
         const room = MAX_TEXT_FILE_CHARS - textFilesChars(filesRef.current) - textFilesChars(texts);
         try {
           texts.push(await prepareTextFile(f, room));
         } catch (err) {
           // Not text, or more than goes in a message: the box keeps it, where it can.
-          if (err instanceof TextFileRefusal && upload) toBox.push(f);
+          if (err instanceof TextFileRefusal && canUpload) toUpload.push(f);
           // Where the box can't keep it either, say both: why not as text, and why not on the box.
           else if (err instanceof TextFileRefusal && uploadRefusal) {
             notes.push(err.reason === 'not-text' ? `${f.name || 'That file'} can't be attached: ${uploadRefusal}` : `${err.message}; the box can't keep it instead: ${uploadRefusal}`);
@@ -146,7 +171,12 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
           else notes.push((err as Error).message);
         }
       }
-      for (const f of toBox) void sendToBox(f, notes);
+      for (const file of toUpload) {
+        const id = `box${++boxId}`;
+        setBoxFiles(held => [...held, { id, name: file.name || 'file', size: file.size, path: null, status: stageFiles ? 'pending' : 'uploading' }]);
+        if (stageFiles) staged.current.set(id, file);
+        else if (upload) void sendFile(id, file, upload).catch(err => setNote(note => [note, err.message].filter(Boolean).join('. ')));
+      }
       // Checked again against what is held now: another attach may have added files while these were read.
       let left = MAX_TEXT_FILE_CHARS - textFilesChars(filesRef.current);
       const fit = texts.filter(t => {
@@ -162,15 +192,15 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
       setPreparing(n => n - 1);
     }
     setNote(notes.length ? notes.join('. ') : null);
-  }, [pdfs, coming, upload, uploadRefusal, sendToBox]);
-  const remove = useCallback((id: string) => { setImages(held => held.filter(i => i.id !== id)); setFiles(held => held.filter(f => f.id !== id)); setBoxFiles(held => held.filter(f => f.id !== id)); }, []);
-  const clear = useCallback(() => { setImages([]); setFiles([]); setBoxFiles([]); setNote(null); }, []);
+  }, [pdfs, coming, upload, uploadRefusal, stageFiles, preferUploads, noImages, sendFile]);
+  const remove = useCallback((id: string) => { staged.current.delete(id); setImages(held => held.filter(i => i.id !== id)); setFiles(held => held.filter(f => f.id !== id)); setBoxFiles(held => held.filter(f => f.id !== id)); }, []);
+  const clear = useCallback(() => { staged.current.clear(); setImages([]); setFiles([]); setBoxFiles([]); setNote(null); }, []);
   const onPaste = useCallback((e: React.ClipboardEvent) => {
     const files = filesOf(e.clipboardData.files);
     const text = e.clipboardData.getData('text/plain');
     if (!files.length) {
-      // Long text is held as a file (chatTextFiles.ts pastedTextFile): the box would cut it at its limit.
-      if (!pastesAsFile(text)) return;
+      // Long text can stay in the message for Codex or be held as a text file.
+      if (preferUploads || !pastesAsFile(text)) return;
       e.preventDefault();
       if (text.length > MAX_TEXT_FILE_CHARS - textFilesChars(filesRef.current)) { setNote(noRoom('The pasted text')); return; }
       filesRef.current = [...filesRef.current, pastedTextFile(text, filesRef.current)];
@@ -182,7 +212,7 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
     // An image copied with its caption (a web page) pastes both; a bare image pastes nothing else.
     if (!text) e.preventDefault();
     void attach(files);
-  }, [attach]);
+  }, [attach, preferUploads]);
   const dropHandlers = useCallback((after?: () => void) => ({
     onDragEnter: (e: React.DragEvent) => { if (dragHasFiles(e.dataTransfer.types)) { e.preventDefault(); setDragging(true); } },
     onDragOver: (e: React.DragEvent) => { if (dragHasFiles(e.dataTransfer.types)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } },
@@ -195,5 +225,5 @@ export function useComposerAttachments({ pdfs = false, coming, upload, uploadRef
       after?.();
     },
   }), [attach]);
-  return { images, setImages, files, setFiles, filesRef, boxFiles, setBoxFiles, uploading: boxFiles.some(b => !b.path), note, setNote, preparing: preparing > 0, dragging, setDragging, imagesRef, attach, remove, clear, onPaste, dropHandlers };
+  return { images, setImages, files, setFiles, filesRef, boxFiles, setBoxFiles, uploading: boxFiles.some(b => !b.path && b.status !== 'pending'), note, setNote, preparing: preparing > 0, dragging, setDragging, imagesRef, attach, uploadStaged, remove, clear, onPaste, dropHandlers };
 }

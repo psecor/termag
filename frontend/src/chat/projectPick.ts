@@ -33,6 +33,19 @@ export function defaultUserProject(projects: readonly UserProjectView[], wanted:
   return (wanted ? offered.find(p => p.id === wanted) : undefined) ?? offered[0] ?? null;
 }
 
+const LAUNCHER_PROJECT_PREFIX = 'termag-chat-launcher-project:';
+type ProjectStore = Pick<Storage, 'getItem' | 'setItem'> | null;
+
+export function readLauncherProject(store: ProjectStore, userId: string | null): string | null {
+  if (!userId) return null;
+  try { return store?.getItem(LAUNCHER_PROJECT_PREFIX + userId) || null; } catch { return null; }
+}
+
+/** Remember a project explicitly selected in the New session picker. */
+export function writeLauncherProject(store: ProjectStore, userId: string, projectId: string): void {
+  try { store?.setItem(LAUNCHER_PROJECT_PREFIX + userId, projectId); } catch { /* ignore */ }
+}
+
 /**
  * A project's repositories on its row in the project menu, muted at its right:
  * their names, "termag · termag-desktop",

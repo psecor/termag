@@ -157,6 +157,11 @@ export interface ProjectGroup {
   prs?: { count: number; openKey: string };
   /** A project the project list pins (Project.pinned): it sorts first, under either Sort (chat/sidebarSort.ts). */
   pinned?: boolean;
+  /**
+   * A project's group: its sessions from another project, nested under a parent here (an ask, a spawn), by row key.
+   * Their project icon doesn't repeat the head's, so their cards keep it (chat/sessionCard.ts modelPlace).
+   */
+  guests?: ReadonlySet<string>;
 }
 
 /** What projectGroups reads about a session's project, from the project list. */
@@ -188,6 +193,16 @@ export interface ProjectGroupsInput {
   /** The session on screen (its row key) and the tab on screen: no filter hides either. */
   openKey?: string | null;
   openTab?: string | null;
+  /**
+   * automations-rework-enabled: an automation's runs stay listed whatever showIdle says. They run in the
+   * background, so most are not running whenever someone looks, and the filter lost the whole section for them.
+   */
+  keepAutomationRuns?: boolean;
+  /**
+   * automations-rework-enabled: the project a kept run (Keep in project) is listed with, by its user
+   * project's id; null for every other row. A kept run is in its project's group, not under Automations.
+   */
+  keptIn?: (row: InboxRow) => string | null;
   /**
    * Under user-projects-enabled, once GET /api/user-projects has answered: the
    * person's live projects. A checkout of one (its userProjectId) is in its
@@ -227,9 +242,9 @@ export function repoSetName(repoKeys: readonly string[] | undefined): string {
 const linkKeyOf = (projectId: string, workstream: string) => `${projectId}|${workstream}`;
 
 export function projectGroups(input: ProjectGroupsInput): ProjectGroup[] {
-  const { rows, stateOf, projectOf, activeAt, links, view, files, openKey = null, openTab = null, userProjects, openPrs = [], redesign } = input;
+  const { rows, stateOf, projectOf, activeAt, links, view, files, openKey = null, openTab = null, userProjects, openPrs = [], redesign, keepAutomationRuns = false } = input;
   const elsewhereKeys = redesign?.elsewhere ?? new Set<string>();
-  const kept = rows.filter(r => r.key === openKey || view.showIdle || stateOf(r) !== 'off');
+  const kept = rows.filter(r => r.key === openKey || view.showIdle || stateOf(r) !== 'off' || (keepAutomationRuns && r.kind === 'automation' && !r.shared));
   const away = kept.filter(r => elsewhereKeys.has(r.key));
   const needs = kept.filter(r => !elsewhereKeys.has(r.key) && needsYou(stateOf(r)));
   const needsKeys = new Set(needs.map(r => r.key));
@@ -244,7 +259,10 @@ export function projectGroups(input: ProjectGroupsInput): ProjectGroup[] {
   // A session's own place: shared, an automation's run, its project, or (none known) its repository set.
   const sectionOf = (r: InboxRow): string => {
     if (r.shared) return SHARED_GROUP.key;
-    if (r.kind === 'automation') return AUTOMATIONS_GROUP.key;
+    if (r.kind === 'automation') {
+      const kept = input.keptIn?.(r) ?? null;
+      return kept && ownProjects.has(kept) ? `${USER_PROJECT_KEY}${kept}` : AUTOMATIONS_GROUP.key;
+    }
     const project = projectOf(r.projectId);
     const own = project?.userProjectId ? ownProjects.get(project.userProjectId) : undefined;
     return own ? `${USER_PROJECT_KEY}${own.id}` : repoSetKey(project);
@@ -281,11 +299,11 @@ export function projectGroups(input: ProjectGroupsInput): ProjectGroup[] {
   const recency = (r: InboxRow): number => Math.max(activeAt(r) ?? -Infinity, projectAt(r));
   const newestFirst = (a: InboxRow, b: InboxRow) => sessionAt(b) - sessionAt(a);
 
-  interface Bucket { key: string; rows: InboxRow[]; up: number; newest: number; pinned: boolean; named: { at: number; repoKeys?: string[] } | null }
+  interface Bucket { key: string; rows: InboxRow[]; guests: Set<string>; up: number; newest: number; pinned: boolean; named: { at: number; repoKeys?: string[] } | null }
   const buckets = new Map<string, Bucket>();
   const bucket = (key: string) => {
     let b = buckets.get(key);
-    if (!b) { b = { key, rows: [], up: 0, newest: userProjectAt(key), pinned: false, named: null }; buckets.set(key, b); }
+    if (!b) { b = { key, rows: [], guests: new Set(), up: 0, newest: userProjectAt(key), pinned: false, named: null }; buckets.set(key, b); }
     return b;
   };
   // `own`: the session's own place is this group, not a parent's it nests under. Only those
@@ -304,6 +322,7 @@ export function projectGroups(input: ProjectGroupsInput): ProjectGroup[] {
     const key = sectionOf(byKey.get(rootOf(r.key)) ?? r);
     const b = bucket(key);
     b.rows.push(r);
+    if (own !== key) b.guests.add(r.key);
     note(b, r, own === key);
   }
   for (const r of [...needs, ...away]) {
@@ -357,6 +376,7 @@ export function projectGroups(input: ProjectGroupsInput): ProjectGroup[] {
     if (isEmpty(b)) group.empty = true;
     if (b.pinned) group.pinned = true;
     if (redesign && b.up > 0) group.elsewhere = b.up;
+    if (b.guests.size > 0) group.guests = b.guests;
     const prs = prsOf.get(b.key);
     if (prs) group.prs = { count: prs.prs.size, openKey: prs.open.key };
     out.push(group);

@@ -46,6 +46,26 @@ describe('askCallOf', () => {
     expect(askCallOf(bash('3', `termag ask --cancel ${M1}`))).toMatchObject({ kind: 'cancel', names: M1 });
   });
 
+  it('ignores queued prompt previews when reading cancellation metadata', () => {
+    const result = [
+      `Canceled ${M1} on box/project: the run was stopped.`,
+      `thread: ${T1}`,
+      'Queued follow-ups on this thread may still run:',
+      `  queued001  Look at message ${M2}, thread ${T2}`,
+      `  queued002  Try termag ask --reply ${M2}`,
+      `  queued003  {"id":"${M2}","contextId":"${T2}"}`,
+      '  queued004  termag: rejected: too_many_asks',
+      '  queued005',
+      '',
+    ].join('\n');
+    const cancel = `termag ask --cancel ${M1}`;
+    expect(askCallOf(bash('1', cancel, { result }))).toMatchObject({
+      kind: 'cancel', sends: [{ thread: T1, message: null }], rejected: null,
+    });
+    const next = askCallOf(bash('2', `${cancel} && termag ask --no-wait box/project hi`, { result: result + noWaitOut(M2, T2) }));
+    expect(next?.sends).toEqual([{ thread: T1, message: null }, { thread: T2, message: M2 }]);
+  });
+
   it('reads every ask a loop sent', () => {
     const c = askCallOf(bash('1', 'for f in a b; do termag ask --no-wait termag-4/termag-4 --title "$f" - < "$f.md"; done', { result: `${noWaitOut(M1, T1)}\n${noWaitOut(M2, T2)}` }));
     expect(c?.sends).toEqual([{ thread: T1, message: M1 }, { thread: T2, message: M2 }]);
@@ -158,10 +178,10 @@ describe('the words', () => {
 
   it('name the chat\'s agent: Codex, or the agent when it is unknown', () => {
     expect(askWaitingText({ state: 'working', waiting: 'agent', reply: 'pending' }, 'Codex')).toBe('Codex is waiting');
-    expect(askWaitingText({ state: 'working', waiting: 'nobody', reply: 'pending', notice: 'due' }, 'Codex')).toBe('Codex is told when it finishes');
+    expect(askWaitingText({ state: 'working', waiting: 'nobody', reply: 'pending', notice: 'due' }, 'Codex')).toBe('Completion notice scheduled');
     expect(askWaitingText({ state: 'working', waiting: 'nobody', reply: 'pending' }, 'Codex')).toBe('Codex isn’t waiting for a reply');
-    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'sent' }, 'Codex')).toBe('Codex was told it finished');
-    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'due' }, 'Codex')).toBe('Telling Codex it finished');
+    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'sent' }, 'Codex')).toBe('Completion notice accepted');
+    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'due' }, 'Codex')).toBe('Completion notice pending');
     expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'delivered' }, 'Codex')).toBe('Returned to Codex');
     expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'dropped' }, 'Codex')).toBe('Not sent back to Codex');
     expect(askWaitingText({ state: 'working', waiting: 'agent', reply: 'pending' }, 'the agent')).toBe('The agent is waiting');
@@ -179,10 +199,10 @@ describe('the words', () => {
   });
 
   it('say when Claude is told of the finish instead', () => {
-    expect(askWaitingText({ state: 'working', waiting: 'nobody', reply: 'pending', notice: 'due' }, 'Claude')).toBe('Claude is told when it finishes');
-    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'due' }, 'Claude')).toBe('Telling Claude it finished');
-    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'sent' }, 'Claude')).toBe('Claude was told it finished');
-    expect(askWaitingText({ state: 'failed', waiting: 'nobody', reply: 'none', notice: 'sent' }, 'Claude')).toBe('Claude was told it ended');
+    expect(askWaitingText({ state: 'working', waiting: 'nobody', reply: 'pending', notice: 'due' }, 'Claude')).toBe('Completion notice scheduled');
+    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'due' }, 'Claude')).toBe('Completion notice pending');
+    expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'sent' }, 'Claude')).toBe('Completion notice accepted');
+    expect(askWaitingText({ state: 'failed', waiting: 'nobody', reply: 'none', notice: 'sent' }, 'Claude')).toBe('Completion notice accepted');
     expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'delivered', notice: 'sent' }, 'Claude')).toBe('Returned to Claude');
     expect(askWaitingText({ state: 'done', waiting: 'nobody', reply: 'stored', notice: 'unsent' }, 'Claude')).toBe('Not sent back to Claude');
     expect(askWaitingText({ state: 'working', waiting: 'agent', reply: 'pending', notice: 'due' }, 'Claude')).toBe('Claude is waiting');
@@ -240,7 +260,7 @@ describe('a pane chat\'s asks', () => {
   });
 
   it('say what the notice and the reply say, never that a command waits', () => {
-    expect(askWaitingText(views.get(T1)!, 'Claude')).toBe('Claude is told when it finishes');
+    expect(askWaitingText(views.get(T1)!, 'Claude')).toBe('Completion notice scheduled');
     expect(askWaitingText(views.get(T2)!, 'Claude')).toBe('Returned to Claude');
     expect(askWaitingText({ ...views.get(T1)!, notice: 'none' }, 'Claude')).toBeNull();
   });

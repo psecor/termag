@@ -11,7 +11,11 @@
 //   `compactWindow` when the box sets one (agent chat-runner.js
 //   autoCompactWindowOf: CLAUDE_CODE_AUTO_COMPACT_WINDOW, which the Bedrock
 //   gateway delivers from claude-context-tokens). Claude Code compacts there,
-//   and its result still reports the model's full window;
+//   and its result still reports the model's full window. On a model backend
+//   (Fireworks, Vercel) the turn-start, and a reopened chat's turn record, name
+//   the window Claude Code was launched with (`modelWindow`, chat-runner.js
+//   launchWindowOf), which stands in until a result says: no non-Claude id
+//   has a name to guess from, and an automation's run is one long turn;
 // - plan windows: `rate_limit_event`, one window per event, which Claude Code
 //   sends only for a claude.ai sign-in (never on the Bedrock gateway). What
 //   they hold depends on the plan: Pro and Max report 5-hour and 7-day windows
@@ -46,6 +50,18 @@ export interface ChatUsage {
    * names none (the model's full window), absent until a turn-start is seen.
    */
   compactWindow?: number | null;
+  /**
+   * A model backend's window as the latest turn launched Claude Code with it
+   * (turn-start's or the turn record's `modelWindow`): what the ring uses
+   * until a result reports `contextWindow`. null on a turn without one.
+   */
+  launchWindow?: number | null;
+  /**
+   * Where the context size came from: `codex` when Codex's own measure said it (a `codex_context` event), which says
+   * how full the context is but never what fills it, so the ring has no breakdown to show. A Claude reply's usage
+   * clears it (Codex's turns carry their usage on the result only). Absent: Claude's, or not known.
+   */
+  contextFrom?: 'codex' | null;
   /** Plan rate-limit windows seen, by Claude Code's rateLimitType (five_hour, seven_day, …). */
   limits: Record<string, PlanWindow>;
 }
@@ -77,7 +93,7 @@ export function withMessageUsage(u: ChatUsage, message: unknown, parentToolUseId
   const tokens = promptTokens(m.usage);
   if (tokens == null || tokens === 0) return u;
   const model = typeof m.model === 'string' && m.model ? m.model : u.model;
-  return { ...u, contextTokens: tokens, model, contextWindow: model === u.model ? u.contextWindow : null };
+  return { ...u, contextTokens: tokens, model, contextWindow: model === u.model ? u.contextWindow : null, ...(u.contextFrom ? { contextFrom: null } : {}) };
 }
 
 /** The context window a result reports for the session's model: its own entry, else the largest one. */
@@ -97,6 +113,24 @@ export function withCompactWindow(u: ChatUsage, compactWindow: unknown): ChatUsa
   const w = num(compactWindow);
   const next = w != null && w > 0 ? w : null;
   return u.compactWindow === next ? u : { ...u, compactWindow: next };
+}
+
+/**
+ * A turn-start's or turn record's `modelWindow`: a backend model's launch window, or null for none.
+ * A relaunch with a different window is a different launch, so a result from the previous one no
+ * longer describes this turn. Only the setting changing says that: a result's own window may differ
+ * from the setting it launched with (a result is the authority), and must stand across unchanged
+ * launches and history loads that omit the setting.
+ */
+export function withLaunchWindow(u: ChatUsage, modelWindow: unknown): ChatUsage {
+  const w = num(modelWindow);
+  const next = w != null && w > 0 ? w : null;
+  // A known setting replaced by none (a Claude, Codex or pi turn-start) is a different launch too, and so is
+  // none replaced by a known one: a result from the previous launch does not describe this turn either way.
+  // Both unknown (an older agent that never reported one) still says nothing.
+  const changed = u.launchWindow !== next && (u.launchWindow != null || next != null);
+  if (!changed && (u.launchWindow === next || (next == null && u.launchWindow === undefined))) return u;
+  return { ...u, launchWindow: next, ...(changed && { contextWindow: null }) };
 }
 
 /** A `rate_limit_event`'s `rate_limit_info`: one plan window, by its type. */
@@ -190,9 +224,12 @@ export interface ContextView {
 
 export function contextView(u: ChatUsage): ContextView | null {
   if (u.contextTokens == null) return null;
-  const modelWindow = u.contextWindow ?? assumedWindow(u.model);
-  // Claude Code caps the compact window at the model's own.
-  const window = u.compactWindow ? Math.min(u.compactWindow, modelWindow) : modelWindow;
+  // A result's window, else the one the turn launched a backend model with, else a guess from the name.
+  const modelWindow = u.contextWindow ?? u.launchWindow ?? assumedWindow(u.model);
+  // Claude Code caps the compact window at the model's own; Codex at 90% of it, never compacting later than that
+  // whatever its limit says (codex-context-tokens). Here, so a live reading and a reopened chat's agree.
+  const ceiling = u.contextFrom === 'codex' ? Math.floor(modelWindow * 0.9) : modelWindow;
+  const window = u.compactWindow ? Math.min(u.compactWindow, ceiling) : modelWindow;
   return { used: u.contextTokens, window, modelWindow, percent: Math.round(Math.min(1, u.contextTokens / window) * 100) };
 }
 

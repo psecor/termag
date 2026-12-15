@@ -4,6 +4,7 @@ import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { launchpadComponentsCss as launchpadCss } from './src/launchpad/launchpadCss';
+import { previewLinkProxy, SPACE_FILES_PROXY } from './devProxy';
 
 /**
  * LaunchPad's components import one stylesheet for all of them, LaunchPad's
@@ -58,9 +59,8 @@ export default defineConfig({
         ws: true,
       },
       '/termag/health': 'http://localhost:3040',
-      '/termag/files': 'http://localhost:3040',
-      // Share links; the slash keeps /termag/preview/ in the SPA.
-      '/termag/p/': 'http://localhost:3040',
+      [SPACE_FILES_PROXY]: 'http://localhost:3040',
+      '/termag/p/': previewLinkProxy('http://localhost:3040'),
     },
   },
 });

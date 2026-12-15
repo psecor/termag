@@ -4,6 +4,7 @@
 // reveals its group in the sidebar; a session with no project yet reads as before.
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../types';
 import { REVEAL_PROJECT_EVENT } from '../../chat/revealProject';
@@ -29,6 +30,8 @@ vi.mock('./useSessionPr', () => ({
 vi.mock('../../chat/useChatSpaces', () => ({
   useSharedChatSpaces: () => ({ loaded: true, current: true, spaces: [{ id: 's-notes', name: 'notes' }], index: new Map([['box-1', ['notes']]]), colorOf: () => '#888888' }),
 }));
+// The Following chips read their own API (FollowChips.test.tsx covers them).
+vi.mock('./FollowChips', () => ({ FollowChips: () => null }));
 vi.mock('../../components/BoxPill', () => ({ BoxPill: ({ label }: { label: string }) => <span className="box-pill">{label}</span> }));
 
 const project = {
@@ -72,6 +75,31 @@ function show(props: Partial<SessionHeaderProps> = {}, chrome: Partial<ChatChrom
 const press = async (el: Element) => { await act(async () => { (el as HTMLElement).click(); }); };
 
 describe('SessionHeader under user-projects-enabled', () => {
+  it("names an automation's run's automation, which opens its page", () => {
+    const run = { ...project, id: 'auto-1', name: 'babysitter', kind: 'automation', workstreams: [{ name: 'run-20261116-1600' }] } as unknown as Project;
+    const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true };
+    const props: SessionHeaderProps = {
+      project: run, workstream: 'run-20261116-1600', repo: null, box: null, working: false, opening: false, onOpenFull: () => {}, archive: null,
+    };
+    const draw = () => act(() => root.render(
+      <MemoryRouter><ChatChromeProvider value={value}><header><SessionHeader {...props} /></header></ChatChromeProvider></MemoryRouter>,
+    ));
+    draw();
+    const link = host.querySelector<HTMLAnchorElement>('.chat-title-automation');
+    expect(link?.textContent).toBe('babysitter');
+    // Without simple-ui-automations-enabled, the full UI's page.
+    expect(link?.getAttribute('href')).toBe('/labs/automations/auto-1');
+    // One of the person's projects too (a checkout with a userProjectId): its automation, not the project's crumb.
+    mocks.own['auto-1'] = { id: 'up-auto', name: 'Observability' };
+    draw();
+    expect(host.querySelector('.chat-title-automation')?.getAttribute('href')).toBe('/labs/automations/auto-1');
+    expect(host.querySelector('.chat-title-crumb')).toBeNull();
+    delete mocks.own['auto-1'];
+    mocks.on = false;
+    draw();
+    expect(host.querySelector('.chat-title-automation')).toBeNull();
+  });
+
   it('reads project ▸ title, with no space, checkout or repo chip, and the box on the right', () => {
     show();
     const title = host.querySelector('.chat-title')!;

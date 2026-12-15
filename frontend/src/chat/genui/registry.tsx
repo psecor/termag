@@ -163,7 +163,9 @@ const ACTIONS_COLUMN = '__actions';
 const TableEl = ({ props, emit, on }: Ctx<Props<'Table'>>) => {
   const locked = useContext(SurfaceLocked);
   const pressRef = useContext(ChoicePressContext);
-  const [sort, setSort] = useState<SortDescriptor | undefined>(undefined);
+  const [chosenSort, setSort] = useState<SortDescriptor | undefined>(undefined);
+  // A sort on a column the table no longer has (a dashboard file changed) is dropped.
+  const sort = chosenSort && props.columns.some(c => c.key === String(chosenSort.column)) ? chosenSort : undefined;
   const actions = props.rowActions ?? [];
   // The pressed button and its row go to the surface, then the element's rowAction binding runs.
   const press = (action: (typeof actions)[number], id: string, row: Record<string, unknown>) => {

@@ -1666,6 +1666,19 @@ html[data-palette="light"] .terminal-island {
   border: 1px solid rgba(var(--text-secondary-rgb), 0.45);
 }
 
+.start-box-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-family: var(--font-ui);
+}
+
+.start-box-error {
+  flex-basis: 100%;
+  color: var(--danger);
+}
+
 .terminal-parked-detail {
   color: var(--text-secondary);
   font-size: 11px;
@@ -2262,6 +2275,11 @@ a.attn-item:hover { background: var(--bg-elevated); }
 .pro-meta code { font-size: 11px; background: var(--bg-base); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; }
 .pro-add { color: var(--success); }
 .pro-del { color: var(--danger); }
+/* The checks summary names every pending context, so it can be far wider than
+   the side panel: wrap it (and cap every meta child at the row) instead of
+   letting the unbreakable pill scroll the panel sideways. */
+.pro-meta > * { max-width: 100%; }
+.pro-meta .pro-checks { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; border-radius: 10px; }
 .pro-checks--good { color: var(--success); border-color: var(--success); }
 .pro-checks--wait { color: var(--warning); border-color: var(--warning); }
 .prso-row-why.is-boxes-behind { color: var(--warning); }
@@ -3025,6 +3043,15 @@ a.ctx-panel:hover { border-color: var(--text-muted); }
 .admin-minted code { word-break: break-all; }
 .admin-minted pre { white-space: pre-wrap; word-break: break-all; margin: 0; font-size: 11px; }
 .admin-mono { font-family: var(--font-mono); }
+/* The run ledger's cells under the minimum count, and the human base rate beside each agent rate. */
+.admin-ledger-thin { color: var(--text-muted); }
+.admin-ledger-human { color: var(--text-secondary); }
+.admin-ledger-thin .admin-ledger-human { color: inherit; }
+/* The view switch (By task type, Over time, PRs) and the window, one row. */
+.admin-ledger-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.admin-ledger-out code { font-family: var(--font-mono); font-size: 12px; }
+/* .dash-card right-aligns every cell; the ledger's text columns read left. */
+.admin-ledger .admin-table th.left, .admin-ledger .admin-table td.left { text-align: left; }
 /* A value worth a second look (a box agent behind the image, a spawn limit the flag changed), and its all-clear. */
 .admin-warn { color: var(--warning); }
 .admin-ok { color: var(--success); }
@@ -3077,6 +3104,52 @@ a.ctx-panel:hover { border-color: var(--text-muted); }
 }
 .npf-field input:focus, .npf-field select:focus { outline: none; border-color: var(--accent-dim); }
 .npf-field select { max-width: 100%; }
+.vercel-model-field { display: flex; align-items: center; gap: 4px; }
+.vercel-model-field input { flex: 1; min-width: 0; }
+.vercel-model-popover {
+  display: flex; flex-direction: column; overflow: hidden;
+  width: min(720px, calc(100vw - 32px)); font-family: var(--font-ui); container-type: inline-size;
+}
+.vercel-model-popover > [role="listbox"] { min-height: 0; overflow: auto; }
+.vercel-model-controls { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 5px 10px; }
+.vercel-model-popover > .vercel-model-controls { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.vercel-model-filter { font-size: 12px; white-space: nowrap; }
+.vercel-model-sort {
+  max-width: 100%; padding: 4px 5px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-base); color: var(--text-primary); font: 12px var(--font-ui);
+}
+.vercel-model-sort-button { display: flex; align-items: center; gap: 6px; }
+.vercel-model-sort-popover { font: 12px var(--font-ui); min-width: var(--trigger-width); }
+.vercel-model-sort-status { flex-basis: 100%; color: var(--text-secondary); font-size: 11px; }
+.vercel-model-option, .chat-compose-option.vercel-model-option { padding: 6px 8px; }
+.vercel-model-option[aria-disabled="true"] { cursor: not-allowed; background: var(--bg-base); }
+.vercel-model-option[aria-disabled="true"] :is(.vercel-model-name, .vercel-model-metrics) { color: var(--text-muted); }
+.vercel-model-row { display: grid; flex: 1; width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr) 190px; gap: 10px; text-align: left; }
+.vercel-model-summary { display: grid; align-content: start; gap: 2px; min-width: 0; }
+.vercel-model-heading { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.vercel-model-name { min-width: 0; color: var(--text-primary); font-size: 14px; line-height: 1.3; font-weight: 600; }
+.vercel-model-id { flex: 0 1 auto; min-width: 0; font: 11px/1.4 var(--font-mono); color: var(--text-secondary); }
+.vercel-model-name, .vercel-model-id, .vercel-model-description { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vercel-model-description {
+  font-size: 12px; line-height: 1.35; color: var(--text-secondary);
+}
+.vercel-model-tags { display: flex; align-items: baseline; gap: 3px; overflow: hidden; white-space: nowrap; }
+.vercel-model-tags > span { flex: none; border-radius: 4px; padding: 1px 4px; font-size: 10px; line-height: 1.35; }
+.vercel-model-tag { border: 1px solid var(--border); color: var(--text-secondary); }
+.vercel-model-unavailable, .vercel-model-route, .vercel-model-running { background: var(--bg-active); color: var(--text-secondary); }
+.vercel-model-running { flex: none; border-radius: 4px; padding: 1px 4px; font-size: 10px; font-weight: 400; white-space: nowrap; }
+.vercel-model-metrics {
+  display: grid; gap: 2px; align-content: start; font-size: 11px; line-height: 1.35;
+  color: var(--text-secondary); border-inline-start: 1px solid var(--border); padding-inline-start: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.vercel-model-limits, .vercel-model-pricing, .vercel-model-performance { display: flex; flex-wrap: wrap; gap: 1px 6px; }
+.vercel-model-metrics strong { font-weight: 600; }
+@container (max-width: 475px) {
+  .vercel-model-row { grid-template-columns: 1fr; gap: 3px; }
+  .vercel-model-metrics { display: flex; flex-wrap: wrap; gap: 2px 10px; border: 0; padding: 0; }
+}
+.model-search-empty { display: block; padding: 10px; font: 13px var(--font-ui); color: var(--text-secondary); }
 .npf-inline { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; }
 .npf-inline label { flex-basis: 100%; }
 .npf-inline input { flex: 1; min-width: 120px; }
@@ -3804,6 +3877,14 @@ button.space-name:hover { color: var(--accent); }
   flex: 1; min-width: 0; background: var(--bg-base); border: 1px solid var(--accent); color: var(--text-primary);
   border-radius: 3px; padding: 1px 4px; font: inherit; font-size: 12px;
 }
+@media (max-width: 640px) {
+  .space-tree .space-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .space-tree .space-name { white-space: normal; overflow-wrap: anywhere; }
+  .space-tree button.space-name { min-height: 44px; }
+  .space-tree .space-size, .space-tree .space-modified { display: none; }
+  .space-tree .space-actions { flex-wrap: wrap; justify-content: flex-start; opacity: 1; }
+  .space-tree .space-actions:empty { display: none; }
+}
 .space-more { margin: 8px auto; display: block; }
 .space-cli-hint { margin-top: 10px; font-size: 11px; color: var(--text-muted); }
 .space-cli-hint code, .space-hint code { font-family: var(--font-mono); color: var(--text-secondary); }
@@ -3870,6 +3951,22 @@ button.space-name:hover { color: var(--accent); }
 .admin-select { margin-left: 10px; background: var(--bg-base); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; padding: 2px 4px; }
 
 /* Signals: the table and its detail drawer. */
+.insights-page .dash-grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); }
+.insights-token-row > .dash-card:last-child,
+.insights-tokens-per-dollar-row > .dash-card:first-child,
+.insights-tool-row > .dash-card {
+  box-sizing: border-box;
+  height: 300px;
+  overflow: auto;
+}
+.insights-token-row > .dash-card:last-child > *,
+.insights-tokens-per-dollar-row > .dash-card:first-child > *,
+.insights-tool-row > .dash-card > * { flex-shrink: 0; }
+/* A card's footnote: what a figure counts (the tokens-per-dollar cards' token definition). */
+.insights-note { margin: 6px 0 0; font-size: 11px; line-height: 1.4; }
+.insights-tpd-toggle { margin-bottom: 6px; }
+/* The board's user column reads as names: left, though .dash-card right-aligns every cell but the first. */
+.dash-card .insights-board th.left, .dash-card .insights-board td.left { text-align: left; }
 /* Beside the drawer on a wide screen; under it (an overlay) on a narrow one, where the table would be squeezed to a sliver. */
 @media (min-width: 1200px) { .signals-page--drawer { margin-right: 560px; } }
 .signals-page code { font-size: 11px; font-family: var(--font-mono); }
@@ -4237,7 +4334,23 @@ button.space-name:hover { color: var(--accent); }
 /* /admin/feedback (pages/admin/AdminFeedback.tsx): prose in the UI font; the full UI's body is mono. */
 .admin-feedback { font-family: var(--font-ui); }
 .admin-feedback-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 10px; }
-.admin-feedback-text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 64ch; line-height: 1.45; }
+/* The table: fixed column widths, so the feedback text takes what the metadata leaves, rather than
+   auto layout sizing every nowrap column to its longest value and squeezing the text to its
+   min-content. Below its min-width the table scrolls sideways (.admin-table-wrap) instead. */
+.admin-feedback-table { table-layout: fixed; min-width: 1140px; }
+.admin-feedback-table th { text-align: left; }
+.admin-feedback-table td { vertical-align: top; overflow: hidden; text-overflow: ellipsis; line-height: 1.45; }
+.admin-feedback-table .fb-col-when { width: 76px; }
+.admin-feedback-table .fb-col-status { width: 64px; }
+.admin-feedback-table .fb-col-kind { width: 76px; }
+.admin-feedback-table .fb-col-who { width: 110px; }
+.admin-feedback-table .fb-col-where { width: 180px; }
+.admin-feedback-table .fb-col-agent { width: 190px; white-space: normal; }
+.admin-feedback-table .fb-col-action { width: 104px; text-align: right; }
+.admin-feedback-table td.fb-col-text { white-space: normal; }
+.fb-agent-part { white-space: nowrap; }
+.admin-feedback-text { white-space: pre-wrap; overflow-wrap: break-word; }
+.admin-feedback-feature { margin-right: 6px; white-space: nowrap; }
 .admin-pill--seen { color: var(--text-muted); }
 .admin-pill--fb-praise { color: var(--success); border-color: var(--success); }
 .admin-pill--fb-problem { color: var(--danger); border-color: var(--danger); }
@@ -4326,3 +4439,29 @@ button.space-name:hover { color: var(--accent); }
 .mcp-callback { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mcp-callback code { font-family: var(--font-mono); font-size: 11px; color: var(--text-primary); overflow-wrap: anywhere; }
 .error-banner .mcp-callback button { font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); padding: 1px 6px; }
+
+/* An ask thread's chat in Lab: a note in place of the terminals (components/AskChatNote.tsx). */
+.ask-chat-note-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+.ask-chat-note-body p { margin: 0; }
+
+/* Admin > Users: the Last Okta sign-in filter, Suspend, and the suspension dialogs (pages/admin/UserSuspension.tsx). */
+.admin-suspend-bar { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; font-family: var(--font-ui); }
+.admin-suspend-spacer { flex: 1; }
+.admin-suspend-filter { display: flex; align-items: center; gap: 6px; }
+.admin-suspend-filter-label { font-size: 12px; color: var(--text-secondary); }
+.admin-suspend-layer { position: fixed; inset: 0; display: grid; place-items: center; background: var(--scrim); z-index: 1000; font-family: var(--font-ui); }
+.admin-suspend-dialog { padding: 16px; max-width: 32rem; max-height: 80vh; overflow: auto; }
+.admin-suspend-list { margin: 8px 0; padding-left: 18px; max-height: 14rem; overflow: auto; }
+.admin-suspend-steps { margin: 2px 0 6px; padding-left: 16px; font-size: 12px; }
+.admin-suspend-buttons { margin-top: 12px; justify-content: flex-end; }
+.admin-suspend-card { font-family: var(--font-ui); }
+
+/* A person's Slack profile photo in place of their initials (components/PersonAvatar.tsx):
+   the same box as the initials it replaces, the photo cropped to fill it. */
+.person-avatar-photo { object-fit: cover; flex-shrink: 0; display: inline-block; }

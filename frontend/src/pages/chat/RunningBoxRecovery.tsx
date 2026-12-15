@@ -2,6 +2,7 @@
 // the row and session access 404s it, so this panel is what a later open
 // shows: the same Stop/Hibernate recovery, with no history load.
 import React, { useState } from 'react';
+import { ChatNavButtons } from './ChatNavButtons';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { Dialog } from '../../components/Dialog';
@@ -13,6 +14,7 @@ import { recordLabOpened } from '../../chat/labOpened';
 import { LAST_ACTIVE_PROJECT_KEY } from '../../contexts/ProjectContext';
 import { instancesApi } from '../../services/api';
 import { boxFeed } from '../../services/boxFeed';
+import { PaneInboxBell } from './InboxBell';
 
 function errorText(err: unknown, fallback: string): string {
   return (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? fallback;
@@ -37,12 +39,12 @@ export function RunningBoxRecoveryView({ recovery }: { recovery: RunningBoxRecov
       else await instancesApi.stop(recovery.instanceId);
       announceChatsChanged();
       void boxFeed.reload();
-      navigate('/chat');
+      navigate('/');
       clearRunningBox(recovery.projectId);
     } catch (err) {
       const text = errorText(err, 'The box did not stop');
       if (parkedPowerError(text)) {
-        navigate('/chat');
+        navigate('/');
         clearRunningBox(recovery.projectId);
         return;
       }
@@ -61,12 +63,14 @@ export function RunningBoxRecoveryView({ recovery }: { recovery: RunningBoxRecov
     <div className="chat-view">
       <section className="chat-conv">
         <header className="chat-header">
+          <ChatNavButtons />
           <div className="chat-title">
             <span className="chat-glyph" data-status="idle" aria-hidden="true">○</span>
             <span className="chat-title-name">{recovery.projectName}</span>
           </div>
           <div className="chat-header-actions">
             <button type="button" className="btn-ghost" onClick={openFull}>Open in Lab</button>
+            <PaneInboxBell />
           </div>
           {recovery.announced && createPortal(
             <Dialog ariaLabel="Box still running" onClose={() => dismissRunningBoxNotice(recovery.projectId)} closeDisabled={stopping}>
@@ -90,7 +94,7 @@ export function RunningBoxRecoveryView({ recovery }: { recovery: RunningBoxRecov
                   <button type="button" className="btn-tiny" disabled={stopping} onClick={() => { void stop(); }}>{retryLabel}</button>
                 )}
                 <button type="button" className="btn-tiny" disabled={stopping} onClick={openFull}>Open in Lab</button>
-                <button type="button" className="btn-tiny" disabled={stopping} onClick={() => navigate('/chat')}>Back to sessions</button>
+                <button type="button" className="btn-tiny" disabled={stopping} onClick={() => navigate('/')}>Back to sessions</button>
               </div>
             </div>
           </div>

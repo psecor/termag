@@ -9,15 +9,10 @@ import { UI_MODE_KEY } from '../chat/uiMode';
 import { CHAT_NUDGE_COPY, shouldShowChatNudge } from './nudge';
 
 const state = vi.hoisted(() => ({
-  on: true,
   user: { id: 'u1', chatNudgeDismissed: false as boolean | undefined } as Record<string, unknown>,
   updatePreferences: vi.fn(async (_patch: Record<string, unknown>) => {}),
 }));
 
-vi.mock('../flags', async importOriginal => ({
-  ...(await importOriginal<typeof import('../flags')>()),
-  useFlag: (key: string, fallback: unknown) => (key === 'chat-ui-nudge-enabled' ? state.on : fallback),
-}));
 vi.mock('../contexts/AuthContext', () => ({
   useAuth: () => ({ user: state.user, updatePreferences: state.updatePreferences }),
 }));
@@ -37,10 +32,10 @@ function Lab() {
 
 async function render() {
   await act(async () => root.render(
-    <MemoryRouter initialEntries={['/']}>
+    <MemoryRouter initialEntries={['/labs']}>
       <Routes>
-        <Route path="/" element={<Lab />} />
-        <Route path="/chat" element={<div className="chat-page" />} />
+        <Route path="/labs" element={<Lab />} />
+        <Route path="/" element={<div className="chat-page" />} />
       </Routes>
     </MemoryRouter>,
   ));
@@ -60,7 +55,6 @@ beforeEach(() => {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  state.on = true;
   state.user = { id: 'u1', chatNudgeDismissed: false };
   state.updatePreferences.mockClear();
   localStorage.clear();
@@ -76,14 +70,18 @@ afterEach(async () => {
 });
 
 describe('shouldShowChatNudge', () => {
-  it('shows only with the flag on, unanswered on the server, to a person whose choice is Lab', () => {
-    expect(shouldShowChatNudge({ on: true, dismissed: false, mode: 'full' })).toBe(true);
-    expect(shouldShowChatNudge({ on: false, dismissed: false, mode: 'full' })).toBe(false);
-    expect(shouldShowChatNudge({ on: true, dismissed: true, mode: 'full' })).toBe(false);
-    // The server leaves the field out while its flag is off.
-    expect(shouldShowChatNudge({ on: true, dismissed: undefined, mode: 'full' })).toBe(false);
+  it('shows only when unanswered on the server, to a person whose choice is Lab', () => {
+    expect(shouldShowChatNudge({ dismissed: false, mode: 'full', startInLab: undefined })).toBe(true);
+    expect(shouldShowChatNudge({ dismissed: true, mode: 'full', startInLab: undefined })).toBe(false);
+    // An older orchestrator leaves the field out.
+    expect(shouldShowChatNudge({ dismissed: undefined, mode: 'full', startInLab: undefined })).toBe(false);
     // A chat person who followed a link into Lab.
-    expect(shouldShowChatNudge({ on: true, dismissed: false, mode: 'simple' })).toBe(false);
+    expect(shouldShowChatNudge({ dismissed: false, mode: 'simple', startInLab: undefined })).toBe(false);
+  });
+
+  it('leaves out a person who turned on Start in Lab, and keeps it for one who turned it off', () => {
+    expect(shouldShowChatNudge({ dismissed: false, mode: 'full', startInLab: true })).toBe(false);
+    expect(shouldShowChatNudge({ dismissed: false, mode: 'full', startInLab: false })).toBe(true);
   });
 });
 
@@ -98,14 +96,17 @@ describe('ChatNudge', () => {
     expect(document.querySelector('.chat-nudge-region')!.className).toContain(toastRegionStyles({ placement: 'right' }));
   });
 
-  it('shows nothing once answered, with the flag off, or to a person whose choice is the chat', async () => {
+  it('shows nothing once answered, or to a person whose choice is the chat', async () => {
     state.user = { id: 'u1', chatNudgeDismissed: true };
     await render();
-    state.on = false;
-    state.user = { id: 'u1', chatNudgeDismissed: false };
-    await render();
-    state.on = true;
     localStorage.setItem(UI_MODE_KEY, 'simple');
+    await render();
+    await new Promise(r => setTimeout(r, 20));
+    expect(toast()).toBeNull();
+  });
+
+  it('shows nothing to a person who turned on Start in Lab', async () => {
+    state.user = { id: 'u1', chatNudgeDismissed: false, startInLab: true };
     await render();
     await new Promise(r => setTimeout(r, 20));
     expect(toast()).toBeNull();

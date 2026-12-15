@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PrGroupMember, PrReviewGroup } from '../../services/api';
 import { groupReviewPlan } from '../../utils/prReviewGroups';
-import { REVIEW_CHAT_ENGINES, REVIEW_CHAT_PROVIDERS, reviewChatOnBoxes, chatPlaces, copyOfAt, reviewChatMembers, reviewChatsHere, reviewChatWhere, clearStarting, markStarting, noRunReason, noteStartingBefore, openPlan, reviewChatPrompt, reviewSessionPrompt, runReviewStart, startingFor } from './ReviewMenu';
+import { REVIEW_CHAT_ENGINES, REVIEW_CHAT_PROVIDERS, reviewIsChat, chatPlaces, copyOfAt, reviewChatMembers, reviewChatsHere, reviewChatWhere, clearStarting, markStarting, noRunReason, noteStartingBefore, openPlan, reviewChatPrompt, reviewSessionPrompt, runReviewStart, startingFor } from './ReviewMenu';
 
 const pane = { projectId: 'p', projectName: 'termag', workstream: 'termag-pr1' };
 const member = (number: number, state: PrGroupMember['state'], extra: Partial<PrGroupMember> = {}): PrGroupMember => ({
@@ -144,18 +144,14 @@ describe('which reviewers are a chat (simple-ui-review-chat-enabled)', () => {
   it("Claude's, Cursor's and Devin's, each as its own chat-runner provider", () => {
     expect(REVIEW_CHAT_PROVIDERS).toEqual({ claude: 'claude-chat', cursor: 'cursor-chat', devin: 'devin-chat' });
   });
-  it("Devin's only where every box it runs on says its agent runs Devin; anywhere else, Devin's pane", () => {
-    const boxes = [{ id: 'b1', chatEngines: ['cursor', 'devin'] }, { id: 'b2', chatEngines: ['cursor'] }, { id: 'b3' }];
-    expect(REVIEW_CHAT_ENGINES).toEqual({ devin: 'devin' });
-    expect(reviewChatOnBoxes('devin', ['b1'], boxes)).toBe(true);
-    expect(reviewChatOnBoxes('devin', ['b1', 'b1'], boxes)).toBe(true);
-    // An older agent, an agent that isn't connected (asleep, waking), a box not listed, a place with no box, none.
-    for (const ids of [['b2'], ['b3'], ['b9'], [null], [undefined], ['b1', 'b2'], []]) expect(reviewChatOnBoxes('devin', ids, boxes), JSON.stringify(ids)).toBe(false);
-    // Claude's and Cursor's chats don't read the boxes (Cursor's create says engine-missing, as before).
-    for (const who of ['claude', 'cursor'] as const) {
-      expect(reviewChatOnBoxes(who, [], boxes)).toBe(true);
-      expect(reviewChatOnBoxes(who, ['b3'], boxes)).toBe(true);
+  it("Devin's wherever review chats go, as Claude's and Cursor's are: never its pane for a box asleep, waking or older", () => {
+    // The routing reads no box: what the box's agent runs only makes the review-start page wait for its update.
+    for (const who of ['claude', 'cursor', 'devin'] as const) {
+      expect(reviewIsChat(who, true)).toBe(true);
+      expect(reviewIsChat(who, false)).toBe(false);
     }
+    // The engines a box's agent must run for a reviewer's chat (the box list's chatEngines): waited for, not routed on.
+    expect(REVIEW_CHAT_ENGINES).toEqual({ cursor: 'cursor', devin: 'devin' });
   });
 });
 
@@ -163,7 +159,7 @@ describe('where review chats go (chatPlaces)', () => {
   const proj = (id: string, name: string, workstreams: Array<{ name: string; branch: string }>, extra: Record<string, unknown> = {}) =>
     ({ id, name, repoUrl: 'https://github.com/example-org/termag.git', role: 'owner', lastActiveAt: '2026-11-12T00:00:00Z', workstreams, ...extra }) as unknown as import('../../types').Project;
   const projects = [
-    proj('p1', 'termag', [{ name: 'main', branch: 'main' }, { name: 'feat', branch: 'jonny/feat' }]),
+    proj('p1', 'termag', [{ name: 'main', branch: 'main' }, { name: 'feat', branch: 'jo/feat' }]),
     proj('p2', 'ws', [{ name: 'main', branch: 'main' }], { layout: 'workspace' }),
   ];
   const link = (projectId: string, workstream: string) => ({ projectId, projectName: '', workstream });
@@ -177,7 +173,7 @@ describe('where review chats go (chatPlaces)', () => {
   });
 
   it("a PR: off its review target when that is on the PR's branch, else a new checkout in the target's project", () => {
-    const on = chatPlaces({ repo: 'example-org/termag', number: 7, row: row('jonny/feat'), sessionProject: link('p1', 'feat'), projects });
+    const on = chatPlaces({ repo: 'example-org/termag', number: 7, row: row('jo/feat'), sessionProject: link('p1', 'feat'), projects });
     expect(on[0].copyOf).toBe('feat');
     const off = chatPlaces({ repo: 'example-org/termag', number: 7, row: row('someone/else'), sessionProject: link('p1', 'main'), projects });
     expect(off[0].copyOf).toBeNull();
@@ -187,11 +183,11 @@ describe('where review chats go (chatPlaces)', () => {
 
   it("a group: each open member its own chat, so each card posts to its own PR; one with nowhere is left out", () => {
     const g = group([
-      member(1, 'open', { pane: link('p1', 'feat'), row: row('jonny/feat') }),
+      member(1, 'open', { pane: link('p1', 'feat'), row: row('jo/feat') }),
       member(2, 'open', { repo: 'acme/elsewhere' }),
       member(3, 'open'),
       // A pane on another branch (Bugbot): a checkout in its project, not a branch off a session that isn't on the PR.
-      member(4, 'open', { pane: link('p1', 'main'), row: row('jonny/other') }),
+      member(4, 'open', { pane: link('p1', 'main'), row: row('jo/other') }),
       // One the pipeline lists no branch for: its pane's project, and the start copies once GitHub says (copyOfAt).
       member(5, 'open', { pane: link('p1', 'feat') }),
     ]);
@@ -217,12 +213,24 @@ describe('a review chat where no chat can go, and its copy once the branch is kn
     expect(reviewChatsHere(false, 1, true, false)).toBe(false);
   });
   it("copies the workstream on the PR's branch once GitHub names it (a pasted or ⌘K PR), else checks the branch out", () => {
-    const ws = [{ name: 'main', branch: 'main' }, { name: 'feat', branch: 'jonny/feat' }];
-    expect(copyOfAt(null, 'jonny/feat', ws)).toBe('feat');
-    expect(copyOfAt(null, 'jonny/other', ws)).toBeNull();
+    const ws = [{ name: 'main', branch: 'main' }, { name: 'feat', branch: 'jo/feat' }];
+    expect(copyOfAt(null, 'jo/feat', ws)).toBe('feat');
+    expect(copyOfAt(null, 'jo/other', ws)).toBeNull();
     expect(copyOfAt(null, '', ws)).toBeNull();
-    expect(copyOfAt('session-ws', 'jonny/other', ws)).toBe('session-ws');
+    expect(copyOfAt('session-ws', 'jo/other', ws)).toBe('session-ws');
     // The PR's branch in the project's main checkout: copied too, since git won't check it out twice.
     expect(copyOfAt(null, 'main', ws)).toBe('main');
+  });
+  it("copies a session whose checkout switched onto the PR's branch since it was made (a stacked PR)", () => {
+    const ws = [
+      { name: 'main', branch: 'main', checkout: [{ repo: null, branch: 'main' }] },
+      { name: 'foundation', branch: 'foundation', checkout: [{ repo: null, branch: 'sammy/s5' }] },
+      { name: 'multi', branch: 'multi', checkout: [{ repo: 'api', branch: 'sammy/s4' }] },
+    ];
+    expect(copyOfAt(null, 'sammy/s5', ws)).toBe('foundation');
+    // A workstream created on it still wins; one repository of several isn't a copy's source; nobody on it: none.
+    expect(copyOfAt(null, 'foundation', ws)).toBe('foundation');
+    expect(copyOfAt(null, 'sammy/s4', ws)).toBeNull();
+    expect(copyOfAt(null, 'sammy/s3', ws)).toBeNull();
   });
 });

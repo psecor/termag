@@ -13,15 +13,15 @@ import { recordProductEvent, type ProductEventAttributes } from './observability
 export type ClientView = 'mobile' | 'simple' | 'full' | 'other';
 
 // Routes of their own beside /m, /chat and the workspace (App.tsx).
-const OTHER_PAGES = ['/login', '/dashboard', '/preview', '/welcome', '/automations', '/spawns', '/admin'];
+const OTHER_PAGES = ['/login', '/dashboard', '/preview', '/welcome', '/settings', '/spawns', '/admin'];
 
 const under = (pathname: string, prefix: string) => pathname === prefix || pathname.startsWith(`${prefix}/`);
 
 /** The view of a router-relative path. Pure. */
 export function clientView(pathname: string): ClientView {
   if (under(pathname, '/m')) return 'mobile';
-  if (under(pathname, '/chat')) return 'simple';
-  return OTHER_PAGES.some(p => under(pathname, p)) ? 'other' : 'full';
+  if (under(pathname, '/labs')) return 'full';
+  return OTHER_PAGES.some(p => under(pathname, p)) ? 'other' : 'simple';
 }
 
 export interface ClientEnv {
@@ -151,6 +151,6 @@ export function recordTypedChatCommand(text: string, chat: ChatKind): void {
 }
 
 /** Record the context popover's Clear, Compact or Resume. */
-export function recordChatAction(action: 'clear' | 'compact' | 'resume'): void {
+export function recordChatAction(action: 'clear' | 'compact' | 'resume' | 'handoff'): void {
   recordProductEvent('chat.command', { 'termag.command': action, 'termag.via': 'button', 'termag.chat': 'sdk' });
 }

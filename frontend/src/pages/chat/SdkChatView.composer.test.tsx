@@ -80,8 +80,8 @@ function unmount() {
   container.remove();
 }
 
-async function type(text: string) {
-  const input = document.querySelector('textarea.chat-input') as HTMLTextAreaElement;
+async function type(text: string, selector = 'textarea.chat-input') {
+  const input = document.querySelector<HTMLTextAreaElement>(selector)!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -103,9 +103,69 @@ beforeEach(() => {
   mocks.interrupt.mockResolvedValue({});
 });
 
-afterEach(() => { if (container?.isConnected) unmount(); });
+afterEach(() => { if (container?.isConnected) unmount(); vi.unstubAllGlobals(); });
 
 describe('SdkChatView composer', () => {
+  it('starts a Codex goal from the target beside the microphone and keeps the message draft', async () => {
+    vi.stubGlobal('SpeechRecognition', class {});
+    mocks.history.mockResolvedValue({ ...historyOn('gpt-5.5'), backend: 'codex', goalControls: true, goalEditing: true });
+    await render();
+    await type('Keep this draft');
+
+    const target = document.querySelector<HTMLButtonElement>('.chat-compose-actions button[aria-label="Set goal"]')!;
+    const mic = document.querySelector('.chat-compose-actions button[aria-label="Dictate"]');
+    expect(mic).not.toBeNull();
+    expect(target.nextElementSibling).toBe(mic);
+    await act(async () => { target.click(); });
+
+    const objective = '.chat-goal-panel textarea';
+    const start = document.querySelector<HTMLButtonElement>('.chat-goal-panel button[type="submit"]')!;
+    await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector(objective)));
+    expect(start.disabled).toBe(true);
+    expect(mocks.send).not.toHaveBeenCalled();
+    await type('Run the tests', objective);
+    await act(async () => { start.click(); });
+
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send.mock.calls[0].slice(0, 3)).toEqual(['p1', 'main', '/goal Run the tests']);
+    expect(document.querySelector('.chat-goal-panel')).toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>('textarea.chat-input')?.value).toBe('Keep this draft');
+  });
+
+  it('hides the target when the Codex session has no goal controls', async () => {
+    mocks.history.mockResolvedValue({ ...historyOn('gpt-5.5'), backend: 'codex' });
+    await render();
+    expect(document.querySelector('.chat-compose-actions button[aria-label="Set goal"]')).toBeNull();
+  });
+
+  it('hides the target on a Codex chat while Codex is off, though /goal still refuses attachments', async () => {
+    // goalControls stays true (the chat is goal-capable, so a typed /goal keeps its attachments out of
+    // the objective); goalEditing is false while the flag is off (the save would be refused, codex-off).
+    mocks.history.mockResolvedValue({ ...historyOn('gpt-5.5'), backend: 'codex', goalControls: true, goalEditing: false });
+    await render();
+    expect(document.querySelector('.chat-compose-actions button[aria-label="Set goal"]')).toBeNull();
+  });
+
+  it('opens the goal with /goal and clears it through the agent while keeping the message draft', async () => {
+    mocks.history.mockResolvedValue({
+      ...historyOn('sonnet'), goalControls: true,
+      goal: { objective: 'Run the tests', status: 'complete', reason: 'The tests passed.' },
+    });
+    await render();
+    expect(document.querySelector('.chat-compose-actions button[aria-label="Edit goal"]')).toBeNull();
+    expect(document.querySelector('.chat-goal-chip')?.textContent).toContain('Goal achieved');
+    expect(document.querySelector('.chat-goal-objective')?.textContent).toBe('Run the tests');
+    await type('/goal');
+    await act(async () => { send()!.click(); });
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(document.querySelector<HTMLTextAreaElement>('.chat-goal-panel textarea')?.value).toBe('Run the tests');
+    await type('Keep this draft');
+    const clear = [...document.querySelectorAll<HTMLButtonElement>('.chat-goal-panel button')].find(button => button.textContent === 'Clear goal');
+    await act(async () => { clear!.click(); });
+    expect(mocks.send.mock.calls[0].slice(0, 3)).toEqual(['p1', 'main', '/goal clear']);
+    expect(document.querySelector<HTMLTextAreaElement>('textarea.chat-input')?.value).toBe('Keep this draft');
+  });
+
   it('shows Send only while there is something to send', async () => {
     mocks.history.mockResolvedValue(historyOn('sonnet'));
     await render();
@@ -117,14 +177,14 @@ describe('SdkChatView composer', () => {
     expect(send()).toBeNull();
   });
 
-  it('keeps the model, attach and send inside one composer, with send last', async () => {
+  it('keeps the model, feedback, attach and send inside one composer, with send last', async () => {
     mocks.history.mockResolvedValue({ ...historyOn('sonnet'), imageInput: true });
     await render();
     expect(document.querySelector('form.chat-composer textarea.chat-input')).not.toBeNull();
     expect(document.querySelector('form.chat-composer .chat-composer-bar .chat-compose-model-btn')).not.toBeNull();
-    expect(actions()).toEqual(['Attach files']);
+    expect(actions()).toEqual(['Send feedback to the termag team', 'Attach files']);
     await type('look at this');
-    expect(actions()).toEqual(['Attach files', 'Send']);
+    expect(actions()).toEqual(['Send feedback to the termag team', 'Attach files', 'Send']);
   });
 
   it('shows the messages queued behind the turn again after switching away and back', async () => {
@@ -132,7 +192,7 @@ describe('SdkChatView composer', () => {
     await render();
     const queued = () => [...document.querySelectorAll('.sdk-user-bubble')].map(b => b.textContent);
     expect(queued()).toEqual(['and the tests?', 'then push']);
-    expect([...document.querySelectorAll('.sdk-user-note')].map(n => n.textContent)).toEqual(['queued', 'queued']);
+    expect([...document.querySelectorAll('.sdk-user-note')].map(n => n.textContent)).toEqual(['queued · sent after this turn', 'queued · sent after this turn']);
     unmount();
     await render();
     expect(queued()).toEqual(['and the tests?', 'then push']);
@@ -141,9 +201,10 @@ describe('SdkChatView composer', () => {
   it('shows Stop while Claude works, and Send after it once there is a message', async () => {
     mocks.history.mockResolvedValue({ ...historyOn('sonnet'), running: true });
     await render();
-    expect(actions()).toEqual(['Stop']);
+    // Attach is offered for text files whether a turn runs or not; only its enabling tracks a send (Cursor on #2837).
+    expect(actions()).toEqual(['Send feedback to the termag team', 'Attach files', 'Stop']);
     await type('and then this');
-    expect(actions()).toEqual(['Stop', 'Send']);
+    expect(actions()).toEqual(['Send feedback to the termag team', 'Attach files', 'Stop', 'Send']);
   });
 
   it('keeps Stop and Send in one slot as wide as a button, after the ring', async () => {

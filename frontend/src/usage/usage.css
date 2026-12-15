@@ -1,0 +1,148 @@
+/* Spend pace: the chart, the bar and the tones, shared by
+   Settings › Usage and the sidebar widget. Decision 6: calm is neutral; only a
+   warning (yellow) and over the limit (red) are coloured. */
+/* .usage-pop is the sidebar widget's popover (its own PR). */
+:is(.usage-hero, .usage-widget, .usage-pop)[data-tone] { --usage-tone: var(--text-primary); --usage-fill: var(--text-secondary); }
+:is(.usage-hero, .usage-widget, .usage-pop)[data-tone='warning'] { --usage-tone: var(--warning); --usage-fill: var(--warning); }
+:is(.usage-hero, .usage-widget, .usage-pop)[data-tone='over'] { --usage-tone: var(--danger); --usage-fill: var(--danger); }
+
+.usage-chart { display: block; width: 100%; }
+.usage-chart text { font-family: var(--font-ui); font-size: 11px; fill: var(--text-muted); }
+.usage-chart-grid { stroke: var(--border); }
+.usage-chart-limit { stroke: var(--danger); stroke-width: 1.2; opacity: 0.7; }
+.usage-chart text.usage-chart-limit-label { fill: var(--danger); }
+.usage-chart text.usage-chart-end-label { fill: var(--text-secondary); font-weight: 600; }
+.usage-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 4px; padding: 0; list-style: none; color: var(--text-muted); font-size: 12px; }
+.usage-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.usage-legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--accent); }
+.usage-legend i[data-k='projected'] { border-top-style: dashed; }
+.usage-legend i[data-k='even'] { border-top: 2px dotted var(--text-muted); }
+.usage-legend i[data-k='limit'] { border-top-color: var(--danger); }
+.usage-legend i[data-k='lead'] { border-top: 2px dotted var(--accent); opacity: 0.7; }
+.usage-letter { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; margin-right: 8px; font-size: 11px; font-weight: 700; color: #fff; background: var(--usage-provider); flex: none; }
+.usage-stack span[data-provider], .usage-letter[data-provider] { --usage-provider: var(--text-secondary); }
+.usage-stack span[data-provider='Claude'], .usage-letter[data-provider='Claude'] { --usage-provider: #c4633f; }
+.usage-stack span[data-provider='Fireworks'], .usage-letter[data-provider='Fireworks'] { --usage-provider: #7c4dff; }
+.usage-stack span[data-provider='Codex'], .usage-letter[data-provider='Codex'] { --usage-provider: #0e7f63; }
+.usage-stack span[data-provider] { background: var(--usage-provider); }
+.usage-chart-even { stroke: var(--text-muted); stroke-width: 1.3; stroke-dasharray: 1.5 3.5; stroke-linecap: round; fill: none; }
+.usage-chart-now { stroke: var(--border); }
+.usage-chart-area { fill: var(--accent); opacity: 0.12; }
+.usage-chart-actual { stroke: var(--accent); stroke-width: 2; fill: none; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.usage-chart-lead { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1 4; stroke-linecap: round; fill: none; opacity: 0.7; vector-effect: non-scaling-stroke; }
+.usage-chart-projection { stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 4; fill: none; opacity: 0.8; vector-effect: non-scaling-stroke; }
+.usage-chart-dot { fill: var(--accent); }
+.usage-chart-hit { fill: var(--danger); }
+
+.usage-bar { position: relative; height: 6px; border-radius: 3px; background: var(--bg-active); overflow: visible; }
+.usage-bar.usage-bar-thick { height: 10px; border-radius: 5px; margin: 10px 0 8px; }
+.usage-bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--usage-fill); }
+.usage-bar-even { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text-primary); opacity: 0.6; border-radius: 1px; }
+.usage-tone { color: var(--usage-tone); }
+
+/* Settings › Usage */
+.usage-hero { display: grid; grid-template-columns: auto 1fr; gap: 24px; align-items: center; padding: 18px 20px; }
+.usage-big { font-size: 40px; font-weight: 650; letter-spacing: -0.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+.usage-big-sub { color: var(--text-muted); font-size: 12.5px; margin-top: 4px; }
+.usage-used { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.usage-used span, .usage-under { color: var(--text-muted); font-size: 12.5px; }
+.usage-source { color: var(--text-muted); font-size: 12px; margin: 2px 0 6px; }
+.usage-under { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; margin-top: 4px; }
+.usage-chart-card { padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 6px; }
+.usage-stack { display: flex; height: 8px; margin: 14px 16px 2px; border-radius: 4px; overflow: hidden; gap: 2px; }
+.usage-amt { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-amt div { color: var(--text-muted); font-size: 12px; }
+.sr-callout.sr-callout-warn { background: color-mix(in srgb, var(--warning) 10%, transparent); border-color: color-mix(in srgb, var(--warning) 35%, transparent); }
+.sr-callout.sr-callout-bad { background: color-mix(in srgb, var(--danger) 9%, transparent); border-color: color-mix(in srgb, var(--danger) 35%, transparent); }
+@media (max-width: 767px) {
+  .usage-hero { grid-template-columns: 1fr; gap: 12px; }
+}
+
+/* The sidebar widget (pages/chat/UsageWidget.tsx), above the account row. */
+.usage-widget { position: relative; margin: 6px 8px 0; }
+.usage-widget .usage-widget-open {
+  display: block; width: 100%; height: auto; padding: 10px 30px 9px 12px; text-align: left;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); color: var(--text-primary);
+  font-family: var(--font-ui); font-weight: 400;
+}
+.usage-widget .usage-widget-open:is(:hover, [data-hovered]) { background: var(--bg-active); }
+.usage-widget .usage-widget-open[data-focus-visible] { outline: 2px solid var(--accent); outline-offset: 1px; }
+.usage-card { display: flex; flex-direction: column; gap: 6px; }
+.usage-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+.usage-pace { font-size: 15px; font-weight: 650; }
+.usage-pace small { font-size: 11.5px; font-weight: 500; color: var(--text-muted); margin-left: 5px; }
+.usage-right { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.usage-sub { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.usage-line { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.usage-line .usage-tone { font-weight: 650; }
+.usage-widget[data-collapsed] .usage-widget-open { padding-block: 7px; }
+.usage-widget .usage-widget-fold { position: absolute; top: 6px; right: 4px; }
+.usage-widget[data-collapsed] .usage-widget-fold { top: 3px; }
+.usage-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--usage-fill); flex: none; }
+/* The popover: a mini chart and the facts. */
+.usage-pop { width: 300px; }
+.usage-pop-body { padding: 12px 12px 10px; display: flex; flex-direction: column; gap: 6px; font-family: var(--font-ui); color: var(--text-primary); }
+.usage-pop-title { margin: 0; font-size: 13.5px; font-weight: 600; display: flex; gap: 7px; align-items: center; }
+.usage-pop-sub { margin: 0; font-size: 12px; color: var(--text-secondary); }
+.usage-pop-source { margin: 0; font-size: 11.5px; color: var(--text-muted); }
+.usage-facts { display: grid; grid-template-columns: 1fr auto; gap: 3px 12px; margin: 4px 0 0; font-size: 12px; font-variant-numeric: tabular-nums; }
+.usage-facts dt { color: var(--text-muted); }
+.usage-facts dd { margin: 0; text-align: right; }
+.usage-est { color: var(--text-muted); }
+.usage-pop-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 6px; border-top: 1px solid var(--border); font-size: 12.5px; }
+/* The collapsed sidebar's dot, at the rail's foot: with more projects than fit, the rail scrolls, and the dot stays
+   pinned to its bottom edge over them (sticky, on the rail's own colour) instead of scrolling away below the last. */
+.usage-rail { margin-top: auto; position: sticky; bottom: 0; z-index: 1; flex: none; background: var(--sb-bg, var(--chrome-window, var(--bg-base))); }
+/* Room for it when a focused project scrolls into view, so the dot never covers the project that has focus
+   (its 34px button, the rail's 6px gap, and a little air). */
+.sb-rail:has(> .usage-rail) { scroll-padding-bottom: 46px; }
+.usage-even-label { font-size: 11.5px; color: var(--text-muted); margin-top: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage-rail .usage-rail-avatar { pointer-events: none; }
+.usage-rail .usage-rail-dot { position: absolute; top: 5px; right: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--usage-fill); box-shadow: 0 0 0 2px var(--sb-bg, var(--chrome-window, var(--bg-base))); }
+:is(.usage-rail)[data-tone] { --usage-fill: var(--text-secondary); }
+.usage-rail[data-tone='warning'] { --usage-fill: var(--warning); }
+.usage-rail[data-tone='over'] { --usage-fill: var(--danger); }
+
+/* The person's own spend: the shared SpendSummary
+   (usage/SpendSummary.tsx) in the widget's popover, under New project in Lab,
+   and the top bar chip, with the open chat's own figure beside its name. No limit, so no tone: the figure is neutral. */
+.usage-spend { display: flex; flex-direction: column; gap: 5px; /* The termag figure has no limit: the seat's pace tone (a warning, over) must not paint it. */ --usage-tone: var(--text-primary); --usage-fill: var(--text-secondary); }
+.usage-spend .usage-top { display: flex; }
+/* A label may wrap ("Claude (cloud sessions) · today" in a 180px sidebar) so the amounts stay in view (Devin on #2549),
+   but never inside its date ("Today · Dec / 4"). */
+.usage-spend .usage-facts { grid-template-columns: minmax(0, 1fr) auto; }
+.usage-spend .usage-facts dt { min-width: 0; overflow-wrap: anywhere; }
+.usage-nowrap { white-space: nowrap; }
+/* The collapsed widget line's termag figure: as bold as the pace it replaces, in no tone. */
+.usage-line .usage-spend-figure { font-weight: 650; color: var(--text-primary); }
+.usage-spend-seat { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.usage-spend-unpriced { margin: 0; font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.usage-spend-estimate { margin: 0; padding-top: 4px; border-top: 1px dashed var(--border); font-size: 11.5px; font-style: italic; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.usage-spend-note { margin: 0; font-size: 11px; color: var(--text-muted); }
+.usage-spend-link { font-size: 12.5px; color: var(--accent); text-decoration: none; }
+.usage-spend-link:hover { text-decoration: underline; }
+.usage-spend-labs { margin: 4px 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface); font-family: var(--font-ui); }
+.usage-spend-chip { font-family: var(--font-ui); font-size: 12px; font-weight: 500; letter-spacing: normal; text-transform: none; color: var(--text-secondary); text-decoration: none; white-space: nowrap; font-variant-numeric: tabular-nums; /* Its own space in the centered bar (the project name sits flush otherwise), shrinking with an ellipsis on a narrow bar instead of clipping the row. */ margin: 0 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-spend-chip:hover { color: var(--text-primary); text-decoration: underline; }
+/* "Your total:" then the figure: the label shrinks and ellipsises first, so a narrow bar never cuts the amount or its
+   dates (Bugbot on #2573). The figure is flex: none; the chip itself still ellipsises if even the figure won't fit. */
+.usage-spend-chip { display: inline-flex; align-items: baseline; gap: 0.3em; }
+.usage-spend-chip-who { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.usage-spend-chip-figure { flex: none; }
+/* Lab's top bar: this chat's own spend (pages/chat/SessionSpend.tsx), beside the project name; the bar's
+   uppercase and letter-spacing are the name's, not the figure's. chat.css's rule is the Chat app's only. */
+.app-project-bar .chat-session-spend { margin-left: 12px; font-family: var(--font-ui); font-size: 12px; font-weight: 500; letter-spacing: normal; text-transform: none; color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; /* Shrinks with an ellipsis on a narrow bar instead of clipping the row (Bugbot on #2549). */ min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.app-project-bar .chat-session-spend[data-quiet] { opacity: 0.6; }
+/* Lab's figure takes the Chat app's own tooltip (Tooltips.tsx, mounted by LabChatSpend); the bar keeps its focus ring. */
+.app-project-bar .lab-chat-spend { display: inline-flex; min-width: 0; }
+.app-project-bar .chat-session-spend:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Settings › Usage › In termag */
+.usage-models, .usage-convos { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.usage-models li, .usage-convos li { display: flex; align-items: baseline; gap: 10px; min-width: 0; } /* a grid item: without min-width 0 a long name widens the row past its card and pushes the figures out */
+.usage-models li > span:first-child, .usage-convos li > :first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-models-share, .usage-convos-asks { color: var(--text-muted); font-size: 12px; }
+.usage-models-share { width: 3.5em; text-align: right; }
+.usage-more { padding: 10px 16px 12px; font-size: 13px; }
+.usage-convos a { color: var(--accent); text-decoration: none; }
+.usage-convos a:hover { text-decoration: underline; }

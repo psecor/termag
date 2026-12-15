@@ -1,12 +1,13 @@
 // A bar, line or area chart. LaunchPad has no chart; this is drawn with
 // recharts, as termag's other charts are (pages/dashboard/chartTheme.tsx),
 // loaded only when a spec draws one (charts/ChartView.tsx).
-import React, { lazy, Suspense } from 'react';
+import React, { Suspense } from 'react';
+import { lazyChunk } from '../../../utils/staleChunk';
 import { z } from 'zod';
 import { defineGenUiComponent } from './index';
 import './Chart.css';
 
-const ChartView = lazy(() => import('./charts/ChartView'));
+const ChartView = lazyChunk(() => import('./charts/ChartView'));
 
 export const CHART_HEIGHT = { small: 140, medium: 200, large: 280 } as const;
 

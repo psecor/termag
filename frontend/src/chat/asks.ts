@@ -16,7 +16,7 @@ export type ChatAskReply = 'pending' | 'delivered' | 'stored' | 'dropped' | 'non
 /**
  * Whether the session that sent a message is told when it finishes, by a
  * "[termag] Your ask … finished" notice in its chat or agent pane (backend
- * services/chatAsks.ts noticeState). `due`: it will be. `sent`: it was.
+ * services/chatAsks.ts noticeState). `due`: it will be. `sent`: the delivery path accepted it.
  * `none`: nothing tells it (`--no-notify`, no checked sender,
  * ask-completion-notify-enabled off, or a poll got the finish). `unsent`: one
  * was due and did not go.
@@ -73,6 +73,8 @@ export interface AskCall {
 }
 
 const ID = '[a-z0-9]{8,40}';
+// Cancellation prints prompt text below this heading. The preview rows carry no ask metadata.
+const CANCEL_QUEUE = new RegExp(`^Queued follow-ups on this thread may still run:\r?\n(?:  ${ID}(?:  [^\r\n]*)?(?:\r?\n|$))+`, 'gm');
 // `termag ask` where a command starts: the line's start, after a separator, `$(`, a backtick, or `do` / `then` /
 // `else`, with any `VAR=value` before it. Matched on the command with its quoted text blanked (sameLength), so
 // `echo "termag ask later"` is no ask.
@@ -167,7 +169,7 @@ export function askCallOf(item: ToolItem): AskCall | null {
   const ws = words(args);
   const names = flagValue(ws, '--reply') ?? flagValue(ws, '--cancel');
   const kind: AskCallKind = flagValue(ws, '--cancel') ? 'cancel' : flagValue(ws, '--reply') ? 'reply' : 'send';
-  const output = item.result ?? '';
+  const output = (item.result ?? '').replace(CANCEL_QUEUE, '');
   const rejected = /termag: rejected: (.+)/.exec(output)?.[1]?.trim() ?? null;
   const followUp = flagValue(ws, '--thread');
   return {
@@ -470,13 +472,13 @@ export function askAgentName(provider: string | null | undefined): string {
 /** `agent` to start a sentence: "the agent" takes a capital, a name keeps its own. */
 export const capitalized = (agent: string) => agent.charAt(0).toUpperCase() + agent.slice(1);
 
-/** termag tells the chat when the ask finishes, or has: its agent reads the reply then. */
-export const askTold = (v: Pick<AskView, 'notice'>) => v.notice === 'due' || v.notice === 'sent';
+/** A finish notice is due or was accepted for delivery. */
+export const hasCompletionNotice = (v: Pick<AskView, 'notice'>) => v.notice === 'due' || v.notice === 'sent';
 
 /**
  * Whether the chat's agent (`agent`, askAgentName) gets the reply, said
  * plainly: a call waiting for it, a
- * finish notice that tells the chat (so the agent reads it then), or neither,
+ * finish notice accepted for delivery, or neither,
  * when an ask sent with `--no-wait` must read as one nobody is waiting on, so
  * it is never mistaken for a subagent whose report comes back to the chat.
  */
@@ -485,14 +487,14 @@ export function askWaitingText(v: Pick<AskView, 'state' | 'waiting' | 'reply'> &
   const Agent = capitalized(agent);
   if (isAskActive(v.state)) {
     if (v.waiting === 'agent') return `${Agent} is waiting`;
-    if (notice === 'due') return `${Agent} is told when it finishes`;
+    if (notice === 'due') return 'Completion notice scheduled';
     // A pane chat's ask (paneAskViews): no call to read, so nothing says whether a command there waits.
     return v.noRow ? null : `${Agent} isn’t waiting for a reply`;
   }
   if (v.reply === 'delivered') return `Returned to ${agent}`;
   if (v.waiting === 'agent') return null;
-  if (notice === 'sent') return `${Agent} was told it ${v.state === 'done' ? 'finished' : 'ended'}`;
-  if (notice === 'due') return `Telling ${agent} it ${v.state === 'done' ? 'finished' : 'ended'}`;
+  if (notice === 'sent') return 'Completion notice accepted';
+  if (notice === 'due') return 'Completion notice pending';
   if (v.reply === 'dropped' || v.state === 'done') return `Not sent back to ${agent}`;
   return null;
 }

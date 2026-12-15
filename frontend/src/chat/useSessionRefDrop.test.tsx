@@ -112,7 +112,7 @@ describe('useSessionRefDrop', () => {
     render('Ask');
     const over = drag('dragover', textarea(), { Files: '' });
     expect(over.e.defaultPrevented).toBe(false);
-    const dropped = drag('drop', textarea(), { 'text/uri-list': 'https://example.test/chat/p/x' });
+    const dropped = drag('drop', textarea(), { 'text/uri-list': 'https://example.test/p/x' });
     expect(dropped.e.defaultPrevented).toBe(false);
     expect(textarea().value).toBe('Ask');
   });

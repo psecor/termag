@@ -31,6 +31,8 @@ export const FAILED_AFTER_ATTEMPTS = 5;
  * so this only matters when that poll isn't running.
  */
 export const STARTING_POLL_MS = 10_000;
+export const MAX_EXIT_RETRIES = 18;
+export const ATTACH_STABLE_MS = 1000;
 
 export type BoxParkedStatus = 'stopping' | 'stopped' | 'starting' | 'hibernating' | 'hibernated' | 'quarantined';
 const BOX_PARKED_STATUSES: readonly string[] = ['stopping', 'stopped', 'starting', 'hibernating', 'hibernated', 'quarantined'];
@@ -58,19 +60,23 @@ export function parseBoxParkedNotice(msg: unknown): BoxParkedNotice | null {
 export interface PaneLoop {
   /** Failed dials since the last successful attach; indexes RECONNECT_DELAYS_MS. */
   attempt: number;
+  exitAttempts: number;
+  stable: boolean;
   /** Why the box can't be reached, from the last `box-power` frame; null when it isn't parked. */
   parked: BoxParkedNotice | null;
   /** The current socket carried a `box-power` frame, so its plain output is the legacy copy. */
   parkedThisSocket: boolean;
 }
 
-export const initialPaneLoop: PaneLoop = { attempt: 0, parked: null, parkedThisSocket: false };
+export const initialPaneLoop: PaneLoop = { attempt: 0, exitAttempts: 0, stable: false, parked: null, parkedThisSocket: false };
 
 export type PaneEvent =
   | { type: 'dial' }
   | { type: 'open' }
   | { type: 'box-power'; notice: BoxParkedNotice }
   | { type: 'output' }
+  | { type: 'exit' }
+  | { type: 'attached' }
   | { type: 'close'; code: number }
   /** `ownBox`: the box is the one this pane's project lives on. */
   | { type: 'box-status'; instanceId: string; status: InstanceStatus; ownBox: boolean }
@@ -93,7 +99,7 @@ export function step(s: PaneLoop, e: PaneEvent): { loop: PaneLoop; fx: PaneEffec
   switch (e.type) {
     case 'dial':
       return {
-        loop: { ...s, parkedThisSocket: false },
+        loop: { ...s, stable: false, parkedThisSocket: false },
         fx: { paneState: s.parked ? 'parked' : s.attempt === 0 ? 'connecting' : 'reconnecting' },
       };
 
@@ -119,6 +125,19 @@ export function step(s: PaneLoop, e: PaneEvent): { loop: PaneLoop; fx: PaneEffec
         };
       }
       return { loop: s, fx: { write: true } };
+
+    case 'exit':
+      // The viewer socket can stay open after tmux exits. A box agent is
+      // reachable before reconstruction has created its sessions, so even
+      // "no sessions" is output, not proof that the pane is ready.
+      if (s.stable || s.exitAttempts >= MAX_EXIT_RETRIES) return { loop: s, fx: { paneState: 'connected' } };
+      return {
+        loop: { ...s, attempt: s.attempt + 1, exitAttempts: s.exitAttempts + 1 },
+        fx: { paneState: 'reconnecting', retryInMs: STARTING_POLL_MS },
+      };
+
+    case 'attached':
+      return { loop: { ...s, stable: true, exitAttempts: 0 }, fx: {} };
 
     case 'close': {
       if (e.code === BOX_PARKED_CLOSE_CODE && s.parked && s.parkedThisSocket) {
@@ -157,6 +176,6 @@ export function step(s: PaneLoop, e: PaneEvent): { loop: PaneLoop; fx: PaneEffec
       return { loop: s, fx: { dialNow: true } };
 
     case 'retry':
-      return { loop: { ...s, attempt: 0 }, fx: { dialNow: true } };
+      return { loop: { ...s, attempt: 0, exitAttempts: 0 }, fx: { dialNow: true } };
   }
 }

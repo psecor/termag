@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Files open in the side panel (project-files-enabled): the place's file tabs after the tools, the file
-// page's own view in them, the tool again when its tab is picked, and Open in main panel.
+// page's own view in them, the tool again when its tab is picked, and Expand, which keeps the tab, and Open in new window.
 import React, { act, useReducer, useState } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { DEFAULT_SIDE_PANEL, type SidePanelState } from '../../chat/sidePanel';
 import { PANEL_TABS_KEY } from '../../chat/panelTabs';
 import type { OpenItem, PanelFileItem } from '../../chat/openItems';
 import { ChatChromeProvider, type ChatChrome } from './chatChrome';
+import { addToBatch, publishBesideChat, resetBatches, usePanelFileBeside, type PanelFile } from '../../pageComments/sendBatch';
 
 vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { unixUsername: 'ada', myFilesSpace: 'ada-my-files' } }) }));
 vi.mock('../../hooks/useSetupContext', () => ({ useSetupContext: () => ({}) }));
@@ -143,6 +144,51 @@ describe('files open in the side panel', () => {
     expect(seen[seen.length - 1]).toMatchObject({ tab: 'browser', file: null });
   });
 
+  it('tells the chat beside it which file it shows, whose composer sends its page comments', async () => {
+    const beside: Array<PanelFile | null> = [];
+    function Probe() { beside.push(usePanelFileBeside(project.id, 'main')); return null; }
+    const probeHost = document.createElement('div');
+    const probeRoot = createRoot(probeHost);
+    act(() => probeRoot.render(<Probe />));
+    render();
+    expect(beside[beside.length - 1]).toBeNull();
+    await press(tabNamed('plan.md').querySelector('.chat-side-tab-main'));
+    expect(beside[beside.length - 1]).toEqual({ space: 'scratch-files', path: 'docs/plan.md' });
+    await press(tabNamed('todo.md').querySelector('.chat-side-tab-main'));
+    expect(beside[beside.length - 1]).toEqual({ space: 'ada-my-files', path: 'todo.md' });
+    await press(tabNamed('Terminal').querySelector('.chat-side-tab-main'));
+    expect(beside[beside.length - 1]).toBeNull();
+    act(() => probeRoot.unmount());
+  });
+
+  it('docks the composer for the file under its tab while the chat beside takes its comments, never on a phone', () => {
+    const stop = publishBesideChat(project.id, 'main', { name: 'web', running: false, ready: true, send: async () => true });
+    act(() => { addToBatch({ space: 'scratch-files', path: 'docs/plan.md', writerBox: null, threads: [{ id: 't1', label: '“Rollout”', who: 'Hal', body: 'EU first?', replies: 0, heading: null }] }); });
+    render({ file: 'f1' });
+    const file = host.querySelector('.chat-side-body > .chat-side-file');
+    expect(file?.querySelector('[data-testid="file"] + .chat-panel-composer')).not.toBeNull();
+    expect(file?.querySelectorAll('.chat-panel-composer .chat-quote-comment')).toHaveLength(1);
+    act(() => root.unmount());
+    root = createRoot(host);
+    render({ file: 'f1', overlay: true });
+    expect(shown()).toBe('scratch-files:docs/plan.md');
+    expect(host.querySelector('.chat-panel-composer')).toBeNull();
+    stop();
+    act(() => resetBatches());
+  });
+
+  it("tells no chat on a phone's overlay, which covers its composer", () => {
+    const beside: Array<PanelFile | null> = [];
+    function Probe() { beside.push(usePanelFileBeside(project.id, 'main')); return null; }
+    const probeHost = document.createElement('div');
+    const probeRoot = createRoot(probeHost);
+    act(() => probeRoot.render(<Probe />));
+    render({ file: 'f1', overlay: true });
+    expect(shown()).toBe('scratch-files:docs/plan.md');
+    expect(beside[beside.length - 1]).toBeNull();
+    act(() => probeRoot.unmount());
+  });
+
   it('opens on the file tab the place last showed', () => {
     render({ file: 'f2' });
     expect(tabs()).toEqual(['Terminal', 'plan.md', 'todo.md*']);
@@ -159,18 +205,33 @@ describe('files open in the side panel', () => {
     expect(shown()).toBe('scratch-files:docs/plan.md');
   });
 
-  it("has Open in main panel in a file tab's menu and in its view, which close the tab and open the file's page", async () => {
+  it("has Expand in a file tab's menu and in its view, which open the file's page and keep its tab, shown", async () => {
     render({ file: 'f1' });
     act(() => { tabNamed('todo.md').querySelector('.chat-side-tab-main')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })); });
     const items = menuItems();
-    expect(items.map(i => i.textContent)).toEqual(['Move left', 'Move right', 'Open in main panel', 'Close']);
+    expect(items.map(i => i.textContent)).toEqual(['Move left', 'Move right', 'Expand', 'Open in new window', 'Close']);
     await press(items[2]);
-    expect(data.dismiss).toHaveBeenCalledWith('f2');
-    expect(openInMain).toHaveBeenCalledWith({ space: 'ada-my-files', path: 'todo.md' });
+    expect(openInMain).toHaveBeenCalledWith({ space: 'ada-my-files', path: 'todo.md' }, { reusesTab: false });
+    // Kept and shown, so coming back to this chat finds it where it was.
+    expect(tabs()).toEqual(['Terminal', 'plan.md', 'todo.md*']);
+    expect(shown()).toBe('ada-my-files:todo.md');
     await press(host.querySelector('[data-testid="file"] .main'));
-    expect(data.dismiss).toHaveBeenCalledWith('f1');
-    expect(openInMain).toHaveBeenLastCalledWith({ space: 'scratch-files', path: 'docs/plan.md' });
-    expect(shown()).toBe('terminal');
+    expect(openInMain).toHaveBeenLastCalledWith({ space: 'ada-my-files', path: 'todo.md' }, { reusesTab: false });
+    expect(tabs()).toEqual(['Terminal', 'plan.md', 'todo.md*']);
+    expect(data.dismiss).not.toHaveBeenCalled();
+  });
+
+  it("has Open in new window in a file tab's menu, which opens the file in a window of its own and keeps its tab", async () => {
+    const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+    render({ file: 'f1' });
+    act(() => { tabNamed('todo.md').querySelector('.chat-side-tab-main')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })); });
+    await press(menuItems()[3]);
+    expect(opened).toHaveBeenCalledWith(expect.stringMatching(/\/f\/ada-my-files\/todo\.md\?window$/), '_blank', expect.stringContaining('popup'));
+    expect(openInMain).not.toHaveBeenCalled();
+    // The panel stays as it was: a window is a second view, nothing moves.
+    expect(tabs()).toEqual(['Terminal', 'plan.md*', 'todo.md']);
+    expect(data.dismiss).not.toHaveBeenCalled();
+    opened.mockRestore();
   });
 
   it('has no file tabs with project-files-enabled off (no place)', () => {
@@ -195,7 +256,7 @@ describe('files open in the side panel', () => {
     render();
     act(() => { tabNamed('plan.md').querySelector('.chat-side-tab-main')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })); });
     let items = menuItems();
-    expect(items.map(i => `${i.textContent}${i.getAttribute('aria-disabled') === 'true' ? ' (off)' : ''}`)).toEqual(['Move left', 'Move right', 'Open in main panel', 'Close']);
+    expect(items.map(i => `${i.textContent}${i.getAttribute('aria-disabled') === 'true' ? ' (off)' : ''}`)).toEqual(['Move left', 'Move right', 'Expand', 'Open in new window', 'Close']);
     await press(items[0]);
     expect(tabs()).toEqual(['plan.md', 'Terminal*', 'todo.md']);
     expect(order()).toEqual(['f1', 'kept-t', 'f2']);
@@ -261,9 +322,9 @@ describe('files open in the side panel', () => {
 
   it('moves the tabs as the strip shows them, the ones in "N more" staying there, by a drag or the menu', async () => {
     localStorage.setItem(PANEL_TABS_KEY, JSON.stringify([{ id: 'kept-t', kind: 'terminal' }, { id: 'kept-b', kind: 'browser' }]));
-    // A strip so narrow that only Terminal and todo.md (on screen) show; Browser and plan.md are in "N more".
+    // A strip so narrow that only Terminal (an icon) and todo.md (on screen) show; Browser and plan.md are in "N more".
     const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
-      return this.classList.contains('chat-side-tabs') ? 120 : 0;
+      return this.classList.contains('chat-side-tabs') ? 160 : 0;
     });
     const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       const i = [...(this.parentElement?.children ?? [])].filter(c => c.classList.contains('chat-side-tab')).indexOf(this);
@@ -321,7 +382,7 @@ describe('files open in the side panel', () => {
     expect(tabNamed('plan.md').hasAttribute('draggable')).toBe(false);
     act(() => { tabNamed('plan.md').querySelector('.chat-side-tab-main')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true })); });
     expect(menuItems().map(i => `${i.textContent}${i.getAttribute('aria-disabled') === 'true' ? ' (off)' : ''}`))
-      .toEqual(['Move left (off)', 'Move right (off)', 'Open in main panel', 'Close']);
+      .toEqual(['Move left (off)', 'Move right (off)', 'Expand', 'Open in new window', 'Close']);
   });
 });
 

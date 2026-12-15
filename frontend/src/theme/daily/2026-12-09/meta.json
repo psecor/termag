@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-09",
+  "title": "Before the Fog",
+  "blurb": "Oakland's December 9 forecast starts clear after sunset, with patches of fog expected before dawn. Cool blue accents and a tiny bank of drifting mist mark the change.",
+  "sources": [
+    {
+      "label": "National Weather Service: Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

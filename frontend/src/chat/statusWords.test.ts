@@ -71,11 +71,25 @@ describe("today's words, and what they become", () => {
     expect(statusLine({ status: 'working', offline: true }).text).toBe('Not running · box offline, showing the last capture');
   });
 
+  it("the pane chat's line while its box is down or its agent isn't at its prompt", () => {
+    const waiting = statusLine({ status: undefined, offline: true, setupLabel: 'box b1 is stopped', waitingFor: { box: 'b1', agent: 'Claude' } });
+    expect(waiting.text).toBe('Working · waiting for b1… your message sends when Claude is up');
+    expect(statusLine({ status: undefined, startingAgent: { agent: 'Claude', stuck: false } }).text).toBe('Working · starting Claude');
+    // The setup steps' own label wins until it's stuck, which says so over everything but a down box.
+    expect(statusLine({ status: undefined, setupLabel: 'starting claude', startingAgent: { agent: 'Claude', stuck: false } }).text).toBe('Working · setting up · starting claude');
+    const stuck = statusLine({ status: undefined, setupLabel: 'starting claude', startingAgent: { agent: 'Claude', stuck: true } });
+    expect(stuck).toEqual({ tone: 'waiting', text: "Needs you · Claude isn't at its prompt yet" });
+    for (const line of [waiting, stuck]) expect(leadWord(line.text)).not.toBeNull();
+    // Its prompt on screen with no status of its own yet (a restarted Claude): idle, not Not running.
+    expect(statusLine({ status: undefined, promptShown: true }).text).toBe('Idle · your turn');
+    expect(statusLine({ status: 'not_running', promptShown: true }).text).toBe('Not running');
+  });
+
   it('the SDK chat\'s line (chatStatus)', () => {
     expect(chatStatus(chat({ running: true, phase: 'tool', activeTool: { name: 'Bash', input: { command: 'npm test' } } })).text).toBe('Working · Bash · npm test');
     expect(chatStatus(chat({ running: true, phase: 'thinking' as ChatState['phase'] })).text).toBe('Working · thinking…');
     expect(chatStatus(chat({ running: true, phase: 'writing' })).text).toBe('Working · writing…');
-    expect(chatStatus(chat({ running: true, phase: 'compacting' })).text).toBe('Working · compacting…');
+    expect(chatStatus(chat({ running: true, compactionActive: true })).text).toBe('Working · compacting context…');
     expect(chatStatus(chat({ items: [item({ kind: 'user', key: 'u1', text: 'hi', pending: true })] })).text).toBe('Working · sending…');
     expect(chatStatus(chat({ running: true, woken: true })).text).toBe('Working · background task finished');
     expect(chatStatus(ended({ kind: 'assistant', text: 'All green' }))).toEqual({ tone: 'idle', text: 'Idle · your turn' });

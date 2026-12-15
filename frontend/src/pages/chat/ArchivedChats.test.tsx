@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 // The sidebar's Archived list: as it was with the chrome refresh off, and drawn
-// like the refresh's sidebar with it on (ArchivedRows.tsx,
-// docs/simple-ui-chrome-refresh.md "Archived").
+// like the refresh's sidebar with it on (ArchivedRows.tsx).
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,6 +9,7 @@ import type { ArchivedChat } from '../../services/api';
 import { clearRunningBox, saveRunningBox } from '../../chat/archive';
 import { resetSidebarViewForTests, SIDEBAR_VIEW_KEY } from '../../chat/sidebarView';
 import { ArchivedChats } from './ArchivedChats';
+import { readReopenWake, resetReopenWakesForTests } from '../../chat/reopenWake';
 import { ChatChromeProvider, type ChatChrome } from './chatChrome';
 
 const api = vi.hoisted(() => ({
@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
 }));
 const up = vi.hoisted(() => ({
   on: false,
+  wake: false,
   list: null as null | Array<{ id: string; name: string; archived: boolean }>,
   settled: true,
   update: vi.fn(async () => ({})),
@@ -30,7 +31,7 @@ vi.mock('../../services/api', async () => {
 });
 vi.mock('../../flags', async () => {
   const actual = await vi.importActual<typeof import('../../flags')>('../../flags');
-  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key === 'user-projects-enabled' ? up.on as T : fallback) };
+  return { ...actual, useFlag: <T,>(key: string, fallback: T) => (key === 'user-projects-enabled' ? up.on as T : key === 'box-wake-on-action-enabled' ? up.wake as T : fallback) };
 });
 vi.mock('./simpleData', () => ({ useSimpleDataIfAny: () => ({ userProjects: { list: up.list, failed: false, settled: up.settled, reload: up.reload } }) }));
 vi.mock('../../contexts/ProjectContext', () => ({ useProjects: () => ({ reloadProjects: async () => {} }) }));
@@ -59,6 +60,8 @@ beforeEach(() => {
   resetSidebarViewForTests();
   api.archived.mockReset();
   up.on = false;
+  up.wake = false;
+  resetReopenWakesForTests();
   up.list = null;
   up.settled = true;
   up.update.mockClear();
@@ -74,7 +77,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function show(chrome: Partial<ChatChrome>, at = '/chat') {
+async function show(chrome: Partial<ChatChrome>, at = '/') {
   const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, ...chrome };
   await act(async () => {
     root.render(<ChatChromeProvider value={value}><MemoryRouter initialEntries={[at]}><div className="chat-root"><ArchivedChats /></div></MemoryRouter></ChatChromeProvider>);
@@ -88,6 +91,21 @@ const press = async (el: Element | null | undefined) => {
 const menuLabels = () => [...document.querySelectorAll('[role="menuitem"]')].map(i => i.querySelector('[slot="label"]')?.textContent);
 const menuItem = (label: string) => [...document.querySelectorAll('[role="menuitem"]')].find(i => i.querySelector('[slot="label"]')?.textContent === label);
 const rows = () => [...host.querySelectorAll<HTMLElement>('.chat-archived-item')];
+
+it.each([
+  { choice: 'emoji' as const, emoji: '🚀', imageId: null, src: null },
+  { choice: 'image' as const, imageId: 'i1', src: 'data:image/png;base64,cG5n' },
+])('renders a saved icon on an archived session card with the emoji flag off: %j', async icon => {
+  up.on = true;
+  api.archived.mockResolvedValue([chat('webapp', 'stopped', { icon })]);
+  const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true };
+  await act(async () => root.render(<ChatChromeProvider value={value}><MemoryRouter><ArchivedChats dock={{ open: true, onCount: () => {} }} /></MemoryRouter></ChatChromeProvider>));
+  const card = host.querySelector('[data-archived="chat"]')!;
+  expect(card).not.toBeNull();
+  if (icon.choice === 'emoji') expect(card.querySelector('.pg-emoji')?.textContent).toBe('🚀');
+  else expect(card.querySelector('img')?.getAttribute('src')).toBe(icon.src);
+  expect(card.querySelector('.sc-chip')).not.toBeNull();
+});
 
 describe('ArchivedChats with the chrome refresh off', () => {
   it('is the list it was: a toggle, then each chat with its buttons', async () => {
@@ -175,7 +193,7 @@ describe('ArchivedChats under the chrome refresh', () => {
 
   it('marks the chat on screen as the selected row', async () => {
     api.archived.mockResolvedValue([chat('webapp', 'ready'), chat('js-core', 'stopped')]);
-    await show({ refresh: true }, '/chat/p/webapp');
+    await show({ refresh: true }, '/p/webapp');
     await press(host.querySelector('.chat-archived-fold'));
     expect(rows().map(r => r.classList.contains('active'))).toEqual([true, false]);
     expect(rows()[0].getAttribute('aria-current')).toBe('page');
@@ -195,6 +213,31 @@ describe('ArchivedChats under the chrome refresh', () => {
     // The box is starting: the row says so with the spinner, and the note says why it stays archived.
     expect(rows()[0].querySelector('.chat-status-mark[data-status="working"] [role="progressbar"]')).not.toBeNull();
     expect(host.querySelector('.chat-archived-note[role="status"]')?.textContent).toMatch(/stays archived until its agent connects/);
+  });
+
+  it('with box-wake-on-action-enabled, Reopen on a sleeping box opens the chat at once and leaves the wake to it', async () => {
+    up.wake = true;
+    api.archived.mockResolvedValue([chat('webapp', 'hibernated', { sessionTitle: 'Fix the flaky test' })]);
+    await show({ refresh: true }, '/');
+    await press(host.querySelector('.chat-archived-fold'));
+    await press(rows()[0]);
+    await press(menuItem('Reopen'));
+    // Nothing asked here: useReopenWakes (ChatApp) asks the reopen, from the chat it opened.
+    expect(api.reopen).not.toHaveBeenCalled();
+    expect(readReopenWake('webapp')).toEqual({ name: 'Fix the flaky test', boxId: 'box-webapp', boxName: 'box-webapp' });
+    // The chat it opened is the one on screen.
+    expect(rows()[0].getAttribute('aria-current')).toBe('page');
+  });
+
+  it('without the flag, or on a box that is up, Reopen reopens from the row as before', async () => {
+    api.archived.mockResolvedValue([chat('webapp', 'stopped')]);
+    api.reopen.mockResolvedValue({ reopened: false, pending: true, box: null });
+    await show({ refresh: true });
+    await press(host.querySelector('.chat-archived-fold'));
+    await press(rows()[0]);
+    await press(menuItem('Reopen'));
+    expect(api.reopen).toHaveBeenCalledWith('webapp');
+    expect(readReopenWake('webapp')).toBeNull();
   });
 
   it('cannot reopen a chat whose box is gone, and says why', async () => {
@@ -328,7 +371,7 @@ describe('ArchivedChats as a section of the bottom row (the sidebar redesign)', 
   async function showDocked(open: boolean, onCount: (n: number) => void, sessions?: React.ReactNode[]) {
     const value: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true };
     await act(async () => {
-      root.render(<ChatChromeProvider value={value}><MemoryRouter initialEntries={['/chat']}><div className="chat-root"><ArchivedChats dock={{ open, onCount, sessions }} /></div></MemoryRouter></ChatChromeProvider>);
+      root.render(<ChatChromeProvider value={value}><MemoryRouter initialEntries={['/']}><div className="chat-root"><ArchivedChats dock={{ open, onCount, sessions }} /></div></MemoryRouter></ChatChromeProvider>);
     });
   }
   // The redesign's cards: each one's title.
@@ -357,8 +400,30 @@ describe('ArchivedChats as a section of the bottom row (the sidebar redesign)', 
     expect(card.querySelector('.sc-chip')?.getAttribute('data-kind')).toBe('off');
     expect(card.querySelector('.sc-chip-time')?.textContent).toBe('2h');
     expect(card.dataset.tip).toBe('Flag health endpoint\nwebapp\nexample-org/webapp\nArchived 2h ago\nBox stopped');
-    // The model's mark, Claude unless the chat ran elsewhere.
-    expect(card.querySelector('.sc-mark')?.getAttribute('data-tip')).toBe('Claude');
+    // Archived mixes projects, so the card keeps its project's icon, and the model is in its tooltip: Claude
+    // unless the chat ran elsewhere.
+    expect(card.querySelector('.pg')?.getAttribute('data-tip')).toBe('Model: Claude');
+    expect(card.querySelector('.sc-model-icon, .sc-model')).toBeNull();
+    // Its button's own name is what a screen reader hears (aria-label wins over the hidden text), so it names the model too.
+    expect(card.getAttribute('aria-label')).toBe('Flag health endpoint, archived, runs on Claude, box stopped');
+    expect(card.querySelector('.chat-sr')?.textContent).toContain('archived, runs on Claude');
+  });
+
+  it("keeps the model in the tooltip of a card whose own icon replaces its project's", async () => {
+    api.archived.mockResolvedValue([chat('webapp', 'stopped', { sessionTitle: 'Flag health endpoint', icon: { choice: 'emoji', emoji: '🚀', imageId: null, src: null } })]);
+    await showDocked(true, vi.fn());
+    const card = host.querySelector<HTMLElement>('[data-archived="chat"] .sc')!;
+    expect(card.querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    expect(card.dataset.tip).toBe('Flag health endpoint\nwebapp\nexample-org/webapp\nArchived 2h ago\nBox stopped\nModel: Claude');
+  });
+
+  it("names the model, muted, at the end of a Standard card's second line", async () => {
+    localStorage.setItem(SIDEBAR_VIEW_KEY, JSON.stringify({ density: 'standard' }));
+    resetSidebarViewForTests();
+    api.archived.mockResolvedValue([chat('webapp', 'stopped')]);
+    await showDocked(true, vi.fn());
+    const named = host.querySelector<HTMLElement>('[data-archived="chat"] .sc .sc-l2 > .sc-model');
+    expect([named?.dataset.maker, named?.textContent]).toEqual(['claude', 'Claude']);
   });
 
   it('reopens from the Reopen floating over the card', async () => {

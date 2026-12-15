@@ -47,7 +47,7 @@ let host: HTMLDivElement;
 let data: SimpleData | null = null;
 function Probe() { data = useSimpleData(); return null; }
 const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
-const show = () => act(() => root.render(<MemoryRouter initialEntries={['/chat']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
+const show = () => act(() => root.render(<MemoryRouter initialEntries={['/']}><SimpleDataProvider><Probe /></SimpleDataProvider></MemoryRouter>));
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

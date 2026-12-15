@@ -1,8 +1,15 @@
 import axios from 'axios';
+import type { SessionIcon } from '../types';
+import type { UsagePace } from '../usage/pace';
+import type { SpendSummaryData } from '../usage/spend';
+import type { UsageTermag } from '../usage/termag';
 import { connectionTracker } from '../utils/connectionTracker';
+import { viewerTimeZone } from '../utils/dates';
 import type { ThemeSettings } from '../theme/schema';
 import type { OrgAccess } from '../pages/settings/githubOrgCopy';
-import { Project, BrowserTab, ChromeWindow, WorkflowType, AgentProvider, User, BoxPlacementPolicy, ProjectInvite, ProjectShareInfo, Instance, InstanceKind, BoxLifecycle, AutoTerminatedBox, Workstream, CloudSession, CloudSessionEvent, HandoffMode } from '../types';
+import type { DroppedMessage } from '../chat/unsentMessages';
+import type { BackendBreakdown, ModelBreakdown, ProjectBreakdown } from '../usage/spendBreakdown';
+import { Project, BrowserTab, ChromeWindow, WorkflowType, AgentProvider, User, BoxPlacementPolicy, ChatSendMode, ProjectInvite, ProjectShareInfo, Instance, InstanceKind, BoxLifecycle, AutoTerminatedBox, Workstream, CloudSession, CloudSessionEvent, HandoffMode } from '../types';
 import type { PlacementView } from '../chat/boxPlacement';
 import type { BoxGateState } from '../boxGate';
 import type { WorkspaceRepoInput } from '../utils/multiRepo';
@@ -12,7 +19,10 @@ import { projectKindTraits, type ProjectKind } from '../utils/projectKind';
 import type { BoxResizeInfo, GrowView, ResizeView } from '../utils/boxResize';
 import { chatModelWire, type ChatEffortWire, type ChatModelId } from '../chat/composer';
 import type { ChatAskThread } from '../chat/asks';
+import type { ChatAgentsPage } from '../chat/chatAgents';
+import type { ChatGoal } from '../chat/chatGoal';
 import type { PaneSubagentsAnswer } from '../chat/paneSubagents';
+import type { TryEarlyAnswer } from '../whatsNew/tryEarly';
 import { sendClientHeader } from '../buildInfo';
 import { holdWhileEdgeSignedOut, isEdgeSignedOut, isEdgeSignedOutError } from '../utils/edgeSession';
 
@@ -63,6 +73,12 @@ export interface PreferencesPatch {
   chatNudgeDismissed?: boolean;
   /** Settings > Where new sessions run; null follows the org default. Refused while box-placement-enabled is off. */
   boxPlacement?: BoxPlacementPolicy | null;
+  /** Settings > Chat: steer (send now) or queue, while the agent works. */
+  chatSendMode?: ChatSendMode;
+  /** Settings > Chat, Idle compaction. Refused while chat-idle-compaction-enabled is off. */
+  idleCompaction?: boolean;
+  /** Settings > Lab, Start in Lab. Refused while start-in-lab-enabled is off. */
+  startInLab?: boolean;
   /** Settings > My files, "Put My files on my boxes" (off removes its box grants). Refused while project-files-enabled is off. */
   myFilesOnBoxes?: boolean;
   /** Settings > My files, "Use an existing space as My files…": a space the caller owns. 409 space_in_use, 403 space_not_owned. */
@@ -116,6 +132,8 @@ export const projectsApi = {
   // Runs on: Auto: a session still waiting on a box that won't wake moves to a new box.
   moveToNewBox: (id: string): Promise<{ instanceId: string; name: string }> => api.post(`/api/projects/${id}/new-box`).then(r => r.data),
   // A space orchestrator's project is never listed (utils/projectKind.ts); the backend leaves it out too.
+  automationCheckout: (id: string): Promise<Project | null> =>
+    api.get<Project[]>('/api/projects', { params: { automationCheckout: id } }).then(r => r.data[0] ?? null),
   list: (): Promise<Project[]> => api.get('/api/projects').then(r => (r.data as Project[]).filter(p => projectKindTraits(p.kind).inProjectLists)),
   create: (data: {
     name: string;
@@ -182,19 +200,59 @@ export const projectsApi = {
     api.post(`/api/projects/${id}/repos`, repo).then(r => r.data),
 };
 
-export interface ModelChoice { id: string; label: string; context?: number }
+export interface VercelModelDetails {
+  description?: string;
+  maxOutput?: number;
+  tags?: string[];
+  // Base USD prices per million tokens.
+  pricing?: { input?: number; output?: number; varies?: boolean };
+  unavailableReason?: 'no-zdr' | 'no-training-protection';
+  providerDependent?: boolean;
+}
+export interface VercelModelPerformance { tokensPerSecond?: number; firstTokenMs?: number }
+/** `efforts`: the chat's effort levels the model takes, where they differ by model (Codex's GPT models). */
+export interface ModelChoice {
+  id: string;
+  label: string;
+  context?: number;
+  efforts?: readonly string[];
+  imageInput?: boolean;
+  vercel?: VercelModelDetails;
+  /** Fireworks Nexus Auto: the backend picks the model for each turn. */
+  kind?: 'auto';
+  description?: string;
+}
 /** A model backend a harness can run on (null id = its default) and its models. */
 export interface BackendChoice { id: string | null; label: string; models: ModelChoice[] }
 
 export const providersApi = {
   /** Per harness, the model backends and models this viewer may pick (backend services/modelChoices.ts). */
-  models: (): Promise<{ providers: Record<string, BackendChoice[]> }> => api.get('/api/providers/models').then(r => r.data),
+  models: (vercelBox?: string): Promise<{ providers: Record<string, BackendChoice[]> }> =>
+    api.get('/api/providers/models', vercelBox ? { params: { vercelBox } } : undefined).then(r => r.data),
+  vercelPerformance: (vercelBox?: string): Promise<{ models: Record<string, VercelModelPerformance>; refreshAfterMs: number }> =>
+    api.get('/api/providers/vercel-performance', vercelBox ? { params: { vercelBox } } : undefined).then(r => r.data),
 };
 
 export const githubReposApi = {
   list: (refresh = false): Promise<unknown> =>
     api.get('/api/github/repos', { params: refresh ? { refresh: '1' } : {} }).then(r => r.data),
+  /**
+   * One repository, looked up with the person's GitHub connection (New project's check of a pasted one).
+   * 404 github_repo_not_found when it's missing or the token can't read it.
+   */
+  lookup: (owner: string, name: string): Promise<GithubRepoFound> =>
+    api.get(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`).then(r => r.data),
 };
+
+/** GET /api/github/repos/:owner/:name's answer (backend services/githubRepoLookup.ts FoundRepo). */
+export interface GithubRepoFound {
+  fullName: string;
+  owner: string;
+  name: string;
+  defaultBranch: string | null;
+  private: boolean;
+  url: string;
+}
 
 // MetaTerm — the pinned per-user "control tower" project on the orchestrator.
 // open() is idempotent: creates the singleton on first call (201), then just
@@ -227,7 +285,11 @@ export const workstreamsApi = {
     api.get(`/api/projects/${projectId}/workstreams`).then(r => r.data),
   /** `fetch` starts from a fresh origin/<remoteBranch> on a box that can (backend createWorkstreamBody). */
   // newSession: New session made it, for its start timing (backend services/sessionStartTiming.ts).
-  create: (projectId: string, data: { name: string; branch?: string; baseRef?: string; fetch?: { remoteBranch: string; fullAccess?: boolean }; chatSpace?: string | null; newSession?: boolean }): Promise<Workstream> =>
+  create: (projectId: string, data: {
+    name: string; branch?: string; baseRef?: string; fetch?: { remoteBranch: string; fullAccess?: boolean }; chatSpace?: string | null; newSession?: boolean;
+    /** A worktree session's own pick (backend routes/workstreams.ts sessionChoicesOf). */
+    session?: { readOnly: boolean; orchestrator?: boolean };
+  }): Promise<Workstream> =>
     api.post(`/api/projects/${projectId}/workstreams`, data).then(r => r.data),
   remove: (projectId: string, workstreamId: string, force = false): Promise<WorkstreamDeleteResult> =>
     api.delete(`/api/projects/${projectId}/workstreams/${workstreamId}`, {
@@ -336,6 +398,50 @@ export interface InstanceCreated {
   agentWsUrl?: string;  // present for external — the wss://…/ws/agent URL
   hint?: string;
 }
+
+/** The signed-in person's spend pace for the month; 404 usage_pace_disabled while usage-pace-enabled is off. */
+export const usagePaceApi = {
+  get: (): Promise<UsagePace> => api.get('/api/usage/pace').then(r => r.data),
+  /** Settings › Usage's "In termag" card: termag's own telemetry (the analytics source) for the month, termag only. */
+  termag: (): Promise<UsageTermag> => api.get('/api/usage/pace/termag').then(r => r.data),
+};
+
+/**
+ * The signed-in person's own spend from the ledger.
+ * - get: the summary; 404 usage_spend_disabled while usage-spend-enabled is off.
+ * - sessions (T6): `{ [workstreamId]: usd }`, each chat's lifetime (UTC days from its creation day through today),
+ *   asks folded in. At most 200 ids; one not of the person's own projects is left out. 404 session_spend_disabled
+ *   while session-spend-enabled is off. Read by usage/useSessionSpend.ts, with split=1: `{ usd, ownUsd, asksUsd,
+ *   since, unpricedTokens }` each, the chat's own rows and its asks', its first day and the tokens it counted $0
+ *   (backend services/usageSpendSessions.ts SessionSplit). `since` and `unpricedTokens` are new: an older backend
+ *   omits them.
+ */
+export interface SessionSpendSplit {
+  usd: number; ownUsd: number; asksUsd: number; since?: string; unpricedTokens?: number; compare?: SessionSpendCompare;
+  /** When the chat's own box last scanned for the person (ISO), null for none known; `counted` false: no scan has seen the chat yet. Older backends omit both. */
+  scannedAt?: string | null; counted?: boolean;
+}
+/** A chat's figure by token class and on each model its picker offers (`?compare=1`): an estimate. */
+export interface SessionSpendCompare {
+  classes: { input: number; cacheRead: number; cacheWrite: number; output: number };
+  alt: Array<{ model: string; label: string; backend: string | null; usd: number }>;
+}
+/** One model's rate row of prices (GET /api/usage/prices): $ per million tokens, a cache write already at its input rate. */
+export interface UsagePriceRow { model: string; input: number; cacheRead: number; cacheWrite: number; output: number }
+export const usageSpendApi = {
+  // Today is this browser's own day (T12): its zone, not the one another device last recorded for the person.
+  get: (): Promise<SpendSummaryData> => api.get('/api/usage/spend', { params: { tz: viewerTimeZone() } }).then(r => r.data),
+  // split=1: each figure with its own chat's share and its asks', its first day and its unpriced tokens, for the tip.
+  sessions: (ids: readonly string[]): Promise<Record<string, SessionSpendSplit | number>> =>
+    api.get('/api/usage/spend/sessions', { params: { ids: ids.join(','), split: '1' } }).then(r => r.data),
+  // compare=1 for one chat: its split with `compare`, read when its spend popover opens (SessionSpend.tsx).
+  sessionCompare: (id: string): Promise<Record<string, SessionSpendSplit>> =>
+    api.get('/api/usage/spend/sessions', { params: { ids: id, split: '1', compare: '1' } }).then(r => r.data),
+  // The model → rate rows the backend prices with (services/usageSpend.ts listPriceRows): chat prices an
+  // engine-unpriced turn's tokens with them (chat/modelPrices.ts), labeled estimated. `?model=` also answers
+  // whether any one model is priced at all, through the very lookup the ledger uses.
+  prices: (): Promise<{ unit: string; rows: UsagePriceRow[] }> => api.get('/api/usage/prices').then(r => r.data),
+};
 
 export const instancesApi = {
   // `poll=1` marks the workspace's periodic read so the browser's network
@@ -505,7 +611,7 @@ export interface SpawnUsage {
     memUsedPct: number | null; diskUsedPct: number | null; loadPerCore: number | null;
     liveAgents: number | null; capacity: number | null; hotMemPct: number; sampledAt: string | null;
     heat: 'ok' | 'warm' | 'hot' | 'unknown'; heatReasons: string[];
-    samples: Array<{ at: string; memUsedPct: number | null; loadPerCore: number | null; liveAgents: number | null }>;
+    samples: Array<{ at: string; memUsedPct: number | null; diskUsedPct: number | null; loadPerCore: number | null; liveAgents: number | null }>;
   }>;
   days: number;
   /** Orphans nobody adopted, however old (absent from an older backend). */
@@ -603,6 +709,13 @@ export interface UserProjectView {
   lastActiveAt: string;
   /** Its Project files (milestone 8); null until then. */
   filesSpace: { name: string } | null;
+  /** New sessions without a repository that name no project join it (usually Scratch), so its files are all of theirs. Absent from older backends. */
+  collectsRepoless?: boolean;
+  /** The caller's role in it (a personal project's creator is its owner), and whether it's a team project (T9, chat/teamProjects.ts). Absent from older backends. */
+  role?: 'owner' | 'editor' | 'viewer';
+  team?: boolean;
+  /** Someone else added the caller to this team project and they haven't opened it yet: who (null when termag no longer knows them). */
+  added?: { by: string | null };
   checkouts: Array<{
     projectId: string;
     instanceId: string | null;
@@ -615,7 +728,8 @@ export interface UserProjectView {
 
 /** A project's icon (backend services/projectIcons.ts iconChoiceOf): `imageId` only for `image`, and `src` its image inline. */
 export interface ProjectIconChoice {
-  choice: 'auto' | 'letter' | 'image';
+  choice: 'auto' | 'letter' | 'image' | 'emoji';
+  emoji?: string;
   imageId: string | null;
   /** The chosen image, a data: URI: no route serves an icon, each travels in the view that names it. */
   src?: string | null;
@@ -652,6 +766,8 @@ export interface UserProjectArchivePlan {
   archived: boolean;
   /** Its live sessions, across its checkouts. */
   sessions: number;
+  /** The other members' live sessions in a team project, which its archive archives too (their boxes keep running). Absent from an older server. */
+  otherSessions?: number;
   checkouts: Array<{ projectId: string; name: string; kind: 'chat' | 'lab'; sessions: number; boxName: string | null }>;
   /** Each box: stops (nothing else runs on it), or keeps running and why. */
   boxes: Array<{ boxId: string; boxName: string; fate: 'stops' | 'keeps'; why: 'nothing-else' | 'other-sessions' | 'lab-session' | 'not-powered'; detail?: string }>;
@@ -681,6 +797,14 @@ export const userProjectsApi = {
   addRepo: (id: string, body: { url: string; defaultBranch?: string }): Promise<UserProjectView> =>
     api.post(`/api/user-projects/${encodeURIComponent(id)}/repos`, body).then(r => r.data),
   /**
+   * Remove a repository from one (Project settings): new checkouts don't clone it; the ones it has keep it.
+   * 404 user_project_repo_not_found, 409 user_project_archived.
+   */
+  removeRepo: (id: string, repoKey: string): Promise<UserProjectView> => {
+    const [owner, name] = repoKey.split('/');
+    return api.delete(`/api/user-projects/${encodeURIComponent(id)}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`).then(r => r.data);
+  },
+  /**
    * Rename, archive or unarchive one (PATCH). An archive's
    * answer carries `archive`, what it did; 409 user_project_name_taken for a taken name; 409
    * user_project_archive_incomplete (with `archive`) when a checkout wouldn't archive.
@@ -704,15 +828,81 @@ export const userProjectsApi = {
   /** Its picker: what it shows and each repository's icons, after a look at the ones due (up to 10 s). */
   icons: (id: string): Promise<ProjectIconsView> =>
     api.get(`/api/user-projects/${encodeURIComponent(id)}/icons`).then(r => r.data),
+  emoji: (): Promise<Array<{ name: string; aliases: string[] }>> => api.get('/api/user-projects/emoji').then(r => r.data),
+  emojiImage: (name: string): Promise<{ src: string }> => api.get(`/api/user-projects/emoji/${encodeURIComponent(name)}`).then(r => r.data),
+  importEmoji: (name: string): Promise<ProjectIconCandidate> => api.post(`/api/user-projects/emoji/${encodeURIComponent(name)}/import`).then(r => r.data),
   /** New project's picker, before the project exists: 1 to 8 repositories' icons. */
   iconCandidates: (repoKeys: readonly string[]): Promise<{ repos: RepoIcons[] }> =>
     api.get('/api/user-projects/icon-candidates', { params: { repos: repoKeys.join(',') } }).then(r => r.data),
   /** What it shows: automatic, the letters, or one of the person's icons. */
-  setIcon: (id: string, body: { choice: 'auto' | 'letter' } | { choice: 'image'; iconId: string }): Promise<{ ok: true }> =>
+  setIcon: (id: string, body: { choice: 'auto' | 'letter' } | { choice: 'image'; iconId: string } | { choice: 'emoji'; emoji: string }): Promise<{ ok: true }> =>
     api.put(`/api/user-projects/${encodeURIComponent(id)}/icon`, body).then(r => r.data),
   /** An upload, sent as its image type (a 128 × 128 PNG from the picker, at most 32 KiB); 400 project_icon_invalid says why not. */
   uploadIcon: (image: Blob): Promise<{ id: string; mimeType: string }> =>
     api.post('/api/user-projects/icons', image, { headers: { 'Content-Type': image.type || 'image/png' } }).then(r => r.data),
+};
+
+/** A team project's member (backend services/projectMembers.ts MemberView): `name` is their own name for it. */
+export interface TeamMember {
+  userId: string; email: string; displayName: string; role: 'owner' | 'editor' | 'viewer';
+  name: string; renamed: boolean; addedAt: string; addedById: string | null; creator: boolean;
+}
+/** A team-project invite: someone not signed in to termag yet, who joins the project when they first do. */
+export interface TeamInvite { id: string; email: string; role: 'owner' | 'editor' | 'viewer'; addedAt: string }
+/** GET /api/user-projects/:id/members. `invites` and `otherSpaceMembers` (a personal project's files space's other people) are for owners. */
+export interface TeamMembersView {
+  team: boolean; role: 'owner' | 'editor' | 'viewer'; members: TeamMember[]; invites: TeamInvite[];
+  otherSpaceMembers: Array<{ userId: string; email: string; displayName: string; role: 'owner' | 'editor' | 'viewer' }>;
+  /** It's Scratch, which can't be a team project: from the project's own name, not yours for it. Absent from an older server. */
+  scratch?: boolean;
+}
+
+/** A dashboard file's data at view time (backend services/agentProcesses/dashboard/data.ts), under agent-processes-enabled. */
+export interface DashboardDataAnswer {
+  /** State path → value, for each view the file binds. Empty when no process could be shown. */
+  values: Record<string, unknown>;
+  sources: Array<{ ref: string; shown: true; process: string } | { ref: string; shown: false; reason: 'not_found' | 'not_deployed' | 'engine_failed' }>;
+  rowCap: number;
+}
+
+export const dashboardsApi = {
+  data: (space: string, path: string): Promise<DashboardDataAnswer> =>
+    api.get('/api/agent-processes/dashboard-data', { params: { space, path } }).then(r => r.data),
+};
+
+/**
+ * Needs-you (backend agentProcesses/userTasks.ts, under agent-processes-enabled): what agent processes wait on the
+ * person for, and the actions each item offers. `act` takes an item's own action path (relative to
+ * /api/agent-processes) and never throws: it gives the status and body, 0 when termag couldn't be reached.
+ */
+export const needsYouApi = {
+  list: (): Promise<import('../chat/needsYou').NeedsYouList> => api.get('/api/agent-processes/needs-you').then(r => r.data),
+  act: (path: string, body: Record<string, unknown>): Promise<{ status: number; body: unknown }> =>
+    api.post(`/api/agent-processes${path}`, body, { validateStatus: () => true })
+      .then(r => ({ status: r.status, body: r.data as unknown }), () => ({ status: 0, body: null })),
+};
+
+/** A project's members (T9 team projects, backend routes/userProjectMembers.ts). Changes need agent-processes-enabled. */
+export const teamProjectsApi = {
+  members: (id: string): Promise<TeamMembersView> => api.get(`/api/user-projects/${encodeURIComponent(id)}/members`).then(r => r.data),
+  /** A person termag knows joins at once; anyone else gets a team-project invite. */
+  add: (id: string, email: string, role: string): Promise<{ member?: { userId: string; name: string }; invite?: { email: string } }> =>
+    api.post(`/api/user-projects/${encodeURIComponent(id)}/members`, { email, role }).then(r => r.data),
+  setRole: (id: string, userId: string, role: string): Promise<unknown> =>
+    api.patch(`/api/user-projects/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`, { role }).then(r => r.data),
+  /** Your own id is Leave. */
+  remove: (id: string, userId: string): Promise<unknown> =>
+    api.delete(`/api/user-projects/${encodeURIComponent(id)}/members/${encodeURIComponent(userId)}`).then(r => r.data),
+  withdrawInvite: (id: string, inviteId: string): Promise<unknown> =>
+    api.delete(`/api/user-projects/${encodeURIComponent(id)}/invites/${encodeURIComponent(inviteId)}`).then(r => r.data),
+  /** Your own name for the project; the others keep theirs. */
+  nameForMe: (id: string, name: string): Promise<unknown> =>
+    api.patch(`/api/user-projects/${encodeURIComponent(id)}/members/me`, { name }).then(r => r.data),
+  /** Opened: the sidebar's "new" mark goes. */
+  seen: (id: string): Promise<unknown> => api.post(`/api/user-projects/${encodeURIComponent(id)}/members/me/seen`).then(r => r.data),
+  makeTeam: (id: string, keep?: string[]): Promise<{ members: number; invited: number; removed: number }> =>
+    api.post(`/api/user-projects/${encodeURIComponent(id)}/make-team`, keep ? { keep } : {}).then(r => r.data),
+  makePersonal: (id: string): Promise<unknown> => api.post(`/api/user-projects/${encodeURIComponent(id)}/make-personal`).then(r => r.data),
 };
 
 /** A session the person pinned in the chat sidebar (backend services/sessionPins.ts SessionPinView). */
@@ -737,6 +927,44 @@ export const sessionPinsApi = {
   /** Idempotent: unpinning one that isn't pinned is a 200 too. */
   unpin: (workstreamId: string): Promise<void> =>
     api.delete(`/api/session-pins/${encodeURIComponent(workstreamId)}`).then(() => undefined),
+};
+
+/** One composer tip's state for the person (backend services/composerTips.ts TipStateView). */
+export interface TipState {
+  tipId: string;
+  /** When it first showed them, on any device (ISO). */
+  shownAt: string | null;
+  kind: 'snooze' | 'dismiss' | null;
+  /** A snooze's end (ISO). */
+  until: string | null;
+}
+export type TipSnooze = 'day' | 'week' | 'month';
+
+/** Composer tips, under chat-composer-tips-enabled (403 chat_composer_tips_disabled while it's off). Use chat/tips/tipStates.ts. */
+export const composerTipsApi = {
+  list: (): Promise<TipState[]> => api.get('/api/composer-tips').then(r => r.data.tips),
+  shown: (tipId: string): Promise<TipState> => api.put(`/api/composer-tips/${encodeURIComponent(tipId)}/shown`).then(r => r.data.tip),
+  /** A length from the menu, or a picked time (an hour to a year off), or dismiss for good. */
+  answer: (tipId: string, answer: { snooze: TipSnooze } | { snoozeUntil: string } | { dismiss: true }): Promise<TipState> =>
+    api.put(`/api/composer-tips/${encodeURIComponent(tipId)}`, answer).then(r => r.data.tip),
+  undo: (tipId: string): Promise<void> => api.delete(`/api/composer-tips/${encodeURIComponent(tipId)}`).then(() => undefined),
+};
+
+/** Send feedback from the chat composer: into the feedback store, with the chat it came from. 429 rate_limited. */
+export const feedbackApi = {
+  send: (body: string, projectId: string, workstream: string): Promise<{ id: string }> =>
+    api.post('/api/feedback', { body, projectId, workstream }).then(r => r.data),
+};
+
+/** Try early: the person's own opt-ins, behind try-early-enabled (404 try_early_disabled). */
+export const tryEarlyApi = {
+  get: (): Promise<TryEarlyAnswer> => api.get('/api/try-early').then(r => r.data),
+  /** On switches what it requires on too; off, what requires it. 409 try_early_unavailable when it, or one it needs, is paused. */
+  set: (flag: string, on: boolean): Promise<TryEarlyAnswer> =>
+    api.put(`/api/try-early/${encodeURIComponent(flag)}`, { on }).then(r => r.data),
+  /** Feedback about one feature, into the feedback store tagged with it. 429 rate_limited. */
+  feedback: (flag: string, body: string): Promise<{ id: string }> =>
+    api.post(`/api/try-early/${encodeURIComponent(flag)}/feedback`, { body }).then(r => r.data),
 };
 
 export const warmPoolApi = {
@@ -813,7 +1041,7 @@ export interface WarpSeries {
 
 export const warpApi = {
   sample: (value: number) =>
-    api.post('/api/warp/sample', { value, ts: Date.now() })
+    api.post('/api/warp/sample', { value })
       .then(r => r.data)
       .catch(() => { /* fire-and-forget */ }),
   series: (days = 30): Promise<WarpSeries> =>
@@ -947,10 +1175,6 @@ export interface WorktimeProjectsResponse {
 }
 
 /** This browser's IANA zone, which termag banks working time by; undefined when it can't say. */
-function viewerTimeZone(): string | undefined {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined; } catch { return undefined; }
-}
-
 export const worktimeApi = {
   get: (days = 30): Promise<WorktimeResponse> =>
     api.get('/api/worktime', { params: { days, tz: viewerTimeZone() } }).then(r => r.data),
@@ -1006,23 +1230,54 @@ export interface ChatHistory {
   sessionId: string | null;
   /** A turn is running on the box now; its events arrive on the status socket. */
   running: boolean;
+  goal?: ChatGoal | null;
+  /** The chat is goal-capable (the engine, the viewer's trust, the box's agent): the composer keeps a typed `/goal` message's attachments out of the objective. */
+  goalControls?: boolean;
+  /** The composer may open the goal editor: goalControls, and Codex on for a chat stored on Codex (a goal's save would be refused, codex-off). Absent from an older backend. */
+  goalEditing?: boolean;
+  /** The box's agent takes a queued message's edit and delete (chat-queue-edit-v1); absent from an older box. */
+  queueEdit?: boolean;
   /** The box left older entries out (agent chat-history-pages-v1): chatApi.earlier pages them in. */
   more?: boolean;
+  /** This chat's engine pages earlier history at all (agent/chat-engines.js pagesHistory): false for pi, Cursor and Devin, where chatApi.earlier answers an empty completed page. Absent from an older box. */
+  pagesEarlier?: boolean;
   /** The box's answer for each run of tool calls' heading, by run key: Haiku's heading, or that it failed after `calls` calls (agent/tool-group-headings.js); absent from an older box. */
   headings?: Record<string, { heading: string } | { failed: true; calls?: number }>;
   queued: number;
+  /** The send ids of the `queued` jobs that carry one (agent chat-runner.js history); absent from an older agent. */
+  queuedSendIds?: string[];
   /** A message sent while a turn runs goes into that turn (agent chat-live-v1); else it waits for the turn to end. */
   liveInput?: boolean;
   /** A message this viewer sends can go into a live turn (an agent with chat-live-v1). */
   sendsLive?: boolean;
+  codexSteer?: boolean;
   /** The box's agent can stop only a live turn's current work (chat-interrupt-v1). */
   stopsTurn?: boolean;
   /** The context popover's Clear, Compact and Resume are offered: `update` on a box whose runner predates chat-context-v1. Absent, they are not. */
   contextActions?: 'ready' | 'update';
   /** What this chat can never do, and why (another engine, or another backend for Compact). */
   contextRefusals?: Partial<Record<'clear' | 'compact' | 'resume', string>>;
+  /** Hand off… is offered (chat-handoff-ui-enabled): `update` on a box whose runner predates chat-handoff-v1. Absent, it is not. */
+  handoff?: 'ready' | 'update';
+  /** How it can hand off: Clear where its engine clears, Restart where the box's agent can. */
+  handoffModes?: Array<'clear' | 'restart'>;
+  /** A Restart's continuation: the session it continues (the server's, from Workstream.handoffFrom). */
+  continues?: { workstream: string; title: string | null };
+  /** A Restart's source: the session it continued in. */
+  continuedIn?: { workstream: string; title: string | null };
+  /** The box's: the handoff this session started from (its card), and where this one went (agent/chat-handoff.js). */
+  /** `held`: the box still keeps it for this session's first turn; false after its agent restarted in between. */
+  handoffFrom?: { id: string; at: string; body?: string; failed?: true; held?: boolean; from: { workstream: string; workstreamId?: string } };
+  handedOff?: { id: string; at: string; to: { workstream: string; workstreamId?: string } };
   /** This viewer's composer offers images (an agent with chat-images-v1). */
   imageInput?: boolean;
+  /** A GPT pick here would take images too (an agent with chat-codex-images-v1), whatever the chat's own engine. */
+  codexImageInput?: boolean;
+  /** An ask thread's chat may run its next turn on Codex's GPT models (backend routes/chat.ts askCodexTurnRefusal): its menu offers them. */
+  askCodex?: boolean;
+  askVercel?: boolean;
+  /** The automation's chat can offer Claude Code Gateway models for its box. */
+  automationVercel?: boolean;
   /** It offers PDFs as well (an agent with chat-pdfs-v1). */
   pdfInput?: boolean;
   /** It offers any other file, kept on the box (chat-file-attachments-enabled, an agent with chat-files-v1; backend services/chatFiles.ts). */
@@ -1031,6 +1286,8 @@ export interface ChatHistory {
   fileRefusal?: string;
   /** Whether the model menu offers an effort for this chat (backend services/chatEffort.ts). */
   effortInput?: boolean;
+  /** An ask thread's kept effort (termag ask --effort): its asks run at it; this composer's own effort is per message. */
+  keptEffort?: string;
   /** The box holds queued messages from before its agent restarted, waiting for this (live) chat to resume them. */
   parked?: boolean;
   /** The messages waiting behind the running turn, oldest first, shown as queued bubbles; absent from an older agent. */
@@ -1038,35 +1295,79 @@ export interface ChatHistory {
   /** A repo chat's checkout is there; its first turn waits for it (a pane clone finishes after setup). */
   checkoutReady: boolean;
   /** The runner's record of each turn (cost, duration), oldest first; absent from an older agent. */
-  turns?: Array<{ turnId: string; prompt: string; userUuid?: string | null; costUsd: number | null; durationMs: number | null; at?: string | null; isError?: boolean; sessionId?: string | null; sessionCostUsd?: number | null }>;
+  turns?: Array<{ turnId: string; prompt: string; userUuid?: string | null; costUsd: number | null; durationMs: number | null; at?: string | null; isError?: boolean; sessionId?: string | null; sessionCostUsd?: number | null; /** The model the turn's main-thread replies came from (chat-runner.js recordModel); absent from an older agent, null when no result said. */ model?: string | null; /** What the turn was asked for (chat-runner.js turnRecord requestedModel), `auto` for a Fireworks Auto turn; absent from an older agent. */ requestedModel?: string | null }>;
   /** Whether this chat's Claude may run tools without asking, as the backend decided it. */
   trust?: ChatTrust;
   /** The caller owns the project and may trust its repository. */
   canTrust?: boolean;
+  /** A review chat's No prompts, offered to its owner; absent where it isn't. */
+  reviewBypass?: { on: boolean };
+  /** This viewer's turns in this review chat run the review tier or No prompts, never read-only. */
+  reviewApprovals?: true;
+  /** This viewer's turns here can run the review tier at all (the owner, the flag on): the composer follows a live turn's tier only then. */
+  reviewApprovalsOn?: true;
   /** Read from the orchestrator's stored transcript because the box did not answer. */
   stored?: boolean;
+  /** The engine the chat's turns run on: the box's answer, which omits Claude's (agent/chat-runner.js engineTag), or the store's. */
+  engine?: string | null;
+  /** The session JSONL bytes the box read for this reply and kept after shrinking (an older box sends neither). */
+  bytesRead?: number;
+  bytesKept?: number;
   /** A chat coming back on its box, or one this viewer can't continue. */
   continuation?: ChatContinuation;
+  /** Multiplayer chat: whether this viewer answers the chat's approvals or watches them. Absent for the owner, who answers. */
+  approvalsYou?: 'answer' | 'watch';
   /** The model the chat's next turn runs on unless a message picks another (backend services/claudeChatModel.ts). */
   model?: string;
-  /** Set when that model is another backend's. */
-  backend?: 'fireworks';
+  /** Set when that model is another backend's, or Codex's, for a chat on its GPT models (backend routes/chat.ts). */
+  backend?: 'fireworks' | 'vercel' | 'codex';
+  /** That model is an ask thread's default (backend services/askDefault.ts), not a pick: choosing it pins it. */
+  modelDefaulted?: true;
   /** Claude's transcript entries ({type, message}), oldest first (chat/sdkChat.ts fromHistory). */
   entries: unknown[];
+  /**
+   * `entries` holds only what the box appended since the cursor this request
+   * sent (a refetch): append them to the snapshot the cursor came with. Absent
+   * on a whole read, which is the first open and every cursor mismatch.
+   */
+  delta?: boolean;
+  /** Where that read got to: send it back as `cursor` on the next refetch. Absent from an older box, which answers whole. */
+  cursor?: string;
   /** The turn still running, replayed from its own log (a durable runner); its prompt is cut from `entries`. */
   turn?: {
     turnId: string; events: Array<{ seq: number; event: unknown }>;
-    /** When `events` are only the newest lines: the turn-start and the background tasks as of the cut (agent chat-runner.js eventsFromLog). */
+    /** When `events` are only the newest lines: the turn-start, background tasks and compaction status as of the cut. */
     head?: unknown[];
   } | null;
   /** A live Claude in the full UI's terminal has this session. Absent on an older backend. */
   terminalHolds?: boolean;
+  /**
+   * The reply's ETag, from the response header. It is not in the body: `chatApi.history` puts it
+   * here, and a caller that holds the reply sends it back as `If-None-Match` on its next load.
+   */
+  etag?: string;
 }
+
+/**
+ * What `chatApi.history` answers: the reply itself (with its `etag`), or — when the caller's
+ * ETag still describes it — that there is nothing new, so the caller keeps what it holds. A
+ * `notModified` answer has no body and is never parsed as a transcript.
+ */
+export type ChatHistoryReply = ChatHistory | { notModified: true };
 
 export interface ChatTrust {
   trusted: boolean;
   reason: 'trusted' | null;
   mode: string;
+  /**
+   * Only when the session's own ceiling holds it read only (backend services/chatTrust.ts sessionChatTrust):
+   * `picked`, which its owner lifts from the session, or `fetched`, read only for good.
+   */
+  sessionReadOnly?: 'picked' | 'fetched';
+  /** With sessionReadOnly: whether the project has its trust tick. */
+  projectTrusted?: boolean;
+  /** With sessionReadOnly `picked` under a trusted project: giving the session full access turns the orchestrator on too. */
+  orchestratorOnLift?: boolean;
 }
 
 /** A chat coming back on its box: its owner's send started a new box, or the stopped one. */
@@ -1079,9 +1380,20 @@ export interface ChatContinuation {
    * One the chat refused keeps its error until its sender takes it back (chatApi.takeHeld). `images`: their
    * types, each fetched from heldImageUrl.
    */
-  held?: Array<{ id: string; text: string; error: string | null; mine?: boolean; images?: Array<{ mediaType: string }> }>;
+  held?: Array<{ id: string; text: string; error: string | null; mine?: boolean; images?: Array<{ mediaType: string }>; /** Who sent it, in a multiplayer chat. */ from?: { userId: string; name: string } }>;
   /** Why this viewer can't send here: only the owner continues a chat whose box is gone or down. */
   sendRefusal?: { code: string; reason: string };
+  /** A chat member's send is starting the owner's box (multiplayer chat: a member's message always wakes it). */
+  wake?: { by: { userId: string; name: string }; at: string };
+}
+
+/** GET /api/chats/:id/archived-view (routes/chats.ts archivedChatViewFor). */
+export interface ArchivedChatView {
+  workstream: string;
+  sessionId: string | null;
+  entries: unknown[];
+  goal?: unknown;
+  box: ArchivedChat['box'];
 }
 
 export interface ArchivedChat {
@@ -1099,6 +1411,7 @@ export interface ArchivedChat {
   /** Its main session's title (Workstream.sessionTitle) and who set it; absent from an older orchestrator. */
   sessionTitle?: string | null;
   sessionTitleSource?: string | null;
+  icon?: SessionIcon;
   /** What its agent ran on, for the redesigned sidebar's model mark; absent from an older orchestrator. */
   agent?: { provider: string | null; backend: string | null; model: string | null };
 }
@@ -1110,6 +1423,8 @@ export function heldImageUrl(projectId: string, workstream: string, heldId: stri
 
 /** The simple UI's chat lifecycle (backend routes/chats.ts): archive stops the box when it can. Delete terminates the box only when this chat is the last project on it. */
 export const chatsApi = {
+  setIcon: (id: string, workstream: string, pick: { choice: 'auto' | 'emoji' | 'image'; emoji?: string; iconId?: string }): Promise<{ ok: true }> =>
+    api.put(`/api/chats/${encodeURIComponent(id)}/icon`, { workstream, ...pick }).then(r => r.data),
   archived: (): Promise<ArchivedChat[]> => api.get('/api/chats/archived').then(r => r.data),
   archive: (id: string): Promise<{ archived: true; box: { action: string | null; status?: string | null; reason?: string; error?: string } }> =>
     api.post(`/api/chats/${encodeURIComponent(id)}/archive`).then(r => r.data),
@@ -1119,17 +1434,58 @@ export const chatsApi = {
   /** A person's name for one of the chat's sessions (`workstream`, main by default); sticks against Claude's titles. */
   rename: (id: string, workstream: string, title: string): Promise<{ title: string; titleAt: string; titleSource: 'person' }> =>
     api.post(`/api/chats/${encodeURIComponent(id)}/title`, { workstream, title }).then(r => r.data),
+  /** An archived chat's stored transcript, read only, with its box (box-wake-on-action-enabled; 404 off), for the view a reopen on a sleeping box opens at once. */
+  archivedView: (id: string): Promise<ArchivedChatView> =>
+    api.get(`/api/chats/${encodeURIComponent(id)}/archived-view`).then(r => r.data),
   reopen: (id: string): Promise<{ reopened: boolean; pending?: boolean; stored?: boolean; box: ArchivedChat['box'] }> =>
     api.post(`/api/chats/${encodeURIComponent(id)}/reopen`).then(r => r.data),
   remove: (id: string): Promise<{ deleted: true }> =>
     api.delete(`/api/chats/${encodeURIComponent(id)}`, { data: { confirmed: true } }).then(r => r.data),
 };
 
+/** A Mac-only desktop thread's copy (backend routes/desktopThreads.ts). */
+export interface MacThread {
+  id: string;
+  title: string;
+  status: 'idle' | 'working' | 'waiting' | string;
+  projectName: string | null;
+  /** `id`: the Mac's own, opaque: two Macs can share a name. */
+  device: { id: string; name: string; lastSeenAt: string; awake: boolean };
+  threadUpdatedAt: string;
+  waiting: number;
+}
+export interface MacThreadReply { id: string; text: string; createdAt: string; state: 'waiting' | 'taken' | 'failed'; error: string | null }
+export interface MacThreadRead { thread: MacThread; entries: unknown[]; truncated: boolean; replies: MacThreadReply[] }
+
+/** Mac-only desktop threads: 404 while desktop-mac-threads-enabled is off for the person. */
+export const desktopThreadsApi = {
+  list: (): Promise<MacThread[]> => api.get('/api/desktop-threads').then(r => r.data.threads),
+  read: (id: string): Promise<MacThreadRead> => api.get(`/api/desktop-threads/${encodeURIComponent(id)}`).then(r => r.data),
+  reply: (id: string, text: string): Promise<MacThreadReply> =>
+    api.post(`/api/desktop-threads/${encodeURIComponent(id)}/replies`, { text }).then(r => r.data.reply),
+  takeBack: (id: string, replyId: string): Promise<void> =>
+    api.delete(`/api/desktop-threads/${encodeURIComponent(id)}/replies/${encodeURIComponent(replyId)}`).then(() => undefined),
+};
+
+/**
+ * The URL `chatApi.history` requests. Exported so the chat's `chat.opened`
+ * event can find the fetch's Resource Timing entry by the same string
+ * (pages/chat/useSdkChat.ts, observability.ts resourceTimingSizes). `cursor`
+ * is the delta refetch's (a cursor's characters are URL-safe), so a delta's
+ * entry is found too.
+ */
+export function chatHistoryUrl(projectId: string, workstream: string, cursor?: string | null): string {
+  return `/api/projects/${encodeURIComponent(projectId)}/chat?workstream=${encodeURIComponent(workstream)}${cursor ? `&cursor=${cursor}` : ''}`;
+}
+
 /** The simple UI's chat on a chat-runner project (backend routes/chat.ts). */
 export const chatApi = {
-  /** The owner trusts the project's repository. The JSON body is the trust action; an empty POST is not. */
-  trust: (projectId: string): Promise<{ trust: ChatTrust }> =>
-    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/trust`, { trust: true }).then(r => r.data),
+  /**
+   * The owner trusts the project's repository. The JSON body is the trust action; an empty POST is not. With a
+   * workstream the answer is that session's trust, and with scope `session` only its own read-only ceiling is lifted.
+   */
+  trust: (projectId: string, session?: { workstream: string; scope?: 'session' }): Promise<{ trust: ChatTrust }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/trust`, { trust: true, ...(session ?? {}) }).then(r => r.data),
   /** A held message the box refused, back to its sender: its text, images and why. 404 once another tab took it. */
   /** One file for the next message, kept in the chat's checkout on its box; answers the path the message names (backend chatFilePutFor). */
   putFile: (projectId: string, workstream: string, file: File): Promise<{ path: string; name: string; size: number }> =>
@@ -1141,11 +1497,81 @@ export const chatApi = {
     }).then(r => r.data),
   takeHeld: (projectId: string, workstream: string, heldId: string): Promise<{ text: string; images: Array<{ mediaType: string; data: string }>; error: string }> =>
     api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/held/${encodeURIComponent(heldId)}/take`, null, { params: { workstream } }).then(r => r.data),
-  history: (projectId: string, workstream: string): Promise<ChatHistory> =>
-    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat`, { params: { workstream } }).then(r => r.data),
+  /**
+   * The chat's history, conditionally: a caller that already holds the reply
+   * (`useSdkChat`'s etag ref) sends its ETag as `If-None-Match`, and a 304
+   * answers `notModified` with no body, so a load the reply would not change
+   * downloads nothing and the server skips building it. Nothing is cached
+   * here: the caller keeps the reply it holds, and a load that sends no ETag
+   * still lets the browser's own HTTP cache revalidate Express's tag.
+   *
+   * `cursor`: the last history's, to ask for only what the box appended since
+   * (a delta refetch). Sent with the ETag when the caller has one: the version
+   * matching answers `notModified`, and otherwise the delta answers with what
+   * the cursor no longer covers.
+   */
+  history: async (projectId: string, workstream: string, opts: { cursor?: string | null; etag?: string } = {}): Promise<ChatHistoryReply> => {
+    const { cursor, etag } = opts;
+    const url = chatHistoryUrl(projectId, workstream, cursor);
+    // `undefined` on the second ask, so a whole request is never a 304.
+    const get = async (ifNoneMatch?: string) => {
+      try {
+        return await api.get(url, {
+          ...(ifNoneMatch ? { headers: { 'If-None-Match': ifNoneMatch } } : {}),
+          // The reply as text, unparsed: a 304 has none, and a body is parsed
+          // only once it is known to be one. Each caller gets its own object.
+          transformResponse: [(data: unknown) => data],
+          validateStatus: s => s === 200 || s === 304,
+        });
+      } catch (err) {
+        // axios transforms rejected responses too, so the transform above
+        // leaves an error's JSON body as text. errorOf reads `code` and `error`
+        // off the object (useSdkChat.ts): put them back.
+        const response = (err as { response?: { data?: unknown } })?.response;
+        if (response && typeof response.data === 'string' && response.data) {
+          try { response.data = JSON.parse(response.data); } catch { /* not JSON: leave it as text */ }
+        }
+        throw err;
+      }
+    };
+    let res = await get(etag);
+    if (res.status === 304) {
+      // A 304 answers a conditional request. One to a request that sent no ETag has no body and
+      // certifies nothing, so it is a broken intermediary rather than a reply: fail, as the
+      // whole-request retry below does, rather than tell the caller it already has this.
+      if (!etag) throw new Error('The chat history reply was empty (a 304 to an unconditional request).');
+      return { notModified: true };
+    }
+    let text = String(res.data ?? '');
+    // An empty 200 is a conditional answer something normalised (a proxy, a
+    // browser reporting the revalidated response as 200). With an ETag out,
+    // the copy the caller holds is still the reply: say so, and never parse or
+    // hand on an empty body as a transcript.
+    if (!text && etag) return { notModified: true };
+    if (!text) {
+      // A whole request answered with nothing has nothing to keep: ask once
+      // more, whole, before failing.
+      res = await get();
+      if (res.status === 304) throw new Error('The chat history reply was empty.');
+      text = String(res.data ?? '');
+      if (!text) throw new Error('The chat history reply was empty.');
+    }
+    const history = JSON.parse(text) as ChatHistory;
+    const sent = res.headers?.etag;
+    return typeof sent === 'string' ? { ...history, etag: sent } : history;
+  },
+  /** Only whether the chat's turn is running, without the transcript (backend chatStatusFor): the stale-turn check. */
+  turnStatus: (projectId: string, workstream: string): Promise<{ running: boolean }> =>
+    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/status`, { params: { workstream } }).then(r => r.data),
   /** The asks this chat sent, and any of the caller's the chat's `termag ask` calls named. */
   asks: (projectId: string, workstream: string, threads: readonly string[]): Promise<{ threads: ChatAskThread[] }> =>
     api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/asks`, { params: { workstream, ...(threads.length ? { threads: threads.join(',') } : {}) } }).then(r => r.data),
+  /** A session's asks and spawned sessions, newest first, with their dollars (behind chat-agents-panel-enabled). */
+  agents: (projectId: string, workstream: string, opts: { cursor?: string; limit?: number } = {}): Promise<ChatAgentsPage> =>
+    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/agents`, { params: { workstream, ...opts } }).then(r => r.data),
+  /** Keep an agent (its chat: an ask's, a spawned session) as a session of its own, or fold it back under its session. */
+  keepAgent: (projectId: string, workstream: string, kept: boolean): Promise<{ workstream: string; keptAsSessionAt: string | null }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/agents/keep`, { workstream, kept }).then(r => r.data),
   /**
    * The page of history before the entry whose uuid is `before`, oldest first;
    * `done` once there is nothing older. `cursor` (the last page's) lets the box
@@ -1153,9 +1579,20 @@ export const chatApi = {
    */
   earlier: (projectId: string, workstream: string, before: string, cursor?: string): Promise<{ entries: unknown[]; done: boolean; cursor?: string }> =>
     api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/earlier`, { params: { workstream, before, ...(cursor ? { cursor } : {}) } }).then(r => r.data),
+  /**
+   * The whole body of a tool_result a history page carried only its first
+   * 16 KB of (agent chat-tool-result-v1), named by the reference the page
+   * left in its place. `found: false` once the transcript no longer has it;
+   * `truncated` when the body was over the box's read limit.
+   */
+  toolResult: (projectId: string, workstream: string, ref: { sessionId: string; uuid: string; toolUseId: string }): Promise<{ found: boolean; text?: string; chars?: number; truncated?: boolean }> =>
+    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/tool-result`, { params: { workstream, sessionId: ref.sessionId, uuid: ref.uuid, toolUseId: ref.toolUseId } }).then(r => r.data),
   /** The lines in this chat's timeline that are neither yours nor the agent's: a tool update's restart notice. */
   notices: (projectId: string, workstream: string): Promise<{ notices: unknown[] }> =>
     api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/notices`, { params: { workstream } }).then(r => r.data),
+  /** Which of these `<termag-message>` ids were really sent into this chat. */
+  sessionMessages: (projectId: string, workstream: string, ids: readonly string[]): Promise<{ messages: unknown[] }> =>
+    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/session-messages`, { params: { workstream, ids: ids.join(',') } }).then(r => r.data),
   /** A subagent's own transcript from the chat's box: its messages as history entries. */
   subagent: (projectId: string, workstream: string, agentId: string): Promise<{ agentId: string; entries: unknown[]; meta?: { agentType?: string; description?: string; finished?: boolean } }> =>
     api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/subagents/${encodeURIComponent(agentId)}`, { params: { workstream } }).then(r => r.data),
@@ -1175,11 +1612,34 @@ export const chatApi = {
    * The chat's memory is its own space's, which the server keeps (backend services/chatSpace.ts): a send names none.
    */
   /** `sendId`: the same for every try of one message, which the box then takes once (chat/newChat.ts queuedSendId). */
-  send: (projectId: string, workstream: string, text: string, images: Array<{ mediaType: string; data: string; name?: string }> = [], model?: ChatModelId | null, effort?: ChatEffortWire | null, sendId?: string): Promise<{ queued: boolean; turnId?: string; position?: number; held?: boolean; phase?: ChatContinuation['phase']; duplicate?: boolean }> =>
-    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/messages`, { workstream, text, ...(images.length ? { images } : {}), ...(model ? chatModelWire(model) : {}), ...(effort ? { effort } : {}), ...(sendId ? { sendId } : {}) }).then(r => r.data),
+  /**
+   * `holdUntilReady`: a chat that isn't up yet (its setup, its box's agent, its checkout) holds the message on the
+   * orchestrator and sends it once it is (backend routes/chat.ts holdUntilReady), rather than refusing it: a queued
+   * message's send (chat/firstSend.ts).
+   */
+  send: (projectId: string, workstream: string, text: string, images: Array<{ mediaType: string; data: string; name?: string }> = [], model?: ChatModelId | null, effort?: ChatEffortWire | null, sendId?: string, opts: { holdUntilReady?: boolean; delivery?: 'queue' } = {}): Promise<{ queued: boolean; live?: boolean; turnId?: string; position?: number; held?: boolean; phase?: ChatContinuation['phase']; duplicate?: boolean; notStarted?: boolean }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/messages`, { workstream, text, ...(images.length ? { images } : {}), ...(model ? chatModelWire(model) : {}), ...(effort ? { effort } : {}), ...(sendId ? { sendId } : {}), ...(opts.holdUntilReady ? { holdUntilReady: true } : {}), ...(opts.delivery ? { delivery: opts.delivery } : {}) }).then(r => r.data),
+  /** The owner's No prompts for a review chat: the server checks the PR before it takes it. */
+  reviewBypass: (projectId: string, workstream: string, on: boolean): Promise<{ on: boolean }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/review-bypass`, { workstream, on }).then(r => r.data),
+  /** The owner's Allow or Deny for what the running turn asked before it ran something. */
+  answerApproval: (projectId: string, workstream: string, turnId: string, id: string, allow: boolean): Promise<{ answered: boolean }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/approvals`, { workstream, turnId, id, allow }).then(r => r.data),
+  /** A Codex question's answers by question id, or null to skip it (agent/chat-questions.js). */
+  answerQuestion: (projectId: string, workstream: string, turnId: string, id: string, answers: Record<string, string[]> | null): Promise<{ answered: boolean }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/questions`, { workstream, turnId, id, answers }).then(r => r.data),
   /** `turn` stops only a live turn's current work; `all` (the default) stops the turn and its background tasks. */
-  interrupt: (projectId: string, workstream: string, scope: 'turn' | 'all' = 'all'): Promise<{ interrupted: boolean; scope?: 'turn' | 'all'; dropped?: string[] }> =>
+  interrupt: (projectId: string, workstream: string, scope: 'turn' | 'all' = 'all'): Promise<{ interrupted: boolean; scope?: 'turn' | 'all'; dropped?: string[]; droppedMessages?: DroppedMessage[] }> =>
     api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/interrupt`, { workstream, scope }).then(r => r.data),
+  /** One message queued behind the turn, dropped by its send id (chat-queue-edit-v1). 409 taken (the turn has it), gone, runner-outdated. */
+  queueDrop: (projectId: string, workstream: string, sendId: string): Promise<{ dropped: number; queued: number }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/queue/drop`, { workstream, sendId }).then(r => r.data),
+  /** One queued message's text replaced where it sits (chat-queue-edit-v1); its send id stays. */
+  queueReplace: (projectId: string, workstream: string, sendId: string, text: string): Promise<{ replaced: number; queued: number }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/queue/replace`, { workstream, sendId, text }).then(r => r.data),
+  /** The queue held past a turn's end for a lease, renewed while an edit or a delete confirmation is open; 0 releases (chat-queue-edit-v1). */
+  queueHold: (projectId: string, workstream: string, holdMs: number): Promise<{ held: boolean; until: number | null }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/queue/hold`, { workstream, holdMs }).then(r => r.data),
   /**
    * The context popover's actions. clear: the next message starts a new Claude session (`at` is the
    * context-cleared event's). resume: the cleared session comes back. compact: a /compact turn starts.
@@ -1188,14 +1648,21 @@ export const chatApi = {
     reset?: boolean; at?: string; resumed?: boolean; resumedAt?: string; sessionId?: string; compacting?: boolean; turnId?: string;
   }> =>
     api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/context`, { workstream, action }).then(r => r.data),
-  /** Open in full UI: continue the session in the agent pane (`claude --resume <id>`). */
+  /** Hand off the chat (chat-handoff-ui-enabled): its agent writes a handoff, then the context clears and the next turn starts from it. */
+  handoff: (projectId: string, workstream: string, body: { mode: 'clear' | 'restart'; note?: string; model?: ChatModelId | null; effort?: ChatEffortWire | null }): Promise<{ handoff: string; mode: 'clear' | 'restart'; workstream?: string; turnId?: string; completed?: boolean }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/handoff`, {
+      workstream, mode: body.mode, ...(body.note ? { note: body.note } : {}),
+      // Restart: the agent or model the new session runs on, as a message's pick is sent (chatModelWire).
+      ...(body.model ? chatModelWire(body.model) : {}), ...(body.effort ? { effort: body.effort } : {}),
+    }).then(r => r.data),
+  /** Open in Lab and continue the session in the agent pane. */
   openInTerminal: (projectId: string, workstream: string): Promise<{ resumed: boolean; reason?: string; sessionId?: string }> =>
     api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/terminal`, { workstream }).then(r => r.data),
   /**
-   * The full UI's Claude has this session. Exit it when it is really there, or
+   * Lab has this session. Exit its agent when it is really there, or
    * clear a stale hold, then send `text` (and images) if there is anything to send.
    */
-  reclaim: (projectId: string, workstream: string, text = '', images: Array<{ mediaType: string; data: string; name?: string }> = [], model?: ChatModelId | null, effort?: ChatEffortWire | null): Promise<{ reclaimed: boolean; sent?: boolean; queued?: boolean; turnId?: string }> =>
+  reclaim: (projectId: string, workstream: string, text = '', images: Array<{ mediaType: string; data: string; name?: string }> = [], model?: ChatModelId | null, effort?: ChatEffortWire | null): Promise<{ reclaimed: boolean; sent?: boolean; queued?: boolean; turnId?: string; notStarted?: boolean }> =>
     api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/reclaim`, { workstream, text, ...(images.length ? { images } : {}), ...(model ? chatModelWire(model) : {}), ...(effort ? { effort } : {}) }).then(r => r.data),
 };
 
@@ -1482,10 +1949,163 @@ export interface SharedWithMe {
 /** A termag user as the person picker shows them (GET /api/users/search). */
 export interface PersonMatch { email: string; displayName: string }
 
+// ── Multiplayer chat ──
+
+/** One invited or joined person in a chat, as GET …/chat/members lists them. `email` and others' switches are the owner's only. */
+export interface ChatMemberView {
+  memberId: string;
+  userId: string;
+  name: string;
+  email?: string;
+  status: 'invited' | 'joined';
+  canApprove?: boolean;
+  invitedAt: string;
+  joinedAt: string | null;
+  here: boolean;
+  typing: boolean;
+}
+
+/** Who the caller is in the chat: its owner, a joined member (with their own switches), or a project share. */
+export type ChatPeopleYou =
+  | { role: 'owner' }
+  | { role: 'member'; memberId: string; canApprove: boolean }
+  | { role: 'share' };
+
+export interface ChatPeopleAnswer {
+  you: ChatPeopleYou;
+  /**
+   * `boxName`: the owner's box, by name; `boxStatus`: its instance status ('stopped', 'starting', 'ready', …). A member's box
+   * feed doesn't have the owner's box, so this is how their header knows it's asleep. Null with no box; absent before #2693.
+   */
+  owner: { id: string; name: string; here: boolean; typing: boolean; boxName?: string | null; boxStatus?: string | null };
+  members: ChatMemberView[];
+  shares: Array<{ userId: string; name: string; via: 'project-share'; here: boolean; typing: boolean }>;
+  /** The chat runs on Full access now: an invite needs the owner's confirm (`fullAccessAck`). */
+  fullAccess: boolean;
+  /** The newest people-only message's id, or null (absent from an older orchestrator): the list is read again when it changes. */
+  peopleOnlyLatest?: string | null;
+}
+
+/** A people-only message: to the people in the chat, not the agent. */
+export interface PeopleOnlyMessage {
+  id: string;
+  from: { userId: string; name: string };
+  text: string;
+  /** When it was posted. */
+  at: string;
+  /** When it went to the agent, as context with a message sent to it; null until then. */
+  toAgentAt: string | null;
+}
+
+export type ChatInviteRefusal = 'unknown-user' | 'self' | 'shared' | 'not-enabled' | 'already-invited' | 'already-member';
+
+/** An invite waiting on the caller (GET /api/chat-invites). */
+export interface ChatInviteView {
+  memberId: string;
+  projectId: string;
+  workstream: string;
+  title: string;
+  owner: { id: string; name: string };
+  invitedAt: string;
+  fullAccess: boolean;
+  /** The chat's agent provider ('claude-chat', 'codex-chat', …); absent from an older orchestrator. */
+  provider?: string;
+}
+
+/** A chat the caller joined (GET /api/chat-memberships): the sidebar's Shared with me. */
+export interface ChatMembershipView {
+  memberId: string;
+  projectId: string;
+  projectName: string;
+  workstream: string;
+  title: string;
+  owner: { id: string; name: string };
+  canApprove: boolean;
+  joinedAt: string | null;
+  fullAccess: boolean;
+  /** The chat's agent provider; absent from an older orchestrator (then 'claude-chat' is assumed). */
+  provider?: string;
+}
+
+/** A chat the caller was removed from or left in the last 7 days (PR 7; absent before it). */
+export interface ChatMembershipEnded {
+  memberId: string;
+  projectId: string;
+  workstream: string;
+  /** Never from the server (a former member mustn't see a rename): the browser fills in the title it last had. */
+  title?: string;
+  owner: { id: string; name: string };
+  status: 'removed' | 'left';
+  endedAt: string;
+}
+
+const chatMembersPath = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/chat/members`;
+
+/** The box's summary of a chat (POST …/chat/summary): its suggested name, the summary, and how many messages it read. */
+export interface ChatSummaryAnswer { title: string | null; summary: string; messages: number | null; earlierLeftOut: boolean }
+
+export const chatPeopleApi = {
+  /** Who is in a chat; 404 when the caller can't reach it or its owner's flag is off. */
+  list: (projectId: string, workstream: string): Promise<ChatPeopleAnswer> =>
+    api.get(chatMembersPath(projectId), { params: { workstream } }).then(r => r.data),
+  /** The chat's people-only messages, oldest first. */
+  peopleMessages: (projectId: string, workstream: string): Promise<PeopleOnlyMessage[]> =>
+    api.get(`/api/projects/${encodeURIComponent(projectId)}/chat/people-messages`, { params: { workstream } })
+      .then(r => (Array.isArray(r.data?.messages) ? r.data.messages : [])),
+  /** Posts one to the people in the chat: it never wakes the box or starts a turn. */
+  postPeopleMessage: (projectId: string, workstream: string, text: string, sendId: string): Promise<PeopleOnlyMessage> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/people-messages`, { workstream, text, sendId }).then(r => r.data.message),
+  /** Invite by termag account email. A Full access chat needs `fullAccessAck`, else 409 `full-access-ack`. */
+  invite: (projectId: string, workstream: string, emails: string[], fullAccessAck: boolean): Promise<{ invited: ChatMemberView[]; refused: Array<{ email: string; code: ChatInviteRefusal }> }> =>
+    api.post(chatMembersPath(projectId), { workstream, emails, ...(fullAccessAck ? { fullAccessAck: true } : {}) }).then(r => r.data),
+  /** The owner's Can approve switch on one person. A member's message always wakes the box (#2706: no Can wake). */
+  setSwitches: (projectId: string, memberId: string, body: { canApprove: boolean }): Promise<ChatMemberView> =>
+    api.patch(`${chatMembersPath(projectId)}/${encodeURIComponent(memberId)}`, body).then(r => r.data),
+  /** The owner withdraws an invite or removes a member; a member leaves. */
+  remove: (projectId: string, memberId: string): Promise<{ status: 'withdrawn' | 'removed' | 'left' }> =>
+    api.delete(`${chatMembersPath(projectId)}/${encodeURIComponent(memberId)}`, { data: {} }).then(r => r.data),
+  invites: (): Promise<ChatInviteView[]> =>
+    api.get('/api/chat-invites').then(r => (Array.isArray(r.data?.invites) ? r.data.invites : [])),
+  accept: (memberId: string): Promise<{ projectId: string; workstream: string }> =>
+    api.post(`/api/chat-invites/${encodeURIComponent(memberId)}/accept`, {}).then(r => r.data),
+  decline: (memberId: string): Promise<{ status: string }> =>
+    api.post(`/api/chat-invites/${encodeURIComponent(memberId)}/decline`, {}).then(r => r.data),
+  memberships: (): Promise<{ chats: ChatMembershipView[]; ended: ChatMembershipEnded[] }> =>
+    api.get('/api/chat-memberships').then(r => ({
+      chats: Array.isArray(r.data?.chats) ? r.data.chats : [],
+      ended: Array.isArray(r.data?.ended) ? r.data.ended : [],
+    })),
+  /**
+   * A summary of the chat for a new shared chat: written
+   * on the owner's box, off the chat (never a turn). The owner's; up to two minutes.
+   */
+  summary: (projectId: string, workstream: string, focus: string): Promise<ChatSummaryAnswer> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/summary`, { workstream, ...(focus ? { focus } : {}) }, { timeout: 130_000 }).then(r => r.data),
+  /** Start the new chat from the summary the owner read, with the people invited into it. Same refusals as invite, and `nobody-invited`. */
+  fromSummary: (projectId: string, body: { workstream: string; title: string; summary: string; emails: string[]; fullAccessAck: boolean }): Promise<{ workstream: string; title: string; invited: ChatMemberView[]; refused: Array<{ email: string; code: ChatInviteRefusal }> }> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/from-summary`, { ...body, fullAccessAck: body.fullAccessAck || undefined }).then(r => r.data),
+  /** The composer's typing heartbeat: every 3 s while it has text, and `false` once when it empties or sends. */
+  presence: (projectId: string, workstream: string, typing: boolean): Promise<void> =>
+    api.post(`/api/projects/${encodeURIComponent(projectId)}/chat/presence`, { workstream, typing }).then(() => undefined),
+};
+
+/** Who a people search is for (GET /api/users/search `for`): `chat-invite`, people multiplayer chat is on for. */
+export type PeopleAudience = 'chat-invite';
+
 export const usersApi = {
-  /** Up to 8 people whose email, name or username starts with `q`; [] under 2 characters. */
-  search: (q: string): Promise<PersonMatch[]> =>
-    api.get('/api/users/search', { params: { q } }).then(r => r.data.people),
+  /**
+   * Up to 8 people whose email, name or username starts with `q`; [] under 2 characters. For `chat-invite`, only
+   * people multiplayer chat is on for.
+   */
+  search: (q: string, audience?: PeopleAudience): Promise<PersonMatch[]> =>
+    api.get('/api/users/search', { params: { q, ...(audience ? { for: audience } : {}) } }).then(r => r.data.people),
+  /** Of these addresses (the browser's recent people), the termag accounts the audience may be offered, in that order. */
+  known: (emails: string[], audience: PeopleAudience): Promise<PersonMatch[]> =>
+    api.get('/api/users/search', { params: { for: audience, emails: emails.join(',') } }).then(r => r.data.people),
+  /** Where a person's Slack profile photo is (GET /api/users/:id/photo): the image, or 404 without one. */
+  photoUrl: (userId: string): string => `${api.defaults.baseURL}/api/users/${encodeURIComponent(userId)}/photo`,
+  /** The photo of the termag user who connected this GitHub login, for the review pages. */
+  githubPhotoUrl: (login: string): string => `${api.defaults.baseURL}/api/users/github/${encodeURIComponent(login)}/photo`,
 };
 
 export const previewSharesApi = {
@@ -1552,6 +2172,7 @@ export interface CredentialsStatus {
     boxGate: BoxGateState;
   };
   // The person's own Fireworks API key: absent from an older orchestrator.
+  vercel?: { available: boolean; key: { hint: string; updatedAt: string } | null };
   fireworks?: {
     available: boolean;
     // A box is refused without a key of the person's own (fireworks-own-key-required-enabled).
@@ -1584,6 +2205,8 @@ export const credentialsApi = {
   recheckGithub: (): Promise<void> => api.post('/api/credentials/github/recheck').then(() => undefined),
   saveFireworksKey: (key: string): Promise<{ owner: string | null; account: string | null; expireTime: string | null }> =>
     api.put('/api/credentials/fireworks', { key }).then(r => r.data),
+  saveVercelKey: (key: string): Promise<void> => api.put('/api/credentials/vercel', { key }).then(() => undefined),
+  removeVercelKey: (): Promise<void> => api.delete('/api/credentials/vercel').then(() => undefined),
   removeFireworksKey: (): Promise<void> => api.delete('/api/credentials/fireworks').then(() => undefined),
 };
 
@@ -1608,6 +2231,9 @@ export interface McpConnector {
   // list could not be loaded), or null: the broker refuses its calls, and
   // Settings shows this instead of Connect. Absent from an older orchestrator.
   blocked?: string | null;
+  // What termag's mcp-tool-policy does to its tools: the broker refuses some
+  // ('limited') or all ('blocked') of them. Null or absent when none.
+  toolPolicy?: 'limited' | 'blocked' | null;
   updatedAt: string;
   // oauth only: the server is on the user's mcp-oauth-loopback-servers list, so its
   // sign-in ends on a localhost page whose address is pasted into Settings.
@@ -1768,6 +2394,8 @@ export interface PrGroupSuggestion {
 }
 /** What the group routes take for a member, in review order. */
 export interface PrGroupMemberInput { repo: string; number: number; note?: string | null }
+/** What the box did with a review session's checkout (routes/prs.ts reviewCheckout, services/reviewCheckout.ts). */
+export interface ReviewCheckoutResult { head: string; at: string; moved: boolean; kept?: 'ahead' | 'changes' | 'diverged' }
 export type PrPipelineResponse =
   | { connected: false }
   | {
@@ -1782,6 +2410,12 @@ export type PrPipelineResponse =
       mergedWindowDays?: number;
       fetchedAt: string;
       notes: string[];
+      /**
+       * What could not be read this time (a GitHub search that did not answer, the boxes' branches, or
+       * the merged-head check a pushed branch needed): the list may be short, not empty, and `notes`
+       * says so in words. Absent from older backends.
+       */
+      incomplete?: PrListPart[];
       /** Which repository each workstream is a checkout of, when its box said; absent from older backends. */
       checkouts?: PrCheckout[];
       /** Rows the user deferred, by overlay row key (absent from an older backend). */
@@ -1795,6 +2429,8 @@ export type PrPipelineResponse =
       /** Suggested review groups; absent from older backends, empty with the flag off. */
       suggestions?: PrGroupSuggestion[];
     };
+/** A part of GET /api/prs that can go unread while the rest answers (backend routes/prs.ts IncompletePart). */
+export type PrListPart = 'authored' | 'review' | 'merged' | 'branches' | 'merged_heads';
 /** A row put off until `until` (ISO): out of "Needs you" and the PRs tile till then. */
 export interface PrDeferral { key: string; until: string }
 export interface PrBakeRun { url: string; status: string; event: string; createdAt: string | null }
@@ -1898,10 +2534,40 @@ export interface PrThread {
   total?: number;
 }
 
+/** A PR a session follows: termag sends the session an update when it changes. */
+export type FollowInstruction = 'act' | 'tell';
+export interface SessionFollow {
+  repo: string;
+  number: number;
+  instruction: FollowInstruction;
+  source: 'opened' | 'manual';
+  since: string;
+  checkedAt: string | null;
+  deliveredAt: string | null;
+  /** Changes seen and not sent yet. */
+  waiting: number;
+}
+export interface SessionFollows { canFollow: boolean; follows: SessionFollow[] }
+
+/** The Following chip's API, behind session-follow-enabled: off, every call answers 404 follow_disabled. */
+export const followsApi = {
+  list: (projectId: string, workstream: string): Promise<SessionFollows> =>
+    api.get('/api/follows', { params: { projectId, workstream } }).then(r => r.data),
+  follow: (projectId: string, workstream: string, repo: string, number: number, instruction?: FollowInstruction): Promise<{ follows: SessionFollow[] }> =>
+    api.put('/api/follows', { projectId, workstream, repo, number, ...(instruction ? { instruction } : {}) }).then(r => r.data),
+  setInstruction: (projectId: string, workstream: string, repo: string, number: number, instruction: FollowInstruction): Promise<{ follows: SessionFollow[] }> =>
+    api.patch('/api/follows', { projectId, workstream, repo, number, instruction }).then(r => r.data),
+  unfollow: (projectId: string, workstream: string, repo: string, number: number): Promise<{ follows: SessionFollow[] }> =>
+    api.delete('/api/follows', { data: { projectId, workstream, repo, number } }).then(r => r.data),
+};
+
 export const prsApi = {
   // `poll=1`: the pipeline poll, left out of network recording
   // (observability.ts NETWORK_URL_BLOCKLIST); /api/prs/... actions stay recorded.
-  list: (): Promise<PrPipelineResponse> => api.get('/api/prs', { params: { poll: 1 } }).then(r => r.data),
+  // `refresh`: read from GitHub now and wait for it, instead of serving the backend's
+  // memoized answer: an explicit retry after a partial one (backend routes/prs.ts).
+  list: (refresh = false): Promise<PrPipelineResponse> =>
+    api.get('/api/prs', { params: { poll: 1, ...(refresh ? { refresh: 1 } : {}) } }).then(r => r.data),
   /** Bakes main's orchestrator image; the bake deploys itself (publish-ami.yml). */
   bake: (): Promise<{ ok: true; workflowUrl: string }> => api.post('/api/prs/bake').then(r => r.data),
   /** Defers a row (its rowParam key) for `days`; deferring a deferred row adds the days to its end. */
@@ -1916,9 +2582,16 @@ export const prsApi = {
    * `provider`: its agent instead of main's; a review chat's, with simple-ui-review-chat-enabled. `copyOf`: a review
    * chat beside that session (a workstream of the project), on a branch of its own off the session's branch.
    */
-  // `copyKeepsLink`: a copy of your own PR's session, which keeps the PR's link (routes/prs.ts prWorkstreamCopy).
+  // `copyKeepsLink`: a review chat of your own PR, which leaves the PR's link where it is when it's a copy of a session
+  // or on a branch the box made it (routes/prs.ts prWorkstreamCopy, prWorkstreamOwnBranch).
   newWorkstream: (repo: string, number: number, projectId: string, name: string, prompt?: string, provider?: string, copyOf?: string, copyKeepsLink?: boolean): Promise<{ id: string; name: string; branch: string; sessionLaunchWarnings?: string[] }> =>
-    api.post(`${prPath(repo, number)}/workstream`, { projectId, name, ...(prompt?.trim() ? { prompt } : {}), ...(provider ? { provider } : {}), ...(copyOf ? { copyOf, ...(copyKeepsLink ? { copyKeepsLink: true } : {}) } : {}) }, { timeout: 630_000 }).then(r => r.data),
+    api.post(`${prPath(repo, number)}/workstream`, { projectId, name, ...(prompt?.trim() ? { prompt } : {}), ...(provider ? { provider } : {}), ...(copyOf ? { copyOf } : {}), ...(provider && copyKeepsLink ? { copyKeepsLink: true } : {}) }, { timeout: 630_000 }).then(r => r.data),
+  /**
+   * Brings a review session's checkout to the PR's head as GitHub has it now (routes/prs.ts reviewCheckout):
+   * `at` is HEAD after, `kept` why it stayed (commits or changes of its own, or a rebase from a head the PR never had).
+   */
+  reviewCheckout: (repo: string, number: number, projectId: string, workstream: string): Promise<ReviewCheckoutResult> =>
+    api.post(`${prPath(repo, number)}/review-checkout`, { projectId, workstream }, { timeout: 250_000 }).then(r => r.data),
   /** A new review group, its members in review order (each checked against GitHub). */
   createGroup: (name: string, members: PrGroupMemberInput[] = []): Promise<{ id: string }> =>
     api.post('/api/prs/groups', { name, members }).then(r => r.data),
@@ -1953,6 +2626,81 @@ export const prsApi = {
   /** Posts a conversation comment on the PR, as the user. */
   comment: (repo: string, number: number, body: string): Promise<{ url: string | null }> =>
     api.post(`${prPath(repo, number)}/comment`, { body }).then(r => r.data),
+};
+
+// PR receipts, behind pr-receipts-enabled: what
+// the agent runs behind a PR cost, beside how it went. `cost` / `usd` are null unless the viewer authored the PR.
+export type PrReceiptOutcome = 'clean' | 'helped' | 'fixed' | 'settling' | 'closed' | 'open' | 'unread';
+export interface PrReceiptChat { workstreamId: string | null; projectId: string | null; name: string | null; kind: string; usd: number }
+export interface PrReceipt {
+  repo: string; number: number; state: string; mergedAt: string | null; closedAt: string | null; settled: boolean;
+  outcome: PrReceiptOutcome; agent: boolean;
+  cost: { usd: number; byModel: Array<{ model: string; usd: number; share: number }>; byKind: Record<string, number>; chats: PrReceiptChat[] } | null;
+  /** The review and CI signals; null until termag has read them (an open PR's, or an old merge's it never did). */
+  signals: {
+    reviewRounds: number; bugbotFindings: number; botFindings: number; humanChangeRequests: number; humanCommits: number;
+    /** The run ledger's reading (runLedger/outcomes.ts signalsOf): null when CI hadn't finished or wasn't read. */
+    ciFirstPush: 'pass' | 'fail' | null; ciReruns: number;
+  } | null;
+  /** Later PRs that fixed, reverted or blamed it, known whether or not the signals were read. */
+  links: { verifiedFix: boolean; blameCandidate: boolean };
+  leavesOut: string[];
+}
+export interface PrReceiptSummary { agent: boolean; usd: number | null; outcome: PrReceiptOutcome }
+
+export const prReceiptsApi = {
+  /** One PR's receipt; 404 when the flag is off, termag hasn't read the PR, or it isn't the caller's. */
+  get: (repo: string, number: number): Promise<PrReceipt> => api.get(`${prPath(repo, number)}/receipt`).then(r => r.data),
+  /** Up to 100 PRs' summaries, by "owner/name#n" (lowercase); a PR termag hasn't read, or not the caller's, is left out. */
+  summaries: (keys: readonly string[]): Promise<Record<string, PrReceiptSummary>> =>
+    api.get('/api/prs/receipts', { params: { prs: keys.join(',') } }).then(r => r.data),
+};
+
+export type DecisionStatus = 'open' | 'approved' | 'overridden' | 'superseded' | 'moot' | 'escalated';
+export type DecisionReversible = 'yes' | 'no' | 'costly';
+export interface DecisionEntry {
+  id: string;
+  title: string;
+  status: DecisionStatus;
+  decidedBy: 'agent' | 'user' | 'person';
+  decidedByModel?: string;
+  reversible: DecisionReversible;
+  affects: string;
+  logged: string;
+  context: string;
+  options: string[];
+  choice: string;
+  ifOverridden: string;
+  supersededBy?: string | null;
+  revised?: string | null;
+  note?: string | null;
+}
+export interface DecisionFile {
+  pr: number;
+  repo: string;
+  branch: string;
+  thread: string | null;
+  space: string;
+  path: string;
+  etag: string | null;
+  entries: DecisionEntry[];
+  canVerdict?: boolean;
+  threadProjectId?: string | null;
+  threadWorkstream?: string | null;
+  threadMessages?: number;
+  lastReplyAt?: string | null;
+}
+export interface DecisionListEntry extends DecisionEntry { repo: string; number: number }
+const decisionPrPath = (repo: string, number: number, suffix: string, projectId?: string) =>
+  `${prPath(repo, number)}/${suffix}${projectId ? `?project=${encodeURIComponent(projectId)}` : ''}`;
+
+export const decisionsApi = {
+  get: (repo: string, number: number, projectId?: string): Promise<DecisionFile> =>
+    api.get(decisionPrPath(repo, number, 'decisions', projectId)).then(r => r.data),
+  project: (projectId: string): Promise<{ space: string; entries: DecisionListEntry[] }> =>
+    api.get(`/api/decisions/project/${encodeURIComponent(projectId)}`).then(r => r.data),
+  verdict: (repo: string, number: number, body: { id: string; status: DecisionStatus; etag: string | null }, projectId?: string): Promise<DecisionFile> =>
+    api.post(decisionPrPath(repo, number, 'decisions/verdict', projectId), body).then(r => r.data),
 };
 
 // ── Daily briefing ──────────────────────────────────
@@ -2000,6 +2748,11 @@ export interface LedgerTotals {
   switches: number;
   waitingNow: number;
   prsNeedingAttention: number;
+  /**
+   * Unread parts whose rows can reach an attention lane (backend routes/prs.ts `incomplete`): the
+   * PR count is a floor. Absent from older backends and when none of those was unread.
+   */
+  prsIncomplete?: string[];
   keptCheckouts: number;
   offlineBoxes: number;
 }
@@ -2049,7 +2802,7 @@ export interface BriefingSchedule {
 export interface AutomationRunView {
   id: string;
   automationId: string;
-  trigger: 'schedule' | 'manual' | string;
+  trigger: 'schedule' | 'manual' | 'webhook' | string;
   scheduledFor: string;
   state: 'pending' | 'running' | 'done' | 'blocked' | 'needs_input' | 'failed' | 'skipped' | string;
   reason: string | null;
@@ -2057,6 +2810,7 @@ export interface AutomationRunView {
   workstreamId: string | null;
   workstream: string | null;
   instanceId: string | null;
+  executionProjectId?: string | null;
   chatSessionId: string | null;
   summary: string | null;
   branch: string | null;
@@ -2076,6 +2830,49 @@ export interface AutomationRunView {
   durationSec: number | null;
   /** Why the run's space step was skipped or failed (a refusal code or transfer error); null = synced or no space. Absent before the space-folder backend. */
   spaceSyncError?: string | null;
+  /** Kept in its automation's project (Keep in project): keepRuns never retires it. */
+  keptAt?: string | null;
+}
+/**
+ * One of an automation's triggers: a
+ * schedule, or an incoming webhook, whose URL here has its secret masked (the
+ * owner reads the whole one with automationsApi.triggerUrl).
+ */
+export interface AutomationTriggerView {
+  id: string;
+  kind: 'schedule' | 'webhook' | string;
+  spec: string;
+  /** The trigger in words: `every 30 min (UTC)`, `incoming webhook`. */
+  words: string;
+  cron: string | null;
+  timezone: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  url?: string | null;
+  revokedAt?: string | null;
+  settleSeconds?: number | null;
+  lastEventAt?: string | null;
+}
+/** A webhook trigger's whole URL, secret included: in the answers to add, rotate and GET …/url only. */
+export interface MintedHookUrl { triggerId: string; url: string; /** The server's note on a webhook that cannot start a run yet (an automation that does not wake its box). */ warning?: string }
+/** One call an incoming webhook accepted, and what became of it (backend services/automations/events.ts). */
+export interface AutomationEventView {
+  id: string;
+  triggerId: string | null;
+  kind: string;
+  receivedAt: string;
+  state: 'queued' | 'started' | 'merged' | 'skipped' | string;
+  reason: string | null;
+  /** In words: "started run-… → done", "merged into …", "waiting (…)", "skipped: …". */
+  outcome: string;
+  /** `name` is the run's log name; `workstream` its conversation's, null once its worktree is gone. */
+  run: { id: string; name: string; state: string; reason: string | null; workstream: string | null } | null;
+  contentType: string | null;
+  bytes: number;
+  /** Later calls that repeated this one and started nothing; lastRepeatAt is when the last came. */
+  repeats?: number;
+  lastRepeatAt?: string | null;
+  preview: string;
 }
 /** An automation's stored effort; null (or absent) = the provider's default. */
 export type AutomationEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -2084,11 +2881,17 @@ export interface AutomationView {
   projectId: string;
   projectName: string;
   instanceId: string | null;
+  runBox?: string | null;
   repoUrl: string | null;
   defaultBranch: string | null;
-  schedule: string;
-  timezone: string;
+  /** The first schedule trigger's cron and zone; null for an automation with no schedule (an incoming webhook only). */
+  schedule: string | null;
+  timezone: string | null;
+  /** Every trigger, ORed, and them in words; absent from servers before triggers. */
+  triggers?: AutomationTriggerView[];
+  triggersLabel?: string;
   prompt: string;
+  kind?: 'chat' | 't3';
   tier: 'full' | 'read' | string;
   enabled: boolean;
   prOnChange: boolean;
@@ -2119,28 +2922,43 @@ export interface AutomationView {
   model?: string | null;
   backend?: string | null;
   effort?: AutomationEffort | null;
+  /** effort-choice-enabled for the owner and box: the page offers an Effort select (backend services/effortChoice.ts). */
+  effortChoice?: boolean;
+  /** automation-incoming-webhooks-enabled for the owner and box: the page offers Add and Rotate only while it is (backend services/automations/incomingWebhookFlag.ts). */
+  incomingWebhooks?: boolean;
+  /** The levels its model takes (none on Fireworks); absent from servers before the effort choice. */
+  efforts?: AutomationEffort[];
   /** The folder of spaceName the automation lives in, fixed by the server (`.termag/automations/<id>`), no leading or trailing slash. */
   spaceFolder?: string | null;
   pausedReason: string | null;
   consecutiveFailures: number;
   /** Wakes of its box EC2 refused in a row, since when and the last error; null while its starts take (absent from older servers). */
   boxStartFailures?: { count: number; since: string | null; lastError: string | null } | null;
+  /** The runs kept in its project (Keep in project), by workstream name. */
+  keptRuns?: string[];
+  /** Where it lives: the project it belongs to, or none, and which notes choice its space is. */
+  userProjectId?: string | null;
+  userProjectName?: string | null;
+  notes?: 'project' | 'mine' | 'box' | 'space';
   nextRunAt: string | null;
   next: string[];
   lastRun: AutomationRunView | null;
+  /** Whether the viewer sees its runs' conversations and webhook events: its owner and sharees do, a team project's other members don't (runs then lack the fields that lead to them). Absent from an older server. */
+  runDetails?: boolean;
   createdAt: string;
   updatedAt: string;
   owner: boolean;
   archived: boolean;
 }
 export interface AutomationSettings {
+  runBox?: string;
   schedule?: string; timezone?: string; prompt?: string; tier?: 'full' | 'read'; enabled?: boolean; prOnChange?: boolean;
   wakeBox?: boolean; notifySlack?: boolean; maxRunMinutes?: number; keepRuns?: number; spaceName?: string | null;
   alertPrefix?: string | null; alertRegex?: string | null; alertTarget?: string; healthAlerts?: boolean;
   // Sent only to a server that has them (automationsApi.options() is not null). No spaceFolder: the server fixes it.
   provider?: string; model?: string | null; effort?: AutomationEffort | null;
   /** With model: what the next run starts on (utils/automationModel.ts); null is Claude's default backend, whose model is a tier. */
-  backend?: 'fireworks' | null;
+  backend?: 'fireworks' | 'vercel' | 'codex' | null;
 }
 /** One provider an automation may run on, as GET /api/automations/options evaluates it for the viewer (and a box). */
 export interface AutomationProviderOption {
@@ -2257,7 +3075,7 @@ export const automationsApi = {
         throw err;
       }),
   get: (id: string): Promise<AutomationView & { runs: AutomationRunView[] }> => api.get(`/api/automations/${encodeURIComponent(id)}`).then(r => r.data),
-  create: (data: AutomationSettings & { name: string; instanceId: string; repoUrl?: string | null; defaultBranch?: string | null; replaySessionId?: string | null; claudeModel?: 'opus' | 'sonnet' | 'haiku' | null; backend?: 'fireworks'; model?: string }):
+  create: (data: AutomationSettings & { name: string; instanceId: string; repoUrl?: string | null; defaultBranch?: string | null; replaySessionId?: string | null; claudeModel?: 'opus' | 'sonnet' | 'haiku' | null; backend?: 'fireworks' | 'vercel' | 'codex' | null; model?: string }):
     Promise<{ project: Project; automation: AutomationView; next: string[] }> => api.post('/api/automations', data).then(r => r.data),
   preview: (data: { schedule: string; timezone: string; wakeBox?: boolean; maxRunMinutes?: number }): Promise<SchedulePreview> =>
     api.post('/api/automations/preview', data).then(r => r.data),
@@ -2266,8 +3084,23 @@ export const automationsApi = {
   stopRun: (id: string, runId: string): Promise<{ ok: boolean }> => api.post(`/api/automations/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/stop`).then(r => r.data),
   /** runId: the run's id, or its workstream's. */
   retireRun: (id: string, runId: string): Promise<{ ok: boolean }> => api.post(`/api/automations/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/retire`).then(r => r.data),
+  /** Keep a run in its automation's project, or stop (under automations-rework-enabled). */
+  keepRun: (id: string, runId: string, kept: boolean): Promise<{ ok: boolean; kept: boolean }> => api.post(`/api/automations/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}/keep`, { kept }).then(r => r.data),
   memory: (id: string): Promise<{ path: string; content: string | null }> => api.get(`/api/automations/${encodeURIComponent(id)}/memory`).then(r => r.data),
   remove: (id: string): Promise<unknown> => api.delete(`/api/automations/${encodeURIComponent(id)}`).then(r => r.data),
+  /** A new incoming webhook; the answer is the only place its URL is whole, apart from triggerUrl. */
+  addWebhook: (id: string, settle?: string): Promise<MintedHookUrl> =>
+    api.post(`/api/automations/${encodeURIComponent(id)}/triggers`, { kind: 'webhook', ...(settle ? { settle } : {}) }).then(r => r.data),
+  rotateTrigger: (id: string, triggerId: string): Promise<MintedHookUrl> =>
+    api.post(`/api/automations/${encodeURIComponent(id)}/triggers/${encodeURIComponent(triggerId)}/rotate`).then(r => r.data),
+  revokeTrigger: (id: string, triggerId: string): Promise<unknown> =>
+    api.post(`/api/automations/${encodeURIComponent(id)}/triggers/${encodeURIComponent(triggerId)}/revoke`).then(r => r.data),
+  triggerUrl: (id: string, triggerId: string): Promise<MintedHookUrl> =>
+    api.get(`/api/automations/${encodeURIComponent(id)}/triggers/${encodeURIComponent(triggerId)}/url`).then(r => r.data),
+  removeTrigger: (id: string, triggerId: string): Promise<unknown> =>
+    api.delete(`/api/automations/${encodeURIComponent(id)}/triggers/${encodeURIComponent(triggerId)}`).then(r => r.data),
+  events: (id: string): Promise<{ events: AutomationEventView[]; webhookRunsPerHour: number }> =>
+    api.get(`/api/automations/${encodeURIComponent(id)}/events?poll=1`).then(r => r.data),
 };
 
 export const briefingsApi = {
@@ -2297,6 +3130,29 @@ export interface SpaceView {
   readOnly?: boolean;
   /** People in the space, invites not counted; in the list (GET /api/spaces) only. */
   memberCount?: number;
+}
+/** files/copy-to's dry run: the files it would copy (and their bytes), how many are already there (null: too many there to count), and the memory it leaves. */
+export interface SpaceCopyPlan { files: number; bytes: number; existing: number | null; memory: number }
+/** sessions/move-to's dry run: the project's sessions it moves, those that stay and why, and what its memory copy would do. */
+export interface SessionMovePlan {
+  sessions: number;
+  stay: { otherProjects: number; automationRuns: number; otherPeople: number };
+  /** `notLoaded`: a prompt kept beside Project files' own, as a memory, over the 8 KiB a memory loads. */
+  /** `pushedOut`: Project files' own memories that stop loading once the copies land; `skipped`: what a run would leave out. */
+  memory: { files: number; copy: number; keptBoth: number; same: number; notLoaded?: number; pushedOut?: number; skipped?: Array<{ path: string; reason: string }> };
+}
+/** What sessions/move-to did: the sessions moved, and the memory copied, kept beside Project files' own, or already there. */
+export interface SessionMoveResult {
+  moved: number;
+  memory: { copied: number; keptBoth: number; same: number; notLoaded?: number; skipped: Array<{ path: string; reason: 'exists' | 'changed' | 'too_large' | 'gone' }> };
+}
+/** One page of files/copy-to: never a replace, never the source touched. */
+export interface SpaceCopyPage {
+  copied: number;
+  skipped: Array<{ path: string; reason: 'exists' | 'changed' | 'too_large' | 'gone' | 'decision' }>;
+  total: number;
+  done: boolean;
+  after: string | null;
 }
 export interface SpaceTreeDir { name: string; path: string }
 export interface SpaceTreeFile { name: string; path: string; size: number; modifiedAt: string | null; etag?: string; shared?: boolean }
@@ -2409,7 +3265,8 @@ export const spacesApi = {
   /** One space, as the caller may see it; 404 when they can't (and for no such space). */
   get: (space: string): Promise<{ space: SpaceView }> => api.get(sp(space)).then(r => r.data),
 
-  members: (space: string): Promise<{ members: SpaceMember[]; invites: SpaceInvite[] }> =>
+  /** `managedBy`: a team project's Project files, whose members are the project's (changes answer 409 managed_by_project). */
+  members: (space: string): Promise<{ members: SpaceMember[]; invites: SpaceInvite[]; managedBy?: { projectId: string; name: string } | null }> =>
     api.get(`${sp(space)}/members`).then(r => r.data),
   addMember: (space: string, email: string, role: string): Promise<{ member?: SpaceMember; invite?: SpaceInvite }> =>
     api.post(`${sp(space)}/members`, { email, role }).then(r => r.data),
@@ -2457,6 +3314,18 @@ export const spacesApi = {
    */
   moveTo: (space: string, body: { path: string; toSpace: string; toPath?: string; ifMatch?: string; force?: boolean }): Promise<{ ok: boolean; moved: number; to: { space: string; path: string } }> =>
     api.post(`${sp(space)}/files/move-to`, body).then(r => r.data),
+  /** What copying this space's files into `toSpace` would do (POST /:space/files/copy-to, dryRun). */
+  copyPlan: (space: string, toSpace: string): Promise<SpaceCopyPlan> =>
+    api.post(`${sp(space)}/files/copy-to`, { toSpace, dryRun: true }).then(r => r.data),
+  /** One page of that copy, after `after` (null to start); send the answer's `after` back until `done`. */
+  copyTo: (space: string, toSpace: string, after: string | null): Promise<SpaceCopyPage> =>
+    api.post(`${sp(space)}/files/copy-to`, { toSpace, ...(after !== null ? { after } : {}) }).then(r => r.data),
+  /** What moving `userProject`'s sessions in this space to `toSpace`, with the space's memory, would do (POST /:space/sessions/move-to, dryRun). */
+  sessionMovePlan: (space: string, toSpace: string, userProject: string): Promise<SessionMovePlan> =>
+    api.post(`${sp(space)}/sessions/move-to`, { toSpace, userProject, dryRun: true }).then(r => r.data),
+  /** That move: only into the project's Project files; a re-run moves and copies nothing twice. */
+  moveSessions: (space: string, toSpace: string, userProject: string): Promise<SessionMoveResult> =>
+    api.post(`${sp(space)}/sessions/move-to`, { toSpace, userProject }).then(r => r.data),
   removeFiles: (space: string, path: string, recursive = false): Promise<{ ok: boolean; deleted: number; failed: string[] }> =>
     api.delete(`${sp(space)}/files`, { params: { path, ...(recursive ? { recursive: '1' } : {}) } }).then(r => r.data),
   /** The file's version; null (a 304) while it is still `etag`. A removed file rejects with 404 `file_not_found`. */
@@ -2476,3 +3345,312 @@ export const spacesApi = {
   sharedView: (space: string, path: string): Promise<SpaceViewUrl> =>
     api.post('/api/shared-files/view', { space, path }).then(r => r.data),
 };
+
+/** A page comment's author: `box` names the box whose agent wrote it, with its owner's role. */
+export interface PageCommentAuthor { userId: string; name: string; box?: string }
+export interface PageCommentView { id: string; author: PageCommentAuthor; body: string; createdAt: string; canRemove: boolean }
+/** A thread on a page (backend services/pageComments/pageComments.ts ThreadView); the anchor is the frame protocol's. */
+export interface PageThreadView extends PageCommentView {
+  path: string;
+  anchor: import('../pageComments/frameProtocol').PageAnchor | null;
+  resolved: { at: string; by: PageCommentAuthor } | null;
+  /** Sent to an agent session (page-comments-send-enabled): the sender alone sees which session and the batch. */
+  sent?: PageThreadSent | null;
+  replies: PageCommentView[];
+}
+export interface PageThreadSent {
+  at: string;
+  by: PageCommentAuthor;
+  to: { name: string; projectId?: string; workstream?: string };
+  state: 'working' | 'replied' | 'done';
+  batch?: string;
+}
+/** `canSend`: the person may send this page's threads to an agent (an editor or owner, page-comments-send-enabled on). */
+export interface PageCommentsList { threads: PageThreadView[]; canComment: boolean; canModerate: boolean; canSend?: boolean; writerBox?: string | null }
+/** Where a send goes: one of the person's agent sessions, and the name their composer gives it. */
+export interface PageCommentSendTo { projectId: string; workstream: string; name: string }
+
+/** An inbox item's writer (backend services/commentNotifications/inboxView.ts): a person, or a box's agent. */
+export interface InboxActor {
+  userId: string;
+  name: string;
+  /** Set for an agent: whether it's the viewer's own, and its box's name. */
+  agent?: { mine: boolean; box: string | null };
+}
+
+/** One inbox item: one thread, however many comments came in it since it was read. */
+export interface InboxItem {
+  id: string;
+  /** `reply` (in a thread you're in) or `new-thread` (on a page in a space you own). */
+  reason: string;
+  unread: boolean;
+  count: number;
+  at: string;
+  actors: InboxActor[];
+  space: string;
+  path: string;
+  thread: string;
+  startedBy: InboxActor;
+  yourThread: boolean;
+  resolved: boolean;
+  quote: string | null;
+  body: string;
+  bodyBy: InboxActor | null;
+}
+
+export interface InboxList {
+  unread: number;
+  /** The Inbox switch: off, the bell counts nothing. */
+  inbox: boolean;
+  items: InboxItem[];
+}
+
+/** The inbox behind the bell, behind comment-notifications-enabled. */
+export const notificationsApi = {
+  list: (): Promise<InboxList> => api.get('/api/notifications').then(r => r.data),
+  read: (id: string): Promise<{ unread: number }> => api.post(`/api/notifications/${encodeURIComponent(id)}/read`).then(r => r.data),
+  /** Every item read, or only one page's. */
+  readAll: (page?: { space: string; path: string }): Promise<{ marked: number; unread: number }> =>
+    api.post('/api/notifications/read', page ?? {}).then(r => r.data),
+  saveSettings: (s: { inbox: boolean }): Promise<{ settings: { inbox: boolean } }> => api.patch('/api/notifications/settings', s).then(r => r.data),
+};
+
+/** Comments pinned to parts of a space's HTML pages, behind page-comments-enabled. */
+export const pageCommentsApi = {
+  list: (space: string, path: string): Promise<PageCommentsList> =>
+    api.get(`${sp(space)}/comments`, { params: { path } }).then(r => r.data),
+  add: (space: string, path: string, anchor: unknown, body: string): Promise<{ thread: PageThreadView }> =>
+    api.post(`${sp(space)}/comments`, { path, anchor, body }).then(r => r.data),
+  reply: (space: string, id: string, body: string): Promise<{ thread: PageThreadView }> =>
+    api.post(`${sp(space)}/comments/${encodeURIComponent(id)}/replies`, { body }).then(r => r.data),
+  resolve: (space: string, id: string): Promise<{ thread: PageThreadView }> =>
+    api.post(`${sp(space)}/comments/${encodeURIComponent(id)}/resolve`).then(r => r.data),
+  reopen: (space: string, id: string): Promise<{ thread: PageThreadView }> =>
+    api.post(`${sp(space)}/comments/${encodeURIComponent(id)}/reopen`).then(r => r.data),
+  remove: (space: string, id: string): Promise<{ ok: true; removed: number }> =>
+    api.delete(`${sp(space)}/comments/${encodeURIComponent(id)}`).then(r => r.data),
+  /** Marks the open threads among `threads` sent to `to`. */
+  send: (space: string, path: string, threads: string[], to: PageCommentSendTo, headings: Record<string, string>, lines?: Record<string, string>, kinds?: Record<string, string>): Promise<{ batch: string; threads: PageThreadView[]; skipped: string[]; message: string }> =>
+    api.post(`${sp(space)}/comments/send`, {
+      path, threads, to, headings,
+      ...(lines && Object.keys(lines).length ? { lines } : {}),
+      ...(kinds && Object.keys(kinds).length ? { kinds } : {}),
+    }).then(r => r.data),
+  /** A send the session didn't take: its threads are unsent again. */
+  unsend: (space: string, batch: string): Promise<{ threads: PageThreadView[] }> =>
+    api.post(`${sp(space)}/comments/unsend`, { batch }).then(r => r.data),
+};
+
+/**
+ * Settings › Usage's breakdown card (T10): the person's own ledger spend by model,
+ * backend, or project → workstream → asks, per UTC day. No `days` is the UTC month to date. 404
+ * usage_spend_disabled while usage-spend-enabled is off. `compare` adds every node's figure on
+ * each cheaper model the person's picker offers (`alt`, keyed by the answer's `compare` models): an estimate.
+ */
+export const usageSpendBreakdownApi = {
+  get: <B extends 'model' | 'backend' | 'project'>(by: B, days?: number, compare = false): Promise<B extends 'model' ? ModelBreakdown : B extends 'backend' ? BackendBreakdown : ProjectBreakdown> =>
+    api.get('/api/usage/spend/breakdown', { params: { by, ...(days ? { days } : {}), ...(compare ? { compare: '1' } : {}) } }).then(r => r.data),
+};
+
+export type DemoVoiceStatus = 'not_enrolled' | 'ready' | 'unavailable' | 'busy';
+export type DemoVoiceLanguage = string;
+export type DemoVoiceProfileStatus = { status: DemoVoiceStatus; technicalReadings?: boolean; readings?: DemoVoiceReading[]; source?: string };
+export type DemoVoiceReading = { title: string; opening: string; text: string };
+const demoVoicePath = '/api/me/demo-voice';
+const selectedVoicePath = (path: string, language?: DemoVoiceLanguage) => language
+  ? `${demoVoicePath}/profiles/${language}${path.slice(demoVoicePath.length)}` : path;
+
+export type DemoVoiceProgress = {
+  phase: 'waiting' | 'preparing' | 'generating' | 'rendering' | 'retrying';
+  elapsedSeconds: number;
+};
+
+const demoVoiceJobsPath = `${demoVoicePath}/preview/jobs`;
+const guidedVoiceJobsPath = `${demoVoicePath}/guided/jobs`;
+
+async function waitForVoicePreview(signal: AbortSignal) {
+  await new Promise<void>(resolve => window.setTimeout(resolve, 1000));
+  signal.throwIfAborted();
+}
+
+async function retryVoicePreview<T>(signal: AbortSignal, request: () => Promise<T>, retryNetwork: boolean): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await request();
+    } catch (error) {
+      if (signal.aborted || isEdgeSignedOutError(error) || !axios.isAxiosError(error)) throw error;
+      const response = error.response;
+      const retryable = response ? response.status === 503 && response.headers?.['retry-after'] === '1' : retryNetwork;
+      if (!retryable || retries === 3) throw error;
+      await waitForVoicePreview(signal);
+    }
+  }
+}
+
+async function collectVoicePreview(path: string, id: string, signal: AbortSignal, update: (progress: DemoVoiceProgress) => void, language?: DemoVoiceLanguage): Promise<Blob> {
+  for (;;) {
+    const response = await retryVoicePreview(signal,
+      () => api.get<Blob>(selectedVoicePath(`${path}/${id}`, language), { signal, timeout: 8000, responseType: 'blob' }), true,
+    );
+    if (response.status !== 202) return response.data;
+    update(JSON.parse(await response.data.text()) as DemoVoiceProgress);
+    await waitForVoicePreview(signal);
+  }
+}
+
+export const demoVoiceApi = {
+  temperature: async (signal: AbortSignal) => {
+    try {
+      const { data } = await api.get<{ temperature?: number }>(`${demoVoicePath}/temperature`, { signal });
+      return typeof data?.temperature === 'number' && Number.isFinite(data.temperature) ? data.temperature : undefined;
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 404) return undefined;
+      throw error;
+    }
+  },
+  saveTemperature: (temperature: number, signal: AbortSignal) =>
+    api.put(`${demoVoicePath}/temperature`, { temperature }, { signal }),
+  languages: async (signal: AbortSignal): Promise<Record<string, string>> => {
+    const { data } = await api.get(`${demoVoicePath}/languages`, { signal });
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+    return Object.fromEntries(Object.entries(data).filter(([code, name]) => /^([a-z]{2,3}|qwen-[a-z0-9-]{1,80})$/.test(code) && code !== 'auto' && typeof name === 'string')) as Record<string, string>;
+  },
+  status: async (signal: AbortSignal, language?: DemoVoiceLanguage): Promise<DemoVoiceProfileStatus> => {
+    try {
+      const { data, headers } = await api.get<{ status?: unknown; technicalReadings?: unknown; readings?: unknown; source?: unknown } | string | null>(selectedVoicePath(demoVoicePath, language), { signal });
+      // Builds without the voice router may serve the SPA instead of a profile.
+      if (typeof data === 'string' && /^text\/html(?:\s*;|$)/i.test(String(headers['content-type']))) {
+        return { status: 'unavailable' };
+      }
+      const status = typeof data === 'object' ? data?.status : undefined;
+      if (status === 'not_enrolled' || status === 'ready' || status === 'unavailable' || status === 'busy') {
+        const source = typeof data === 'object' && typeof data?.source === 'string' ? data.source : undefined;
+        if (language && typeof data === 'object' && Array.isArray(data?.readings) && data.readings.length === 6 && data.readings.every(reading =>
+          reading && typeof reading.title === 'string' && typeof reading.text === 'string' && typeof reading.opening === 'string')) {
+          return { status, technicalReadings: true, readings: data.readings, source };
+        }
+        if (language) return { status, source };
+        return typeof data === 'object' && data?.technicalReadings === true ? { status, technicalReadings: true } : { status };
+      }
+      throw new Error('Unexpected demo voice status response.');
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 404) return { status: 'unavailable' };
+      throw error;
+    }
+  },
+  prepare: async (takes: { audioWavBase64: string; transcript: string; opening?: { audioWavBase64: string; transcript: string } }[], signal: AbortSignal, update: (progress: DemoVoiceProgress) => void, language?: DemoVoiceLanguage): Promise<{ id: string; audio: Blob }> => {
+    const { data: { id } } = await api.post<{ id: string }>(selectedVoicePath(guidedVoiceJobsPath, language), { takes, consent: true }, { signal });
+    try {
+      return { id, audio: await collectVoicePreview(guidedVoiceJobsPath, id, signal, update, language) };
+    } catch (error) {
+      if (signal.aborted) void demoVoiceApi.discard(id, language).catch(() => {});
+      throw error;
+    }
+  },
+  save: (id: string, signal: AbortSignal, language?: DemoVoiceLanguage): Promise<void> =>
+    api.put(selectedVoicePath(`${guidedVoiceJobsPath}/${id}`, language), { consent: true }, { signal }).then(() => undefined),
+  discard: (id: string, language?: DemoVoiceLanguage): Promise<void> =>
+    api.delete(selectedVoicePath(`${guidedVoiceJobsPath}/${id}`, language), { timeout: 8000 }).then(() => undefined),
+  remove: (signal: AbortSignal, language?: DemoVoiceLanguage): Promise<void> =>
+    api.delete(selectedVoicePath(demoVoicePath, language), { signal }).then(() => undefined),
+  async preview(signal: AbortSignal, update: (progress: DemoVoiceProgress) => void, resume?: boolean, language?: DemoVoiceLanguage): Promise<Blob | undefined> {
+    const { data: { id } } = await retryVoicePreview(signal, () => resume
+      ? api.get<{ id: string | null }>(selectedVoicePath(demoVoiceJobsPath, language), { signal })
+      : api.post<{ id: string }>(selectedVoicePath(demoVoiceJobsPath, language), undefined, { signal }), Boolean(resume));
+    if (!id) return;
+    return collectVoicePreview(demoVoiceJobsPath, id, signal, update, language);
+  },
+};
+
+// ── Agent processes: the process and instance pages (plan-v2 Q15; backend routes/agentProcesses.ts mountPages) ──
+
+export type ProcessRole = 'viewer' | 'editor' | 'owner';
+
+export interface ProcessPageProcess {
+  id: string; space: string | null; slug: string; engineKey: string; dir: string;
+  deployedVersion: number | null; suspended: boolean; suspendedAt: string | null; createdById: string; createdAt: string;
+}
+
+export interface ProcessPageVersion {
+  version: number; source: string; state: string; summary: string;
+  requestedById: string | null; approvedById: string | null; approvedAt: string | null;
+  checkerOk: boolean; violations: number; path: string | null; createdAt: string;
+  /** Whether the caller may approve it, and if not, why; null when there is nothing to approve. */
+  approval: { allowed: boolean; reason: string | null } | null;
+}
+
+export type ProcessInstanceState = 'ACTIVE' | 'SUSPENDED' | 'COMPLETED' | 'EXTERNALLY_TERMINATED' | 'INTERNALLY_TERMINATED';
+
+export interface ProcessPageInstance {
+  id: string; businessKey: string | null; version: number | null; state: ProcessInstanceState; startedAt: string; endedAt: string | null;
+}
+
+export interface ProcessOverview {
+  process: ProcessPageProcess;
+  /** The deployed version's laid-out BPMN; null before a deploy. */
+  bpmn: string | null;
+  versions: ProcessPageVersion[];
+  instances: ProcessPageInstance[];
+  role: ProcessRole;
+  canAct: boolean;
+}
+
+export interface ProcessInstanceView {
+  process: ProcessPageProcess;
+  instance: ProcessPageInstance;
+  /** The version's laid-out BPMN, or null when neither the space nor the engine has it. */
+  bpmn: string | null;
+  steps: Array<{ id: string; activityId: string; activityName: string | null; activityType: string; startedAt: string; endedAt: string | null; canceled: boolean }>;
+  stepsTruncated: boolean;
+  /** What the tabs leave out: variables past the first 500, the oldest records and attempts past the newest 200, and values set past the first 2,000. */
+  truncated: { variables: boolean; records: boolean; attempts: boolean; updates: boolean };
+  /** Each value a variable was given, oldest first, with the step that set it (the instance's id for a start value). */
+  updates: Array<{ id: string; name: string; type: string; value: string; truncated: boolean; activityInstanceId: string | null; at: string }>;
+  variables: Array<{ id: string; name: string; type: string; value: string; truncated: boolean }>;
+  records: Array<{
+    id: string; kind: string; direction: string; producer: string; trust: string; keys: string[]; summary: string;
+    payload: { value: string; truncated: boolean }; receivedAt: string; delivery: { messageName: string; result: string; at: string };
+  }>;
+  attempts: Array<{
+    id: string; activityId: string; topic: string; role: string; roleVersion: number; model: string; effort: string; state: string;
+    outcome: string | null; retriesLeft: number | null; sessionKey: string | null; automationRunId: string | null; startedAt: string; finishedAt: string | null;
+    /** The agent's own reason for its outcome (`termag process result --why`): untrusted plain text, shown as such. */
+    why: string | null;
+    /** The session it ran in, sent only to someone who could open it in the chat; `archived` once its instance ended. */
+    session: { projectId: string; workstream: string; archived: boolean } | null;
+  }>;
+  incidents: Array<{ id: string; kind: string; message: string; activityId: string; createdAt: string }>;
+  role: ProcessRole;
+  canAct: boolean;
+}
+
+export const agentProcessPagesApi = {
+  overview: (ref: string): Promise<ProcessOverview> =>
+    api.get(`/api/agent-processes/${encodeURIComponent(ref)}/overview`).then(r => r.data),
+  instance: (ref: string, pid: string): Promise<ProcessInstanceView> =>
+    api.get(`/api/agent-processes/${encodeURIComponent(ref)}/instances/${encodeURIComponent(pid)}/view`).then(r => r.data),
+  /** The definition with BPMNDI added when it has none (Q3's layout). */
+  layout: (xml: string): Promise<{ xml: string; diagram: 'kept' | 'added' | 'replaced' }> =>
+    api.post('/api/agent-processes/layout', { xml }).then(r => r.data),
+};
+
+/** What approving a version changes (`confirm` false: the preview, `bpmn` the proposal as kept), or the approval itself. */
+export interface ProcessApproval {
+  confirmed: boolean;
+  deployed?: boolean;
+  /** The proposal laid out as deploy lays it out; null, with `bpmnError`, when the layout failed. */
+  bpmn?: string | null;
+  bpmnError?: string | null;
+  diff?: { added: string[]; removed: string[]; changed: string[] };
+  /** The deployed version the diff is against; null when none is. */
+  against?: number | null;
+  checkerText?: string;
+}
+
+/** Q5's POST /:ref/versions/:n/approve: an editor's or owner's, as a person; without confirm it previews. */
+export const approveProcessVersion = (ref: string, version: number, confirm: boolean): Promise<ProcessApproval> =>
+  api.post(`/api/agent-processes/${encodeURIComponent(ref)}/versions/${version}/approve`, { confirm }).then(r => r.data);
+
+/** Start an instance of a process by hand (Q5's POST /:ref/instances): an editor's or owner's. */
+export const startProcessInstance = (ref: string, businessKey: string | null): Promise<{ instance: { id: string } }> =>
+  api.post(`/api/agent-processes/${encodeURIComponent(ref)}/instances`, { businessKey }).then(r => r.data);

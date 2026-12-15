@@ -203,7 +203,7 @@ export function AdminCloud({ range, now }: { range: AdminRange; now: number }) {
       </div>
 
       <div className="dash-grid-2">
-        <ChartCard title="Sessions over time" subtitle={r ? `${r.range.since} → ${r.range.until} (UTC) · ${r.totals.sessions} sessions${delta(r.totals.sessions, r.prior.sessions)} · ${r.totals.runs} runs` : pendingText(report)}
+        <ChartCard title="Sessions over time" subtitle={r ? `${r.range.since} → ${r.range.until} (local) · ${r.totals.sessions} sessions${delta(r.totals.sessions, r.prior.sessions)} · ${r.totals.runs} runs` : pendingText(report)}
           value={r ? `${slotHours(r.totals.slotSeconds)}h slot time${delta(r.totals.slotSeconds, r.prior.slotSeconds)}${r.totals.tokens ? ` · ${fmtK(r.totals.tokens)} tokens` : ''}` : undefined} stale={report.loading}
           table={r ? { columns: [rGroup, 'sessions', 'runs', 'slot hours', 'tokens', 'lost'], rows: r.rows.map(x => [x.label, x.sessions, x.runs, slotHours(x.slotSeconds), fmtK(x.tokens), x.lost]) } : undefined}>
           <GroupPicker value={group} onChange={setGroup} />

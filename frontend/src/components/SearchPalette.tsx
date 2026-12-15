@@ -10,11 +10,12 @@ import { useHome } from '../mobile/useHome';
 import { useTheme } from '../theme/ThemeProvider';
 import { prsApi, sessionsApi, type PaneSearchResult, type PrPipelineResponse, type PrRow } from '../services/api';
 import { StatusDot } from './StatusDot';
-import { OPEN_PALETTE_EVENT, clampIndex, hitStatus, matchActions, paletteItems, paletteSelectEvent, type OpenPaletteDetail, type PaletteAction, type PaletteItem as Item } from '../utils/searchPalette';
+import { OPEN_PALETTE_EVENT, followIndex, hitStatus, matchActions, paletteItems, paletteSelectEvent, type OpenPaletteDetail, type PaletteAction, type PaletteItem as Item } from '../utils/searchPalette';
 import { trackEvent } from '../observability';
 import { currentSearchShortcut, hitTarget, isSearchShortcut, rowTarget, type WorkspaceTarget } from '../utils/workspaceTarget';
 import { Dialog } from './Dialog';
 import { LANE_SHORT, PRS_PARAM, PRS_REPO_PARAM, prsSearch, rowLabel, rowParam, searchPrRows } from '../utils/prPipeline';
+import { parsePrQuery, prSessionLinks, prSessionRows } from '../utils/prSessions';
 import { fmtAge } from '../utils/format';
 import { SessionItem, useOpenTarget } from './SessionList';
 
@@ -198,14 +199,24 @@ export function usePaletteModel({ actions, rows, now, openTarget, openPr, boxNam
   const searching = q.length > 0;
   const matched = useMemo(() => matchActions(actions, query), [actions, query]);
   const suggested = useMemo(() => actions.filter(a => a.suggested), [actions]);
-  const hits = useMemo(() => searchRows(rows, query, boxNameOf, nameOf), [rows, query, boxNameOf, nameOf]);
+  const textHits = useMemo(() => searchRows(rows, query, boxNameOf, nameOf), [rows, query, boxNameOf, nameOf]);
+  // A query that names one PR (its URL, #123, owner/name#123) also finds the sessions linked to it, the one
+  // that opened it first, ahead of the text matches (utils/prSessions.ts).
+  const prRef = useMemo(() => parsePrQuery(query), [query]);
+  const linked = useMemo(() => prSessionRows(rows, prSessionLinks(prs, prRef)), [rows, prs, prRef]);
+  const hits = useMemo(() => {
+    if (linked.length === 0) return textHits;
+    const first = new Set(linked.map(l => l.row.key));
+    return [...linked.map(l => l.row), ...textHits.filter(r => !first.has(r.key))];
+  }, [linked, textHits]);
+  const notes = useMemo(() => new Map(linked.map(l => [l.row.key, l.note])), [linked]);
   const prHits = useMemo(() => searchPrRows(prs, query, PR_LIMIT), [prs, query]);
   const recent = useMemo(() => recentSessions(rows, recents, now), [rows, recents, now]);
   const paneDone = pane?.q === q && pane.state === 'done' ? pane.result : null;
 
   const items = useMemo(
-    () => paletteItems({ q, actions: matched, history, recent, suggested, hits, prs: prHits, paneQuery: pane?.q ?? null, paneResult: paneDone }),
-    [q, matched, history, recent, suggested, hits, prHits, pane?.q, paneDone],
+    () => paletteItems({ q, actions: matched, history, recent, suggested, hits, notes, prs: prHits, paneQuery: pane?.q ?? null, paneResult: paneDone }),
+    [q, matched, history, recent, suggested, hits, notes, prHits, pane?.q, paneDone],
   );
 
   const choose = (item: Item) => {
@@ -245,16 +256,34 @@ export function usePaletteModel({ actions, rows, now, openTarget, openPr, boxNam
   return { query, setQuery, q, searching, items, matched, hits, prs, prHits, recent, history, forget, pane, paneDone, choose, searchPaneText };
 }
 
+/** An item's identity across renders of the list, as its row's React key. */
+function itemKey(it: Item): string {
+  switch (it.kind) {
+    case 'action': return `a:${it.action.id}`;
+    case 'row': return `r:${it.row.key}`;
+    case 'pr': return `p:${rowParam(it.row)}`;
+    case 'hit': return `h:${paneHitKey(it.hit)}`;
+    case 'recent-query': return `q:${it.q}`;
+    case 'cta': return `c:${it.q}`;
+  }
+}
+
 function Palette(props: PaletteViewProps) {
   const { now, boxNameOf, onClose } = props;
   const { query, setQuery, q, searching, items, matched, hits, prs, prHits, recent, history, forget, pane, paneDone, choose, searchPaneText } = usePaletteModel(props);
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { setActive(0); }, [query]);
-  // The list can shrink under the highlight (a forgotten search, the
-  // pane-text item giving way to fewer hits).
-  useEffect(() => { setActive(i => clampIndex(i, items.length)); }, [items.length]);
+  // A new query starts at the top. A lone pane-search option also yields the top spot
+  // to results that arrive later. Otherwise keep the highlight on its item as the list changes.
+  const shown = useRef({ query, items });
+  useEffect(() => {
+    const before = shown.current;
+    shown.current = { query, items };
+    const hadOnlyPaneSearch = before.items.length === 1 && before.items[0].kind === 'cta';
+    if (before.query !== query || hadOnlyPaneSearch) setActive(0);
+    else if (before.items !== items) setActive(i => followIndex(before.items, i, items, itemKey));
+  }, [query, items]);
   useEffect(() => {
     listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active]);
@@ -272,7 +301,7 @@ function Palette(props: PaletteViewProps) {
   const index = (it: Item) => items.indexOf(it);
   const head = (label: React.ReactNode) => <li className="palette-head" role="presentation">{label}</li>;
   const rowItem = (it: Extract<Item, { kind: 'row' }>) => (
-    <SessionItem key={`r:${it.row.key}`} row={it.row} now={now} index={index(it)} active={index(it) === active} onSelect={() => choose(it)} box={boxNameOf?.(it.row)} />
+    <SessionItem key={`r:${it.row.key}`} row={it.row} now={now} index={index(it)} active={index(it) === active} onSelect={() => choose(it)} box={boxNameOf?.(it.row)} note={it.note} />
   );
 
   return (

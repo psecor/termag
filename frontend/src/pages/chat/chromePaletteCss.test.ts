@@ -92,6 +92,10 @@ describe("the sidebar's item menu (ContextMenu.tsx)", () => {
     const css = await sheet();
     const palettes = css.split('\n').filter(l => l.includes(":has(.chat-root[data-chrome='refresh']) .lp-theme"));
     expect(palettes).toHaveLength(2);
-    for (const l of palettes) expect(l).toContain('.lp-theme:not(.chat-ctx-popover) {');
+    for (const l of palettes) expect(l).toMatch(/\.lp-theme:not\(\.chat-ctx-popover\)(,| \{)$/);
+    // The redesigned Settings page takes the same palettes, and skips it too.
+    const settings = css.split('\n').filter(l => l.includes(':has(.settings-shell) .lp-theme'));
+    expect(settings).toHaveLength(2);
+    for (const l of settings) expect(l).toContain('.lp-theme:not(.chat-ctx-popover) {');
   });
 });

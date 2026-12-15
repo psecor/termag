@@ -24,20 +24,23 @@ export function useEnvironmentSelection(): boolean {
  * environment's page opened New session with) in place of its row, which may
  * predate a rename, so nothing pops in on the first frame; empty after a failure
  * with neither, and the picker just isn't offered.
+ * `read` says whether this visit's own read has answered: a list cached from an
+ * earlier visit is no proof that a name it does not hold is gone (NewChat.tsx).
  */
-export function useEnvironments(wanted = true, seed?: EnvironmentView | null): EnvironmentView[] {
+export function useEnvironments(wanted = true, seed?: EnvironmentView | null): [EnvironmentView[], boolean] {
   const active = useEnvironmentSelection() && wanted;
   const [list, setList] = useState<EnvironmentView[]>(() => {
     const base = lastList ?? [];
     return seed ? [...base.filter(e => e.id !== seed.id), seed] : base;
   });
+  const [read, setRead] = useState(false);
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    environmentsApi.list().then(l => { lastList = l; if (!cancelled) setList(l); }).catch(() => {});
+    environmentsApi.list().then(l => { lastList = l; if (!cancelled) { setList(l); setRead(true); } }).catch(() => {});
     return () => { cancelled = true; };
   }, [active]);
-  return active ? list : NONE;
+  return active ? [list, read] : [NONE, false];
 }
 
 /** For tests: forget the last list. */

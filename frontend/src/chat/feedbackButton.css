@@ -1,0 +1,12 @@
+/* The chat composer's Send feedback (FeedbackButton.tsx): LaunchPad's controls in termag's theme (lp-theme). */
+.chat-feedback-btn { flex-shrink: 0; color: var(--text-secondary); }
+.chat-feedback-btn[data-hovered] { color: var(--text-primary); }
+.chat-feedback-pop { width: min(380px, calc(100vw - 24px)); font-family: var(--font-ui); font-size: 13px; }
+.chat-feedback-pop [role='dialog'] { padding: 12px 14px; outline: none; }
+.chat-feedback-pop h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.chat-feedback-form { display: grid; gap: 8px; }
+.chat-feedback-text { width: 100%; box-sizing: border-box; min-height: 84px; resize: vertical; font-family: var(--font-ui); font-size: 13px; }
+.chat-feedback-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.chat-feedback-hint { margin-right: auto; font-size: 11px; color: var(--text-muted); }
+.chat-feedback-error { font-size: 12px; color: var(--danger); }
+.chat-feedback-thanks { font-size: 13px; color: var(--success); }

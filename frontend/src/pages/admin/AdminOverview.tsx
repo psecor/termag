@@ -7,7 +7,7 @@ import { ChartCard } from '../dashboard/ChartCard';
 import { TICK, GRID_STROKE, SURFACE, BAR_MAX, CHART_HEIGHT, HUE, CURSOR, DashTooltip, SeriesLegend } from '../dashboard/chartTheme';
 import { shortDate } from '../dashboard/range';
 import { fmtDurationShort, fmtK, fmtAge } from '../../utils/format';
-import { useAdminPolled, pendingText,SignalsList, Counts, fmtMs, fmtTok } from './shared';
+import { useAdminPolled, pendingText, SignalsList, Counts, fmtMs, fmtTok, chartAsOf } from './shared';
 import { cloudKpiNote } from '../../utils/adminCloud';
 
 const H = 3_600_000;
@@ -72,7 +72,7 @@ export function AdminOverview({ range, now }: { range: AdminRange; now: number }
       )}
       {d && (
         <div className="dash-grid-2">
-          <ChartCard title="Working time" subtitle="agents vs humans, all users (server-local days)" value={fmtMs(d.worktime.totals.agentMs + d.worktime.totals.humanMs)} stale={ov.loading}
+          <ChartCard title="Working time" subtitle={`agents vs humans, by each contributor’s recorded date${chartAsOf(d.generatedAt)}`} value={fmtMs(d.worktime.totals.agentMs + d.worktime.totals.humanMs)} stale={ov.loading}
             table={{ columns: ['date', 'agents', 'humans'], rows: wtRows.map(r => [r.label, fmtMs(r.agent), fmtMs(r.human)]) }}>
             <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
               <BarChart data={wtRows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="25%">
@@ -86,7 +86,7 @@ export function AdminOverview({ range, now }: { range: AdminRange; now: number }
             </ResponsiveContainer>
             <SeriesLegend series={[{ id: 'a', label: 'agents', color: AGENT_COLOR }, { id: 'h', label: 'humans', color: HUMAN_COLOR }]} />
           </ChartCard>
-          <ChartCard title="Tokens" subtitle={`all users, by kind (UTC days) · ${d.tokens.totals.calls} calls`} value={fmtTok(d.tokens.totals.total)} stale={ov.loading}
+          <ChartCard title="Tokens" subtitle={`all users, by kind (UTC days) · ${d.tokens.totals.calls} calls${chartAsOf(d.generatedAt)}`} value={fmtTok(d.tokens.totals.total)} stale={ov.loading}
             table={{ columns: ['date', 'input', 'output', 'cache read', 'cache create'], rows: tokRows.map(r => [r.label, fmtTok(r.input), fmtTok(r.output), fmtTok(r.cacheRead), fmtTok(r.cacheCreate)]) }}>
             <ResponsiveContainer width="100%" height={CHART_HEIGHT}>
               <BarChart data={tokRows} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} barCategoryGap="25%">

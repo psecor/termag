@@ -76,7 +76,7 @@ async function flush() {
   await act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 }
 
-async function render(chrome: Partial<ChatChrome> = {}) {
+async function render(chrome: Partial<ChatChrome> = {}, session = project) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -84,7 +84,7 @@ async function render(chrome: Partial<ChatChrome> = {}) {
   await act(async () => {
     root.render(
       <ChatChromeProvider value={value}>
-        <MemoryRouter initialEntries={['/chat/p/p1']}><SdkChatView project={project} workstream="main" /><Where /></MemoryRouter>
+        <MemoryRouter initialEntries={['/p/p1']}><SdkChatView project={session} workstream="main" /><Where /></MemoryRouter>
       </ChatChromeProvider>,
     );
   });
@@ -125,7 +125,7 @@ describe('lab.opened from the SDK chat', () => {
     await press(document.querySelector('.chat-session-more'));
     await press(item('[role="menuitem"]', 'Open in Lab'));
     expect(labOpened()).toEqual([{ 'termag.from': 'session-menu' }]);
-    expect(where).toBe('/?project=p1&lab=1');
+    expect(where).toBe('/labs?project=p1&lab=1');
   });
 
   it('is session-menu from a phone\'s ⋯ Open in Lab', async () => {
@@ -139,7 +139,7 @@ describe('lab.opened from the SDK chat', () => {
     await render();
     await press(document.querySelector('.chat-header button.chat-full-ui'));
     expect(labOpened()).toEqual([{ 'termag.from': 'header' }]);
-    expect(where).toBe('/?project=p1&lab=1');
+    expect(where).toBe('/labs?project=p1&lab=1');
   });
 
   it('sends nothing when Open in Lab is refused and the chat stays', async () => {
@@ -147,7 +147,21 @@ describe('lab.opened from the SDK chat', () => {
     await render();
     await press(document.querySelector('.chat-header button.chat-full-ui'));
     expect(labOpened()).toEqual([]);
-    expect(where).toBe('/chat/p/p1');
+    expect(where).toBe('/p/p1');
+  });
+
+  it('names Codex in the Lab hold and shows a resume error in the chat', async () => {
+    const session = { ...project, workflows: [{ type: 'agent', provider: 'codex-chat' }] } as Project;
+    mocks.history.mockResolvedValue({ ...history, terminalHolds: true });
+    mocks.openInTerminal.mockRejectedValue({ response: { data: { error: 'Update the box to continue in Lab.', code: 'runner-update' } } });
+    await render({}, session);
+    const open = document.querySelector<HTMLButtonElement>('.chat-header button.chat-full-ui');
+    expect(open?.title).toBe('Continues this session in the Lab terminal');
+    expect(document.querySelector('.chat-hold')?.textContent).toContain('Codex is open in Lab');
+    await press(open);
+    expect(container.textContent).toContain('Update the box to continue in Lab.');
+    expect(labOpened()).toEqual([]);
+    expect(where).toBe('/p/p1');
   });
 
   it('is archived from an archived session\'s notice, only once the project list has reloaded', async () => {
@@ -158,10 +172,10 @@ describe('lab.opened from the SDK chat', () => {
     await press(item('.chat-archived-error button', 'Open in Lab'));
     // The reload can still fail and leave the chat where it is, so nothing is counted yet.
     expect(labOpened()).toEqual([]);
-    expect(where).toBe('/chat/p/p1');
+    expect(where).toBe('/p/p1');
     await act(async () => { reloaded(); });
     await flush();
     expect(labOpened()).toEqual([{ 'termag.from': 'archived' }]);
-    expect(where).not.toBe('/chat/p/p1');
+    expect(where).not.toBe('/p/p1');
   });
 });

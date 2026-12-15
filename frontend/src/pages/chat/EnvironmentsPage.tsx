@@ -34,8 +34,10 @@ import {
 } from '../../utils/environments';
 import type { MenuAction } from './ContextMenu';
 import { ChatHistoryButton, ChatMoreButton } from './chatChrome';
+import { ChatNavButtons } from './ChatNavButtons';
 import { ChatError } from './TranscriptNotices';
 import './automations/automations.css';
+import { PaneInboxBell } from './InboxBell';
 
 const openDocs = () => { window.open(ENVIRONMENTS_DOCS_URL, '_blank', 'noopener,noreferrer'); };
 
@@ -43,7 +45,7 @@ export function EnvironmentsPage({ history = false }: { history?: boolean }) {
   const { id } = useParams();
   const environmentsOn = useEnvironmentSelection();
   // environment-selection-enabled off: no Environments section, so a bookmark lands on New session.
-  if (!environmentsOn) return <Navigate to="/chat" replace />;
+  if (!environmentsOn) return <Navigate to="/" replace />;
   if (id === 'new') return <NewEnvironment />;
   if (id && history) return <EnvironmentHistory key={id} id={id} />;
   if (id) return <EnvironmentDetail key={id} id={id} />;
@@ -57,11 +59,12 @@ function Page({ title, chip, actions, children }: { title: string; chip?: React.
       <section className="chat-conv">
         <header className="chat-header">
           <ChatHistoryButton />
+          <ChatNavButtons />
           <div className="chat-title">
             <span className="chat-title-name">{title}</span>
             {chip}
           </div>
-          {actions && <div className="chat-header-actions">{actions}</div>}
+          <div className="chat-header-actions">{actions}<PaneInboxBell /></div>
         </header>
         <div className="chat-auto-page">{children}</div>
       </section>
@@ -81,7 +84,7 @@ function EnvironmentList() {
     <Page
       title="Environments"
       actions={<>
-        <Button variant="primary" size="small" onPress={() => navigate('/chat/environments/new')}>New environment</Button>
+        <Button variant="primary" size="small" onPress={() => navigate('/environments/new')}>New environment</Button>
         <ChatMoreButton label="Environments: actions" actions={ENVIRONMENTS_DOCS_URL ? [{ label: 'About environments', onSelect: openDocs }] : []} />
       </>}
     >
@@ -99,7 +102,7 @@ function EnvironmentList() {
           <ul className="chat-auto-runs">
             {g.items.map(e => (
               <li key={e.id} className="chat-auto-item">
-                <Link className="chat-auto-link" to={`/chat/environments/${encodeURIComponent(e.id)}`}>
+                <Link className="chat-auto-link" to={`/environments/${encodeURIComponent(e.id)}`}>
                   <span className="chat-auto-line">
                     <span className="chat-auto-name">{e.name}</span>
                     <span className="chat-auto-state">{e.kind === 'pointer' ? 'File' : 'Inline'}</span>
@@ -134,7 +137,7 @@ function NewEnvironment() {
     if (!await check.check()) { setBusy(false); return; }
     try {
       const created = await environmentsApi.create(draftInput(draft), visibility);
-      navigate(`/chat/environments/${encodeURIComponent(created.id)}`, { replace: true });
+      navigate(`/environments/${encodeURIComponent(created.id)}`, { replace: true });
     } catch (err) {
       setError(environmentError(err, 'Could not create the environment'));
       setBusy(false);
@@ -153,7 +156,7 @@ function NewEnvironment() {
         </RadioGroup>
         {error && error !== blocked && <ChatError text={error} />}
         <div className="chat-env-actions">
-          <Button size="small" onPress={() => navigate('/chat/environments')}>Cancel</Button>
+          <Button size="small" onPress={() => navigate('/environments')}>Cancel</Button>
           <Button variant="primary" size="small" isDisabled={busy} onPress={() => void save()}>{busy ? 'Creating…' : 'Create environment'}</Button>
         </div>
       </div>
@@ -212,7 +215,7 @@ function EnvironmentDetail({ id }: { id: string }) {
     setBusy(true); setError(null);
     try {
       await environmentsApi.remove(env.id, env.updatedAt);
-      navigate('/chat/environments');
+      navigate('/environments');
     } catch (err) {
       setError(environmentError(err, 'Could not delete the environment'));
       setBusy(false);
@@ -225,7 +228,7 @@ function EnvironmentDetail({ id }: { id: string }) {
     try {
       const switched = await environmentsApi.setVisibility(env.id, to, env.updatedAt);
       // Someone else's environment made personal is theirs alone: this page can no longer show it.
-      if (switched.visibility === 'personal' && switched.owner?.id !== user?.id) { navigate('/chat/environments'); return; }
+      if (switched.visibility === 'personal' && switched.owner?.id !== user?.id) { navigate('/environments'); return; }
       setEnv(switched);
     } catch (err) {
       setError(environmentError(err, to === 'shared' ? 'Could not share the environment' : 'Could not make the environment personal'));
@@ -243,7 +246,7 @@ function EnvironmentDetail({ id }: { id: string }) {
   const menu: MenuAction[] = [
     { label: 'Edit', ...(may.reason ? { hint: may.reason } : {}), onSelect: () => { setDraft(draftFromEnvironment(env)); setError(null); }, disabled: busy || !!draft || !may.edit },
     ...switchAction,
-    { label: 'History', hint: 'Every change, who made it and when', onSelect: () => navigate(`/chat/environments/${encodeURIComponent(env.id)}/history`) },
+    { label: 'History', hint: 'Every change, who made it and when', onSelect: () => navigate(`/environments/${encodeURIComponent(env.id)}/history`) },
     ...(ENVIRONMENTS_DOCS_URL ? [{ label: 'About environments', onSelect: openDocs }] : []),
     { label: 'Delete…', ...(may.reason ? { hint: may.reason } : {}), onSelect: () => setConfirmDelete(true), disabled: busy || !may.remove },
   ];
@@ -256,7 +259,7 @@ function EnvironmentDetail({ id }: { id: string }) {
         <span className="chat-auto-state">{env.kind === 'pointer' ? 'File' : 'Inline'}</span>
       </>}
       actions={<>
-        <Button variant="primary" size="small" isDisabled={!!draft} onPress={() => navigate(`/chat/new?environment=${encodeURIComponent(env.name)}`, { state: { environment: env } })}>New session</Button>
+        <Button variant="primary" size="small" isDisabled={!!draft} onPress={() => navigate(`/new?environment=${encodeURIComponent(env.name)}`, { state: { environment: env } })}>New session</Button>
         <ChatMoreButton label={`${env.name}: actions`} actions={menu} />
       </>}
     >
@@ -359,7 +362,7 @@ function EnvironmentHistory({ id }: { id: string }) {
   return (
     <Page
       title={name ? `${name} · History` : 'History'}
-      actions={<Button size="small" onPress={() => navigate(`/chat/environments/${encodeURIComponent(id)}`)}>Back</Button>}
+      actions={<Button size="small" onPress={() => navigate(`/environments/${encodeURIComponent(id)}`)}>Back</Button>}
     >
       <div className="chat-auto-card" role="region" aria-label="History">
         {error && <ChatError text={error} onRetry={load} />}

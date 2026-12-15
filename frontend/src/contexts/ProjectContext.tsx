@@ -6,18 +6,24 @@ import { projectsApi, visitsApi } from '../services/api';
 import { useAuth } from './AuthContext';
 import { connectionTracker } from '../utils/connectionTracker';
 import { edgeDialGate } from '../utils/edgeSession';
-import { statusReconnectDelayMs } from '../utils/connection';
+import {
+  DRAIN_CLOSE_CODE, DRAIN_QUICK_REDIALS, drainRecoveryDelayMs, STATUS_RECONNECT_MS, statusReconnectDelayMs,
+} from '../utils/connection';
 import { statusKey } from '../utils/statusKey';
 import { statusFromPush } from '../utils/statusPush';
 import { cloudSessionFeed } from '../services/cloudSessionFeed';
 import { boxFeed } from '../services/boxFeed';
 import { chatEvents, type ChatFrame } from '../chat/chatEvents';
 import { spaceFileEvents, type SpaceFileFrame } from '../chat/spaceFileLive';
-import { PINS_PUSH_EVENT, PREVIEW_LINKS_CHANGED_EVENT, PROJECTS_PUSH_EVENT, workspaceChangeFromPush } from '../utils/workspacePush';
+import { pageCommentEvents, type PageCommentFrame } from '../pageComments/commentEvents';
+import { notificationEvents } from '../notifications/notificationEvents';
+import { NEEDS_YOU_PUSH_EVENT, PINS_PUSH_EVENT, PREVIEW_LINKS_CHANGED_EVENT, PROJECTS_PUSH_EVENT, workspaceChangeFromPush } from '../utils/workspacePush';
 import { PRS_CHANGED_EVENT } from '../utils/prPipeline';
 import { FLAGS, useFlag } from '../flags';
+import { isRunName } from '../utils/workstreamChoices';
 import { cloneInFlight } from '../utils/cloneTile';
 import { applyListRead, beginListRead, releaseListRead, settleCloneAction, type CloneAction, type CloneListState } from '../utils/cloneList';
+import { recordSocketClosed, recordSocketOpened } from '../observability';
 
 export const LAST_ACTIVE_PROJECT_KEY = 'termag:lastActiveProject';
 
@@ -80,16 +86,20 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   });
   const [statusMap, setStatusMap] = useState<StatusMap>({});
   const wsRef = useRef<WebSocket | null>(null);
-  // Claude Code cloud sessions, behind the flag.
+  // Whether a status socket has opened at least once. A ref, not a flag inside
+  // the effect: the effect re-runs for a new `user` object, and that new
+  // socket's open is a reconnect (pushes may have been missed in the gap), not
+  // a first open. Only the provider's very first open is not one.
+  const socketOpenedOnce = useRef(false);
+  // Claude Code cloud sessions.
   // Started here, not in a layout: the workspace sidebar and the mobile inbox
   // both sit under this provider and read the same store, and a phone visit
   // never mounts the workspace layout.
-  const cloudSessionsOn = useFlag(FLAGS.cloudSessions, false);
   useEffect(() => {
-    if (!user || !cloudSessionsOn) return;
+    if (!user) return;
     cloudSessionFeed.start();
     return () => cloudSessionFeed.stop();
-  }, [user, cloudSessionsOn]);
+  }, [user]);
 
   // One per page load. Distinguishes "switch in tab A" from "switch in tab B"
   // when the user has multiple tabs open.
@@ -186,6 +196,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const restoredRef = useRef(false);
   useEffect(() => {
     if (restoredRef.current) return;
+    if (!/^\/termag\/labs\/?$/.test(window.location.pathname)) return;
     restoredRef.current = true;
     if (searchParams.get('project')) return;
     let last: string | null = null;
@@ -207,6 +218,9 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
           next[p.id] = wanted;
         }
       }
+      const active = activeProjectIdRef.current;
+      // A run's managed checkout is resolved by its deep link outside the list.
+      if (active && m[active] && isRunName(m[active]) && !data.some(p => p.id === active)) next[active] = m[active];
       return next;
     });
   }, []);
@@ -279,10 +293,13 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!user) return;
     let disposed = false;
-    // Set at the first open: a later one is a reconnect, which may have missed pushes.
-    let opened = false;
 
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    // Redials made since this socket last opened, while recovering from a
+    // deploy's drain close. The new process warms before it listens
+    // (services/startupWarmup.ts), so the first redials are refused and must
+    // not each cost the full STATUS_RECONNECT_MS.
+    let recoveryRedials = 0;
     // Signed out at the edge, a dial only resets a login's nonce: wait for the
     // sign-in instead, and keep a socket that is still up (utils/edgeSession.ts).
     const edge = edgeDialGate();
@@ -306,6 +323,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       const ws = new WebSocket(`${protocol}//${window.location.host}/termag/ws/status`);
       wsRef.current = ws;
       const isCurrent = () => wsRef.current === ws;
+      let openedAt: number | null = null;
       // Let the ConnectionProvider force-close this socket when it has been
       // silent past the stale threshold (half-open after a VPN drop).
       connectionTracker.closeSocket = () => { try { ws.close(); } catch { /* ignore */ } };
@@ -316,15 +334,33 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
       ws.onopen = () => {
         if (!isCurrent()) { try { ws.close(); } catch { /* ignore */ } return; }
+        openedAt = Date.now();
+        recordSocketOpened('status');
+        recoveryRedials = 0;
         connectionTracker.setSocketOpen(true);
         connectionTracker.contact('socket');
         // Chat frames may have been missed while the socket was down; the open
         // chat view refetches its history so a finished turn stops showing busy.
-        chatEvents.notifyReconnect();
+        // Only after the first open: nothing was missed before it, and the view
+        // loads its history on mount already. A socket opened after this effect
+        // re-ran (a new user) does count — its gap lost pushes too.
+        if (socketOpenedOnce.current) {
+          chatEvents.notifyReconnect();
+          // So may the pins (chat/sessionPins.ts), which re-read only on a push.
+          window.dispatchEvent(new Event(PINS_PUSH_EVENT));
+          // And Needs-you (chat/needsYou.ts), which re-reads only on a push.
+          window.dispatchEvent(new Event(NEEDS_YOU_PUSH_EVENT));
+          // Projects, whose workspace pushes may have been missed while the
+          // socket was down: a Switch agent, a handoff sweep's provider
+          // rewrite or a spawn in another tab otherwise leaves this tab's
+          // agent rows stale until a reload (nothing re-fetches them here
+          // otherwise, and only a fresh connect re-sends the status snapshot).
+          reloadProjectsRef.current().catch(() => {});
+        }
+        socketOpenedOnce.current = true;
         spaceFileEvents.notifyReconnect();
-        // So may the pins (chat/sessionPins.ts), which re-read only on a push.
-        if (opened) window.dispatchEvent(new Event(PINS_PUSH_EVENT));
-        opened = true;
+        pageCommentEvents.notifyReconnect();
+        notificationEvents.notifyReconnect();
       };
 
       ws.onmessage = (event) => {
@@ -355,6 +391,10 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
           if (msg.type === 'chat') { chatEvents.publish(msg as unknown as ChatFrame); return; }
           // A file in a space this user can read changed (pages/chat/SpaceFileLive.tsx).
           if (msg.type === 'space-file') { spaceFileEvents.publish(msg as unknown as SpaceFileFrame); return; }
+          // A comment on a page in a space this user can read (pageComments/commentEvents.ts).
+          if (msg.type === 'page-comment') { pageCommentEvents.publish(msg as unknown as PageCommentFrame); return; }
+          // This person's inbox changed (notifications/notificationEvents.ts): the bell reads it again.
+          if (msg.type === 'notification') { notificationEvents.publish(); return; }
           // A project or box changed outside this tab (the CLI, a spawn, a sweep, another tab).
           const change = workspaceChangeFromPush(msg);
           if (change === 'projects') {
@@ -369,6 +409,8 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
           if (change === 'preview-links') { window.dispatchEvent(new Event(PREVIEW_LINKS_CHANGED_EVENT)); return; }
           // A session was pinned or unpinned in another tab: the pins re-read (chat/sessionPins.ts).
           if (change === 'pins') { window.dispatchEvent(new Event(PINS_PUSH_EVENT)); return; }
+          // What agent processes wait on this person for changed (backend agentProcesses/needsYouFeed.ts).
+          if (change === 'needs-you') { window.dispatchEvent(new Event(NEEDS_YOU_PUSH_EVENT)); return; }
           // A share revoked or left took this session out of the viewer's
           // scope (backend services/statusAudience.ts, shareChangeFrames).
           if (msg.type === 'status-gone') {
@@ -392,8 +434,25 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
         wsRef.current = null;
         connectionTracker.setSocketOpen(false);
         if (disposed) return;
+        recordSocketClosed('status', event, openedAt);
         if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, statusReconnectDelayMs(event.code));
+        // A deploy's drain close starts a quick-redial window: the replacement
+        // process does not listen until its start-up warm-up is done, so the
+        // redials just after it can be refused. Keep those as quick as the
+        // drain's own redial instead of paying STATUS_RECONNECT_MS after each,
+        // and fall back once the window is spent or this close is an ordinary
+        // one.
+        let delay: number;
+        if (event.code === DRAIN_CLOSE_CODE) {
+          recoveryRedials = 1;
+          delay = statusReconnectDelayMs(event.code);
+        } else if (recoveryRedials > 0) {
+          recoveryRedials = Math.min(recoveryRedials + 1, DRAIN_QUICK_REDIALS + 1);
+          delay = drainRecoveryDelayMs(recoveryRedials);
+        } else {
+          delay = STATUS_RECONNECT_MS;
+        }
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
       };
     }
 

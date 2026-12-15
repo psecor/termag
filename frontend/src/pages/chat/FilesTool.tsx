@@ -13,10 +13,16 @@
 // picked), with a LaunchPad ToggleButtonGroup in the explorer's head; then the
 // other spaces they reach under a folded Other spaces. Beside a file in one of
 // them the same, opened on its own. Anywhere else (an automation's run, a
-// session shared with you) Files is as before. It never says "space".
+// session shared with you) Files is as before. It never says "space", but for
+// Other spaces and their names. Nothing moved into Project files when it came,
+// so Project files names the ones among Other spaces that hold the
+// project's earlier sessions, each opening in place; there, one the person owns
+// can become the project's Project files (UseAsProjectFiles.tsx), and Project
+// files then offers the one it replaced back; and any of them can be copied into
+// Project files (CopyIntoProjectFiles.tsx), the source left as it is.
 import React, { useEffect, useReducer, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Button, ButtonGroup, Dialog, EmptyState, Heading, IconButton, Modal, ModalOverlay, Text, ToggleButton, ToggleButtonGroup, Tooltip, TooltipTrigger } from '@launchpad-ui/components';
+import { Button, ButtonGroup, Dialog, EmptyState, Heading, IconButton, Link as LpLink, Modal, ModalOverlay, Text, ToggleButton, ToggleButtonGroup, Tooltip, TooltipTrigger } from '@launchpad-ui/components';
 import { Icon } from '@launchpad-ui/icons';
 import { LP_THEME } from '../../launchpad/theme';
 import { useAuth } from '../../contexts/AuthContext';
@@ -25,8 +31,8 @@ import { authApi, spacesApi, userProjectsApi } from '../../services/api';
 import type { Project } from '../../types';
 import { itemHref, panelFileItems } from '../../chat/openItems';
 import {
-  filesProjectOf, filesToolOpenItems, FILES_TOOL_OTHER_OPEN_KEY, initialFilesChoice, openItemName, openItemTip, openItemWhere, otherSpaces,
-  moveFailureText, moveHalfDoneText, readOpenFolded, readStoredYes, writeOpenFolded, writeStoredYes,
+  earlierFilesSpaces, filesProjectOf, filesToolOpenItems, FILES_TOOL_OTHER_OPEN_KEY, initialFilesChoice, openItemName, openItemTip, openItemWhere, otherSpaces,
+  moveFailureText, moveHalfDoneText, readOpenFolded, readPreviousFiles, readStoredYes, writeOpenFolded, writePreviousFiles, writeStoredYes,
   type FileTab, type FilesChoice, type FilesPlace, type FilesProject,
 } from '../../chat/filesTool';
 import { fileName } from '../../chat/fileExplorer';
@@ -35,16 +41,10 @@ import { FileIcon, FolderIcon, plainClick } from './OpenItems';
 import { useCloseTabs, useTabGroups } from './TabClose';
 import { useSimpleData } from './simpleData';
 import { usePanelFiles } from './panelFiles';
+import { UseAsProjectFilesDialog } from './UseAsProjectFiles';
+import { CopyIntoProjectFilesDialog } from './CopyIntoProjectFiles';
 
 const storage = () => (typeof localStorage === 'undefined' ? null : localStorage);
-
-/** This browser's open file tabs and new tabs, for the chat's home, which has no side panel. */
-export function OpenFilesHome() {
-  const { items, activeTab } = useSimpleData();
-  const open = filesToolOpenItems(items.state.items);
-  if (!open.length) return null;
-  return <div className={`ft ft-home ${LP_THEME}`}><OpenList open={open} activeTab={activeTab} /></div>;
-}
 
 /** What Files explores and highlights (SidePanel.tsx's target). */
 export interface FilesToolTarget { space: string; activePath?: string; activeDir?: string; activeAgent?: { projectId: string; workstream: string } }
@@ -103,14 +103,18 @@ function ProjectFilesOr({ children, project, workstream, target, reveal, onPicke
   children?: React.ReactNode; project?: Project; workstream: string; target: FilesToolTarget | null;
   reveal: { dir: string; n: number } | null; onPicked?: () => void;
 }) {
-  const { userProjects, spaces } = useSimpleData();
+  const { userProjects, spaces, rows, userProjectOf } = useSimpleData();
+  const { reload: reloadSpaces } = spaces;
   const { user, noteMyFiles } = useAuth();
   const [, rerender] = useReducer((n: number) => n + 1, 0);
   const myFiles = user?.myFilesSpace ?? madeMyFiles;
   const projects: FilesProject[] = (userProjects.list ?? []).filter(p => !p.archived)
     .map(p => ({ id: p.id, filesSpace: p.filesSpace?.name ?? madeProjectFiles.get(p.id) ?? null }));
   const sessionProject = project ? (project.role !== 'collaborator' ? project.userProjectId ?? null : null) : null;
-  const projectId = filesProjectOf({ sessionProject, space: project ? null : target?.space, projects, myFiles, lastProject });
+  const projectId = filesProjectOf({
+    sessionProject, space: project ? null : target?.space, projects, myFiles, lastProject,
+    previousFiles: id => readPreviousFiles(storage(), id),
+  });
   const up = projectId ? projects.find(p => p.id === projectId) ?? null : null;
   const place = project ? `session:${project.id}|${workstream}` : `space:${target?.space ?? ''}`;
   // The place's pick, else its default, worked out on every render until a pick: a file page reloaded before the
@@ -144,7 +148,14 @@ function ProjectFilesOr({ children, project, workstream, target, reveal, onPicke
   }, [up?.id, needsProject, needsMine, tries]); // eslint-disable-line react-hooks/exhaustive-deps
   // Move to My files / Move to Project files: same path; asks before replacing; says why a refusal left it.
   const [note, setNote] = useState<{ text: string; tone: 'ok' | 'error' } | null>(null);
+  // Bumped after a session move copies memory in, so the explorer lists its space again.
+  const [listingRev, setListingRev] = useState(0);
   const [conflict, setConflict] = useState<{ path: string; from: string; to: string; fromLabel: FilesPlace; toLabel: FilesPlace } | null>(null);
+  // Use as Project files: the space asked about, and whether it's the switch back to the one replaced.
+  const [adopt, setAdopt] = useState<{ space: string; back: boolean } | null>(null);
+  // Copy into Project files: the space copied from, and whether anything landed (Done then shows Project files).
+  const [copyFrom, setCopyFrom] = useState<string | null>(null);
+  const [copiedSome, setCopiedSome] = useState(false);
   useEffect(() => {
     if (note?.tone !== 'ok') return undefined;
     const t = window.setTimeout(() => setNote(n => (n === note ? null : n)), 5000);
@@ -195,6 +206,53 @@ function ProjectFilesOr({ children, project, workstream, target, reveal, onPicke
     return <FilesShell head={null}><p className="fx-note">Loading…</p></FilesShell>;
   }
   const others = otherSpaces(spaces.spaces, projects, myFiles);
+  // The project's sessions from before its Project files keep their files in their own spaces.
+  const earlier = earlierFilesSpaces(rows.filter(r => userProjectOf(r.projectId)?.id === up.id)
+    .map(r => ({ spaceId: r.spaceId, open: project != null && r.projectId === project.id && r.workstream === workstream })), spaces.spaces, others);
+  // The Project files this browser replaced with Use as Project files, offered back unless it has taken another role
+  // since. Not held to the spaces list, which may predate it (made on Files' first open; Devin, #1946): a space the
+  // person no longer reaches is refused by the route, said on the confirm.
+  const stored = readPreviousFiles(storage(), up.id);
+  const inRole = new Set([...projects.flatMap(p => (p.filesSpace ? [p.filesSpace] : [])), ...(myFiles ? [myFiles] : [])]);
+  const previous = stored && stored !== up.filesSpace && !inRole.has(stored) ? stored : null;
+  const projectName = (userProjects.list ?? []).find(p => p.id === up.id)?.name ?? 'This project';
+  const owns = (name: string) => spaces.spaces.some(s => s.name === name && s.role === 'owner');
+  const useAsProjectFiles = async (name: string) => {
+    // Offered only once the project has its Project files (Bugbot, #1946), so there's always one to go back to.
+    const before = up.filesSpace;
+    await userProjectsApi.setFilesSpace(up.id, name);
+    writePreviousFiles(storage(), up.id, before);
+    await userProjects.reload?.();
+    // The one replaced joins Other spaces; the list may not have it yet (Devin, #1946).
+    reloadSpaces?.();
+    setChoice({ kind: 'project' });
+    setNote({ text: `${projectName}'s Project files are now ${name}.`, tone: 'ok' });
+  };
+  // Over Project files: where the earlier sessions' files are, and the way back after a switch. Over one of those
+  // places, explored: what it is, and Use as Project files (Switch back) for one the person owns.
+  const pointer = earlier.filter(n => n !== previous);
+  const explored = choice.kind === 'other' && (choice.space === previous || earlier.includes(choice.space)) ? choice.space : null;
+  const banner = choice.kind === 'project' ? (pointer.length > 0 || previous ? (<>
+    {pointer.length > 0 && <EarlierFiles names={pointer} onPick={name => setChoice({ kind: 'other', space: name })} />}
+    {previous && (
+      <p className="fx-note ft-earlier">
+        Project files used to be {previous}.{' '}
+        <LpLink className="ft-earlier-link" onPress={() => setAdopt({ space: previous, back: true })}>Switch back…</LpLink>
+      </p>
+    )}
+  </>) : undefined) : explored ? (
+    // The one a switch replaced was this project's own Project files, so it's the person's to switch back to, whether or
+    // not the spaces list has it yet (made on Files' first open, a reload in flight); the route checks (Bugbot, #1946).
+    <EarlierSpaceBar project={projectName} space={explored} back={explored === previous} owned={explored === previous || owns(explored)}
+      onUse={up.filesSpace ? () => setAdopt({ space: explored, back: explored === previous }) : undefined}
+      onCopy={up.filesSpace ? () => { setCopiedSome(false); setCopyFrom(explored); } : undefined} />
+  ) : undefined;
+  // Sessions moved, or memory copied into `to` after its listing loaded (a Use as switches Files first): list it again.
+  const afterSessionsMoved = (to: string) => {
+    forgetListingsWhenNextShown(to);
+    setListingRev(n => n + 1);
+    void userProjects.reload?.();
+  };
   const space = choice.kind === 'project' ? up.filesSpace : choice.kind === 'mine' ? myFiles : choice.space;
   const head = (<>
     <ToggleButtonGroup aria-label="Which files" selectionMode="single" disallowEmptySelection appearance="elevated" className="chat-view-segment ft-switch"
@@ -209,10 +267,11 @@ function ProjectFilesOr({ children, project, workstream, target, reveal, onPicke
   return (
     <>
       {space ? (
-        <ExplorerPanel key={space} space={space} head={head} onPicked={onPicked} filesOnly={choice.kind !== 'other'}
+        <ExplorerPanel key={`${space}:${listingRev}`} space={space} head={head} onPicked={onPicked} filesOnly={choice.kind !== 'other'}
           fileActions={choice.kind === 'other' ? undefined : path => [choice.kind === 'project'
             ? { label: 'Move to My files', onSelect: () => { void move({ path, from: space, to: myFiles, fromLabel: 'Project files', toLabel: 'My files' }); } }
             : { label: 'Move to Project files', onSelect: () => { void move({ path, from: space, to: up.filesSpace, fromLabel: 'My files', toLabel: 'Project files' }); } }]}
+          banner={banner}
           activePath={shown?.activePath} activeDir={shown?.activeDir} activeAgent={target?.activeAgent}
           reveal={shown ? reveal ?? undefined : undefined}
           empty={choice.kind === 'other' ? undefined : (
@@ -245,6 +304,16 @@ function ProjectFilesOr({ children, project, workstream, target, reveal, onPicke
           </Modal>
         </ModalOverlay>
       )}
+      {adopt && (
+        <UseAsProjectFilesDialog space={adopt.space} project={projectName} replaced={up.filesSpace} back={adopt.back} userProjectId={up.id}
+          onUse={() => useAsProjectFiles(adopt.space)} onMoved={afterSessionsMoved} onClose={() => setAdopt(null)} />
+      )}
+      {copyFrom && up.filesSpace && (
+        <CopyIntoProjectFilesDialog from={copyFrom} to={up.filesSpace} project={projectName} userProjectId={up.id}
+          onCopied={() => { if (up.filesSpace) forgetListingsWhenNextShown(up.filesSpace); setCopiedSome(true); }}
+          onMoved={afterSessionsMoved}
+          onClose={() => { setCopyFrom(null); if (copiedSome) setChoice({ kind: 'project' }); }} />
+      )}
       {others.length > 0 && <OtherSpaces names={others} current={choice.kind === 'other' ? choice.space : null} onPick={name => setChoice({ kind: 'other', space: name })} />}
     </>
   );
@@ -257,6 +326,55 @@ function FilesShell({ head, children }: { head: React.ReactNode; children: React
       <div className="fx-panel-head">{head}</div>
       <div className="fx-panel-body">{children}</div>
     </aside>
+  );
+}
+
+/** How many of the earlier files' places Project files names before "and N more". */
+const EARLIER_NAMED = 3;
+
+/** Project files' line naming where the project's earlier sessions keep their files; each name explores it in place. */
+export function EarlierFiles({ names, onPick }: { names: readonly string[]; onPick: (name: string) => void }) {
+  const named = names.slice(0, EARLIER_NAMED);
+  const more = names.length - named.length;
+  return (
+    <p className="fx-note ft-earlier">
+      Files from this project's earlier sessions are in{' '}
+      {named.map((name, i) => (
+        <React.Fragment key={name}>
+          {i > 0 && (i === named.length - 1 && more === 0 ? ' and ' : ', ')}
+          <LpLink className="ft-earlier-link" data-tip={`Explore ${name}`} onPress={() => onPick(name)}>{name}</LpLink>
+        </React.Fragment>
+      ))}
+      {more > 0 && ` and ${more} more`}, under Other spaces.
+    </p>
+  );
+}
+
+/** Over one of the project's earlier places, explored: what it is, and Use as Project files for one the person owns. */
+export function EarlierSpaceBar({ project, space, back, owned, onUse, onCopy }: {
+  project: string; space: string; back: boolean; owned: boolean;
+  /** Use as Project files (Switch back), once the project has its Project files to replace. */
+  onUse?: () => void;
+  /** Copy into Project files, once the project has them. */
+  onCopy?: () => void;
+}) {
+  return (
+    <div className="ft-earlier-bar">
+      <p className="fx-note ft-earlier">
+        {back ? `${project}'s Project files until you switched.` : `Where ${project}'s earlier sessions kept their files.`}
+        {!owned && ` Only ${space}'s owner can make it Project files.`}
+      </p>
+      {onCopy && (
+        <Button size="small" variant="default" className="ft-earlier-action" onPress={onCopy} aria-label={`Copy ${space}'s files into Project files`}>
+          Copy into Project files…
+        </Button>
+      )}
+      {owned && onUse && (
+        <Button size="small" variant="default" className="ft-earlier-action" onPress={onUse} aria-label={back ? `Switch Project files back to ${space}` : `Use ${space} as Project files`}>
+          {back ? 'Switch back…' : 'Use as Project files…'}
+        </Button>
+      )}
+    </div>
   );
 }
 

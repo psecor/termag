@@ -7,10 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CodeFenceContext, type CodeFence } from '../codeFence';
 import { Markdown, PlainCodeBlock } from '../Markdown';
 import GenUiSurface from './GenUiSurface';
-import { GenUiItemContext, renderGenUiFence, type GenUiChat } from './SpecFence';
+import { GenUiChatContext, GenUiItemContext, renderGenUiFence, type GenUiChat } from './SpecFence';
 import { readSpec } from './spec';
 import { genUiRegistry } from './registry';
-import { parseActionMessage, surfaceIdOf, surfaceKey, type ActionPayload } from './action';
+import { formatActionMessage, parseActionMessage, sentSurfaces, surfaceIdOf, surfaceIdsIn, surfaceKey, type ActionPayload } from './action';
 
 vi.mock('../../launchpad/sprite', () => ({ ensureLaunchPadSprite: () => Promise.resolve() }));
 // React Aria's Modal reads a CSP nonce through CSS.escape, which jsdom lacks.
@@ -67,12 +67,15 @@ describe('generative UI demos', () => {
     expect([...host.querySelectorAll('button')].map(b => b.textContent)).toEqual(expect.arrayContaining(['Start rollout', 'Not now']));
   });
 
-  it('sorts the review demo\'s checks table on a header click', () => {
-    surface(demo('review'));
+  it('keeps the checks table sorted when its streaming fence closes', () => {
+    const body = demo('review');
+    surface(body, { open: true, streaming: true });
     const firstColumn = () => [...host.querySelectorAll('[role="rowheader"]')].map(c => c.textContent);
     expect(firstColumn()).toEqual(['frontend', 'backend', 'image', 'Bugbot', 'Security Agent']);
     const header = [...host.querySelectorAll('[role="columnheader"]')].find(h => h.textContent === 'Check') as HTMLElement;
     act(() => header.click());
+    expect(firstColumn()).toEqual(['backend', 'Bugbot', 'frontend', 'image', 'Security Agent']);
+    surface(body, { streaming: true });
     expect(firstColumn()).toEqual(['backend', 'Bugbot', 'frontend', 'image', 'Security Agent']);
   });
 
@@ -507,6 +510,68 @@ describe('Markdown with generative UI', () => {
     await vi.waitFor(() => expect(host.querySelector('.genui-surface')).not.toBeNull());
     expect(host.textContent).toContain('Choose shadow table');
     expect([...host.querySelectorAll('.md-pre-head span')].map(s => s.textContent)).toEqual(['ts']);
+  });
+
+  it('restores a draft after remount without sharing it with another form or chat', async () => {
+    const body = demo('rollout');
+    const form = `\`\`\`spec\n${body}\`\`\``;
+    const drafts = new Map<string, Record<string, unknown>>();
+    let sent = new Map<string, ActionPayload>();
+    const draw = async (text: string, itemKey = 'reply-1', chatDrafts = drafts) => {
+      await act(async () => root.render(
+        <GenUiChatContext.Provider value={{ send: async () => true, sent, ready: true, drafts: chatDrafts }}>
+          <CodeFenceContext.Provider value={renderGenUiFence}>
+            <GenUiItemContext.Provider value={{ key: itemKey, streaming: false }}>
+              <Markdown text={text} />
+            </GenUiItemContext.Provider>
+          </CodeFenceContext.Provider>
+        </GenUiChatContext.Provider>,
+      ));
+    };
+    const notes = () => [...host.querySelectorAll('textarea')];
+    const values = () => notes().map(field => field.value);
+    const remount = () => act(() => root.render(null));
+
+    const twoForms = `${form}\n\n${form}`;
+    await draw(twoForms);
+    await vi.waitFor(() => expect(values()).toEqual(['', '']));
+    const original = notes()[0];
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(original, 'unfinished note');
+      original.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(values()).toEqual(['unfinished note', '']);
+    remount();
+    await draw(twoForms);
+    expect(notes()[0]).not.toBe(original);
+    expect(values()).toEqual(['unfinished note', '']);
+
+    remount();
+    await draw(form, 'reply-2');
+    expect(values()).toEqual(['']);
+    remount();
+    await draw(form, 'reply-1', new Map());
+    expect(values()).toEqual(['']);
+
+    remount();
+    const [id] = surfaceIdsIn(form);
+    const answer = formatActionMessage({ action: 'submit', surfaceId: id, sourceComponentId: 'rollout-form', context: { note: 'submitted note' } });
+    const replyItem = { kind: 'text', key: 'reply-1', text: form };
+    const answerItem = { kind: 'user', key: 'answer-1', text: answer };
+    const pendingAnswer = { ...answerItem, pending: true };
+    sent = sentSurfaces([replyItem, pendingAnswer]);
+    await draw(form);
+    expect(notes()[0].disabled).toBe(true);
+    sent = sentSurfaces([replyItem]);
+    await draw(form);
+    expect(notes()[0].disabled).toBe(false);
+    expect(values()).toEqual(['unfinished note']);
+
+    sent = sentSurfaces([replyItem, answerItem]);
+    await draw(form);
+    expect(values()).toEqual(['submitted note']);
+    expect(notes()[0].disabled).toBe(true);
+    expect(drafts.size).toBe(0);
   });
 
   it('leaves a spec fence as code when the chat does not draw them (the flag is off)', () => {

@@ -8,8 +8,8 @@ import { isValidBoxName } from '../utils/boxNames';
 import { repoKey, sameRepoMatches, type RepoPick } from '../utils/repoPick';
 import { isRunName } from '../utils/workstreamChoices';
 import { isSdkChat } from './simpleChat';
-import { isChatEffort, isChatModel, type ChatEffortId, type ChatModelId } from './composer';
-import type { Block } from './paneChat';
+import { isChatEffort, parseChatModelId, type ChatEffortId, type ChatModelId } from './composer';
+import { stripOsc, stripSgr, type Block } from './paneChat';
 
 /** `base`, else `base-2`, `base-3`, … whichever is not taken (case-insensitive). */
 export function uniqueName(base: string, taken: Iterable<string>): string {
@@ -23,16 +23,19 @@ export function uniqueName(base: string, taken: Iterable<string>): string {
 
 /**
  * The defaults for a new chat: the project is named after the repository,
- * and its box after the project, each unique among the user's own.
+ * and its box after the project, each unique among the user's own. The
+ * project's `projectBase` is the name those suffixes hang from, which a
+ * retry's next suffix continues (`projectName` alone can't: stripping a
+ * suffix mistakes a repository's own digits for one).
  */
 export function newChatNames(
   base: string,
   projectNames: Iterable<string>,
   boxNames: Iterable<string>,
-): { projectName: string; boxName: string } {
+): { projectName: string; projectBase: string; boxName: string } {
   const projectName = uniqueName(base, projectNames);
   const boxBase = isValidBoxName(projectName) ? projectName : 'chat';
-  return { projectName, boxName: uniqueName(boxBase, boxNames) };
+  return { projectName, projectBase: base, boxName: uniqueName(boxBase, boxNames) };
 }
 
 /**
@@ -101,7 +104,8 @@ export function bootEstimateMinutes(
 export type StepState = 'done' | 'active' | 'pending' | 'failed';
 
 export interface SetupStep {
-  id: 'box' | 'clone' | 'agent';
+  /** `space` and `session`: New session's own start, before its session exists (chat/sessionStart.ts). */
+  id: 'box' | 'clone' | 'agent' | 'space' | 'session';
   state: StepState;
   text: string;
 }
@@ -120,6 +124,8 @@ export interface SetupInput {
   repo: string | null;
   agentUp: boolean;
   etaMinutes: number | null;
+  /** Who the chat's agent is (chat/simpleChat.ts chatAgentOf): Devin or Cursor for their chats, else Claude. */
+  agentName?: string;
 }
 
 const BOOTING = ['provisioning', 'awaiting-agent', 'warming', 'warm'];
@@ -164,7 +170,8 @@ function boxStep(box: SetupInput['box'], eta: number | null, wakes = false): Set
 
 /**
  * What the chat narrates while it comes up: the box, then the clone (when
- * there is a repository), then Claude. Each step is done, active, waiting
+ * there is a repository), then its agent (Claude, or the chat's own engine:
+ * Devin, Cursor). Each step is done, active, waiting
  * its turn, or failed with the reason. A box whose agent cannot clone on its
  * own types the checkout into the pane ahead of Claude, and the project moves
  * to `none` at once: there the clone is only known finished when Claude is up.
@@ -180,8 +187,9 @@ export function setupSteps(i: SetupInput): SetupStep[] {
     else steps.push({ id: 'clone', state: box.state === 'done' ? 'active' : 'pending', text: `Clone ${i.repo}` });
   }
   const blocked = steps.some(s => s.state === 'failed' || (s.id === 'clone' && s.state === 'active'));
-  if (i.agentUp) steps.push({ id: 'agent', state: 'done', text: 'Claude is ready' });
-  else steps.push({ id: 'agent', state: setupDone && box.state === 'done' && !blocked ? 'active' : 'pending', text: 'Starting Claude' });
+  const who = i.agentName || 'Claude';
+  if (i.agentUp) steps.push({ id: 'agent', state: 'done', text: `${who} is ready` });
+  else steps.push({ id: 'agent', state: setupDone && box.state === 'done' && !blocked ? 'active' : 'pending', text: `Starting ${who}` });
   return steps;
 }
 
@@ -208,6 +216,37 @@ export function preLaunchTail(blocks: readonly Block[], lines = 3): string[] {
   if (blocks.some(b => b.kind !== 'system')) return [];
   return blocks
     .flatMap(b => b.text.split('\n'))
+    .map(l => l.trimEnd())
+    .filter(l => l.trim() !== '')
+    .slice(-lines);
+}
+
+/**
+ * The hook status a pane chat may read as the agent's, given when its box's agent last connected: none written
+ * before then. Statuses outlive a disconnect and a box's restart opens a shell before it types the launch, so an idle
+ * from before the box parked must not say that shell is up, after a reload too (Cursor's security review on #2172).
+ * Both times are the orchestrator's. With either unknown, the status stands.
+ */
+export function statusSinceConnect<S extends { updatedAt?: string | null }>(status: S | undefined, lastConnectedAt: string | null | undefined): S | undefined {
+  if (!status?.updatedAt || !lastConnectedAt) return status;
+  const at = Date.parse(status.updatedAt);
+  const connected = Date.parse(lastConnectedAt);
+  if (Number.isNaN(at) || Number.isNaN(connected)) return status;
+  return at >= connected ? status : undefined;
+}
+
+/** How long a pane on a running box may sit without Claude's prompt before the chat says it is stuck (ChatView). */
+export const STUCK_AFTER_MS = 20_000;
+
+/**
+ * The pane's last lines, as the chat shows them when its box is up but the agent
+ * hasn't reached its prompt (a question, a trust prompt, a picker): plain text,
+ * blank lines dropped, at most `lines`.
+ */
+export function stuckPaneTail(content: string | null | undefined, lines = 8): string[] {
+  if (!content) return [];
+  return stripSgr(stripOsc(content))
+    .split('\n')
     .map(l => l.trimEnd())
     .filter(l => l.trim() !== '')
     .slice(-lines);
@@ -259,10 +298,10 @@ export function queueKey(projectId: string, workstream: string): string {
 
 // The first message of a new chat, typed before Claude was there to take it.
 // localStorage, so a reload or a second tab still sends it once.
-const QUEUED_PREFIX = 'termag-chat-queued:';
-const CLAIM_PREFIX = 'termag-chat-queued-claim:';
+export const QUEUED_PREFIX = 'termag-chat-queued:';
+export const CLAIM_PREFIX = 'termag-chat-queued-claim:';
 // The id the queued text's send carries: { id, text }.
-const SEND_ID_PREFIX = 'termag-chat-queued-send:';
+export const SEND_ID_PREFIX = 'termag-chat-queued-send:';
 const SEND_ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 /**
  * A claim older than this is a tab that went away mid-send; another may take
@@ -377,6 +416,27 @@ export function releaseQueued(store: Store, projectId: string, tab: string): voi
   } catch { /* ignore */ }
 }
 
+/**
+ * Signing out: forget every chat's queued message, claim and send id, so the
+ * next person on this browser never sees or sends one — the keys name the
+ * chat, not the sender (queueKey). The chat's held lists are forgotten the
+ * same way (chat/heldMessages.ts forgetAllHeld). The browser's store is read
+ * here, inside the guard: with site data blocked the access itself throws
+ * (even through typeof), and the caller must not.
+ */
+export function forgetAllQueued(store?: (Store & { readonly length: number; key(i: number): string | null }) | null): void {
+  try {
+    const s = store === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : store;
+    if (!s) return;
+    const keys: string[] = [];
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k && (k.startsWith(QUEUED_PREFIX) || k.startsWith(CLAIM_PREFIX) || k.startsWith(SEND_ID_PREFIX))) keys.push(k);
+    }
+    for (const k of keys) s.removeItem(k);
+  } catch { /* nothing kept */ }
+}
+
 function parseClaim(raw: string | null): { tab: string; at: number } | null {
   if (!raw) return null;
   try {
@@ -422,7 +482,7 @@ export function readLastStart(store: Store): LastStart {
     return {
       pick,
       space: typeof v.space === 'string' && v.space ? v.space : null,
-      model: typeof v.model === 'string' && isChatModel(v.model) ? v.model : 'sonnet',
+      model: parseChatModelId(v.model) ?? 'sonnet',
       effort: isChatEffort(v.effort) ? v.effort : 'default',
     };
   } catch {
@@ -446,7 +506,7 @@ export function readLastPick(store: Store): LastPick {
   try {
     const v = JSON.parse(store?.getItem(LAST_PICK_KEY) ?? '{}') as { model?: unknown; effort?: unknown };
     return {
-      model: typeof v.model === 'string' && isChatModel(v.model) ? v.model : null,
+      model: parseChatModelId(v.model),
       effort: isChatEffort(v.effort) ? v.effort : null,
     };
   } catch {

@@ -6,15 +6,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../types';
 import { DEFAULT_SIDE_PANEL, type SidePanelState, type SidePanelTab } from '../../chat/sidePanel';
 import { PANEL_TABS_KEY } from '../../chat/panelTabs';
+import { NO_SPACE_EXPLORER } from '../../chat/openItems';
 import { ChatChromeProvider, type ChatChrome } from './chatChrome';
 import { useToolAsk } from './PanelTabs';
 
 vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { unixUsername: 'ada' } }) }));
 vi.mock('../../hooks/useSetupContext', () => ({ useSetupContext: () => ({}) }));
+const flagsOn = vi.hoisted(() => new Set<string>());
 vi.mock('../../flags', async () => {
   const actual = await vi.importActual<typeof import('../../flags')>('../../flags');
-  return { ...actual, useFlag: (key: string, fallback: unknown) => fallback };
+  return { ...actual, useFlag: (key: string, fallback: unknown) => (flagsOn.has(key) ? true : fallback) };
 });
+const agentsTab = vi.hoisted(() => ({ props: null as { openAgent?: unknown } | null }));
+vi.mock('./AgentsTab', () => ({ AgentsTab: (p: { openAgent?: unknown }) => { agentsTab.props = p; return <div data-testid="agents-tab" />; } }));
 vi.mock('../../components/Terminal', () => ({ Terminal: () => <div data-testid="terminal" /> }));
 vi.mock('../../components/BrowserPane', () => ({ BrowserPane: () => <div data-testid="browser" /> }));
 vi.mock('./ShareTab', () => ({ ShareTab: () => <div data-testid="share" /> }));
@@ -50,6 +54,8 @@ beforeEach(() => {
   // Someone who has used the panel before: a Terminal tab kept. A fresh panel is its own test.
   localStorage.setItem(PANEL_TABS_KEY, JSON.stringify([{ id: 'kept-t', kind: 'terminal' }]));
   spaces.loaded = true;
+  flagsOn.clear();
+  agentsTab.props = null;
   panelProject = project;
   seen = [];
   host = document.createElement('main');
@@ -84,7 +90,7 @@ function render(refresh = true, initial: SidePanelState = { ...DEFAULT_SIDE_PANE
 
 const press = async (el: Element | null) => { await act(async () => { (el as HTMLElement).click(); }); };
 const tabs = () => [...host.querySelectorAll('.chat-side-tab')].map(t => `${t.querySelector('.chat-side-tab-label')!.textContent}${t.hasAttribute('data-selected') ? '*' : ''}`);
-const tabNamed = (name: string) => [...host.querySelectorAll('.chat-side-tab')].find(t => t.querySelector('.chat-side-tab-label')!.textContent === name)!;
+const tabNamed = (name: string) => [...host.querySelectorAll<HTMLElement>('.chat-side-tab')].find(t => t.querySelector('.chat-side-tab-label')!.textContent === name)!;
 const shown = () => host.querySelector('.chat-side-body [data-testid]')?.getAttribute('data-testid') ?? (host.querySelector('.chat-launcher') ? 'launcher' : null);
 
 describe('the side panel under the chrome refresh', () => {
@@ -259,15 +265,20 @@ describe('the side panel under the chrome refresh', () => {
 
 describe('the side panel tab strip, fitted to the panel', () => {
   const restore: (() => void)[] = [];
-  /** The strip `strip` px wide and the tab on screen `tab` px, as a browser would lay them out (jsdom lays out nothing). */
-  function widths(strip: number, tab: number) {
+  /**
+   * The strip `strip` px wide, as a browser would lay it out (jsdom lays out nothing), and the labels named in
+   * `labels` their whole text's width and the width drawn; any other label is 0 px, so its tab is its padding, icon
+   * and × (64 px), and the ones that aren't on screen at least 96.
+   */
+  function widths(strip: number, labels: Record<string, [whole: number, drawn: number]> = {}) {
     const stub = (proto: object, prop: string, get: (el: HTMLElement) => number) => {
       const own = Object.getOwnPropertyDescriptor(proto, prop);
       Object.defineProperty(proto, prop, { configurable: true, get() { return get(this as HTMLElement); } });
       restore.push(() => { if (own) Object.defineProperty(proto, prop, own); else delete (proto as Record<string, unknown>)[prop]; });
     };
-    stub(HTMLElement.prototype, 'clientWidth', el => (el.classList.contains('chat-side-tabs') ? strip : 0));
-    stub(HTMLElement.prototype, 'offsetWidth', el => (el.classList.contains('chat-side-tab') ? tab : 0));
+    const label = (el: HTMLElement) => (el.classList.contains('chat-side-tab-label') ? labels[el.textContent ?? ''] : undefined);
+    stub(HTMLElement.prototype, 'clientWidth', el => (el.classList.contains('chat-side-tabs') ? strip : label(el)?.[1] ?? 0));
+    stub(HTMLElement.prototype, 'scrollWidth', el => label(el)?.[0] ?? 0);
   }
   afterEach(() => { restore.splice(0).reverse().forEach(r => r()); });
   beforeEach(() => {
@@ -279,15 +290,51 @@ describe('the side panel tab strip, fitted to the panel', () => {
   const compact = () => [...host.querySelectorAll('.chat-side-tab')].map(t => t.hasAttribute('data-compact'));
 
   it('labels every tab while they have room', () => {
-    widths(700, 120);
+    widths(700);
     render();
     expect(tabs()).toEqual(['Files', 'Terminal*', 'Browser', 'Pull request', 'New tab', 'New tab']);
     expect(compact()).toEqual([false, false, false, false, false, false]);
     expect(host.querySelector('.chat-side-more')).toBeNull();
   });
 
+  it('shrinks every tab short of room, in proportion, before any is only its icon', () => {
+    // 556 px of tabs in 510: each from its own width (the tab on screen 64 px, the others 96), the others' × floating.
+    widths(540);
+    render();
+    expect(host.querySelector('.chat-side-tabs')!.hasAttribute('data-shrink')).toBe(true);
+    expect(compact()).toEqual([false, false, false, false, false, false]);
+    expect(tabNamed('Files').style.flexBasis).toBe('96px');
+    expect(tabNamed('Terminal').style.flexBasis).toBe('64px');
+    // The tab on screen shrinks no narrower than its own width, here less than 104 px.
+    expect(tabNamed('Terminal').style.minWidth).toBe('64px');
+    expect(tabNamed('Files').hasAttribute('data-tight')).toBe(true);
+    expect(tabNamed('Files').querySelector('.chat-side-tab-close')).not.toBeNull();
+    expect(tabNamed('Terminal').hasAttribute('data-tight')).toBe(false);
+  });
+
+  it('turns the tabs too narrow for a label to icons from the right, one at a time', () => {
+    // Room for Files and Browser at 80 px and the rest as icons.
+    widths(400);
+    render();
+    expect(compact()).toEqual([false, false, false, true, true, true]);
+    expect(tabNamed('Pull request').style.flexBasis).toBe('');
+    expect(tabNamed('Pull request').hasAttribute('data-tight')).toBe(false);
+    widths(359);
+    render();
+    expect(compact()).toEqual([false, false, true, true, true, true]);
+  });
+
+  it('names a tab whose label is cut short by its tooltip, and only that one', () => {
+    widths(540, { Browser: [52, 30], Files: [30, 30] });
+    render();
+    expect(tabNamed('Browser').querySelector('[role="tab"]')!.getAttribute('data-tip')).toBe('Browser');
+    expect(tabNamed('Files').querySelector('[role="tab"]')!.hasAttribute('data-tip')).toBe(false);
+    // Measured, Browser is its whole label's width and the rest: 52 + 64 px.
+    expect(tabNamed('Browser').style.flexBasis).toBe('116px');
+  });
+
   it('shows the others as icons, named by their tooltips, with only the tab on screen keeping its label and ×', () => {
-    widths(330, 120);
+    widths(300);
     render();
     expect(compact()).toEqual([true, false, true, true, true, true]);
     expect(tabNamed('Files').querySelector('.chat-side-tab-close')).toBeNull();
@@ -297,7 +344,7 @@ describe('the side panel tab strip, fitted to the panel', () => {
   });
 
   it('puts the tabs that still do not fit in a menu, and shows the one picked from it', async () => {
-    widths(270, 120);
+    widths(230);
     render();
     expect(tabs()).toEqual(['Files', 'Terminal*', 'Browser']);
     expect(host.querySelector('.chat-side-more')!.textContent).toBe('3');
@@ -317,8 +364,42 @@ describe('the side panel tab strip, fitted to the panel', () => {
     expect(host.querySelector('.chat-side-tabs[data-fit]')).not.toBeNull();
   });
 
+  it('offers Agents under the refresh only, and on the phone overlay, with no agent tabs to open, its rows open their chats', () => {
+    flagsOn.add('chat-agents-panel-enabled');
+    flagsOn.add('chat-subagents-enabled');
+    render(false, { ...DEFAULT_SIDE_PANEL, open: true, tab: 'agents' });
+    expect([...host.querySelectorAll('[role="tab"]')].map(t => t.textContent)).not.toContain('Agents');
+    expect(agentsTab.props).toBeNull();
+    act(() => root.render(<Panel initial={{ ...DEFAULT_SIDE_PANEL, open: true, tab: 'agents' }} refresh overlay />));
+    expect(host.querySelector('[data-testid="agents-tab"]')).not.toBeNull();
+    expect(agentsTab.props?.openAgent).toBeUndefined();
+  });
+
+  it("names the phone overlay's list of agents in no space Sessions beside the Agents tab, not Agents twice", () => {
+    flagsOn.add('chat-agents-panel-enabled');
+    const chrome: ChatChrome = { mode: 'docked', historyOpen: false, openHistory: () => {}, closeHistory: () => {}, refresh: true };
+    act(() => root.render(
+      <ChatChromeProvider value={chrome}>
+        <SidePanel project={panelProject} workstream="main" files={{ space: NO_SPACE_EXPLORER }} state={{ ...DEFAULT_SIDE_PANEL, open: true, tab: 'terminal' }}
+          onChange={() => {}} onClose={() => {}} overlay />
+      </ChatChromeProvider>,
+    ));
+    const names = [...host.querySelectorAll('[role="tab"]')].map(t => t.textContent);
+    expect(names.filter(n => n === 'Agents')).toHaveLength(1);
+    expect(names).toContain('Sessions');
+  });
+
+  it('opens agent tabs from the Agents tab where the strip shows them', async () => {
+    flagsOn.add('chat-agents-panel-enabled');
+    flagsOn.add('chat-subagents-enabled');
+    localStorage.setItem(PANEL_TABS_KEY, JSON.stringify([{ id: 'kept-a', kind: 'agents' }]));
+    render(true, { ...DEFAULT_SIDE_PANEL, open: true, tab: 'agents' });
+    expect(host.querySelector('[data-testid="agents-tab"]')).not.toBeNull();
+    expect(agentsTab.props?.openAgent).toBeTypeOf('function');
+  });
+
   it('closes a tab with a middle click', async () => {
-    widths(330, 120);
+    widths(330);
     render();
     await act(async () => { tabNamed('Browser').querySelector('[role="tab"]')!.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, button: 1 })); });
     expect(tabs()).toEqual(['Files', 'Terminal*', 'Pull request', 'New tab', 'New tab']);

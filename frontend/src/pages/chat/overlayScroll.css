@@ -1,0 +1,25 @@
+/* The overlay scrollbar (OverlayScroll.tsx). The wrapper takes the list's place in its column; the list
+   fills it. With a mouse or trackpad the list's native bar is hidden, so it takes no width, and a thin thumb over its
+   right padding stands in, shown while [data-shown] and faded otherwise. On a touchscreen nothing changes: the native
+   bar stays and the thumb never draws. Colours are termag's theme variables. */
+.ov-scroll { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
+.ov-scroll > .ov-scroll-view { flex: 1; min-height: 0; }
+.ov-scroll-bar { display: none; }
+
+@media (hover: hover) and (pointer: fine) {
+  .ov-scroll > .ov-scroll-view { scrollbar-width: none; }
+  .ov-scroll > .ov-scroll-view::-webkit-scrollbar { display: none; }
+  .ov-scroll[data-overflow] > .ov-scroll-bar { display: block; position: absolute; right: 1px; width: 6px; z-index: 4; pointer-events: none; }
+  .ov-scroll-thumb { position: absolute; top: 0; left: 0; right: 0; border-radius: 3px; touch-action: none; pointer-events: none;
+    background: color-mix(in srgb, var(--text-primary) 32%, transparent); opacity: 0;
+    transition: opacity 0.3s ease, background-color 0.12s ease; }
+  .ov-scroll[data-shown] .ov-scroll-thumb { opacity: 1; pointer-events: auto; transition-duration: 0.1s, 0.12s; }
+  .ov-scroll[data-shown] .ov-scroll-thumb:hover,
+  .ov-scroll[data-dragging] .ov-scroll-thumb { background: color-mix(in srgb, var(--text-primary) 52%, transparent); }
+}
+
+/* No fade: the thumb just shows and hides. */
+@media (prefers-reduced-motion: reduce) {
+  .ov-scroll-thumb { transition: none; }
+  .ov-scroll[data-shown] .ov-scroll-thumb { transition: none; }
+}

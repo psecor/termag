@@ -3,7 +3,7 @@
 // the PR-changed event and every minute), every agent review the sessions'
 // statuses carry (the lab's review panes), and each review session's live
 // state, folded into the queue (chat/reviews.ts). Off, nothing is read.
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { useProjects } from '../../contexts/ProjectContext';
 import { FLAGS, useFlag } from '../../flags';
@@ -14,10 +14,10 @@ import { statusKey } from '../../utils/statusKey';
 import { chatLiveKey } from '../../chat/chatLiveStatus';
 import { chatRowState } from '../../chat/rowState';
 import { rowKey } from '../../mobile/inbox';
-import { prShort, reviewQueue, sidebarItems, yourCallSessions, type AgentReview, type PostedRound, type QueueItem, type ReviewQueue, type SessionState } from '../../chat/reviews';
+import { prShort, prsPartial, reviewQueue, sidebarItems, yourCallSessions, type AgentReview, type PostedRound, type QueueItem, type ReviewQueue, type SessionState } from '../../chat/reviews';
 import { usePolled } from '../dashboard/useDashboardData';
 import { useChatChrome } from './chatChrome';
-import { useSimpleData } from './simpleData';
+import { useSimpleData, useSimpleDataIfAny } from './simpleData';
 
 export interface ReviewsData {
   on: boolean;
@@ -50,8 +50,13 @@ export function ReviewsDataProvider({ children }: { children: React.ReactNode })
   const { user } = useAuth();
   const { projects, statusMap } = useProjects();
   const { rows, live, setupOf, unseen } = useSimpleData();
-  const prs = usePolled<PrPipelineResponse | null>(() => (on ? prsApi.list() : Promise.resolve(null)), 60_000, { deps: [on] });
+  // After an answer named a part GitHub did not answer (GET /api/prs `incomplete`), the next read
+  // asks GitHub again instead of the backend memo's partial list: polls catch up, and "Try again"
+  // is a real retry. A complete answer goes back to the ordinary cached poll.
+  const partial = useRef(false);
+  const prs = usePolled<PrPipelineResponse | null>(() => (on ? prsApi.list(partial.current) : Promise.resolve(null)), 60_000, { deps: [on] });
   const { refresh } = prs;
+  useEffect(() => { partial.current = prsPartial(prs.data); }, [prs.data]);
   useEffect(() => {
     if (!on) return;
     window.addEventListener(PRS_CHANGED_EVENT, refresh);
@@ -270,10 +275,13 @@ export function reviewerName(id: string | null | undefined): string {
 
 /**
  * The sidebar redesign's review sessions that are your call (chat/reviews.ts yourCallSessions), by row key, under
- * user-projects-enabled: the list, the rail and the phone's Sessions count give them Needs you's mark alike.
+ * user-projects-enabled: the list, the rail and the phone's Sessions count give them Needs you's mark alike. Not one
+ * you archived (Workstream.explorerArchivedAt): it goes to Archived and stops asking.
  */
 export function useYourCallReviews(): ReadonlySet<string> {
   const { on, queue } = useReviewsData();
   const redesign = useFlag(FLAGS.userProjects, false);
-  return useMemo(() => (redesign && on ? yourCallSessions(queue, rowKey) : NO_KEYS), [redesign, on, queue]);
+  const rows = useSimpleDataIfAny()?.rows;
+  const archived = useMemo(() => new Set((rows ?? []).filter(r => r.explorerArchived).map(r => r.key)), [rows]);
+  return useMemo(() => (redesign && on ? yourCallSessions(queue, rowKey, archived) : NO_KEYS), [redesign, on, queue, archived]);
 }

@@ -39,6 +39,7 @@ vi.mock('../../chat/chatEvents', () => ({
 vi.mock('../../chat/ClaudeLoginCard', () => ({ ClaudeLoginCard: () => null }));
 
 import { SdkChatView } from './SdkChatView';
+import { forgetSnapshots } from '../../chat/chatSnapshot';
 
 const project = {
   id: 'p1', name: 'web', instanceId: null, repoUrl: null, setupStatus: 'ready', setupError: null, role: 'owner', workflows: [], workstreams: [],
@@ -83,6 +84,7 @@ const runTitle = () => container.querySelector('.sdk-run-title');
 const runSource = () => container.querySelector('.sdk-run')?.getAttribute('data-source');
 
 beforeEach(() => {
+  forgetSnapshots();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   localStorage.clear();
   sessionStorage.clear();
@@ -131,6 +133,24 @@ describe('SdkChatView: tool-group headings', () => {
     await render();
     expect(runTitle()?.textContent).toBe('Check the login test passes');
     expect(runTitle()?.hasAttribute('data-swapped')).toBe(false);
+  });
+
+  it('keeps a restored transcript\'s headings when it is left before its history answers again', async () => {
+    const kept = { 'run:tool:t1': { heading: 'Check the login test passes' } };
+    mocks.history.mockResolvedValue(history({ headings: kept }));
+    await render();
+    expect(runTitle()?.textContent).toBe('Check the login test passes');
+    unmount();
+
+    // Back, with the revalidation still out: the kept transcript draws its headings.
+    mocks.history.mockReturnValue(new Promise(() => {}));
+    await render();
+    expect(runTitle()?.textContent).toBe('Check the login test passes');
+    unmount();
+
+    // And once more: they were kept again on the way out, not just drawn from the store.
+    await render();
+    expect(runTitle()?.textContent).toBe('Check the login test passes');
   });
 
   it('a finished run with no kept answer takes its lead-in once, and a late frame does not change it', async () => {

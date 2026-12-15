@@ -1,12 +1,13 @@
 // New session's drawer: a strip tucked under the composer that says where
-// and when the session runs. Each setting is a trigger on the left opening a
-// dialog: the box (New box or one of yours, and the names; a New box whose
-// name, size or disk was changed goes by its own name in the trigger and its
-// choice, both marked new, with what was picked in their tooltips:
-// newBoxSummary), the space
-// (pages/chat/SpacePicker.tsx), the environment (pages/chat/EnvironmentSelect.tsx), when the chosen box already has the
-// repository how the session gets the code (pages/chat/CheckoutPicker.tsx),
-// and the schedule (pages/chat/SchedulePicker.tsx).
+// and when the session runs. From the left: how the session gets the code
+// (WorktreePill.tsx, a press switching it; CheckoutPicker.tsx, when the
+// chosen box already has the repository), the space (pages/chat/SpacePicker.tsx),
+// the environment (pages/chat/EnvironmentSelect.tsx) and the schedule
+// (pages/chat/SchedulePicker.tsx); then, at the far right, the box (New box or
+// one of yours, and the names; a New box whose name, size or disk was changed
+// goes by its own name in the trigger and its choice, both marked new, with
+// what was picked in their tooltips: newBoxSummary). Each but the worktree
+// pill opens a dialog.
 // With box-placement-enabled the box trigger reads
 // "Runs on: Auto", with the box Auto picked and why in its tooltip (a phone,
 // with no hover, sees them in the dialog's Auto row), or the box picked by
@@ -59,8 +60,11 @@ export interface NewBoxSummary {
  * what is wrong with it, and Send waits. Every warm-pool box has the default
  * disk, so a box with a bigger one never comes from the pool. A smaller one
  * may: the server raises a disk to its image's snapshot before it looks
- * (backend services/boxImageFloor.ts), and the full image's snapshot is the
- * default's 120 GB (packer/box.pkr.hcl), a floor the browser isn't told.
+ * (backend services/boxImageFloor.ts), the full image's 120 GB
+ * (packer/box.pkr.hcl), a floor the browser isn't told; it comes from the
+ * pool only when that raise reaches the default, so with a configured default
+ * above the snapshot (200, say) it launches cold too, which poolDiskGiB
+ * doesn't say yet.
  */
 export function newBoxSummary(i: {
   name: string;
@@ -206,7 +210,7 @@ export interface DrawerPlacement {
   newBoxCold?: boolean;
 }
 
-export function LaunchDrawer({ boxes, boxChoice, onBoxChoice, wakingId, newBox, space, environment, checkout, schedule, newBoxName, newBoxSize, sessionName, disabled, boxLocked, placement }: {
+export function LaunchDrawer({ boxes, boxChoice, onBoxChoice, wakingId, newBox, space, environment, worktreePill, checkout, schedule, newBoxName, newBoxSize, sessionName, disabled, boxLocked, placement, forAutomation }: {
   boxes: readonly Instance[];
   boxChoice: string;
   onBoxChoice: (choice: string) => void;
@@ -217,6 +221,8 @@ export function LaunchDrawer({ boxes, boxChoice, onBoxChoice, wakingId, newBox, 
   space: React.ReactNode;
   /** The environment picker's trigger (EnvironmentSelect.tsx), which opens its own dialog, offered with no environment too. */
   environment?: React.ReactNode;
+  /** New checkout or Worktree of <checkout> (WorktreePill.tsx): the strip's first. */
+  worktreePill?: React.ReactNode;
   /** The checkout picker's trigger, when there is a project to branch a worktree off. */
   checkout?: React.ReactNode;
   /** The schedule picker's trigger, which opens its own dialog. */
@@ -236,6 +242,7 @@ export function LaunchDrawer({ boxes, boxChoice, onBoxChoice, wakingId, newBox, 
   boxLocked?: boolean;
   /** With box-placement-enabled: Auto, its reason and the picker; null keeps the drawer as it was. */
   placement?: DrawerPlacement | null;
+  forAutomation?: boolean;
 }) {
   const [boxOpen, setBoxOpen] = useState(false);
   const chosen = boxes.find(b => b.id === boxChoice) ?? null;
@@ -254,30 +261,32 @@ export function LaunchDrawer({ boxes, boxChoice, onBoxChoice, wakingId, newBox, 
   return (
     <div className="chat-launch-drawer">
       <div className="chat-launch-strip">
+        {/* How the session gets its code first, at the far left; the box last, at the far right (chat.css). */}
+        {worktreePill}
+        {!placement && checkout}
+        {space}
+        {/* With Runs on: Auto, the environment and the checkout are under the box dialog's Options. */}
+        {!placement && environment}
+        {schedule}
         {/* LaunchPad's Tooltip on termag's own trigger button (Focusable), styled as the strip's other triggers. */}
         <TooltipTrigger delay={300}>
           <Focusable isDisabled={disabled}>
             <button
               type="button"
-              className="chat-launch-trigger"
+              className="chat-launch-trigger chat-launch-box-trigger"
               aria-haspopup="dialog"
               aria-expanded={boxOpen}
               disabled={disabled}
               onClick={() => setBoxOpen(true)}
             >
               {chosen ? <BoxIcon /> : <NewBoxMark named={named} />}
-              <span className="chat-launch-trigger-label">{placement ? pillLabel({ auto, resolvedName }) : chosen ? chosen.name : newBoxTitle(newBox)}</span>
+              <span className="chat-launch-trigger-label">{forAutomation ? `Project box · ${resolvedName ?? 'Auto'}` : placement ? pillLabel({ auto, resolvedName }) : chosen ? chosen.name : newBoxTitle(newBox)}</span>
             </button>
           </Focusable>
           <Tooltip placement="top" className={`${LP_THEME} chat-launch-tip`}>
             <TipLines lines={boxTipLines({ auto, view: placement?.view ?? null, resolvedName, chosen, waking: !!chosen && wakingId === chosen.id, details })} />
           </Tooltip>
         </TooltipTrigger>
-        {space}
-        {/* With Runs on: Auto, these two are under the box dialog's Options. */}
-        {!placement && environment}
-        {!placement && checkout}
-        {schedule}
       </div>
       {boxOpen && createPortal(
         <Dialog title="Where this session runs" onClose={() => setBoxOpen(false)} className="chat-launch-dialog">

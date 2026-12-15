@@ -1,5 +1,8 @@
-// A model maker's mark (chat/modelMark.ts), drawn small on the corner of a
-// session card's project icon. Hand-rolled: LaunchPad has no brand marks.
+// A model maker's mark (chat/modelMark.ts) on a session card,
+// in its brand colour: under its own project's
+// head, the card's icon, alone in the icon's slot; elsewhere, beside the
+// model's muted name in Standard's second line. Hand-rolled: LaunchPad has no
+// brand marks.
 //
 // The makers' own marks, where they can be used cleanly
 // ("Model marks"): Claude, Cursor, DeepSeek, Kimi,
@@ -18,7 +21,8 @@
 // - Codex (OpenAI), Devin, Fireworks: not in Simple Icons, and no cleanly
 //   licensed source for their marks.
 // Marks drawn in black or near-black by their brand (Cursor, Kimi, Z.ai), and the
-// Codex stand-in, take the text colour, so they read in light and dark alike.
+// Codex stand-in, take the text colour, so they read in light and dark alike,
+// with nothing behind them.
 import React from 'react';
 import type { ModelMaker } from '../../chat/modelMark';
 
@@ -43,6 +47,13 @@ const tile = (bg: string, fg: string, letter: string) => (
   </svg>
 );
 
+const codex = (stroke: string) => (
+  <svg viewBox="0 0 16 16" aria-hidden="true" data-mark="stand-in" fill="none" stroke={stroke} strokeWidth="1.6">
+    <path d="M8 1.8 13.4 4.9v6.2L8 14.2 2.6 11.1V4.9z" /><path d="M8 5.2v5.6M5.6 6.6l4.8 2.8M10.4 6.6 5.6 9.4" strokeLinecap="round" />
+  </svg>
+);
+
+/** In the makers' colours, wherever the mark is drawn. */
 const MARKS: Record<ModelMaker, React.ReactNode> = {
   claude: real(PATHS.claude, '#D97757'),
   kimi: real(PATHS.kimi, 'var(--text-primary)'),
@@ -53,16 +64,31 @@ const MARKS: Record<ModelMaker, React.ReactNode> = {
   // Stand-ins (see above).
   llama: tile('#0866ff', '#fff', 'L'),
   fireworks: tile('#6720ff', '#fff', 'F'),
-  codex: (
-    <svg viewBox="0 0 16 16" aria-hidden="true" data-mark="stand-in" fill="none" stroke="var(--text-primary)" strokeWidth="1.6">
-      <path d="M8 1.8 13.4 4.9v6.2L8 14.2 2.6 11.1V4.9z" /><path d="M8 5.2v5.6M5.6 6.6l4.8 2.8M10.4 6.6 5.6 9.4" strokeLinecap="round" />
-    </svg>
-  ),
+  codex: codex('var(--text-primary)'),
   devin: tile('#0d9488', '#fff', 'D'),
   gemini: tile('#4285f4', '#fff', 'G'),
   other: tile('#5b6168', '#fff', 'A'),
 };
 
-export function ModelMark({ maker, label }: { maker: ModelMaker; label: string }) {
-  return <span className="sc-mark" data-tip={label} data-maker={maker}>{MARKS[maker]}</span>;
+/**
+ * A card's icon under its own project's head (sessionCard.css .sc-model-icon), where the project's icon would only
+ * repeat the head's: the model's mark in its colours, alone in the project icon's 15 px slot (no tile).
+ * Its tooltip names it as the model ("Model: Claude"). It's aria-hidden, as the project icon is, so the card's own
+ * words carry the model for a screen reader (modelWords).
+ */
+export function ModelIcon({ maker, label }: { maker: ModelMaker; label: string }) {
+  return <span className="sc-model-icon" data-tip={`Model: ${label}`} data-maker={maker} aria-hidden="true">{MARKS[maker]}</span>;
 }
+
+/**
+ * The model, named, at the end of Standard's second line (sessionCard.css .sc-model): where the card keeps its
+ * project's icon (Group by Status or Space, Needs you, Pinned, the bottom row's sections, Archived): its mark in its
+ * brand colour, as on the icon, and the word muted, so a word, not a colour, says what it is. The line is
+ * aria-hidden; the card's own words carry the model (modelWords).
+ */
+export function ModelName({ maker, label }: { maker: ModelMaker; label: string }) {
+  return <span className="sc-model" data-tip={`Model: ${label}`} data-maker={maker}>{MARKS[maker]}{label}</span>;
+}
+
+/** What a card says of its model to a screen reader, after its status: ", runs on Claude". */
+export const modelWords = (label: string): string => `, runs on ${label}`;

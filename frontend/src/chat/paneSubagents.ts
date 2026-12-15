@@ -35,16 +35,36 @@ export const paneSubagentId = (s: Pick<PaneSubagent, 'agentId' | 'toolUseId'>): 
 /** When a subagent started, for its place in the list: its file's first line, else its last write. */
 const startOf = (s: PaneSubagent) => Date.parse(s.startedAt ?? s.updatedAt ?? '') || 0;
 
+/** How far the session file's start may trail its process's, as the box allows (agent/pane-subagents.js START_SLACK_MS). */
+const PROCESS_START_SLACK_MS = 5000;
+
+/**
+ * Whether an unfinished subagent last wrote before the pane Claude's live
+ * process started: one an earlier process of a resumed session left. A
+ * subagent runs inside the process that started it, so that one has stopped,
+ * whatever its meta says. Claude Code before `finished` was written in the
+ * meta never marks one done, and without this a session resumed for weeks
+ * showed a subagent from its first day as running ever since.
+ */
+function fromEarlierProcess(s: PaneSubagent, processStartedAt: number | null | undefined): boolean {
+  if (processStartedAt == null || !s.updatedAt) return false;
+  const wrote = Date.parse(s.updatedAt);
+  // The session file's start can trail the process's by a few seconds (agent/pane-subagents.js START_SLACK_MS): one written in that gap is the live process's.
+  return Number.isFinite(wrote) && wrote < processStartedAt - PROCESS_START_SLACK_MS;
+}
+
 /**
  * The views, oldest first as an SDK chat lists them (by when each started:
  * the box sorts by last write, which changes as they work). One that hasn't
  * finished is running while the pane's Claude is (the box found its live
- * session), else it stopped with it.
+ * session, started at `processStartedAt`), else it stopped with it; one that
+ * last wrote before that process started stopped with an earlier one.
  */
-export function paneSubagentViews(list: readonly PaneSubagent[], sessionLive: boolean): SubagentView[] {
+export function paneSubagentViews(list: readonly PaneSubagent[], sessionLive: boolean, processStartedAt?: number | null): SubagentView[] {
   return [...list].sort((a, b) => startOf(a) - startOf(b)).map(s => {
     const id = paneSubagentId(s);
-    const status: SubagentStatus = s.finished ? 'done' : sessionLive ? 'running' : 'stopped';
+    const earlier = !s.finished && fromEarlierProcess(s, processStartedAt);
+    const status: SubagentStatus = s.finished ? 'done' : sessionLive && !earlier ? 'running' : 'stopped';
     const start = s.startedAt ? Date.parse(s.startedAt) : NaN;
     const end = s.updatedAt ? Date.parse(s.updatedAt) : NaN;
     const description = s.description ?? 'Subagent';
@@ -54,7 +74,8 @@ export function paneSubagentViews(list: readonly PaneSubagent[], sessionLive: bo
         kind: 'tool', key: `tool:${id}`, id, name: 'Agent',
         input: { description, ...(s.agentType ? { subagent_type: s.agentType } : {}), ...(s.prompt ? { prompt: s.prompt } : {}), ...(s.background ? { run_in_background: true } : {}) },
         inputJson: '', result: s.report, isError: false, done: s.finished,
-        startedAt: s.startedAt, endedAt: s.finished ? s.updatedAt : null,
+        // One an earlier process left ended at its last write, so it leaves the drawer an hour on.
+        startedAt: s.startedAt, endedAt: s.finished || earlier ? s.updatedAt : null,
       },
       description,
       agentType: s.agentType,
@@ -72,6 +93,7 @@ export function paneSubagentViews(list: readonly PaneSubagent[], sessionLive: bo
       items: [],
       nested: { items: [], subagents: undefined, running: false },
       pane: true,
+      ...(earlier ? { earlierProcess: true } : {}),
     };
   });
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { instancesApi } from '../services/api';
 import type { BoxSizeOptions, SizePick } from '../utils/boxSize';
 import type { BoxDiskOptions } from '../utils/boxDisk';
@@ -47,28 +47,43 @@ export function useBoxSizes(active: boolean, repoUrls?: BoxRepos, environment?: 
  * `.termag/environment.json` (or the owner's default) preselects, and the
  * form sends no stale preset that would override it.
  */
-export function useBoxSizePick(repoUrls?: BoxRepos, environment?: string | null): [SizePick | null, (size: SizePick) => void] {
-  return usePickFor<SizePick>(repoUrls, environment);
+export function useBoxSizePick(repoUrls?: BoxRepos, environment?: string | null, restore?: BoxPickRestore<SizePick> | null): [SizePick | null, (size: SizePick) => void] {
+  return usePickFor<SizePick>(repoUrls, environment, restore);
 }
 
 /**
  * What the person typed in a New box disk field, for the repositories it was
  * typed with, dropped as a size pick is, so the field goes back to the new
- * repository's diskGiB (or 120) and sends nothing stale. Null until they type.
+ * repository's diskGiB (or the configured default) and sends nothing stale. Null until they type.
  */
-export function useBoxDiskPick(repoUrls?: BoxRepos, environment?: string | null): [string | null, (typed: string) => void] {
-  return usePickFor<string>(repoUrls, environment);
+export function useBoxDiskPick(repoUrls?: BoxRepos, environment?: string | null, restore?: BoxPickRestore<string> | null): [string | null, (typed: string) => void] {
+  return usePickFor<string>(repoUrls, environment, restore);
 }
 
-/** `environment`: a pick made for an environment is its own, whatever its repositories. */
-function usePickFor<T>(repoUrls?: BoxRepos, environment?: string | null): [T | null, (value: T) => void] {
-  const repo = environment ? `environment:${environment}` : reposOf(repoUrls).join('\n') || null;
-  const [pick, setPick] = useState<T | null>(null);
+/** A pick kept from an earlier visit (chat/newChatDraft.ts), for the repositories (boxPickKey) it was made with. */
+export interface BoxPickRestore<T> { for: string | null; value: T }
+
+/** What a size or disk pick is made for: its environment, else its repositories; null for none. */
+export function boxPickKey(repoUrls?: BoxRepos, environment?: string | null): string | null {
+  return environment ? `environment:${environment}` : reposOf(repoUrls).join('\n') || null;
+}
+
+/**
+ * `environment`: a pick made for an environment is its own, whatever its repositories.
+ * `restore`: a pick from an earlier visit, taken once its repositories are the ones picked (they may still be loading
+ * on the first frame), and dropped by a pick of the person's own or by other repositories.
+ */
+function usePickFor<T>(repoUrls?: BoxRepos, environment?: string | null, restore?: BoxPickRestore<T> | null): [T | null, (value: T) => void] {
+  const repo = boxPickKey(repoUrls, environment);
+  const [pending, setPending] = useState(restore ?? null);
+  const [pick, setPick] = useState<T | null>(() => (restore && restore.for === repo ? restore.value : null));
   // Derived state, reset while rendering (React's documented pattern): no stale pick is ever shown or sent.
   const [pickedFor, setPickedFor] = useState(repo);
   if (pickedFor !== repo) {
     setPickedFor(repo);
-    setPick(null);
+    setPick(pending && pending.for === repo ? pending.value : null);
   }
-  return [pickedFor === repo ? pick : null, setPick];
+  if (pending && (pending.for === repo || (repo !== null && pending.for !== repo))) setPending(null);
+  const choose = useCallback((value: T) => { setPending(null); setPick(value); }, []);
+  return [pickedFor === repo ? pick : null, choose];
 }

@@ -440,3 +440,54 @@
 .chat-root[data-chrome='refresh'] .rv-filter-none .rv-note { padding-top: 0; }
 .rv-filter-empty { padding: 6px 10px; color: var(--text-secondary); font-size: 13px; }
 .rv-filter-list { max-height: 320px; overflow: auto; }
+
+.chat-root[data-chrome='refresh'] .decisions-tab { container-type: inline-size; min-width: 0; }
+.chat-root[data-chrome='refresh'] .decisions-view { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; align-items: start; min-width: 0; }
+.chat-root[data-chrome='refresh'] .decisions-cards { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.chat-root[data-chrome='refresh'] .decisions-cards > div { min-width: 0; }
+.chat-root[data-chrome='refresh'] .decisions-progress { order: 2; border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg-surface); }
+.chat-root[data-chrome='refresh'] .decisions-progress progress { width: 100%; accent-color: var(--accent); }
+.chat-root[data-chrome='refresh'] .decisions-progress ol { list-style: none; padding: 0; margin: 10px 0 0; display: flex; flex-direction: column; gap: 7px; }
+.chat-root[data-chrome='refresh'] .decisions-progress li { display: flex; gap: 6px; align-items: center; justify-content: space-between; }
+.chat-root[data-chrome='refresh'] .decisions-progress a { color: var(--text-primary); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-root[data-chrome='refresh'] .decision-card { border: 1px solid var(--border); border-radius: 8px; padding: 16px; background: var(--bg-surface); scroll-margin-top: 16px; min-width: 0; }
+.chat-root[data-chrome='refresh'] .decision-card-header { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
+.chat-root[data-chrome='refresh'] .decision-card h3 { margin: 0; font: 600 15px/1.35 var(--font-ui); }
+.chat-root[data-chrome='refresh'] .decision-id { font-family: var(--font-mono); color: var(--accent); }
+.chat-root[data-chrome='refresh'] .decision-meta { display: flex; flex-wrap: wrap; gap: 8px 12px; color: var(--text-secondary); font-size: 12px; margin: 10px 0; }
+.chat-root[data-chrome='refresh'] .decision-section h4 { margin: 12px 0 4px; color: var(--text-secondary); font: 600 11px var(--font-ui); text-transform: uppercase; }
+.chat-root[data-chrome='refresh'] .decision-section p { margin: 0; }
+.chat-root[data-chrome='refresh'] .decision-section ol { margin: 4px 0; padding-left: 22px; }
+.chat-root[data-chrome='refresh'] .decision-section li, .chat-root[data-chrome='refresh'] .decision-meta code { overflow-wrap: anywhere; }
+.chat-root[data-chrome='refresh'] .decision-meta span { min-width: 0; }
+.chat-root[data-chrome='refresh'] .decision-choice, .chat-root[data-chrome='refresh'] .decision-override { border-left: 3px solid var(--success); padding: 6px 10px; margin: 10px 0; }
+.chat-root[data-chrome='refresh'] .decision-override { border-left-color: var(--danger); color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .decision-status { border-radius: 10px; padding: 2px 8px; font-size: 11px; white-space: nowrap; background: var(--bg-elevated); color: var(--text-secondary); }
+.chat-root[data-chrome='refresh'] .decision-status-open, .chat-root[data-chrome='refresh'] .decision-status-escalated { color: var(--warning); }
+.chat-root[data-chrome='refresh'] .decision-status-approved { color: var(--success); }
+.chat-root[data-chrome='refresh'] .decision-status-overridden { color: var(--danger); }
+.chat-root[data-chrome='refresh'] .decision-thread-line { color: var(--text-secondary); font-size: 12px; margin: 12px 0; }
+.chat-root[data-chrome='refresh'] .decision-thread-line a { color: var(--accent); }
+.chat-root[data-chrome='refresh'] .decision-verdict { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.chat-root[data-chrome='refresh'] .decision-verdict input { font-family: var(--font-ui); }
+.chat-root[data-chrome='refresh'] .decision-verdict-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-root[data-chrome='refresh'] .decision-error { color: var(--danger); }
+.chat-root[data-chrome='refresh'] .decision-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.chat-root[data-chrome='refresh'] .decision-list { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; container-type: inline-size; }
+.chat-root[data-chrome='refresh'] .decision-list-row { display: grid; grid-template-columns: 60px minmax(120px, 1fr) minmax(0, 180px) 90px 60px 90px minmax(0, 140px); gap: 10px; align-items: center; padding: 10px; color: var(--text-primary); text-decoration: none; border-bottom: 1px solid var(--border); }
+.chat-root[data-chrome='refresh'] .decision-list-row:last-child { border-bottom: 0; }
+.chat-root[data-chrome='refresh'] .decision-list-title, .chat-root[data-chrome='refresh'] .decision-list-pr, .chat-root[data-chrome='refresh'] .decision-list-by { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-root[data-chrome='refresh'] .decision-list-row .decision-status { justify-self: start; }
+.chat-root[data-chrome='refresh'] .decision-list-logged { white-space: nowrap; color: var(--text-secondary); }
+@container (max-width: 699px) {
+  .chat-root[data-chrome='refresh'] .decisions-view { grid-template-columns: minmax(0, 1fr); }
+  .chat-root[data-chrome='refresh'] .decisions-progress { order: 0; min-width: 0; }
+  .chat-root[data-chrome='refresh'] .decisions-progress li { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .chat-root[data-chrome='refresh'] .decisions-progress a { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+  .chat-root[data-chrome='refresh'] .decisions-cards > div:not(.decision-card-selected) { display: none; }
+}
+/* The list's own width picks the layout, not the viewport's (the sidebar narrows it). Narrow, the title and the PR
+   share the space 3:2: a capped PR track would otherwise fill before the title's 1fr and hide every title on a phone.
+   On a phone the PR goes (the Pull request filter still names it) and the title takes its space. */
+@container (max-width: 620px) { .chat-root[data-chrome='refresh'] .decision-list-row { grid-template-columns: 55px minmax(0, 3fr) minmax(0, 2fr) 84px; } .chat-root[data-chrome='refresh'] .decision-list-row > :nth-child(n+5) { display: none; } }
+@container (max-width: 420px) { .chat-root[data-chrome='refresh'] .decision-list-row { grid-template-columns: 55px minmax(0, 1fr) 84px; } .chat-root[data-chrome='refresh'] .decision-list-row > .decision-list-pr { display: none; } }

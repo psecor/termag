@@ -1,11 +1,13 @@
 // One session as a chat: the agent pane captured and
 // parsed into turns, a key bar for the things a CLI wants pressed, and a
 // native composer that types into the pane through send-keys.
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazyChunk } from '../../utils/staleChunk';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { useProjects } from '../../contexts/ProjectContext';
-import { activityApi, projectsApi, reviewApi, sessionsApi, visitsApi, workstreamsApi } from '../../services/api';
+import { activityApi, chatApi, projectsApi, reviewApi, sessionsApi, visitsApi, workstreamsApi } from '../../services/api';
+import { boxFeed } from '../../services/boxFeed';
 import { PROVIDERS } from '../../providers/registry';
 import { sessionName } from '../../utils/sessionName';
 import { workstreamTitle } from '../../chat/sessionTitle';
@@ -20,6 +22,7 @@ import { quickKeys, QuickKey } from '../../chat/quickKeys';
 import { paneKey, useCapture } from '../../chat/useCapture';
 import { providerFor, STATUS_GLYPH, statusLabel } from '../../mobile/inbox';
 import { asDetail } from '../../chat/statusWords';
+import { useClaudeRecheck } from '../../mobile/useClaudeRecheck';
 import { initialPaneHistory, loadEarlierDone, loadEarlierFail, loadEarlierStart, PaneHistoryState } from '../../mobile/paneHistory';
 import { useReview } from '../../mobile/useReview';
 import { PaneRole, reviewKeyLabel, reviewPollStatus, reviewStopCopy, reviewTabLabel, roleFromParam } from '../../mobile/review';
@@ -34,9 +37,11 @@ import { ActionSheet, ConfirmSheet, Sheet, apiError } from './Sheet';
 import { HeaderPrPills } from './HeaderPrPills';
 import { heldNext, ReviewSheet } from './ReviewSheet';
 import { HandoffSheet } from './HandoffSheet';
+import { COMING_BACK, OfflineNotice, OfflineStartBox } from './OfflineNotice';
+import { canStartBox } from '../../utils/boxPower';
 import { FLAGS, useFlag } from '../../flags';
 import { projectKindTraits } from '../../utils/projectKind';
-import { canHandOff, handoffStateLabel, showHandoffStrip } from '../../utils/handoff';
+import { canHandOff, handoffStateLabel, handoffWaitsOn, showHandoffStrip } from '../../utils/handoff';
 import { photoToPng } from '../../mobile/photo';
 import { shareText } from '../../mobile/shareOut';
 import { useWakeLock, wakeLockSupported } from '../../mobile/useWakeLock';
@@ -47,6 +52,11 @@ import { recordTypedChatCommand } from '../../usageEvents';
 // Remembered across conversations in this tab so visits carry a previous id,
 // like the desktop's project switcher does.
 let lastVisitedProjectId: string | null = null;
+
+// A pane Claude's Load earlier from its transcript (mobile-pane-transcript-enabled): fetched only when it shows.
+const PaneTranscript = lazyChunk(() => import('./PaneTranscript'));
+
+
 
 export function Conversation() {
   const { projectId = '' } = useParams();
@@ -191,6 +201,18 @@ export function Conversation() {
   // log, above the transcript. An agent pane's TUI runs on tmux's alternate
   // screen, which keeps no scrollback, so this — not a deeper capture — is
   // how the pane's past is reached. Reset with the pane, like the draft.
+  // A pane Claude's own transcript reads instead (mobile-pane-transcript-enabled, PaneTranscript.tsx): the log can't
+  // say what Claude Code drew, since it repaints only the cells that changed (chat/paneEarlier.ts). Codex, Pi and the
+  // other panes have no transcript the box reads, and the ctrl shell and review pane aren't Claude: they keep the log.
+  const transcriptOn = useFlag(FLAGS.mobilePaneTranscript, false);
+  // The box found no live Claude in the pane (it exited to its shell; the provider still says Claude, as configured):
+  // the log is all there is, so Load earlier goes back to it. Each of its taps asks the box again first, so a Claude
+  // started again in the pane is read from its transcript (Devin, #2372); `readNow` reads it without another tap.
+  const [noTranscript, setNoTranscript] = useState(false);
+  const [readNow, setReadNow] = useState(false);
+  useEffect(() => { setNoTranscript(false); setReadNow(false); }, [projectId, ws, role]);
+  const paneTranscript = transcriptOn && !noTranscript && role === 'agent' && provider === 'claude' && paneAvailable && project != null;
+  const screenPrompts = useMemo(() => parsed?.blocks.filter(b => b.kind === 'you').map(b => b.text) ?? [], [parsed]);
   const [history, setHistory] = useState<PaneHistoryState>(initialPaneHistory);
   useEffect(() => { setHistory(initialPaneHistory); }, [projectId, ws, role]);
   const historyBefore = useRef<number | null>(null);
@@ -208,6 +230,24 @@ export function Conversation() {
       setHistory(h => loadEarlierFail(h, (err as { response?: { status?: number } }).response?.status));
     }
   }, [project?.id, role, ws]);
+  const onNoSession = useCallback(() => { setNoTranscript(true); setReadNow(false); void onLoadEarlier(); }, [onLoadEarlier]);
+  const transcriptFallback = noTranscript && transcriptOn && role === 'agent' && provider === 'claude';
+  const claudeIsBack = useCallback(async () => {
+    if (!project) return false;
+    const listed = await chatApi.paneSubagents(project.id, ws);
+    return Boolean(listed.available && listed.session);
+  }, [project?.id, ws]); // eslint-disable-line react-hooks/exhaustive-deps
+  const recheck = useClaudeRecheck(openPane, claudeIsBack);
+  const onLogLoadEarlier = useCallback(async () => {
+    if (history.loading) return;
+    if (transcriptFallback && project) {
+      const found = await recheck.run();
+      if (found === null) return;
+      // Claude is back: its transcript, read at once; the log's chunks go with the fallback.
+      if (found === 'found') { setHistory(initialPaneHistory); setReadNow(true); setNoTranscript(false); return; }
+    }
+    if (!history.exhausted) void onLoadEarlier();
+  }, [transcriptFallback, project?.id, history.exhausted, history.loading, onLoadEarlier, recheck.run]); // eslint-disable-line react-hooks/exhaustive-deps
   // Keep the reader's place when a chunk lands above them.
   const chunkCount = history.chunks.length;
   const prevHeight = useRef<number | null>(null);
@@ -275,6 +315,14 @@ export function Conversation() {
     }
   };
   const offline = capture.error === 'offline';
+  // Offline on a box on its way up: said as waking, by name.
+  const boxes = useSyncExternalStore(boxFeed.subscribe, boxFeed.getSnapshot);
+  const paneBox = project?.instanceId ? boxes.find(b => b.id === project.instanceId) ?? null : null;
+  const waking = offline && paneBox != null && COMING_BACK.has(paneBox.status) ? paneBox.name : null;
+  // box-wake-on-action-enabled: an offline pane on the caller's own parked box offers Start box (OfflineStartBox).
+  const startHere = useFlag(FLAGS.boxWakeOnAction, false);
+  // Whether OfflineStartBox draws its Start box (it does only for a box the caller can start).
+  const startOffered = offline && startHere && paneBox != null && canStartBox(paneBox);
   const send = useCallback(async (body: { keys: string; enter: boolean; literal: boolean }, sent: string | null) => {
     if (!project || sending || !paneAvailable) return;
     setSending(true);
@@ -339,6 +387,8 @@ export function Conversation() {
   // Hand off: owner only, behind agent-handoff-enabled,
   // for an agent that can write its own handoff.
   const handoffOn = useFlag(FLAGS.agentHandoff, false);
+  // A hand-off held while its box wakes (box-wake-on-action-enabled) says so in the strip, by the box's name.
+  const wakeOn = useFlag(FLAGS.boxWakeOnAction, false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
   const handoff = status?.handoff ?? null;
@@ -478,7 +528,7 @@ export function Conversation() {
       )}
       {handoff && showHandoffStrip(handoff, nowTick) && (
         <div className="m-banner" data-connection={handoff.state === 'failed' || handoff.state === 'aborted' ? 'offline' : undefined} role="status">
-          {handoffStateLabel(handoff)}
+          {handoffStateLabel(handoff, wakeOn ? handoffWaitsOn(handoff, paneBox) : null)}
         </div>
       )}
       {menuOpen && project && (
@@ -597,9 +647,14 @@ export function Conversation() {
                 : <div className="m-empty">This project has no agent workflow. The ctrl tab still works.</div>
         )}
         {paneAvailable && parsed == null && !capture.error && <div className="m-empty">Loading…</div>}
-        {paneAvailable && !history.exhausted && (
-          <button className="m-history-load" onClick={() => { void onLoadEarlier(); }} disabled={history.loading}>
-            {history.loading ? 'Loading…' : '↑ Load earlier'}
+        {paneTranscript && parsed && (
+          <Suspense fallback={null}>
+            <PaneTranscript projectId={project.id} workstream={ws} screenPrompts={screenPrompts} scroller={scroller} onNoSession={onNoSession} readNow={readNow} />
+          </Suspense>
+        )}
+        {paneAvailable && !paneTranscript && (!history.exhausted || transcriptFallback) && (
+          <button className="m-history-load" onClick={() => { void onLogLoadEarlier(); }} disabled={history.loading || recheck.checking}>
+            {history.loading || recheck.checking ? 'Loading…' : '↑ Load earlier'}
           </button>
         )}
         {history.error === 'failed' && <div className="m-notice">Could not load earlier output</div>}
@@ -609,14 +664,16 @@ export function Conversation() {
             <div className="m-history-text" data-replay-block>{c.text}</div>
           </div>
         ))}
-        {capture.error === 'offline' && <div className="m-notice m-notice-warn">The box's agent is offline. Showing the last capture.</div>}
+        {capture.error === 'offline' && <OfflineNotice box={paneBox} />}
         {capture.error === 'denied' && <div className="m-notice m-notice-warn">This session is not reachable.</div>}
         {capture.error === 'failed' && <div className="m-notice">Capture failed · retrying</div>}
         {parsed?.blocks.map((b, i) => <BlockView key={i} block={b} agentLabel={agentLabel} banner={b.kind === 'system' && firstTurn !== -1 && i < firstTurn} onShareTool={shareTool} />)}
         {parsed && parsed.blocks.length === 0 && !capture.error && <div className="m-empty">Nothing on screen yet.</div>}
         {parsed?.draft ? <DraftView draft={parsed.draft} /> : null}
       </div>
-      {unseen && <button className="m-jump" onClick={jumpToBottom}>↓ new output</button>}
+      {/* Raised over Start box while it shows, which sits between the transcript and the key bar (Bugbot on #2381). */}
+      {unseen && <button className={startOffered ? 'm-jump m-jump-raised' : 'm-jump'} onClick={jumpToBottom}>↓ new output</button>}
+      {offline && startHere && <OfflineStartBox box={paneBox} />}
 
       <div className="m-keybar" role="toolbar" aria-label="Keys">
         {paneAvailable && keys.map(k => (
@@ -664,7 +721,7 @@ export function Conversation() {
             // Enter sends. No newline shortcut: newlines cannot be sent (see onSend).
             if (e.key === 'Enter') { e.preventDefault(); onSend(true); }
           }}
-          placeholder={offline ? 'Agent offline' : role === 'ctrl' ? 'Shell command…' : role === 'review' ? 'Guide Devin…' : status?.status === 'working' ? 'Reply… (queues while the agent works)' : 'Reply…'}
+          placeholder={offline ? (waking ? `Waking ${waking}…` : 'Agent offline') : role === 'ctrl' ? 'Shell command…' : role === 'review' ? 'Guide Devin…' : status?.status === 'working' ? 'Reply… (queues while the agent works)' : 'Reply…'}
           rows={1}
           enterKeyHint="send"
           autoCapitalize="off"

@@ -40,7 +40,8 @@ export function usePaneSubagents(projectId: string, workstream: string, working:
           if (!alive) return;
           const sig = `${key}\n${JSON.stringify(answer)}`;
           if (sig !== last.current) { last.current = sig; setGot({ key, answer }); }
-          if (answer.available && answer.subagents.some(s => !s.finished)) wait = PANE_SUBAGENT_POLL_MS;
+          // One running, by the views' own rule: an unfinished one an earlier Claude process left is stopped, so it keeps nothing polling.
+          if (answer.available && paneSubagentViews(answer.subagents, answer.session != null, answer.session?.startedAt).some(v => v.status === 'running')) wait = PANE_SUBAGENT_POLL_MS;
           // A session alongside, and nothing quicker: often enough to see it end, or a new one start.
           else if (answer.available && answer.alongside.length > 0 && wait == null) wait = PANE_ALONGSIDE_POLL_MS;
           // Idle with none: a Claude started in another pane shows within a minute.
@@ -59,7 +60,7 @@ export function usePaneSubagents(projectId: string, workstream: string, working:
   const views = useMemo(() => {
     if (!enabled) return NONE;
     if (!answer) return null;
-    return answer.available ? paneSubagentViews(answer.subagents, answer.session != null) : NONE;
+    return answer.available ? paneSubagentViews(answer.subagents, answer.session != null, answer.session?.startedAt) : NONE;
   }, [enabled, answer]);
   const alongside = useMemo(() => (answer?.available ? paneAlongsideViews(answer.alongside) : NONE), [answer]);
   return { views, alongside, available: Boolean(answer?.available) };

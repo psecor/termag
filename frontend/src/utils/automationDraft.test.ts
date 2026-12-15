@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { draftBody, draftCron, draftFrom, emptyDraft, type AutomationDraftSource } from './automationDraft';
+import { defaultNotesFor, draftChanges, draftBody, draftCron, draftFrom, emptyDraft, type AutomationDraftSource } from './automationDraft';
 
 const view: AutomationDraftSource = {
   schedule: '30 7 * * 1-5', timezone: 'Europe/Berlin', prompt: 'Triage the issues', tier: 'read',
@@ -79,5 +79,20 @@ describe('draftBody', () => {
     expect(Object.keys(draftBody(emptyDraft())).sort()).toEqual(
       ['alertPrefix', 'alertRegex', 'alertTarget', 'enabled', 'healthAlerts', 'keepRuns', 'maxRunMinutes', 'notifySlack', 'prOnChange', 'prompt', 'schedule', 'spaceName', 'tier', 'timezone', 'wakeBox'],
     );
+  });
+});
+
+  it('saves Auto and leaves placement out of an unrelated edit', () => {
+    const original = { ...emptyDraft(), runBox: 'box-1' };
+    expect(draftChanges(original, { ...original, runBox: 'auto' })).toEqual({ runBox: 'auto' });
+    expect(draftChanges(original, { ...original, prompt: 'a different prompt' })).toEqual({ prompt: 'a different prompt' });
+  });
+
+describe('defaultNotesFor', () => {
+  it("is the project's files, else My files while it's on the person's boxes, else only on the box", () => {
+    expect(defaultNotesFor(true, false)).toBe('project');
+    expect(defaultNotesFor(false, true)).toBe('mine');
+    // What the form shows and New session sends once My files is off their boxes: never a choice the server refuses.
+    expect(defaultNotesFor(false, false)).toBe('box');
   });
 });

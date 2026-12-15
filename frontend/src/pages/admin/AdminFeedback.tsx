@@ -5,7 +5,7 @@ import { adminApi, FEEDBACK_KINDS, FEEDBACK_STATUSES, type FeedbackItem, type Fe
 import { LP_THEME } from '../../launchpad/theme';
 import { DataTable, StatusPill, errorText, fmtAgo, pendingText, useAdminPolled, type Column } from './shared';
 import { sessionHref } from './bugText';
-import { agentText, emptyText, feedbackFiltersFromSearch, truncatedText, whereFrom } from './feedbackText';
+import { agentText, emptyText, featureName, feedbackFiltersFromSearch, truncatedText, whereFrom } from './feedbackText';
 
 /** Sent when the page changes a status, so the nav badge (polled on its own) counts again at once. */
 const COUNTS_CHANGED = 'termag:feedback-counts-changed';
@@ -24,7 +24,7 @@ export function AdminFeedback({ now }: { now: number }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const set = (k: 'status' | 'kind', v: string | null) => {
+  const set = (k: 'status' | 'kind' | 'feature', v: string | null) => {
     const next = new URLSearchParams(params);
     if (v) next.set(k, v); else next.delete(k);
     setParams(next, { replace: true });
@@ -39,23 +39,32 @@ export function AdminFeedback({ now }: { now: number }) {
 
   const rows = list.data?.feedback ?? [];
   const cols: Column<FeedbackItem>[] = [
-    { id: 'when', label: 'when', value: r => Date.parse(r.createdAt), render: r => <span title={new Date(r.createdAt).toLocaleString()}>{fmtAgo(r.createdAt, now)}</span> },
-    { id: 'status', label: 'status', value: r => r.status, render: r => <StatusPill status={r.status} /> },
-    { id: 'kind', label: 'kind', value: r => r.kind, render: r => <span className={`admin-pill admin-pill--fb-${r.kind}`}>{r.kind}</span> },
-    { id: 'text', label: 'feedback', value: r => r.body, render: r => (
+    { id: 'when', label: 'when', className: 'fb-col-when', value: r => Date.parse(r.createdAt), render: r => <span title={new Date(r.createdAt).toLocaleString()}>{fmtAgo(r.createdAt, now)}</span> },
+    { id: 'status', label: 'status', className: 'fb-col-status', value: r => r.status, render: r => <StatusPill status={r.status} /> },
+    { id: 'kind', label: 'kind', className: 'fb-col-kind', value: r => r.kind, render: r => <span className={`admin-pill admin-pill--fb-${r.kind}`}>{r.kind}</span> },
+    { id: 'text', label: 'feedback', className: 'fb-col-text', value: r => r.body, render: r => (
       <div className="admin-feedback-text">
+        {/* Sent from that feature's row in Try early. */}
+        {r.feature && <span className="admin-pill admin-feedback-feature" title={r.feature}>Try early: {featureName(r.feature)}</span>}
         {r.body}
         {r.redacted.length > 0 && <span className="admin-warn"> (redacted: {r.redacted.join(', ')})</span>}
       </div>
     ) },
-    { id: 'who', label: 'who', value: r => r.reporter },
-    { id: 'where', label: 'where from', value: r => whereFrom(r), render: r => {
+    // The metadata columns are a fixed width each (App.css, .admin-feedback-table): what doesn't fit ends in "…", whole in its title.
+    { id: 'who', label: 'who', className: 'fb-col-who', value: r => r.reporter, render: r => <span title={r.reporter}>{r.reporter}</span> },
+    { id: 'where', label: 'where from', className: 'fb-col-where', value: r => whereFrom(r), render: r => {
       const href = sessionHref(r);
-      return href ? <Link to={href}>{whereFrom(r)}</Link> : <span className="usage-dim">{whereFrom(r)}</span>;
+      const where = whereFrom(r);
+      return href ? <Link to={href} title={where}>{where}</Link> : <span className="usage-dim" title={where}>{where}</span>;
     } },
-    { id: 'agent', label: 'agent', value: r => agentText(r), render: r => agentText(r) || <span className="usage-dim">—</span> },
+    // Wraps only between its parts (provider · model · CLI version), never inside one.
+    { id: 'agent', label: 'agent', className: 'fb-col-agent', value: r => agentText(r), render: r => {
+      const agent = agentText(r);
+      if (!agent) return <span className="usage-dim">—</span>;
+      return <span title={agent}>{agent.split(' · ').map((part, i) => <React.Fragment key={i}>{i > 0 && ' · '}<span className="fb-agent-part">{part}</span></React.Fragment>)}</span>;
+    } },
     // Out of the text filter: its words ("Mark seen") are on every row.
-    { id: 'action', label: '', value: r => r.status, text: () => '', render: r => (
+    { id: 'action', label: '', className: 'fb-col-action', value: r => r.status, text: () => '', render: r => (
       <Button size="small" variant={r.status === 'new' ? 'default' : 'minimal'} isDisabled={busy === r.id}
         onPress={() => mark(r, r.status === 'new' ? 'seen' : 'new')}
         aria-label={r.status === 'new' ? `Mark feedback ${r.id} seen` : `Mark feedback ${r.id} new`}>
@@ -66,6 +75,9 @@ export function AdminFeedback({ now }: { now: number }) {
   const c = counts.data?.counts;
   const truncated = list.data ? truncatedText(list.data.more, filters) : null;
   const kindOptions = [{ id: 'all', name: 'Every kind' }, ...FEEDBACK_KINDS.map(k => ({ id: k, name: k }))];
+  // The features any feedback is about, and the one picked even if it has none yet.
+  const featureKeys = [...new Set([...Object.keys(list.data?.features ?? {}), ...(filters.feature ? [filters.feature] : [])])].sort();
+  const featureOptions = [{ id: 'all', name: 'Every feature' }, ...featureKeys.map(k => ({ id: k, name: `${featureName(k)} (${list.data?.features?.[k] ?? 0})` }))];
 
   return (
     <section className={`dash-section admin-feedback ${LP_THEME}`}>
@@ -90,11 +102,22 @@ export function AdminFeedback({ now }: { now: number }) {
             </ListBox>
           </Popover>
         </Select>
+        {featureKeys.length > 0 && (
+          <Select aria-label="Feature" selectedKey={filters.feature ?? 'all'} className="admin-feedback-kind"
+            onSelectionChange={k => set('feature', k == null || k === 'all' ? null : String(k))}>
+            <Button size="small"><SelectValue /></Button>
+            <Popover className={LP_THEME} placement="bottom start">
+              <ListBox items={featureOptions}>
+                {o => <ListBoxItem id={o.id} textValue={o.name}>{o.name}</ListBoxItem>}
+              </ListBox>
+            </Popover>
+          </Select>
+        )}
       </div>
       {err && <div className="admin-error">{err}</div>}
       {list.error && list.data ? <div className="admin-error">refresh failed: {errorText(list.error)}</div> : null}
       {truncated && <div className="admin-feedback-truncated usage-dim" role="status">{truncated}</div>}
-      <DataTable rows={rows} columns={cols} rowKey={r => r.id} storageKey="feedback" resetKey={params.toString()}
+      <DataTable rows={rows} columns={cols} rowKey={r => r.id} storageKey="feedback" className="admin-feedback-table" resetKey={params.toString()}
         search="search the feedback, people and places"
         empty={list.data ? emptyText(filters) : pendingText(list)} />
     </section>

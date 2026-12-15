@@ -5,4 +5,5 @@ category: new
 date: 2026-10-27
 flag: chat-generative-ui-enabled
 ---
-Claude can answer with live UI instead of text: charts, tables, forms and buttons. Pressing a button or submitting a form sends your answer back to Claude as a message.
+Claude and eligible Codex chats can reply with charts, tables, forms and buttons that send your answer back as a message. If a form is redrawn while the chat is open, it keeps your edits in the fields that are sent with your answer.
+

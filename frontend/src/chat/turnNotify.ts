@@ -14,7 +14,7 @@ import { chatHref } from './simpleChat';
  * isChatTurnEnd over the status it derives from the same events.
  */
 export function stepTurn(open: boolean, event: unknown): { open: boolean; ready: boolean } {
-  const ev = (event && typeof event === 'object' ? event : {}) as { type?: unknown; isReplay?: unknown; signal?: unknown; message?: { content?: unknown } };
+  const ev = (event && typeof event === 'object' ? event : {}) as { type?: unknown; isReplay?: unknown; signal?: unknown; usageOnly?: unknown; message?: { content?: unknown } };
   switch (ev.type) {
     case 'turn-start':
     case 'assistant':
@@ -22,7 +22,9 @@ export function stepTurn(open: boolean, event: unknown): { open: boolean; ready:
     case 'user':
       return ev.isReplay === true && typeof ev.message?.content === 'string' ? { open: true, ready: false } : { open, ready: false };
     case 'result':
-      return { open: false, ready: open };
+      // A usage-only verdict (a stop that took Codex before its completion) is the turn's spend, not an answer: the
+      // person stopped it and knows.
+      return { open: false, ready: open && ev.usageOnly !== true };
     case 'turn-end':
       return { open: false, ready: open && !ev.signal };
     default:

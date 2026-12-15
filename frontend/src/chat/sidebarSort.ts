@@ -9,15 +9,23 @@
 // Needs you (longest wait first, so a new one joins at the end and nothing
 // moves) keep their own orders.
 //
-// A session's activity is the newest of when it started, when its last turn
-// ended (AgentStatus.stoppedAt) and the time its card shows (when it entered
-// its status, AgentStatus.statusSince), these two once it has a status of its
-// own; its project's time only when it has none of them, so a sibling's
-// activity never lifts it (#1812's rule). Not running's time is when its box
-// parked or its process went, not anything done in it, so it doesn't count. A
-// working session is active now: working ones come first, the one that most
-// recently started working (or was started) first, so two of them don't trade
-// places on every status write.
+// A session's activity is the newest of when it started, when it last had
+// real activity by the server's count (a turn starting, running or
+// ending, a message sent; never a park) and the time its card shows (when it
+// entered its status, AgentStatus.statusSince), that once it has a status of
+// its own. The server's count comes two ways: Workstream.lastActivityAt, from
+// the project list, which a browser reloads only on a project change, and its
+// status's activeAt, live with each status frame (a turn since that load).
+// Before the server has noted any, the last turn's end (AgentStatus.stoppedAt)
+// stands in; it's also stamped when a session waiting on you is parked, so
+// with the server's count it's left out, and a parked session keeps the time
+// it was last busy. Its project's time counts only when it has none of these, so a
+// sibling's activity never lifts it (#1812's rule). Not running's own time is
+// when its box parked or its process went, not anything done in it, so it
+// doesn't count. A working session is active now: working ones come first,
+// the one that most recently started working (or was started) first, so two
+// of them don't trade places on every status write, nor when the list reloads
+// with a newer lastActivityAt.
 //
 // A list that reorders under the pointer is hard to use, so ProjectsList holds
 // its order while it's in use (useSteadyOrder.ts): holdOrder keeps the order
@@ -36,10 +44,16 @@ export interface ActivityFacts {
   /** When it started (its Workstream.lastActiveAt), in ms. */
   startedAt: number | null;
   /**
-   * Its own status, in ms: the time its card shows and when its last turn ended. Null with none: a
-   * row without one carries its project's time, which is a sibling's.
+   * When it last had real activity, by the server (Workstream.lastActivityAt), in ms: null or absent before the
+   * server first noted any, or from an orchestrator that doesn't keep it.
    */
-  status: { since: number | null; stoppedAt: number | null } | null;
+  lastActivityAt?: number | null;
+  /**
+   * Its own status, in ms: the time its card shows, when its last turn ended and when it last had activity by its
+   * status (AgentStatus.activeAt, the server's count live; absent from an orchestrator that doesn't send it). Null
+   * with none: a row without one carries its project's time, which is a sibling's.
+   */
+  status: { since: number | null; stoppedAt: number | null; activeAt?: number | null } | null;
   /** Its project's time (any of its sessions'), in ms: only for a session with no time of its own. */
   projectAt: number | null;
 }
@@ -47,7 +61,9 @@ export interface ActivityFacts {
 const known = (t: number | null | undefined): t is number => t != null && Number.isFinite(t);
 
 export function activityOf(f: ActivityFacts): Activity {
-  const own = [f.startedAt, f.status?.stoppedAt, f.state === 'off' ? null : f.status?.since].filter(known);
+  // A working session's order is when it started working; the server's count moves while it works.
+  const counted = f.state === 'working' ? [] : [f.lastActivityAt, f.status?.activeAt].filter(known);
+  const own = [f.startedAt, ...(counted.length ? counted : [f.status?.stoppedAt]), f.state === 'off' ? null : f.status?.since].filter(known);
   const at = own.length ? Math.max(...own) : known(f.projectAt) ? f.projectAt : -Infinity;
   return { working: f.state === 'working', at };
 }

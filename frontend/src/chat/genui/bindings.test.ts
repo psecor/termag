@@ -1,6 +1,6 @@
 import type { Spec } from '@json-render/core';
 import { describe, expect, it } from 'vitest';
-import { ARMED, armBindings, armedOf } from './bindings';
+import { ARMED, armBindings, armedOf, dropSending } from './bindings';
 
 const spec = (elements: Record<string, object>): Spec => ({ root: Object.keys(elements)[0], elements: elements as Spec['elements'] });
 const el = (type: string, extra: object = {}) => ({ type, props: {}, children: [], ...extra });
@@ -74,5 +74,52 @@ describe('armedOf', () => {
     expect(armedOf({ [ARMED]: { nonce: 'b', source: 'x', confirm: false } }, 'a')).toBeNull();
     expect(armedOf({}, 'a')).toBeNull();
     expect(armedOf(undefined, 'a')).toBeNull();
+  });
+});
+
+describe('dropSending (a view-only surface)', () => {
+  it('drops every sending binding and disables what only sent', () => {
+    const out = dropSending(spec({
+      go: el('Button', { props: { label: 'Start' }, on: { press: { action: 'submit' } } }),
+      form: el('Form', { children: ['row'], on: { submit: { action: 'choose', params: { value: 'a' } } } }),
+      row: el('ButtonGroup', { children: ['save'] }),
+      save: el('Button', { props: { label: 'Save', type: 'submit' } }),
+      tbl: el('Table', { props: { columns: [{ key: 'a', label: 'A' }], rows: [], rowActions: [{ id: 'x', label: 'X' }] }, on: { rowAction: { action: 'choose' } } }),
+    }));
+    expect(out.elements.go.on).toBeUndefined();
+    expect(out.elements.go.props).toEqual({ label: 'Start', isDisabled: true });
+    expect(out.elements.form.on).toBeUndefined();
+    expect(out.elements.save.props).toEqual({ label: 'Save', type: 'submit', isDisabled: true });
+    expect(out.elements.tbl.on).toBeUndefined();
+    expect(out.elements.tbl.props).not.toHaveProperty('rowActions');
+    // Armed afterwards, nothing is left to stamp.
+    expect(JSON.stringify(armBindings(out, 'n'))).not.toContain(ARMED);
+  });
+
+  it('disables an ActionMenu whose select only sent', () => {
+    const out = dropSending(spec({
+      menu: el('ActionMenu', { props: { label: 'More', items: [{ id: 'a', label: 'A' }] }, on: { select: { action: 'choose' } } }),
+    }));
+    expect(out.elements.menu.on).toBeUndefined();
+    expect(out.elements.menu.props).toEqual({ label: 'More', items: [{ id: 'a', label: 'A' }], isDisabled: true });
+  });
+
+  it('keeps local actions, and a button that also does something local stays pressable', () => {
+    const out = dropSending(spec({
+      root: el('Stack', { children: ['tick', 'both'] }),
+      tick: el('Button', { props: { label: 'Next' }, on: { press: { action: 'setState', params: { statePath: '/n', value: 2 } } } }),
+      both: el('Button', { props: { label: 'Both' }, on: { press: [{ action: 'pushState', params: { statePath: '/l', value: 1 } }, { action: 'approve' }] } }),
+    }));
+    expect(out.elements.tick.on).toEqual({ press: { action: 'setState', params: { statePath: '/n', value: 2 } } });
+    expect(out.elements.tick.props).toEqual({ label: 'Next' });
+    expect(out.elements.both.on).toEqual({ press: [{ action: 'pushState', params: { statePath: '/l', value: 1 } }] });
+    expect(out.elements.both.props).toEqual({ label: 'Both' });
+  });
+
+  it('leaves its input unchanged', () => {
+    const input = spec({ go: el('Button', { props: { label: 'Go' }, on: { press: { action: 'submit' } } }) });
+    const before = JSON.stringify(input);
+    dropSending(input);
+    expect(JSON.stringify(input)).toBe(before);
   });
 });

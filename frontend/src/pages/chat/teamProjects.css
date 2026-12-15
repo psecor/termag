@@ -1,0 +1,7 @@
+/* Team projects in the sidebar (ProjectsList.tsx, chat/teamProjects.ts): the Team projects section's head, after the
+   person's own projects; a team project's marker beside its name; and the "new" dot, until they open it. */
+.chat-projects > .sb-team-head { list-style: none; margin: 10px 0 2px; padding: 4px 10px; font-family: var(--font-ui); }
+.pj-team, .chat-group-toggle .pj-team { display: inline-flex; flex: none; align-items: center; color: var(--text-muted); }
+.pj-team svg { fill: currentColor; width: 14px; height: 14px; }
+.pj-added { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.pj-lbl .pj-team, .pj-lbl .pj-added { align-self: center; }

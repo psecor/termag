@@ -31,11 +31,18 @@ const research = project({ id: 'p4', name: 'research', instanceId: 'box2', owner
 const noAgent = project({ id: 'p5', name: 'data-only', workflows: [] });
 const archived = project({ id: 'p6', name: 'gone', archived: true });
 
+it('carries the workstream icon into the session row', () => {
+  const p = project({ id: 'icon', name: 'icon' });
+  const icon = { choice: 'emoji' as const, emoji: '🚀', imageId: null, src: null };
+  p.workstreams[0].icon = icon;
+  expect(buildRows([p], {}, 'alice')[0].icon).toEqual(icon);
+});
+
 const statusMap: Record<string, AgentStatus> = {
-  [statusKey('box1', 'psecor-termag-agent')]: st('working', 1, { message: 'Editing App.tsx', contextTokens: 412_000 }),
-  [statusKey('box1', 'psecor-termag-termag-tui-agent')]: st('waiting', 9, { waitingReason: 'user_input', message: 'Which approach do you prefer?' }),
-  [statusKey('box1', 'psecor-webapp-agent')]: st('waiting', 2, { waitingReason: 'approval', message: 'Allow Bash(pnpm test)?' }),
-  [statusKey('box1', 'psecor-sysadmin-agent')]: st('idle', 180),
+  [statusKey('box1', 'ada-termag-agent')]: st('working', 1, { message: 'Editing App.tsx', contextTokens: 412_000 }),
+  [statusKey('box1', 'ada-termag-termag-tui-agent')]: st('waiting', 9, { waitingReason: 'user_input', message: 'Which approach do you prefer?' }),
+  [statusKey('box1', 'ada-webapp-agent')]: st('waiting', 2, { waitingReason: 'approval', message: 'Allow Bash(pnpm test)?' }),
+  [statusKey('box1', 'ada-sysadmin-agent')]: st('idle', 180),
   [statusKey('box2', 'zane-research-agent')]: st('idle', 1440),
 };
 const projects = [termag, webapp, sysadmin, research, noAgent, archived];
@@ -48,14 +55,14 @@ const review = (state: 'reviewing' | 'waiting' | 'done', minutesAgo: number, pr:
 });
 const reviewStatus: Record<string, AgentStatus> = {
   ...statusMap,
-  [statusKey('box1', 'psecor-termag-agent')]: st('working', 1, { message: 'Editing App.tsx', contextTokens: 412_000, review: review('reviewing', 3, 311) }),
-  [statusKey('box1', 'psecor-docs-agent')]: st('idle', 20, { review: review('reviewing', 20, 312) }),
-  [statusKey('box1', 'psecor-infra-agent')]: st('idle', 40, { review: review('done', 15, 313) }),
+  [statusKey('box1', 'ada-termag-agent')]: st('working', 1, { message: 'Editing App.tsx', contextTokens: 412_000, review: review('reviewing', 3, 311) }),
+  [statusKey('box1', 'ada-docs-agent')]: st('idle', 20, { review: review('reviewing', 20, 312) }),
+  [statusKey('box1', 'ada-infra-agent')]: st('idle', 40, { review: review('done', 15, 313) }),
 };
 const withReviews = [...projects, docs, infra];
 
 describe('buildRows', () => {
-  const rows = buildRows(projects, statusMap, 'psecor');
+  const rows = buildRows(projects, statusMap, 'ada');
 
   it('makes one row per live workstream of each project with an agent', () => {
     expect(rows.map(r => r.key)).toEqual(['p1|main', 'p1|termag-tui', 'p2|main', 'p3|main', 'p4|main']);
@@ -75,7 +82,7 @@ describe('buildRows', () => {
   });
 
   it('carries when the session entered its status, for the sidebar card, null where the status never said', () => {
-    const since = buildRows(projects, { ...statusMap, [statusKey('box1', 'psecor-termag-agent')]: { ...statusMap[statusKey('box1', 'psecor-termag-agent')], statusSince: '2026-11-13T19:00:00.000Z' } }, 'psecor');
+    const since = buildRows(projects, { ...statusMap, [statusKey('box1', 'ada-termag-agent')]: { ...statusMap[statusKey('box1', 'ada-termag-agent')], statusSince: '2026-11-13T19:00:00.000Z' } }, 'ada');
     expect(since.find(r => r.key === 'p1|main')!.statusSince).toBe('2026-11-13T19:00:00.000Z');
     expect(rows.find(r => r.key === 'p2|main')!.statusSince).toBeNull();
   });
@@ -84,28 +91,37 @@ describe('buildRows', () => {
     const titled = projects.map(p => (p.id === 'p1'
       ? { ...p, workstreams: p.workstreams.map(w => (w.name === 'termag-tui' ? { ...w, sessionTitle: 'TUI resize bug' } : w)) }
       : p));
-    const out = buildRows(titled, statusMap, 'psecor');
+    const out = buildRows(titled, statusMap, 'ada');
     expect(out.find(r => r.key === 'p1|termag-tui')?.sessionTitle).toBe('TUI resize bug');
     expect(out.find(r => r.key === 'p1|main')?.sessionTitle).toBeNull();
     expect(out.find(r => r.key === 'p2|main')?.sessionTitle).toBeNull();
+  });
+
+  it('says which agents were kept as a session (Workstream.keptAsSessionAt), and leaves the rest without it', () => {
+    const kept = projects.map(p => (p.id === 'p1'
+      ? { ...p, workstreams: p.workstreams.map(w => (w.name === 'termag-tui' ? { ...w, keptAsSessionAt: '2026-11-24T18:00:00.000Z' } : w)) }
+      : p));
+    const out = buildRows(kept, statusMap, 'ada');
+    expect(out.find(r => r.key === 'p1|termag-tui')?.keptAsSession).toBe(true);
+    expect(out.find(r => r.key === 'p1|main')).not.toHaveProperty('keptAsSession');
   });
 
   it("carries an ask chat's thread title and id", () => {
     const asked = projects.map(p => (p.id === 'p1'
       ? { ...p, workstreams: p.workstreams.map(w => (w.name === 'termag-tui' ? { ...w, askThread: { id: 'thread00001', title: ' Readable names ' } } : w)) }
       : p));
-    const out = buildRows(asked, statusMap, 'psecor');
+    const out = buildRows(asked, statusMap, 'ada');
     expect(out.find(r => r.key === 'p1|termag-tui')).toMatchObject({ askTitle: 'Readable names', askThreadId: 'thread00001' });
     expect(out.find(r => r.key === 'p1|termag-tui')?.askParent).toBeNull();
     const parented = asked.map(p => ({ ...p, workstreams: p.workstreams.map(w => (w.askThread ? { ...w, askThread: { ...w.askThread, parentProjectId: 'p2', parentWorkstream: 'main' } } : w)) }));
-    expect(buildRows(parented, statusMap, 'psecor').find(r => r.key === 'p1|termag-tui')?.askParent).toEqual({ projectId: 'p2', workstream: 'main' });
+    expect(buildRows(parented, statusMap, 'ada').find(r => r.key === 'p1|termag-tui')?.askParent).toEqual({ projectId: 'p2', workstream: 'main' });
     expect(out.find(r => r.key === 'p1|main')?.askThreadId).toBeUndefined();
   });
 
   it("carries the workstream and repository an ask chat's thread asks, null from an older orchestrator", () => {
     const asked = (thread: Record<string, unknown>) => buildRows(projects.map(p => (p.id === 'p1'
       ? { ...p, workstreams: p.workstreams.map(w => (w.name === 'termag-tui' ? { ...w, askThread: { id: 'thread00001', title: null, ...thread } } : w)) }
-      : p)), statusMap, 'psecor').find(r => r.key === 'p1|termag-tui');
+      : p)), statusMap, 'ada').find(r => r.key === 'p1|termag-tui');
     expect(asked({ workstream: 'fix', repoName: 'web' })?.askTarget).toEqual({ workstream: 'fix', repo: 'web' });
     expect(asked({ workstream: 'main' })?.askTarget).toEqual({ workstream: 'main', repo: null });
     expect(asked({})?.askTarget).toBeNull();
@@ -113,7 +129,7 @@ describe('buildRows', () => {
 });
 
 describe('buildHome', () => {
-  const home = buildHome(withReviews, reviewStatus, 'psecor');
+  const home = buildHome(withReviews, reviewStatus, 'ada');
 
   it('orders one list: needs you, running, reviewing, then the rest', () => {
     expect(home.rows.map(r => `${r.key}:${r.band}`)).toEqual([
@@ -135,20 +151,20 @@ describe('buildHome', () => {
   });
 
   it('drops a done review from attention once it has been seen', () => {
-    const seen = { ...reviewStatus, [statusKey('box1', 'psecor-infra-agent')]: st('idle', 40, { review: review('done', 15, 313, true) }) };
-    const row = buildHome(withReviews, seen, 'psecor').rows.find(r => r.key === 'p8|main')!;
+    const seen = { ...reviewStatus, [statusKey('box1', 'ada-infra-agent')]: st('idle', 40, { review: review('done', 15, 313, true) }) };
+    const row = buildHome(withReviews, seen, 'ada').rows.find(r => r.key === 'p8|main')!;
     expect(row).toMatchObject({ band: 'other', ring: null });
   });
 
   it('puts Devin waiting after the agent questions and before finished reviews', () => {
-    const s = { ...reviewStatus, [statusKey('box1', 'psecor-docs-agent')]: st('idle', 20, { review: review('waiting', 5, 312) }) };
-    expect(buildHome(withReviews, s, 'psecor').rows.filter(r => r.band === 'attention').map(r => r.key))
+    const s = { ...reviewStatus, [statusKey('box1', 'ada-docs-agent')]: st('idle', 20, { review: review('waiting', 5, 312) }) };
+    expect(buildHome(withReviews, s, 'ada').rows.filter(r => r.band === 'attention').map(r => r.key))
       .toEqual(['p2|main', 'p1|termag-tui', 'p7|main', 'p8|main']);
   });
 
   it('keeps pinned first among the rest, then idle before not running', () => {
-    const s = { ...statusMap, [statusKey('box1', 'psecor-termag-agent')]: st('not_running', 1), [statusKey('box1', 'psecor-termag-termag-tui-agent')]: st('not_running', 1) };
-    const other = buildHome([termag, sysadmin, webapp], s, 'psecor').rows.filter(r => r.band === 'other').map(r => r.key);
+    const s = { ...statusMap, [statusKey('box1', 'ada-termag-agent')]: st('not_running', 1), [statusKey('box1', 'ada-termag-termag-tui-agent')]: st('not_running', 1) };
+    const other = buildHome([termag, sysadmin, webapp], s, 'ada').rows.filter(r => r.band === 'other').map(r => r.key);
     expect(other.slice(0, 2).sort()).toEqual(['p1|main', 'p1|termag-tui']);
     expect(other.slice(2)).toEqual(['p3|main']);
   });
@@ -158,11 +174,11 @@ describe('buildHome', () => {
       { id: 'ws-p9-main', projectId: 'p9', name: 'main', branch: 'main', archived: false, lastActiveAt: at(5), createdAt: at(600), updatedAt: at(5) },
       { id: 'ws-p9-ask', projectId: 'p9', name: 'ask-cmvpvr0by19t1ex4aevd9iv3e', branch: 'ask', archived: false, lastActiveAt: at(2), createdAt: at(600), updatedAt: at(2) },
     ]});
-    const s = { ...statusMap, [statusKey('box1', 'psecor-ask-host-ask-cmvpvr0by19t1ex4aevd9iv3e-agent')]: st('working', 1) };
-    const shown = buildHome([askHost], s, 'psecor');
+    const s = { ...statusMap, [statusKey('box1', 'ada-ask-host-ask-cmvpvr0by19t1ex4aevd9iv3e-agent')]: st('working', 1) };
+    const shown = buildHome([askHost], s, 'ada');
     expect(shown.rows.map(r => r.key)).toEqual(['p9|ask-cmvpvr0by19t1ex4aevd9iv3e', 'p9|main']);
     expect(shown.counts).toEqual({ attention: 0, running: 1, reviewing: 0 });
-    const hidden = buildHome([askHost], s, 'psecor', { hideAskChats: true });
+    const hidden = buildHome([askHost], s, 'ada', { hideAskChats: true });
     expect(hidden.rows.map(r => r.key)).toEqual(['p9|main']);
     expect(hidden.counts).toEqual({ attention: 0, running: 0, reviewing: 0 });
   });
@@ -219,12 +235,12 @@ describe('parseFilter', () => {
 });
 
 describe('search tab', () => {
-  const home = buildHome(withReviews, reviewStatus, 'psecor');
+  const home = buildHome(withReviews, reviewStatus, 'ada');
   const recents: RecentRow[] = [
-    { projectId: 'p3', projectName: 'sysadmin', workstream: 'main', owner: 'psecor', access: 'owner', instanceId: 'box1', archived: false, lastVisitedAt: at(30), status: 'idle', statusUpdatedAt: at(180), lastActiveAt: at(180), provider: 'claude' },
-    { projectId: 'p1', projectName: 'termag', workstream: 'main', owner: 'psecor', access: 'owner', instanceId: 'box1', archived: false, lastVisitedAt: at(40), status: 'idle', statusUpdatedAt: at(100), lastActiveAt: at(100), provider: 'claude' },
+    { projectId: 'p3', projectName: 'sysadmin', workstream: 'main', owner: 'ada', access: 'owner', instanceId: 'box1', archived: false, lastVisitedAt: at(30), status: 'idle', statusUpdatedAt: at(180), lastActiveAt: at(180), provider: 'claude' },
+    { projectId: 'p1', projectName: 'termag', workstream: 'main', owner: 'ada', access: 'owner', instanceId: 'box1', archived: false, lastVisitedAt: at(40), status: 'idle', statusUpdatedAt: at(100), lastActiveAt: at(100), provider: 'claude' },
     { projectId: 'p4', projectName: 'research', workstream: 'main', owner: 'zane', access: 'collaborator', instanceId: 'box2', archived: false, lastVisitedAt: at(26 * 60), status: 'idle', statusUpdatedAt: at(1440), lastActiveAt: at(1440), provider: 'devin' },
-    { projectId: 'p6', projectName: 'gone', workstream: 'main', owner: 'psecor', access: 'owner', instanceId: null, archived: true, lastVisitedAt: at(10), status: 'idle', statusUpdatedAt: null, lastActiveAt: at(10), provider: 'claude' },
+    { projectId: 'p6', projectName: 'gone', workstream: 'main', owner: 'ada', access: 'owner', instanceId: null, archived: true, lastVisitedAt: at(10), status: 'idle', statusUpdatedAt: null, lastActiveAt: at(10), provider: 'claude' },
   ];
 
   it('lists recent sessions newest first with the live status, skipping archived ones', () => {
@@ -246,7 +262,7 @@ describe('search tab', () => {
   });
 
   it("matches the box's name only when it is given one", () => {
-    const boxOf = (r: { key: string }) => (r.key === 'p2|main' ? 'psecor-dev02' : null);
+    const boxOf = (r: { key: string }) => (r.key === 'p2|main' ? 'ada-dev02' : null);
     expect(searchRows(home.rows, 'dev02')).toEqual([]);
     expect(searchRows(home.rows, 'dev02', boxOf).map(r => r.key)).toEqual(['p2|main']);
   });
@@ -321,19 +337,19 @@ describe('cloud sessions', () => {
 
 describe('statusMapFromSessions', () => {
   const session = (over: Partial<SessionRow>): SessionRow => ({
-    projectId: 'p1', projectName: 'termag', owner: 'psecor', access: 'owner', workstream: 'main', role: 'agent',
-    session: 'psecor-termag-agent', instanceId: 'box1', connected: true, alive: true, status: 'idle', contextTokens: null,
+    projectId: 'p1', projectName: 'termag', owner: 'ada', access: 'owner', workstream: 'main', role: 'agent',
+    session: 'ada-termag-agent', instanceId: 'box1', connected: true, alive: true, status: 'idle', contextTokens: null,
     updatedAt: null, waitingReason: null, rateLimited: null, provider: 'claude', lastActiveAt: at(30), ...over,
   });
 
   it('builds the rows buildRows would from the live map, for agent panes only', () => {
     const map = statusMapFromSessions([
       session({ status: 'working', updatedAt: at(1), contextTokens: 412_000 }),
-      session({ session: 'psecor-termag-termag-tui-agent', workstream: 'termag-tui', status: 'waiting', waitingReason: 'user_input' }),
-      session({ session: 'psecor-termag-ctrl', role: 'ctrl', status: 'working' }),
+      session({ session: 'ada-termag-termag-tui-agent', workstream: 'termag-tui', status: 'waiting', waitingReason: 'user_input' }),
+      session({ session: 'ada-termag-ctrl', role: 'ctrl', status: 'working' }),
     ]);
-    expect(Object.keys(map)).toEqual([statusKey('box1', 'psecor-termag-agent'), statusKey('box1', 'psecor-termag-termag-tui-agent')]);
-    const rows = buildRows([termag], map, 'psecor');
+    expect(Object.keys(map)).toEqual([statusKey('box1', 'ada-termag-agent'), statusKey('box1', 'ada-termag-termag-tui-agent')]);
+    const rows = buildRows([termag], map, 'ada');
     expect(rows.map(r => [r.workstream, r.status, r.waitingReason])).toEqual([['main', 'working', null], ['termag-tui', 'waiting', 'user_input']]);
     expect(rows[0].contextTokens).toBe(412_000);
     // No updatedAt: the session's last activity stands in.
@@ -341,15 +357,15 @@ describe('statusMapFromSessions', () => {
   });
 });
 
-describe('a workstream with several review panes (docs/parallel-reviews.md)', () => {
+describe('a workstream with several review panes', () => {
   it('shows the most urgent pane: its ring, its PR in the label', () => {
     const map: Record<string, AgentStatus> = {
-      [statusKey('box1', 'psecor-docs-agent')]: st('idle', 20, {
+      [statusKey('box1', 'ada-docs-agent')]: st('idle', 20, {
         review: review('reviewing', 20, 401),
         reviews: [review('reviewing', 20, 401), review('waiting', 5, 402), review('done', 2, 403)],
       }),
     };
-    const row = buildRows([docs], map, 'psecor').find(r => r.projectId === 'p7')!;
+    const row = buildRows([docs], map, 'ada').find(r => r.projectId === 'p7')!;
     expect(row.ring).toBe('waiting');
     expect(row.review?.pr).toBe(402);
     expect(row.band).toBe('attention');
@@ -357,9 +373,9 @@ describe('a workstream with several review panes (docs/parallel-reviews.md)', ()
   });
   it('counts the panes that share the ring, for the tooltip (Devin, #786)', () => {
     const map: Record<string, AgentStatus> = {
-      [statusKey('box1', 'psecor-docs-agent')]: st('idle', 20, { reviews: [review('done', 9, 401), review('done', 2, 403), review('done', 1, 404, true)] }),
+      [statusKey('box1', 'ada-docs-agent')]: st('idle', 20, { reviews: [review('done', 9, 401), review('done', 2, 403), review('done', 1, 404, true)] }),
     };
-    const row = buildRows([docs], map, 'psecor').find(r => r.projectId === 'p7')!;
+    const row = buildRows([docs], map, 'ada').find(r => r.projectId === 'p7')!;
     expect([row.ring, row.reviewCount]).toEqual(['done', 2]);
   });
 });

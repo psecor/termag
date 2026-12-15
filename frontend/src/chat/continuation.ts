@@ -15,9 +15,14 @@ const PHASE_TEXT = {
   starting: statusText('Working', 'starting the box…'),
 } as const;
 
-/** The status line while the chat comes back, or null for its own. */
-export function continuationStatus(c: ChatContinuation | null | undefined): { tone: 'working'; text: string } | null {
-  return c?.phase ? { tone: 'working', text: PHASE_TEXT[c.phase] } : null;
+/**
+ * The status line while the chat comes back, or null for its own. In a multiplayer chat, a member's send waking the
+ * owner's box says so.
+ */
+export function continuationStatus(c: ChatContinuation | null | undefined, boxName?: string | null): { tone: 'working' | 'off'; text: string } | null {
+  if (c?.wake && c.phase) return { tone: 'working', text: statusText('Working', `waking ${boxName || 'the box'}… you can keep typing; messages go in once it's up`) };
+  if (c?.phase) return { tone: 'working', text: PHASE_TEXT[c.phase] };
+  return null;
 }
 
 /** Whether the view keeps looking: the box is coming up, or held messages are still to go in. */

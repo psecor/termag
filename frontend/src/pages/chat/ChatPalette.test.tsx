@@ -9,10 +9,10 @@ import { readRecentSearches, writeRecentSearches } from '../../mobile/recentSear
 import type { PaletteAction } from '../../utils/searchPalette';
 import { ChatSearch } from './ChatSearch';
 
-const mocks = vi.hoisted(() => ({ refresh: true, unseen: new Set<string>() }));
+const mocks = vi.hoisted(() => ({ refresh: true, unseen: new Set<string>(), prs: { connected: false } as unknown }));
 vi.mock('../../observability', () => ({ trackEvent: () => {} }));
 vi.mock('../../hooks/useRecents', () => ({ useRecents: () => ({ rows: [], loading: false, refresh: () => {} }) }));
-vi.mock('../../services/api', () => ({ sessionsApi: { search: vi.fn() }, prsApi: { list: () => Promise.resolve({ connected: false }) } }));
+vi.mock('../../services/api', () => ({ sessionsApi: { search: vi.fn() }, prsApi: { list: () => Promise.resolve(mocks.prs) } }));
 vi.mock('./chatChrome', () => ({ useChatChrome: () => ({ refresh: mocks.refresh }) }));
 vi.mock('./simpleData', () => ({
   useSimpleDataIfAny: () => ({ live: new Map(), setupOf: new Map(), unseen: mocks.unseen }),
@@ -46,12 +46,13 @@ let container: HTMLDivElement;
 let root: Root;
 let actions: PaletteAction[] = [];
 const render = () => act(() => root.render(
-  <MemoryRouter initialEntries={['/chat']}><ChatSearch rows={rows} now={Date.now()} boxNameOf={boxNameOf} actions={actions} /><Probe /></MemoryRouter>,
+  <MemoryRouter initialEntries={['/']}><ChatSearch rows={rows} now={Date.now()} boxNameOf={boxNameOf} actions={actions} /><Probe /></MemoryRouter>,
 ));
 beforeEach(() => {
   actions = [];
   mocks.refresh = true;
   mocks.unseen = new Set();
+  mocks.prs = { connected: false };
   localStorage.clear();
   container = document.createElement('div');
   document.body.appendChild(container);
@@ -103,7 +104,7 @@ describe('ChatPalette', () => {
     expect(document.querySelector('.chat-palette-item[data-status="working"] [role="progressbar"]')).not.toBeNull();
     expect(highlighted()).toBe('r:webapp|main');
     press('Enter');
-    expect(path).toBe('/chat/p/webapp');
+    expect(path).toBe('/p/webapp');
     expect(input()).toBeNull();
     expect(readRecentSearches(localStorage)).toEqual(['flaky']);
   });
@@ -120,8 +121,69 @@ describe('ChatPalette', () => {
     });
     expect(titles()).toEqual(['Fix the flaky retry']);
     press('Enter');
-    expect(path).toBe('/chat/p/webapp');
+    expect(path).toBe('/p/webapp');
     expect(input()).toBeNull();
+  });
+
+  describe('a pull request in the query', () => {
+    const link = (projectId: string, workstream = 'main') => ({ projectId, projectName: projectId, workstream });
+    const prRow = (repo: string, number: number, title: string, workstream: ReturnType<typeof link>, linkedBy: string) => ({
+      kind: 'pr', lane: 'checks', repo, number, title, url: `https://github.com/${repo}/pull/${number}`, author: 'me', headRefName: 'b', baseRefName: 'main',
+      at: null, badges: [], failingChecks: [], pendingChecks: [], waitingOn: [], blockedBy: null, mergedAt: null, mergeCommit: null, deploy: null,
+      workstream, linkedBy, requestedAt: null, reviewTarget: null,
+    });
+    beforeEach(() => {
+      mocks.prs = {
+        connected: true, viewer: 'me', prod: { sha: null, source: 'unknown' }, boxes: 0, checkouts: [], notes: [], fetchedAt: '',
+        lanes: [{ id: 'checks', label: 'Checks', rows: [
+          prRow('example-org/termag', 412, 'feat(chat): retry the flaky upload', link('webapp'), 'created'),
+          prRow('example-org/webapp', 412, 'chore: bump deps', link('js-core'), 'branch'),
+        ] }],
+        earlier: [{ repo: 'example-org/termag', number: 90, workstream: link('js-core', 'ask-7f3'), at: '2026-10-20T00:00:00Z', source: 'created' }],
+      };
+    });
+    const notes = () => [...document.querySelectorAll('[data-key^="r:"] .chat-palette-pr-link')].map(n => n.textContent);
+
+    it('finds the session that opened a pasted PR, says so, and reopens it on Enter', async () => {
+      await open();
+      await act(async () => { type('https://github.com/example-org/termag/pull/412/files'); await Promise.resolve(); });
+      expect(titles()).toEqual(['Fix the flaky retry']);
+      expect(notes()).toEqual(['Opened example-org/termag#412 · feat(chat): retry the flaky upload']);
+      expect(highlighted()).toBe('r:webapp|main');
+      press('Enter');
+      expect(path).toBe('/p/webapp');
+    });
+
+    it('lists each repository\'s session for #N, the one that opened it first', async () => {
+      await open();
+      await act(async () => { type('#412'); await Promise.resolve(); });
+      expect(titles()).toEqual(['Fix the flaky retry', 'js-core']);
+      expect(notes()).toEqual(['Opened example-org/termag#412 · feat(chat): retry the flaky upload', 'Was on the branch of example-org/webapp#412 · chore: bump deps']);
+    });
+
+    it('scopes owner/name#N to its repository', async () => {
+      await open();
+      await act(async () => { type('example-org/webapp#412'); await Promise.resolve(); });
+      expect(titles()).toEqual(['js-core']);
+      expect(notes()).toEqual(['Was on the branch of example-org/webapp#412 · chore: bump deps']);
+    });
+
+    it('finds the session of an older PR no lane lists, from its stored link', async () => {
+      await open();
+      await act(async () => { type('termag#90'); await Promise.resolve(); });
+      expect(titles()).toEqual(['Review the vault client']);
+      expect(highlighted()).toBe('r:js-core|ask-7f3');
+      expect(notes()).toEqual(['Opened example-org/termag#90']);
+      press('Enter');
+      expect(path).toBe('/p/js-core?ws=ask-7f3');
+    });
+
+    it('keeps text search as it was', async () => {
+      await open();
+      await act(async () => { type('flaky'); await Promise.resolve(); });
+      expect(titles()).toEqual(['Fix the flaky retry']);
+      expect(notes()).toEqual([]);
+    });
   });
 
   it('finds an ask thread by its title', async () => {

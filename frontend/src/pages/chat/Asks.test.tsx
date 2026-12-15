@@ -92,8 +92,8 @@ describe('a run that sent asks, shut', () => {
     act(() => root.render(<AsksContext.Provider value={ui(told)}><ToolRun runKey="run:w" tools={[write, ...calls]} /></AsksContext.Provider>));
     expect(line()?.querySelector('.ask-waiting')).toBeNull();
     act(() => line()!.querySelector<HTMLButtonElement>('.ask-line-head')!.click());
-    expect(rows()[0].querySelector('.ask-waiting')?.textContent).toBe('Claude is told when it finishes');
-    expect(rows()[2].querySelector('.ask-waiting')?.textContent).toBe('Telling Claude it finished');
+    expect(rows()[0].querySelector('.ask-waiting')?.textContent).toBe('Completion notice scheduled');
+    expect(rows()[2].querySelector('.ask-waiting')?.textContent).toBe('Completion notice pending');
   });
 });
 
@@ -143,7 +143,7 @@ describe('asks kept in view', () => {
   it('are one line in the drawer that says nobody is waiting, and open to their rows', async () => {
     const { AsksDrawer } = await import('./Asks');
     act(() => root.render(<AsksDrawer list={kept} ui={ui(kept)} />));
-    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('1 ask working');
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('1 agent working');
     expect(host.querySelector('.agent-drawer-now')?.textContent).toBe('· 1 done · Claude isn’t waiting for replies');
     expect(host.querySelectorAll('.ask-row')).toHaveLength(0);
     act(() => host.querySelector<HTMLButtonElement>('.agent-drawer-head')!.click());
@@ -154,10 +154,60 @@ describe('asks kept in view', () => {
     const { AsksDrawer } = await import('./Asks');
     const waited = [view(T1, 'One', { waiting: 'agent', noWait: false }), view(T2, 'Two', { state: 'starting', waiting: 'agent', noWait: false })];
     act(() => root.render(<AsksDrawer list={waited} ui={ui(waited)} />));
-    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('2 asks working');
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('2 agents working');
     expect(host.querySelector('.agent-drawer-now')?.textContent).toBe('· Claude is waiting');
     const mixed = [view(T1, 'One', { waiting: 'agent', noWait: false }), view(T2, 'Two', { state: 'done', reply: 'delivered', waiting: 'nobody', noWait: false })];
     act(() => root.render(<AsksDrawer list={mixed} ui={ui(mixed)} />));
     expect(host.querySelector('.agent-drawer-now')?.textContent).toBe('· 1 done');
+  });
+
+  it('says the session\'s whole ledger next to its own when the panel reads it going', async () => {
+    const { AsksDrawer } = await import('./Asks');
+    // The Agents tab's Running group counts the session's asks' own agents too, so it can pass this drawer's
+    // count while it still runs: both numbers, the drawer's asks first.
+    act(() => root.render(<AsksDrawer list={[view(T1, 'One'), view(T2, 'Two')]} ui={ui([])} sessionGoing={7} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('2 asks · 7 agents working');
+    // One of this turn's, with the session's count beside it.
+    act(() => root.render(<AsksDrawer list={[view(T1, 'One')]} ui={ui([])} sessionGoing={2} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('1 ask · 2 agents working');
+    // Equal counts say nothing new, so the lead is as it was; an unread ledger (null) is the same.
+    act(() => root.render(<AsksDrawer list={[view(T1, 'One'), view(T2, 'Two')]} ui={ui([])} sessionGoing={2} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('2 agents working');
+    act(() => root.render(<AsksDrawer list={[view(T1, 'One'), view(T2, 'Two')]} ui={ui([])} sessionGoing={null} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('2 agents working');
+  });
+
+  it('says what still works on in the session once its own asks have ended', async () => {
+    const { AsksDrawer } = await import('./Asks');
+    const done = [view(T1, 'One', { state: 'done', completedAt: new Date().toISOString(), reply: 'dropped' })];
+    act(() => root.render(<AsksDrawer list={done} ui={ui([])} sessionGoing={7} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('1 agent finished · 7 still working');
+    // With nothing else going in the session, the lead is as it was.
+    act(() => root.render(<AsksDrawer list={done} ui={ui([])} />));
+    expect(host.querySelector('.agent-drawer-lead')?.textContent).toBe('1 agent finished');
+  });
+
+  it('is a link to the Agents panel where there is one, and folds its rows only where there is not', async () => {
+    const { AsksDrawer } = await import('./Asks');
+    const openAgents = vi.fn();
+    const list = [view(T1, 'One'), view(T2, 'Two')];
+    act(() => root.render(<AsksDrawer list={list} ui={ui(list)} onOpenAgents={openAgents} />));
+    // The line speaks its whole state — the count, and whether the agent is waiting — and says where it goes.
+    expect(host.querySelector('.agent-drawer-head')?.getAttribute('aria-label'))
+      .toBe('2 agents working · Claude isn’t waiting for replies. Opens the Agents panel');
+    expect(host.querySelector('.agent-drawer-head')?.getAttribute('aria-expanded')).toBeNull();
+    // Its press opens the panel; the rows stay shut, and the fold beside the line is what opens them —
+    // the panel's ledger doesn't hold every row the drawer does (an ask another session started).
+    act(() => host.querySelector<HTMLButtonElement>('.agent-drawer-head')!.click());
+    expect(openAgents).toHaveBeenCalledOnce();
+    expect(host.querySelectorAll('.ask-row')).toHaveLength(0);
+    expect(host.querySelector('.agent-drawer-fold')?.getAttribute('aria-expanded')).toBe('false');
+    act(() => host.querySelector<HTMLButtonElement>('.agent-drawer-fold')!.click());
+    expect(host.querySelectorAll('.ask-row')).toHaveLength(2);
+    expect(host.querySelector('.agent-drawer-fold')?.getAttribute('aria-expanded')).toBe('true');
+    // Without the panel, the line folds the rows itself, as before (a new mount: the open state is the component's).
+    act(() => root.render(<AsksDrawer key="fold" list={list} ui={ui(list)} />));
+    act(() => host.querySelector<HTMLButtonElement>('.agent-drawer-head')!.click());
+    expect(host.querySelectorAll('.ask-row')).toHaveLength(2);
   });
 });

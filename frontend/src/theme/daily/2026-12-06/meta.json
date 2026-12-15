@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-06",
+  "title": "Sunset at 4:49",
+  "blurb": "The sun sets in Oakland at 4:49 p.m., after only nine hours and 39 minutes of daylight. A rose-colored horizon marks the early dusk.",
+  "sources": [
+    {
+      "label": "National Weather Service: Oakland forecast",
+      "url": "https://forecast.weather.gov/MapClick.php?lat=37.8044&lon=-122.2712"
+    }
+  ]
+}

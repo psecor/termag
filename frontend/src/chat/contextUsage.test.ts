@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   assumedWindow, contextView, emptyUsage, formatTokens, orderedWindows, promptTokens, resetText, ringLabel, planPercent, planTone, ringTone,
-  formatMoney, shownWindows, windowLabel, windowValue, withMessageUsage, withPlanSpend, withRateLimit, withResultUsage, type ChatUsage, withSpendReset,
+  formatMoney, shownWindows, windowLabel, windowValue, withLaunchWindow, withMessageUsage, withPlanSpend, withRateLimit, withResultUsage, type ChatUsage, withSpendReset,
 } from './contextUsage';
 import { applyEvent, emptyChat, fromHistory, withKeptUsage } from './sdkChat';
 
@@ -164,6 +164,45 @@ describe('the chat reducer', () => {
     expect(s.usage?.limits.five_hour?.utilization).toBe(0.2);
     // Everything else the chat renders is as before.
     expect(s.items.map(it => it.kind)).toEqual(['text']);
+  });
+
+  it("fills a Codex turn's ring against where its turn-start says Codex compacts, and an earlier Claude turn's never carries over", () => {
+    const codexContext = { type: 'system', subtype: 'codex_context', tokens: 90_000, window: 258_400, model: 'gpt-6.2-sol' };
+    // codex-context-tokens at 150k: the turn-start names it, and Codex's own readings keep it.
+    let s = applyEvent(emptyChat, { type: 'turn-start', text: 'go', resumed: false, live: false, engine: 'codex', compactWindow: 150_000 });
+    s = applyEvent(s, codexContext);
+    expect(contextView(s.usage!)).toMatchObject({ used: 90_000, window: 150_000, modelWindow: 258_400, percent: 60 });
+    // A limit above Codex's own 90% ceiling: Codex compacts at the 90%, and so does the ring.
+    s = applyEvent(applyEvent(emptyChat, { type: 'turn-start', text: 'go', resumed: false, live: false, engine: 'codex', compactWindow: 250_000 }), codexContext);
+    expect(contextView(s.usage!)).toMatchObject({ window: 232_560 });
+    // And the same on reopen, where the turn record names the limit and no turn-start is replayed.
+    const reopened = fromHistory([{ type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } }, { ...codexContext, uuid: 'c1' }], null, null,
+      [{ turnId: 't1', userUuid: 'u1', prompt: 'go', costUsd: null, durationMs: null, compactWindow: 250_000 }]);
+    expect(contextView(reopened.usage!)).toMatchObject({ used: 90_000, window: 232_560 });
+    const below = fromHistory([{ type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } }, { ...codexContext, uuid: 'c1' }], null, null,
+      [{ turnId: 't1', userUuid: 'u1', prompt: 'go', costUsd: null, durationMs: null, compactWindow: 150_000 }]);
+    expect(contextView(below.usage!)).toMatchObject({ window: 150_000, percent: 60 });
+    // A Claude turn compacting at 400k, then a Codex turn with no limit of its own: Codex's window, not Claude's cap.
+    s = applyEvent(emptyChat, { type: 'turn-start', text: 'a', resumed: false, live: false, compactWindow: 400_000 });
+    s = applyEvent(s, { type: 'turn-start', text: 'b', resumed: true, live: false, engine: 'codex' });
+    s = applyEvent(s, codexContext);
+    expect(contextView(s.usage!)).toMatchObject({ used: 90_000, window: 258_400, percent: 35 });
+  });
+
+  it("keeps a subagent thread's context reading and compaction out of the parent's ring and transcript", () => {
+    let s = applyEvent(emptyChat, { type: 'system', subtype: 'codex_context', tokens: 40_000, window: 258_400, model: 'gpt-6.1-sol' });
+    expect(s.usage?.contextTokens).toBe(40_000);
+    const child = { parent_tool_use_id: 'call_1', termag_agent_id: '01a1f5ff-40ea-7391-9606-88fe6febe8b1' };
+    // A Codex child thread's reading is the child's: the parent's ring keeps its own numbers.
+    s = applyEvent(s, { type: 'system', subtype: 'codex_context', tokens: 150_000, window: 258_400, model: 'gpt-6.1-sol', ...child });
+    expect(s.usage?.contextTokens).toBe(40_000);
+    // Nor does its compaction draw a divider in the parent's transcript.
+    s = applyEvent(s, { type: 'system', subtype: 'compact_boundary', uuid: 'b1', compact_metadata: { pre_tokens: 120_000 }, ...child });
+    expect(s.items.filter(it => it.kind === 'divider')).toHaveLength(0);
+    // Both are the child's own chat's.
+    const chat = s.subagents?.['call_1']?.chat;
+    expect(chat?.usage?.contextTokens).toBeNull();
+    expect(chat?.items.some(it => it.kind === 'divider')).toBe(true);
   });
 
   it("fills the ring from a reopened chat's history, which keeps each call's prompt size, and has none from an older box's", () => {
@@ -335,6 +374,219 @@ describe("a seat's monthly spend", () => {
       expect(contextView(none.usage!)?.window).toBe(1_000_000);
     });
 
+  });
+
+  // The 2026-11-24 04:30 babysitter run: one 45-minute turn on Fireworks DeepSeek, launched with a 1M window and the
+  // owner's 400k compact window, whose last call's prompt was 179,810 tokens. With no result yet the ring took 200k.
+  describe("a model backend's launch window (Fireworks DeepSeek)", () => {
+    const DS = 'accounts/fireworks/models/deepseek-v4p1-flash-1017';
+    const ds = (input: number, read: number) => ({ type: 'assistant', message: { ...call(input, read, 0, DS), content: [] }, parent_tool_use_id: null });
+    const start = { type: 'turn-start', text: 'run', resumed: false, live: false, compactWindow: 400_000, modelWindow: 1_048_576 };
+
+    it('mid-turn, fills the ring against the compact window under the launch window, not a 200k guess', () => {
+      const before = applyEvent(applyEvent(emptyChat, { ...start, modelWindow: undefined }), ds(292, 179_518));
+      expect(contextView(before.usage!)).toEqual({ used: 179_810, window: 200_000, modelWindow: 200_000, percent: 90 });
+      expect(ringTone(contextView(before.usage!)!.percent)).toBe('danger');
+      const s = applyEvent(applyEvent(emptyChat, start), ds(292, 179_518));
+      expect(contextView(s.usage!)).toEqual({ used: 179_810, window: 400_000, modelWindow: 1_048_576, percent: 45 });
+      expect(ringTone(contextView(s.usage!)!.percent)).toBe('ok');
+      expect(ringLabel(s.usage!)).toMatch(/^Context 45% used/);
+    });
+
+    it("gives way to the result's window, and a later turn without one goes back to the guess", () => {
+      let s = applyEvent(applyEvent(emptyChat, start), ds(292, 179_518));
+      s = applyEvent(s, { type: 'result', subtype: 'success', modelUsage: { [DS]: { contextWindow: 1_000_000 } } });
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_000_000);
+      // A Claude turn names none: its own result says its window.
+      s = applyEvent(applyEvent(s, { type: 'turn-start', text: 'claude', resumed: true, live: false }), { type: 'assistant', message: call(6, 100_000, 0, 'claude-sonnet-4-5'), parent_tool_use_id: null });
+      expect(s.usage?.launchWindow).toBeNull();
+      expect(contextView(s.usage!)?.modelWindow).toBe(200_000);
+    });
+
+    it('keeps a running turn\'s window through a reload, from its replayed turn-start', () => {
+      const entries = [{ type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } }];
+      const tail = { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+      const capped = fromHistory(entries, null, { turnId: 't1', events: [{ seq: 5, event: tail }], head: [start] }, []);
+      expect(contextView(capped.usage!)).toMatchObject({ window: 400_000, percent: 45 });
+    });
+
+    it("reads a reopened chat's launch window from the turn that made its newest reading", () => {
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'run' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+      ];
+      const records = [{ turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: null, durationMs: null, compactWindow: 400_000, modelWindow: 1_048_576 }];
+      expect(contextView(fromHistory(entries, null, null, records).usage!)).toMatchObject({ window: 400_000, modelWindow: 1_048_576, percent: 45 });
+      // An older box's record has no launch window: the guess, as before.
+      const older = [{ turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: null, durationMs: null, compactWindow: 400_000 }];
+      expect(contextView(fromHistory(entries, null, null, older).usage!)).toMatchObject({ window: 200_000, percent: 90 });
+      // A reload of the same chat keeps the window the view had for the same model.
+      const live = fromHistory(entries, null, null, records);
+      expect(withKeptUsage(live, fromHistory(entries, null, null, older)).usage?.launchWindow).toBe(1_048_576);
+    });
+
+    it("does not lend an earlier Fireworks launch to a Codex turn's own reading on reopen", () => {
+      // A Fireworks turn, then a Codex turn whose newest reading is codex_context (no assistant usage).
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'run' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+        { type: 'user', uuid: 'u2', message: { role: 'user', content: 'codex now' } },
+        { type: 'system', uuid: 'c1', subtype: 'codex_context', tokens: 40_000, window: 258_400, model: 'gpt-6.1-sol' },
+      ];
+      const records = [
+        { turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: null, durationMs: null, compactWindow: 200_000, modelWindow: 1_048_576 },
+        { turnId: 't2', userUuid: 'u2', prompt: 'codex now', costUsd: null, durationMs: null, compactWindow: null },
+      ];
+      // The Fireworks cap (200k) is below Codex's 258k window, so a leaked cap would show as the
+      // window; the ring must keep Codex's own 258k and not bind the earlier Fireworks launch.
+      const s = fromHistory(entries, null, null, records);
+      expect(s.usage?.launchWindow).toBeUndefined();
+      expect(contextView(s.usage!)).toMatchObject({ used: 40_000, window: 258_400, percent: 15 });
+    });
+
+    it('drops an older result when the same model relaunches with another setting', () => {
+      const first = { ...start, modelWindow: 512_000 };
+      let s = applyEvent(applyEvent(emptyChat, first), ds(292, 179_518));
+      s = applyEvent(s, { type: 'result', subtype: 'success', modelUsage: { [DS]: { contextWindow: 512_000 } } });
+      expect(contextView(s.usage!)?.modelWindow).toBe(512_000);
+      // The catalog relaunches the same id at 1M: the previous result belongs to the 512k launch.
+      s = applyEvent(s, { ...start, text: 'again', resumed: true });
+      expect(s.usage?.contextWindow).toBeNull();
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_048_576);
+      s = applyEvent(s, ds(292, 179_518));
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_048_576);
+      // This launch's own result is authoritative again.
+      s = applyEvent(s, { type: 'result', subtype: 'success', modelUsage: { [DS]: { contextWindow: 1_048_576 } } });
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_048_576);
+    });
+
+    it('keeps a result that differs from its own launch setting across unchanged launches', () => {
+      let s = applyEvent(applyEvent(emptyChat, start), ds(292, 179_518));
+      // The result is the authority: a 1M launch can report a 1,000,000 window.
+      s = applyEvent(s, { type: 'result', subtype: 'success', modelUsage: { [DS]: { contextWindow: 1_000_000 } } });
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_000_000);
+      // The next turn launches with the same setting: the result still describes it.
+      s = applyEvent(s, { ...start, text: 'again', resumed: true });
+      expect(s.usage?.contextWindow).toBe(1_000_000);
+      expect(contextView(s.usage!)?.modelWindow).toBe(1_000_000);
+      // So does a history load that reconstructs the same setting, and one that omits it.
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'run' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+      ];
+      const records = [{ turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: null, durationMs: null, modelWindow: 1_048_576 }];
+      const kept = { ...emptyChat, usage: { contextTokens: 179_810, model: DS, contextWindow: 1_000_000, launchWindow: 1_048_576, limits: {} } };
+      expect(withKeptUsage(kept, fromHistory(entries, null, null, records)).usage?.contextWindow).toBe(1_000_000);
+      const omitted = [{ turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: null, durationMs: null }];
+      expect(withKeptUsage(kept, fromHistory(entries, null, null, omitted)).usage?.contextWindow).toBe(1_000_000);
+    });
+
+    it("uses the last record when the history page cut the turn's starting prompt", () => {
+      // A long finished turn: the first page keeps its newest lines, so its prompt is gone but its reading and record remain.
+      const entries = [{ type: 'assistant', uuid: 'a9', message: { id: 'm9', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } }];
+      const records = [{ turnId: 't1', userUuid: 'u1', prompt: 'run', costUsd: 0.05, sessionCostUsd: 0.05, durationMs: 1000, isError: false, compactWindow: 400_000, modelWindow: 1_048_576 }];
+      expect(contextView(fromHistory(entries, null, null, records).usage!)).toMatchObject({ window: 400_000, modelWindow: 1_048_576, percent: 45 });
+    });
+
+    it("withholds a stopped turn's window when it left no prompt", () => {
+      // The newest reading is the long turn's; then a turn was stopped right after launch. It left no user
+      // entry and no result, so its record cannot account for the reading before it.
+      const entries = [{ type: 'assistant', uuid: 'a9', message: { id: 'm9', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } }];
+      const stopped = [
+        { turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: 0.05, sessionCostUsd: 0.05, durationMs: 1000, isError: false },
+        { turnId: 't2', userUuid: null, prompt: 'two', costUsd: null, sessionCostUsd: null, durationMs: 1, isError: true, modelWindow: 1_048_576 },
+      ];
+      expect(contextView(fromHistory(entries, null, null, stopped).usage!)).toMatchObject({ window: 200_000, modelWindow: 200_000 });
+      // A refusal that exits 0 without a result has no session total either: still no window to lend.
+      const refused = [stopped[0], { ...stopped[1], isError: false }];
+      expect(contextView(fromHistory(entries, null, null, refused).usage!)?.modelWindow).toBe(200_000);
+    });
+
+    it("does not lend a later turn's window to an earlier reading whose prompt the page cut", () => {
+      const entries = [
+        { type: 'assistant', uuid: 'a9', message: { id: 'm9', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+        { type: 'user', uuid: 'u2', message: { role: 'user', content: 'two' } },
+      ];
+      const records = [
+        { turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: null, durationMs: null },
+        { turnId: 't2', userUuid: 'u2', prompt: 'two', costUsd: null, durationMs: null, modelWindow: 1_048_576 },
+      ];
+      expect(contextView(fromHistory(entries, null, null, records).usage!)?.modelWindow).toBe(200_000);
+    });
+
+    it("does not restore a result window from a different launch on reload", () => {
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'one' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+      ];
+      const records = [{ turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: null, durationMs: null, modelWindow: 1_048_576 }];
+      // The view had the previous launch's 512k result for the same model.
+      const kept = { ...emptyChat, usage: { contextTokens: 179_810, model: DS, contextWindow: 512_000, launchWindow: 512_000, limits: {} } };
+      const merged = withKeptUsage(kept, fromHistory(entries, null, null, records)).usage!;
+      expect(merged.contextWindow).toBeNull();
+      expect(contextView(merged)!.modelWindow).toBe(1_048_576);
+    });
+
+    it("does not restore a result window that a turn-start without a backend window cleared", () => {
+      const kept = { ...emptyChat, usage: { contextTokens: 179_810, model: DS, contextWindow: 512_000, launchWindow: 512_000, limits: {} } };
+      // A reload: the entries end on the Fireworks reading (its record names the 512k launch), and the
+      // replay starts a Claude turn that names no backend window, which clears the result window live.
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'one' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: DS, content: [], usage: { input_tokens: 292, cache_read_input_tokens: 179_518 } } },
+      ];
+      const records = [{ turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: null, durationMs: null, modelWindow: 512_000 }];
+      const turn = { turnId: 't2', events: [{ seq: 1, event: { type: 'turn-start', text: 'claude', resumed: true } }] };
+      const reload = fromHistory(entries, null, turn, records);
+      expect(reload.usage?.launchWindow).toBeNull();
+      expect(withKeptUsage(kept, reload).usage?.contextWindow).toBeNull();
+      // History that omits the setting (an older box) says nothing about a change: the window stays.
+      const omitted = fromHistory(entries, null, null, [{ turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: null, durationMs: null }]);
+      expect(withKeptUsage(kept, omitted).usage?.contextWindow).toBe(512_000);
+    });
+
+    it("does not lend a stopped turn's window to the reading before it", () => {
+      const CLAUDE = 'claude-sonnet-4-5';
+      const entries = [
+        { type: 'user', uuid: 'u1', message: { role: 'user', content: 'one' } },
+        { type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: CLAUDE, content: [], usage: { input_tokens: 6, cache_read_input_tokens: 179_994 } } },
+        // The user switched to Fireworks and stopped it before it made a call: no usage follows its prompt.
+        { type: 'user', uuid: 'u2', message: { role: 'user', content: 'two' } },
+      ];
+      const records = [
+        { turnId: 't1', userUuid: 'u1', prompt: 'one', costUsd: null, durationMs: null },
+        { turnId: 't2', userUuid: 'u2', prompt: 'two', costUsd: null, durationMs: null, modelWindow: 1_048_576 },
+      ];
+      const s = fromHistory(entries, null, null, records);
+      // 180k on the Claude model's 200k window is 90%, not 17% against the stopped turn's 1M.
+      expect(contextView(s.usage!)).toMatchObject({ used: 180_000, modelWindow: 200_000, percent: 90 });
+      expect(s.usage?.launchWindow).toBeUndefined();
+    });
+
+    it('takes only a positive count', () => {
+      expect(withLaunchWindow(emptyUsage, 'big')).toBe(emptyUsage);
+      expect(withLaunchWindow(emptyUsage, 0)).toBe(emptyUsage);
+      expect(withLaunchWindow(emptyUsage, 512_000).launchWindow).toBe(512_000);
+      expect(withLaunchWindow({ ...emptyUsage, launchWindow: 512_000 }, undefined).launchWindow).toBeNull();
+    });
+
+    it('keeps a result window across an unchanged launch, and drops it across a turn-start with no backend window', () => {
+      // A result is the authority for the launch it came from, so it stands while that launch does.
+      const launched = { ...emptyUsage, launchWindow: 1_048_576, contextWindow: 512_000, contextTokens: 400_000 };
+      expect(withLaunchWindow(launched, 1_048_576)).toBe(launched);
+      // A Claude (or Codex, or pi) turn-start names no backend window: it ends that launch, so the old result's
+      // window may not outrank the relaunch's own when the same backend window comes back.
+      const claude = withLaunchWindow(launched, undefined);
+      expect(claude).toMatchObject({ launchWindow: null, contextWindow: null });
+      const again = withLaunchWindow(claude, 1_048_576);
+      expect(again).toMatchObject({ launchWindow: 1_048_576, contextWindow: null });
+      expect(contextView({ ...again, contextTokens: 400_000 })).toMatchObject({ window: 1_048_576, percent: 38 });
+      // Both unknown (an older agent that never reported one) changes nothing.
+      expect(withLaunchWindow(emptyUsage, undefined)).toBe(emptyUsage);
+    });
+  });
+
+  describe('the compact window, reopened', () => {
     it("reads a reopened chat's window from its newest turn record, and keeps the ring's numbers", () => {
       const entries = [{ type: 'assistant', uuid: 'a1', message: { id: 'm1', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: { input_tokens: 6, cache_read_input_tokens: 150_000 } } }];
       const records = [

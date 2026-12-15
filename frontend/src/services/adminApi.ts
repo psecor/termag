@@ -8,6 +8,7 @@ import { holdWhileEdgeSignedOut } from '../utils/edgeSession';
 import type { BoxSize } from '../utils/boxSize';
 import type { BoxResizeInfo, ResizeView } from '../utils/boxResize';
 import type { BoxLifecycle } from '../types';
+import { viewerTimeZone } from '../utils/dates';
 
 const api = axios.create({ baseURL: '/termag', withCredentials: true });
 sendClientHeader(api);
@@ -17,6 +18,8 @@ export type AdminRange = 'today' | '7d' | '30d';
 const q = (range: AdminRange, extra: Record<string, string | number | boolean | undefined> = {}) => ({
   params: { range, ...Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined && v !== '')) },
 });
+const chartQ = (range: AdminRange, extra: Record<string, string> = {}) => q(range, { tz: viewerTimeZone() ?? 'UTC', ...extra });
+const chartParams = () => ({ tz: viewerTimeZone() ?? 'UTC' });
 
 export interface AdminInstance {
   id: string; name: string; kind: string; status: string; region: string | null;
@@ -108,6 +111,12 @@ export interface AdminUser {
   id: string; email: string; displayName: string; unixUsername: string; defaultAgentProvider: string;
   role: 'admin' | 'member'; adminSource: string | null;
   createdAt: string; lastSeenAt: string | null;
+  /** False while the account is one SCIM made that has not signed in yet (its provider id is still synthetic). */
+  signedIn: boolean;
+  /** The latest request the ALB verified as this user through Okta; null when none was seen. */
+  lastOktaSignInAt: string | null;
+  /** Set while the user is suspended. */
+  suspended: { at: string; reason: string | null; by: string | null } | null;
   boxes: { total: number; ready: number; connected: number };
   legacyAgentConnected: boolean;
   projects: { active: number; archived: number; lastActiveAt: string | null };
@@ -116,14 +125,19 @@ export interface AdminUser {
   cloud: CloudCounts & { runsInRange: number };
   agentMs: number; humanMs: number; tokens: number; cacheRatio: number | null;
 }
+export interface SuspensionStepResult { step: string; outcome: 'done' | 'failed' | 'skipped'; detail: string }
+export interface SuspendUsersResult { results: Array<{ userId: string; email: string | null; ok: boolean; error?: string; steps?: SuspensionStepResult[] }> }
+export interface PurgeResult { userId: string; email: string; steps: SuspensionStepResult[] }
 export interface AdminUserDetail extends AdminUser {
   instances: Array<{ id: string; name: string; kind: string; status: string; createdAt: string; lastConnectedAt: string | null }>;
   projectList: Array<{ id: string; name: string; archived: boolean; pinned: boolean; kind: string; lastActiveAt: string; instanceId: string | null; createdAt: string }>;
   tokenList: Array<{ id: string; name: string; scope: string; tokenPrefix: string; createdAt: string; lastUsedAt: string | null; expiresAt: string | null; instanceId: string | null }>;
 }
 export interface ActiveUsersDay { date: string; signedIn: number; agentWorked: number; humanWorked: number; usedTokens: number; switchedProjects: number }
-export interface ActiveUsers { days: ActiveUsersDay[]; totals: Record<string, number>; registered: number; note: string }
-/** UTC buckets; weeks start on Monday (backend services/admin/userGrowth.ts). */
+export interface ActiveUsers {
+  days: ActiveUsersDay[]; tokenDays?: Array<{ date: string; usedTokens: number }>; totals: Record<string, number>; registered: number; note: string;
+}
+/** Weeks start on Monday (backend services/admin/userGrowth.ts). */
 export type GrowthBucket = 'day' | 'week' | 'month';
 // ── Deployed software ──
 /** `below-floor` and `held` only for the tools termag updates, graded against each box's policy (backend services/software/toolGrade.ts). */
@@ -212,9 +226,11 @@ export type PrWindow = 1 | 7 | 30;
 export interface PrGroupMember { kind: 'repo' | 'pattern' | 'topic' | 'path'; value: string; org?: string; paths?: string[]; minShare?: number; keys?: string[] }
 export interface PrGroup { slug: string; name: string; sort: number; members: PrGroupMember[]; excluded: string[]; repos: Array<{ repo: string; visibility: string; scoped?: boolean; prs: number }> }
 export interface PrDistribution { contributors: number; p50: number; p95: number; mean: number; max: number }
-export interface PrWindowSummary { days: number; prs: number; opened: number; merged: number; byClass: { human: number; agent: number; automation: number }; agentAssisted: number; distribution: PrDistribution }
+/** How concentrated PRs are across contributors (backend stats.concentration). */
+export interface PrConcentration { core: number; corePrs: number; occasional: number; occasionalPrs: number; effective: number; top2Share: number }
+export interface PrWindowSummary { days: number; prs: number; opened: number; merged: number; byClass: { human: number; agent: number; automation: number }; agentAssisted: number; distribution: PrDistribution; concentration: PrConcentration }
 export interface PrSummary { group: string; view: PrView; basis: PrBasis; repos: number; windows: PrWindowSummary[]; generatedAt: string }
-export interface PrContributor { login: string; prs: number; share: number; agentPrs: number; agentAssisted: number; medianSize: number; termag: { userId: string; unixUsername: string } | null }
+export interface PrContributor { login: string; prs: number; share: number; agentPrs: number; agentAssisted: number; medianSize: number; core: boolean; termag: { userId: string; unixUsername: string } | null }
 export interface PrContributors { group: string; days: number; total: number; contributors: number; top: PrContributor[] }
 export interface PrTrend { group: string; weeks: number; rows: Array<{ week: string; human: number; agent: number; automation: number; prs: number; contributors: number }> }
 export interface PrTeam { key: string; name: string; parent: string | null; hidden: boolean; sort: number; members: string[]; manual: string[]; former: number }
@@ -305,7 +321,7 @@ export interface TokenReport {
 }
 export type WorktimeGroup = 'day' | 'user' | 'provider' | 'project';
 export interface WorktimeReport {
-  range: { since: string; until: string; days: number; dayKeys: 'server-local' };
+  range: { since: string; until: string; days: number; dayKeys: 'server-local' | 'contributor-local' };
   groupBy: WorktimeGroup[];
   rows: Array<{ keys: string[]; agentMs: number; humanMs: number; sessions: number }>;
   totals: { agentMs: number; humanMs: number; sessions: number };
@@ -486,6 +502,23 @@ export interface BoxReconcile {
   notMetered: BoxReconcileLine[]; notMeteredUsd: number; notBilled: BoxReconcileLine[]; drift: BoxReconcileLine[];
 }
 
+// ── Run ledger; mirrors backend/src/services/runLedger/report.ts ──
+export interface LedgerRates { prs: number; merged: number; clean: number; cleanRate: number | null; fixRate: number | null; blameRate: number | null; reviewRounds: number | null; bugbotPerPr: number | null }
+export interface LedgerCell extends LedgerRates { taskType: string; model: string; effort: string; costUsd: number; costPerClean: number | null; thin: boolean }
+export interface LedgerReport { days: number; settleDays: number; minCount: number; cells: LedgerCell[]; human: Array<LedgerRates & { taskType: string; thin: boolean }>; repos: string[] }
+/** One agent PR in the run ledger's PRs export; mirrors backend/src/services/runLedger/prsExport.ts. */
+export type LedgerPrOutcome = 'clean' | 'helped' | 'fixed' | 'settling' | 'closed' | 'open';
+export interface LedgerPrRow {
+  repo: string; number: number; taskType: string; state: string; mergedAt: string | null; closedAt: string | null;
+  settled: boolean; outcome: LedgerPrOutcome; costUsd: number;
+  byModel: Record<string, number>; byEffort: Record<string, number>; byKind: Record<string, number>;
+  topModel: string | null; topShare: number | null;
+  reviewRounds: number; bugbotFindings: number; botFindings: number; humanChangeRequests: number; humanCommits: number;
+  ciFirstPush: string | null; ciReruns: number; verifiedFix: boolean; blameCandidate: boolean;
+  person: string; name?: string;
+}
+export interface LedgerPrs { days: number; settleDays: number; people: boolean; rows: LedgerPrRow[] }
+
 // ── Spend; mirrors backend/src/services/admin/spend/model.ts ──
 export type SpendPoolKind = 'contract' | 'infra';
 export type SpendPoolShare = 'proportional' | 'usage' | 'full';
@@ -517,6 +550,13 @@ export interface SpendPerson {
   userId: string; name: string; active: boolean; tokens: number; meteredUsd: number; pools: Record<string, number>;
   poolUsd: number; totalUsd: number; annualizedUsd: number; shareOfLoaded: number; topProvider: string | null;
 }
+/** A window's spend per inference backend (see BackendCost in the spend model); '' = the rows name none. */
+export interface SpendBackendCost {
+  backend: string; users: number;
+  input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number; tokens: number;
+  costUsd: number; usdPerMTokens: number | null; usdPerMExcludingCacheReads: number | null; cacheSavingsUsd: number | null;
+  estimatedTokens: number; estimatedCostUsd: number;
+}
 export interface SpendReport {
   window: { since: string; until: string; days: number };
   denominator: { mode: 'all' | 'active'; users: number; allUsers: number; activeUsers: number };
@@ -527,9 +567,9 @@ export interface SpendReport {
     estimatedTokens: number; estimatedCostUsd: number;
   };
   distribution: { p50: number | null; p90: number | null; mean: number | null; max: number | null };
-  providers: SpendProviderCost[]; pools: SpendPoolCost[]; people: SpendPerson[]; unpriced: string[]; updatedAt: string;
+  providers: SpendProviderCost[]; backends: SpendBackendCost[]; pools: SpendPoolCost[]; people: SpendPerson[]; unpriced: string[]; updatedAt: string;
 }
-export interface SpendWeek { week: string; days: number; metered: Record<string, number>; pools: Record<string, number>; totalUsd: number }
+export interface SpendWeek { week: string; days: number; metered: Record<string, number>; pools: Record<string, number>; backends: Record<string, { tokens: number; usdPerM: number | null }>; totalUsd: number }
 
 export interface BoxVolumeModification { state: string; progress: number | null; targetSizeGb: number | null; startedAt: string | null }
 export interface BoxGrow {
@@ -582,19 +622,57 @@ export type FeedbackKind = typeof FEEDBACK_KINDS[number];
 export interface FeedbackItem {
   id: string; body: string; kind: FeedbackKind; status: FeedbackStatus; createdAt: string;
   seenAt: string | null; seenBy: string | null;
-  reporter: string; reporterUserId: string; credential: 'box' | 'device';
+  reporter: string; reporterUserId: string; credential: 'box' | 'device' | 'web';
+  /** The opt-in flag it is about, sent from Try early; null for the rest. */
+  feature: string | null;
   box: string | null; boxId: string | null; project: string | null; projectId: string | null;
   workstream: string | null; threadId: string | null;
   agentProvider: string | null; agentModel: string | null; agentVersion: string | null;
   cliVersion: string | null; boxAgentCommit: string | null; redacted: string[];
 }
-export interface FeedbackFilters { status?: string; kind?: string }
+export interface FeedbackFilters { status?: string; kind?: string; feature?: string }
 export interface BugChange { status?: BugStatus; duplicateOf?: string; link?: string | null; note?: string }
 
+/** /api/admin/previews/report: preview shares and preview links in the range. */
+export type PreviewKind = 'person' | 'open' | 'pr' | 'preview';
+export interface PreviewKindStats { shares: number; sharers: number; projects: number; prs: number; opened: number; opens: number; medianFirstOpenSec: number | null }
+export interface PreviewTrendPoint { bucket: string; person: number; open: number; pr: number; preview: number }
+export interface PreviewCounted { key: string; source: 'share' | 'link'; n: number }
+export interface PreviewSharer { userId: string; name: string; email: string; shares: number; person: number; open: number; pr: number; preview: number; projects: number; opens: number; opened: number; viewers: number; lastAt: string }
+export interface PreviewProject { projectId: string; name: string; owner: string; archived: boolean; prLinksEnabled: boolean; shares: number; person: number; open: number; pr: number; preview: number; sharers: number; opens: number; viewers: number; lastAt: string }
+export interface PreviewRecent {
+  id: string; kind: PreviewKind; ownerId: string; owner: string; projectId: string; project: string; pr: string | null; linkName: string | null; linkAudience: string | null;
+  createdAt: string; expiresAt: string; endedAt: string | null; endReason: string | null; opens: number; viewers: number; firstOpenAt: string | null;
+}
+export interface PreviewAdoption {
+  range: { id: string; since: string; until: string; bucket: 'day' | 'week' };
+  adoption: {
+    sharers: number; priorSharers: number; activeUsers: number; activeSharers: number; registeredUsers: number;
+    projectsWithShares: number; projectsPrLinksOn: number; projectsWithPrLinks: number;
+    allTime: { sharers: number; shares: number };
+  };
+  byKind: Record<PreviewKind | 'all', PreviewKindStats>;
+  priorShares: number;
+  trend: PreviewTrendPoint[];
+  reach: { opens: number; ownerOpens: number; viewers: number; viewersByKind: Record<PreviewKind, number>; renewals: number; wakes: number; wakeAsks: number; revocations: number; viewerRemovals: number; extensions: number; ends: PreviewCounted[] };
+  friction: { refused: PreviewCounted[]; blockedOrigins: Array<{ origin: string; n: number }>; blockedTotal: number };
+  topSharers: PreviewSharer[];
+  topProjects: PreviewProject[];
+  recent: PreviewRecent[];
+  generatedAt: string;
+}
+
 export const adminApi = {
-  overview: (range: AdminRange): Promise<AdminOverview> => api.get('/api/admin/overview', q(range)).then(r => r.data),
+  overview: (range: AdminRange): Promise<AdminOverview> => api.get('/api/admin/overview', chartQ(range)).then(r => r.data),
+  previews: (range: AdminRange): Promise<PreviewAdoption> => api.get('/api/admin/previews/report', chartQ(range)).then(r => r.data),
   instances: (all = false): Promise<AdminInstance[]> => api.get('/api/admin/fleet/instances', { params: all ? { all: 1 } : {} }).then(r => r.data),
   instance: (id: string): Promise<AdminInstanceDetail> => api.get(`/api/admin/fleet/instances/${encodeURIComponent(id)}`).then(r => r.data),
+  suspendUsers: (userIds: string[], reason: string): Promise<SuspendUsersResult> =>
+    api.post('/api/admin/users/suspend', { userIds, reason, confirm: true }).then(r => r.data),
+  liftSuspension: (id: string): Promise<{ userId: string; boxTokensRestored: number }> =>
+    api.post(`/api/admin/users/${encodeURIComponent(id)}/lift`).then(r => r.data),
+  purgeUser: (id: string, confirmEmail: string): Promise<PurgeResult> =>
+    api.post(`/api/admin/users/${encodeURIComponent(id)}/purge`, { confirmEmail }).then(r => r.data),
   quarantineBox: (id: string, reason: string): Promise<QuarantineResult> =>
     api.post(`/api/admin/fleet/instances/${encodeURIComponent(id)}/quarantine`, { reason, confirm: true }).then(r => r.data),
   /** End one preview link by its name or id (SR15, routes/admin/previewLinkEnd.ts): session-only, with confirm. */
@@ -608,26 +686,26 @@ export const adminApi = {
   resizeBox: (id: string, size: BoxSize, reason: string, force = false): Promise<{ resize: ResizeView }> =>
     api.post(`/api/admin/fleet/instances/${encodeURIComponent(id)}/resize`, { size, reason, ...(force ? { force } : {}) }).then(r => r.data),
   fleetOverview: (): Promise<FleetOverview> => api.get('/api/admin/fleet/overview').then(r => r.data),
-  provisioning: (range: AdminRange): Promise<ProvisioningStats> => api.get('/api/admin/fleet/provisioning', q(range)).then(r => r.data),
-  users: (range: AdminRange): Promise<AdminUser[]> => api.get('/api/admin/users', q(range)).then(r => r.data),
-  user: (id: string, range: AdminRange): Promise<AdminUserDetail> => api.get(`/api/admin/users/${encodeURIComponent(id)}`, q(range)).then(r => r.data),
-  activeUsers: (range: AdminRange): Promise<ActiveUsers> => api.get('/api/admin/users/active', q(range)).then(r => r.data),
+  provisioning: (range: AdminRange): Promise<ProvisioningStats> => api.get('/api/admin/fleet/provisioning', chartQ(range)).then(r => r.data),
+  users: (range: AdminRange): Promise<AdminUser[]> => api.get('/api/admin/users', chartQ(range)).then(r => r.data),
+  user: (id: string, range: AdminRange): Promise<AdminUserDetail> => api.get(`/api/admin/users/${encodeURIComponent(id)}`, chartQ(range)).then(r => r.data),
+  activeUsers: (range: AdminRange): Promise<ActiveUsers> => api.get('/api/admin/users/active', chartQ(range)).then(r => r.data),
   prGroups: (): Promise<PrGroup[]> => api.get('/api/admin/prs/groups').then(r => r.data),
   prStatus: (): Promise<PrIngestStatus> => api.get('/api/admin/prs/status').then(r => r.data),
   prSummary: (group: string, view: PrView, basis: PrBasis): Promise<PrSummary> => api.get('/api/admin/prs/summary', { params: { group, view, basis } }).then(r => r.data),
   prContributors: (group: string, view: PrView, basis: PrBasis, window: PrWindow): Promise<PrContributors> => api.get('/api/admin/prs/contributors', { params: { group, view, basis, window } }).then(r => r.data),
-  prTrend: (group: string, view: PrView, basis: PrBasis): Promise<PrTrend> => api.get('/api/admin/prs/trend', { params: { group, view, basis } }).then(r => r.data),
+  prTrend: (group: string, view: PrView, basis: PrBasis): Promise<PrTrend> => api.get('/api/admin/prs/trend', { params: { group, view, basis, ...chartParams() } }).then(r => r.data),
   prReviews: (group: string): Promise<PrReviews> => api.get('/api/admin/prs/reviews', { params: { group } }).then(r => r.data),
   prReviewers: (group: string, window: PrWindow): Promise<PrReviewers> => api.get('/api/admin/prs/reviewers', { params: { group, window } }).then(r => r.data),
-  prReviewTrend: (group: string): Promise<PrReviewTrend> => api.get('/api/admin/prs/reviews/trend', { params: { group } }).then(r => r.data),
+  prReviewTrend: (group: string): Promise<PrReviewTrend> => api.get('/api/admin/prs/reviews/trend', { params: { group, ...chartParams() } }).then(r => r.data),
   prTeams: (): Promise<PrTeam[]> => api.get('/api/admin/prs/teams').then(r => r.data),
   prTeamSummary: (team: string, group: string, view: PrView, basis: PrBasis): Promise<PrTeamSummary> => api.get('/api/admin/prs/team-summary', { params: { team, group, view, basis } }).then(r => r.data),
   prTeamMembers: (team: string, group: string, view: PrView, basis: PrBasis, window: PrWindow): Promise<PrTeamMembers> => api.get('/api/admin/prs/team-members', { params: { team, group, view, basis, window } }).then(r => r.data),
   prTeamRepos: (team: string, group: string, view: PrView, basis: PrBasis, window: PrWindow): Promise<PrTeamRepos> => api.get('/api/admin/prs/team-repos', { params: { team, group, view, basis, window } }).then(r => r.data),
-  prTeamTrend: (team: string, group: string, view: PrView, basis: PrBasis): Promise<PrTeamTrend> => api.get('/api/admin/prs/team-trend', { params: { team, group, view, basis } }).then(r => r.data),
+  prTeamTrend: (team: string, group: string, view: PrView, basis: PrBasis): Promise<PrTeamTrend> => api.get('/api/admin/prs/team-trend', { params: { team, group, view, basis, ...chartParams() } }).then(r => r.data),
   prTeamReviews: (team: string, group: string, side: PrTeamReviewSide): Promise<PrTeamReviews> => api.get('/api/admin/prs/team-reviews', { params: { team, group, side } }).then(r => r.data),
   prTeamReviewers: (team: string, group: string, side: PrTeamReviewSide, window: PrWindow, limit?: number): Promise<PrTeamReviewers> => api.get('/api/admin/prs/team-reviewers', { params: { team, group, side, window, limit } }).then(r => r.data),
-  prTeamReviewTrend: (team: string, group: string): Promise<PrTeamReviewTrend> => api.get('/api/admin/prs/team-reviews/trend', { params: { team, group } }).then(r => r.data),
+  prTeamReviewTrend: (team: string, group: string): Promise<PrTeamReviewTrend> => api.get('/api/admin/prs/team-reviews/trend', { params: { team, group, ...chartParams() } }).then(r => r.data),
   savePrTeam: (t: { key: string; name: string; parent: string | null; hidden: boolean; sort: number; members: PrTeamMemberInput[] }) => api.put(`/api/admin/prs/teams/${encodeURIComponent(t.key)}`, t).then(r => r.data),
   deletePrTeam: (key: string) => api.delete(`/api/admin/prs/teams/${encodeURIComponent(key)}`).then(r => r.data),
   syncPrTeams: (): Promise<{ teams: number; members: number; skipped: number }> => api.post('/api/admin/prs/teams/sync').then(r => r.data),
@@ -646,18 +724,24 @@ export const adminApi = {
   updateToolFleet: (component: UpdatableTool, scope: ToolUpdateScope, restart: ToolRestart): Promise<FleetToolUpdate> => api.post('/api/admin/software/update', { component, scope, restart }).then(r => r.data),
   softwareUpdates: (component: UpdatableTool, limit = 50): Promise<{ runs: SoftwareUpdateRun[] }> => api.get('/api/admin/software/updates', { params: { component, limit } }).then(r => r.data),
   /** `from`/`to` are inclusive UTC day keys; the Spend tab picks 7, 30 or 90 days ending today. */
+  runLedger: (days: number): Promise<LedgerReport> => api.get('/api/admin/run-ledger', { params: { days } }).then(r => r.data),
+  /** The run ledger's agent PRs, pseudonymous. */
+  runLedgerPrs: (days: number): Promise<LedgerPrs> => api.get('/api/admin/run-ledger/prs', { params: { days } }).then(r => r.data),
+  /** The same rows as an NDJSON download; `people` adds names, which the request's audit row records. */
+  runLedgerPrsExportHref: (days: number, people = false): string =>
+    `${api.defaults.baseURL}/api/admin/run-ledger/prs?days=${days}&format=ndjson${people ? '&people=1' : ''}`,
   spendReport: (from: string, to: string, active: boolean): Promise<SpendReport> => api.get('/api/admin/spend/report', { params: { from, to, ...(active ? { active: 1 } : {}) } }).then(r => r.data),
   spendTrend: (weeks = 12): Promise<{ weeks: SpendWeek[] }> => api.get('/api/admin/spend/trend', { params: { weeks } }).then(r => r.data),
-  boxCost: (from: string, to: string): Promise<BoxCostReport> => api.get('/api/admin/spend/boxes', { params: { from, to } }).then(r => r.data),
+  boxCost: (days: number): Promise<BoxCostReport> => api.get('/api/admin/spend/boxes', { params: { days, ...chartParams() } }).then(r => r.data),
   spendModel: (): Promise<SpendModel> => api.get('/api/admin/spend/config').then(r => r.data),
   saveSpendModel: (m: Omit<SpendModel, 'updatedAt'>): Promise<SpendModel> => api.put('/api/admin/spend/config', m).then(r => r.data),
-  userGrowth: (bucket: GrowthBucket): Promise<UserGrowth> => api.get('/api/admin/users/growth', { params: { bucket } }).then(r => r.data),
+  userGrowth: (bucket: GrowthBucket): Promise<UserGrowth> => api.get('/api/admin/users/growth', { params: { bucket, ...chartParams() } }).then(r => r.data),
   projects: (f: { userId?: string; instanceId?: string; provider?: string; archived?: boolean; staleDays?: number } = {}): Promise<AdminProject[]> =>
     api.get('/api/admin/projects', { params: { ...f, archived: f.archived ? 1 : undefined } }).then(r => r.data),
   projectCounts: (): Promise<ProjectCounts> => api.get('/api/admin/projects/counts').then(r => r.data),
   liveSessions: (): Promise<{ summary: SessionSummary; rows: AdminSessionRow[]; generatedAt: string }> => api.get('/api/admin/sessions/live').then(r => r.data),
-  tokens: (range: AdminRange, groupBy: TokenGroup[]): Promise<TokenReport> => api.get('/api/admin/usage/tokens', q(range, { groupBy: groupBy.join(',') })).then(r => r.data),
-  worktime: (range: AdminRange, groupBy: WorktimeGroup[]): Promise<WorktimeReport> => api.get('/api/admin/usage/worktime', q(range, { groupBy: groupBy.join(',') })).then(r => r.data),
+  tokens: (range: AdminRange, groupBy: TokenGroup[]): Promise<TokenReport> => api.get('/api/admin/usage/tokens', chartQ(range, { groupBy: groupBy.join(',') })).then(r => r.data),
+  worktime: (range: AdminRange, groupBy: WorktimeGroup[]): Promise<WorktimeReport> => api.get('/api/admin/usage/worktime', chartQ(range, { groupBy: groupBy.join(',') })).then(r => r.data),
   segments: (): Promise<SegmentsOverview> => api.get('/api/admin/segments').then(r => r.data),
   segmentUsers: (date?: string): Promise<SegmentUsers> => api.get('/api/admin/segments/users', date ? { params: { date } } : {}).then(r => r.data),
   signals: (): Promise<SignalsResponse> => api.get('/api/admin/signals').then(r => r.data),
@@ -665,7 +749,7 @@ export const adminApi = {
   spawnLimits: (): Promise<SpawnLimitsReport> => api.get('/api/admin/spawn-limits').then(r => r.data),
   orchestratorHealth: (): Promise<OrchestratorHealth> => api.get('/api/admin/claude-runner/health').then(r => r.data),
   cloudSessions: (days = 7, limit = 50): Promise<AdminCloudSessions> => api.get('/api/admin/claude-runner/sessions', { params: { days, limit } }).then(r => r.data),
-  cloudReport: (range: AdminRange, groupBy: CloudReportGroup): Promise<CloudReport> => api.get('/api/admin/claude-runner/report', q(range, { groupBy })).then(r => r.data),
+  cloudReport: (range: AdminRange, groupBy: CloudReportGroup): Promise<CloudReport> => api.get('/api/admin/claude-runner/report', chartQ(range, { groupBy })).then(r => r.data),
   cloudCapacity: (): Promise<CloudCapacity> => api.get('/api/admin/claude-runner/capacity').then(r => r.data),
   cloudPipeline: (): Promise<PipelineHealth> => api.get('/api/admin/claude-runner/pipeline').then(r => r.data),
   cloudSummary: (): Promise<CloudSummary> => api.get('/api/admin/claude-runner/summary').then(r => r.data),
@@ -681,7 +765,8 @@ export const adminApi = {
   bugReport: (id: string): Promise<BugDetail> => api.get(`/api/admin/bug-reports/${encodeURIComponent(id)}`).then(r => r.data),
   triageBug: (id: string, change: BugChange): Promise<{ report: BugReport }> => api.patch(`/api/admin/bug-reports/${encodeURIComponent(id)}`, change).then(r => r.data),
   /** `more`: older feedback matched too, past the route's 500. */
-  feedback: (f: FeedbackFilters): Promise<{ feedback: FeedbackItem[]; more?: boolean }> =>
+  /** `features`: how much feedback each Try early feature has had, for the filter. */
+  feedback: (f: FeedbackFilters): Promise<{ feedback: FeedbackItem[]; more?: boolean; features?: Record<string, number> }> =>
     api.get('/api/admin/feedback', { params: Object.fromEntries(Object.entries(f).filter(([, v]) => v)) }).then(r => r.data),
   feedbackCounts: (): Promise<{ counts: Record<FeedbackStatus, number> }> => api.get('/api/admin/feedback/counts').then(r => r.data),
   setFeedbackStatus: (id: string, status: FeedbackStatus): Promise<{ feedback: FeedbackItem }> =>

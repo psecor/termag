@@ -8,12 +8,13 @@ import type { Project } from '../../types';
 const mocks = vi.hoisted(() => ({
   history: vi.fn(),
   send: vi.fn(),
+  trust: vi.fn(),
   noBoxes: [] as unknown[],
 }));
 
 vi.mock('../../services/api', async importOriginal => ({
   ...(await importOriginal<typeof import('../../services/api')>()),
-  chatApi: { history: mocks.history, send: mocks.send, reclaim: vi.fn(), interrupt: vi.fn(), openInTerminal: vi.fn(), trust: vi.fn() },
+  chatApi: { history: mocks.history, send: mocks.send, reclaim: vi.fn(), interrupt: vi.fn(), openInTerminal: vi.fn(), trust: mocks.trust },
   activityApi: { heartbeat: () => Promise.resolve() },
   visitsApi: { record: () => Promise.resolve() },
 }));
@@ -120,11 +121,12 @@ describe('SdkChatView composer chrome while the history loads', () => {
     expect(attach()?.disabled).toBe(true);
     expect(modelLabel()).toBe(before);
 
-    // Trusted meanwhile, and the box no longer takes images: the answer wins.
+    // Trusted meanwhile, and the box no longer takes images: the trust note clears, and attach stays for text files.
     await act(async () => { answer({ ...untrusted, imageInput: false, trust: { trusted: true, reason: 'trusted', mode: 'bypassPermissions' } }); });
     await flush();
     expect(trustNote()).toBeNull();
-    expect(attach()).toBeNull();
+    // Text files go in the message text, so the answer dropping images does not take the attach control away.
+    expect(attach()?.disabled).toBe(false);
   });
 
   it('keeps Trust disabled on a switch back until the history answers, so a stale answer cannot undo a trust', async () => {
@@ -144,12 +146,66 @@ describe('SdkChatView composer chrome while the history loads', () => {
     expect(trustButton()?.disabled).toBe(false);
   });
 
-  it('reserves nothing once the history answered a trusted chat without image input', async () => {
+  it('reserves nothing once the history answered a trusted chat without image input, and still offers text files', async () => {
     mocks.history.mockResolvedValue({ ...untrusted, imageInput: false, trust: { trusted: true, reason: 'trusted', mode: 'bypassPermissions' } });
     await render();
     expect(trustNote()).toBeNull();
-    expect(attach()).toBeNull();
+    expect(attach()?.dataset.reserved).toBeUndefined();
+    // Text files go in the message text, so the missing image input leaves the attach control offered.
+    expect(attach()?.disabled).toBe(false);
   });
 });
 
+describe("a session kept read only on its own", () => {
+  const button = () => trustNote()?.querySelector('button') as HTMLButtonElement | null;
 
+  it('says so, and gives this session full access without touching the project', async () => {
+    mocks.history.mockResolvedValue({ ...untrusted, trust: { trusted: false, reason: null, mode: 'dontAsk', sessionReadOnly: 'picked', projectTrusted: true } });
+    mocks.trust.mockResolvedValue({ trust: { trusted: true, reason: 'trusted', mode: 'bypassPermissions' } });
+    await render();
+    expect(trustNote()?.textContent).toContain('this session is kept read only');
+    expect(button()?.textContent).toBe('Give this session full access');
+    await act(async () => { button()!.click(); });
+    await flush();
+    expect(mocks.trust).toHaveBeenCalledWith('p1', { workstream: 'main', scope: 'session' });
+    expect(trustNote()).toBeNull();
+  });
+
+  it('says the lift turns the orchestrator on too, where one is kept for the session (review on #1880)', async () => {
+    mocks.history.mockResolvedValue({ ...untrusted, trust: { trusted: false, reason: null, mode: 'dontAsk', sessionReadOnly: 'picked', projectTrusted: true, orchestratorOnLift: true } });
+    mocks.trust.mockResolvedValue({ trust: { trusted: true, reason: 'trusted', mode: 'bypassPermissions' } });
+    await render();
+    expect(button()?.textContent).toBe('Give this session full access and turn on the orchestrator');
+    await act(async () => { button()!.click(); });
+    await flush();
+    expect(mocks.trust).toHaveBeenCalledWith('p1', { workstream: 'main', scope: 'session' });
+  });
+
+  it('asks for the project first when it has no tick, and asks about this session so its own Read only stays', async () => {
+    mocks.history.mockResolvedValue({ ...untrusted, trust: { trusted: false, reason: null, mode: 'dontAsk', sessionReadOnly: 'picked', projectTrusted: false } });
+    mocks.trust.mockResolvedValue({ trust: { trusted: false, reason: null, mode: 'dontAsk', sessionReadOnly: 'picked', projectTrusted: true } });
+    await render();
+    expect(button()?.textContent).toBe('Trust this project');
+    await act(async () => { button()!.click(); });
+    await flush();
+    expect(mocks.trust).toHaveBeenCalledWith('p1', { workstream: 'main' });
+    // Trusting the project is its own step: the session's own Read only is next.
+    expect(button()?.textContent).toBe('Give this session full access');
+  });
+
+  it('offers nothing for freshly fetched code kept read only, which stays so', async () => {
+    mocks.history.mockResolvedValue({ ...untrusted, trust: { trusted: false, reason: null, mode: 'dontAsk', sessionReadOnly: 'fetched', projectTrusted: true } });
+    await render();
+    expect(trustNote()?.textContent).toContain('stays read only');
+    expect(button()).toBeNull();
+  });
+
+  it('trusts the project as before for a session with no ceiling of its own', async () => {
+    mocks.history.mockResolvedValue(untrusted);
+    mocks.trust.mockResolvedValue({ trust: { trusted: true, reason: 'trusted', mode: 'bypassPermissions' } });
+    await render();
+    await act(async () => { button()!.click(); });
+    await flush();
+    expect(mocks.trust).toHaveBeenCalledWith('p1', undefined);
+  });
+});

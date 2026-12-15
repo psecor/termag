@@ -51,6 +51,17 @@ function typeFilter(text: string) {
 }
 
 describe('DataTable paging', () => {
+  it("puts a column's className on its header and on each of its cells, beside align and cellProps", () => {
+    const styled: Column<Host>[] = [
+      { id: 'name', label: 'host', value: h => h.name, className: 'col-name', cellProps: () => ({ className: 'tint' }) },
+      { id: 'version', label: 'claude', value: h => h.version, align: 'right' },
+    ];
+    act(() => { root.render(<DataTable rows={hosts(2)} columns={styled} rowKey={h => h.key} />); });
+    expect(el.querySelector('th')!.className).toBe('left col-name');
+    expect([...el.querySelectorAll('tbody td:first-child')].map(td => td.className)).toEqual(['left col-name tint', 'left col-name tint']);
+    expect(el.querySelector('tbody td:last-child')!.className).toBe('right');
+  });
+
   it('shows no pager, and no filter, at 25 rows or fewer', () => {
     render(hosts(25));
     expect(names()).toHaveLength(25);

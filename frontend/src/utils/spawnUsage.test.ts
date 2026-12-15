@@ -48,8 +48,8 @@ describe('section data', () => {
 
   it('links a child to its workstream, main without a ws', () => {
     const child = { projectId: 'p 1', projectName: 'x', workstream: 'add-tests', session: 's', status: 'idle' };
-    expect(childLink({ child })).toBe('/?project=p%201&ws=add-tests');
-    expect(childLink({ child: { ...child, workstream: 'main' } })).toBe('/?project=p%201');
+    expect(childLink({ child })).toBe('/labs?project=p%201&ws=add-tests');
+    expect(childLink({ child: { ...child, workstream: 'main' } })).toBe('/labs?project=p%201');
     expect(childLink({ child: { ...child, projectId: null } })).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 // Which sessions leave the redesigned sidebar's list for Archived (chat/archivedSessions.ts).
 import { describe, expect, it } from 'vitest';
-import { archivedOutKeys, unarchiveKeys } from './archivedSessions';
+import { archivedOutKeys, keepersUnder, unarchiveKeys } from './archivedSessions';
 
 const row = (workstream: string, over: { explorerArchived?: boolean; shared?: boolean; live?: boolean } = {}) => ({
   key: `p|${workstream}`, projectId: 'p', workstream, explorerArchived: over.explorerArchived, shared: over.shared ?? false, live: over.live ?? false,
@@ -27,6 +27,19 @@ describe('archivedOutKeys', () => {
   it('survives a link loop', () => {
     const rows = [row('a', { explorerArchived: true }), row('b')];
     expect([...archivedOutKeys(rows, [link('b', 'a'), link('a', 'b')], keep)].sort()).toEqual(['p|a', 'p|b']);
+  });
+});
+
+describe('keepersUnder', () => {
+  it('lists the sessions under one, at any depth, that would keep it in the list', () => {
+    const rows = [row('main'), row('a', { live: true }), row('b'), row('c', { live: true }), row('other', { live: true })];
+    const links = [link('a', 'main'), link('b', 'main'), link('c', 'b')];
+    expect(keepersUnder('p|main', rows, links, keep).map(r => r.workstream)).toEqual(['a', 'c']);
+  });
+
+  it("doesn't count the session itself, one beside it, or a link loop", () => {
+    const rows = [row('main', { live: true }), row('a'), row('other', { live: true })];
+    expect(keepersUnder('p|main', rows, [link('a', 'main'), link('main', 'a')], keep)).toEqual([]);
   });
 });
 

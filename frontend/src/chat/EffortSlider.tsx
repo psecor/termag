@@ -11,16 +11,34 @@ import '@launchpad-ui/tokens/index.css';
 import { Slider, SliderFill, SliderThumb, SliderTrack } from '@launchpad-ui/components';
 import { CHAT_EFFORTS, EFFORT_LEVELS, type ChatEffortId } from './composer';
 
-const LAST = EFFORT_LEVELS.length - 1;
-/** Where the hollow thumb waits while Default: the middle stop, which says nothing about the model's own effort. */
-const RESTING = Math.floor(LAST / 2);
+export interface EffortTick { id: ChatEffortId; label: string; left: number; reached: boolean; selected: boolean }
 
-export function EffortSlider({ effort, onChange }: { effort: ChatEffortId; onChange: (id: ChatEffortId) => void }) {
-  const isDefault = effort === 'default';
-  const index = isDefault ? RESTING : Math.max(0, EFFORT_LEVELS.findIndex(l => l.id === effort));
-  const shown = isDefault ? CHAT_EFFORTS[0] : EFFORT_LEVELS[index];
+/**
+ * The slider's ticks, one per level the model takes, each at its stop's share of the track (the thumb sits at the same
+ * share). `reached`: at or below the chosen level; `selected`: the chosen level. Neither while Default (or a level the
+ * model doesn't take), where the thumb rests hollow mid-track.
+ */
+export function effortTicks(levels: typeof EFFORT_LEVELS, effort: ChatEffortId): EffortTick[] {
+  const last = Math.max(1, levels.length - 1);
+  const at = effort === 'default' ? -1 : levels.findIndex(l => l.id === effort);
+  return levels.map((level, i) => ({ id: level.id, label: level.label, left: (i / last) * 100, reached: at >= 0 && i <= at, selected: i === at }));
+}
+
+/**
+ * `levels`: the stops the chat's model takes, low first: all five, or fewer for a GPT model Codex offers fewer for
+ * (chat/composer.ts chatModelEffortLevels).
+ */
+export function EffortSlider({ effort, onChange, levels = EFFORT_LEVELS }: { effort: ChatEffortId; onChange: (id: ChatEffortId) => void; levels?: typeof EFFORT_LEVELS }) {
+  const LAST = levels.length - 1;
+  /** Where the hollow thumb waits while Default: the middle stop, which says nothing about the model's own effort. */
+  const RESTING = Math.floor(LAST / 2);
+  const at = levels.findIndex(l => l.id === effort);
+  // A level the model doesn't take reads as Default, which is what the turn runs at (the server drops it).
+  const isDefault = effort === 'default' || at < 0;
+  const index = isDefault ? RESTING : at;
+  const shown = isDefault ? CHAT_EFFORTS[0] : levels[index];
   const pick = (value: number | number[]) => {
-    const level = EFFORT_LEVELS[Array.isArray(value) ? value[0] : value];
+    const level = levels[Array.isArray(value) ? value[0] : value];
     if (level) onChange(level.id);
   };
   // React Aria words the value with Intl.NumberFormat ("2"); a screen reader should hear the level.
@@ -57,12 +75,13 @@ export function EffortSlider({ effort, onChange }: { effort: ChatEffortId; onCha
         onChangeEnd={value => { if (isDefault) pick(value); }}
       >
         <SliderTrack className="chat-effort-track">
-          {EFFORT_LEVELS.map((level, i) => (
+          {effortTicks(levels, effort).map(tick => (
             <span
-              key={level.id}
+              key={tick.id}
               className="chat-effort-tick"
-              style={{ left: `${(i / LAST) * 100}%` }}
-              data-reached={!isDefault && i <= index ? '' : undefined}
+              style={{ left: `${tick.left}%` }}
+              data-reached={tick.reached ? '' : undefined}
+              data-selected={tick.selected ? '' : undefined}
               aria-hidden="true"
             />
           ))}

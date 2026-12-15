@@ -249,6 +249,7 @@
 }
 .m-notice { font-size: 12px; color: var(--text-secondary); text-align: center; padding: 4px; }
 .m-notice-warn { color: var(--warning); }
+.m-start-box { justify-content: center; padding: 6px 12px; font-size: 13px; color: var(--text-secondary); }
 .m-history-load {
   flex-shrink: 0;
   align-self: center;
@@ -287,6 +288,8 @@
   font-size: 13px;
   box-shadow: 0 2px 8px rgba(var(--shadow-rgb), calc(0.4 * var(--shadow-strength)));
 }
+/* Start box (.m-start-box) adds a row above the key bar. */
+.m-jump.m-jump-raised { bottom: calc(166px + env(safe-area-inset-bottom)); }
 
 /* ── Key bar + composer ───────────────────────────────────── */
 .m-keybar {

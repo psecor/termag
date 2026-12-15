@@ -22,6 +22,7 @@ export default defineGenUiComponent({
   props: z.object({
     label: z.string().min(1).max(60),
     trigger: z.enum(['button', 'more']).optional(),
+    isDisabled: z.boolean().optional(),
     items: z.array(item).min(1).max(12).refine(items => new Set(items.map(i => i.id)).size === items.length, { message: 'item ids must differ' }),
   }),
   events: ['select'],
@@ -40,8 +41,8 @@ export default defineGenUiComponent({
     return (
       <MenuTrigger>
         {props.trigger === 'more'
-          ? <IconButton icon="more-horiz" aria-label={props.label} variant="minimal" size="small" isDisabled={locked} />
-          : <Button isDisabled={locked} className="genui-action-menu-button">{props.label}<Icon name="chevron-down" size="small" /></Button>}
+          ? <IconButton icon="more-horiz" aria-label={props.label} variant="minimal" size="small" isDisabled={locked || props.isDisabled} />
+          : <Button isDisabled={locked || props.isDisabled} className="genui-action-menu-button">{props.label}<Icon name="chevron-down" size="small" /></Button>}
         <Popover className={`${LAYER} genui-action-menu-popover`} placement="bottom end">
           <Menu onAction={choose} items={props.items} aria-label={props.label}>
             {it => (

@@ -14,7 +14,7 @@ const item = (over: Partial<FeedbackItem>): FeedbackItem => ({
   id: 'fb1', body: 'The sidebar is confusing: I never find my asks', kind: 'problem', status: 'new', createdAt: new Date(NOW - 5 * 60_000).toISOString(),
   seenAt: null, seenBy: null, reporter: 'ana@example.com', reporterUserId: 'u1', credential: 'box',
   box: 'ana-box', boxId: 'i-1', project: 'termag', projectId: 'p-1', workstream: 'main', threadId: null,
-  agentProvider: 'claude', agentModel: 'claude-opus-5-5', agentVersion: 'claude-code 2.1.3', cliVersion: '0.4.1', boxAgentCommit: null, redacted: [],
+  agentProvider: 'claude', agentModel: 'claude-opus-5-5', agentVersion: 'claude-code 2.1.3', cliVersion: '0.4.1', boxAgentCommit: null, redacted: [], feature: null,
   ...over,
 });
 const api = vi.hoisted(() => ({
@@ -69,7 +69,7 @@ describe('the feedback list', () => {
     expect(second).toContain('ana-box · termag (ask thread cmx1)');
     expect(second).toContain('Mark new');
     const where = [...el.querySelectorAll('tbody a')].map(a => a.getAttribute('href'));
-    expect(where).toEqual(['/chat/p/p-1', '/chat/p/p-1?ws=ask-cmx1']);
+    expect(where).toEqual(['/p/p-1', '/p/p-1?ws=ask-cmx1']);
     expect(el.textContent).toContain('1 new · 1 seen');
   });
 
@@ -80,6 +80,26 @@ describe('the feedback list', () => {
     root = createRoot(el);
     await mount('/admin/feedback?status=fixed');
     expect(api.feedback).toHaveBeenLastCalledWith({});
+  });
+
+  // Try early: feedback sent from a feature's row.
+  it('tags feedback sent from Try early with its feature, and filters by it', async () => {
+    api.feedback.mockResolvedValue({ feedback: [item({ id: 'fb9', feature: 'terminal-tabs-enabled', credential: 'web', box: null, boxId: null, project: null, projectId: null, workstream: null, agentProvider: null, agentModel: null, agentVersion: null, cliVersion: null })], features: { 'terminal-tabs-enabled': 1 } });
+    await mount('/admin/feedback?feature=terminal-tabs-enabled');
+    await vi.waitFor(() => expect(el.textContent).toContain('Try early: Terminal tabs'));
+    expect(api.feedback).toHaveBeenLastCalledWith({ feature: 'terminal-tabs-enabled' });
+    expect(el.textContent).toContain('Try early, in the browser');
+    expect(el.querySelector('[aria-label="Feature"]')).not.toBeNull();
+  });
+
+  // The chat composer's Send feedback: from the browser, with the chat as context, no feature.
+  it('says feedback from the chat composer came from there, with the project, linking to the chat', async () => {
+    api.feedback.mockResolvedValue({ feedback: [item({ id: 'fb10', credential: 'web', agentProvider: null, agentModel: null, agentVersion: null, cliVersion: null })] });
+    await mount('/admin/feedback');
+    await vi.waitFor(() => expect(el.textContent).toContain('Chat composer, in the browser: ana-box · termag'));
+    const link = [...el.querySelectorAll('a')].find(a => a.textContent?.startsWith('Chat composer'))!;
+    expect(link.getAttribute('href')).toBe('/p/p-1');
+    expect(el.textContent).not.toContain('Try early:');
   });
 
   it('marks a piece seen and fetches the list again', async () => {

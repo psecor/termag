@@ -4,8 +4,8 @@
 // (chat/paneChat.ts in the review role). Its state comes from the review
 // sweep on the agent session's status; while the reviewer needs an answer,
 // its option keys are here, then the chat's key bar (Enter, Esc, arrows,
-// ^C), and anything typed goes to its pane. Shown done,
-// it is marked seen (POST …/review/seen), which clears the row's dot. On the
+// ^C), and anything typed goes to its pane. Shown done, each review pane it
+// lists is marked seen (POST …/review/seen), which clears the row's dot. On the
 // session's own PR, Copy the review puts the reviewer's review on the
 // clipboard, quoted as text, to paste into the session: termag sends nothing
 // to the session's agent itself, so the turn that reads it is the person's.
@@ -141,9 +141,12 @@ export function ReviewPaneTab({ project, workstream }: { project: Project; works
   // eslint-disable-next-line react-hooks/exhaustive-deps -- capture.refresh: read again on the change, not on its identity
   useEffect(() => { if (!covered && stale) capture.refresh(); }, [covered, stale]);
   // Looked at while done: the review's dot clears, here as in the lab's dock. Only once it shows, not under the start.
+  // Every pane the tab lists, not only slot 1's: the session's card reads the most urgent of them
+  // (mobile/inbox.ts reviewFields), so a second finished review left unmarked kept it in Needs you until the lab.
   useEffect(() => {
-    if (!covered && pane && pane.state === 'done' && !pane.seen) reviewApi.seen(project.id, workstream, pane.session ?? undefined).catch(() => {});
-  }, [covered, pane, project.id, workstream]);
+    if (covered) return;
+    for (const p of panes) if (p.state === 'done' && !p.seen) reviewApi.seen(project.id, workstream, p.session ?? undefined).catch(() => {});
+  }, [covered, panes, project.id, workstream]);
   // Two minutes with no pane listed: back to the empty state, on a timer (a render alone may never come). Counted from
   // the start call's answer (its box may take minutes to wake first); a failed start stays until it's dismissed.
   useEffect(() => {
@@ -219,7 +222,7 @@ export function ReviewPaneTab({ project, workstream }: { project: Project; works
         {own?.repo && own.number != null ? (
           <ReviewMenu repo={own.repo} number={own.number} row={own} here={{ projectId: project.id, workstream }} agentOnly />
         ) : (
-          <AppRouter><LinkButton href="/chat/reviews" variant="primary" className="rv-pick">Pick a PR to review</LinkButton></AppRouter>
+          <AppRouter><LinkButton href="/reviews" variant="primary" className="rv-pick">Pick a PR to review</LinkButton></AppRouter>
         )}
       </div>
     );

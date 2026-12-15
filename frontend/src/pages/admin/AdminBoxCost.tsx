@@ -4,7 +4,8 @@ import { adminApi, type BoxCostBox, type BoxCostMoney, type BoxCostPerson, type 
 import { ChartCard } from '../dashboard/ChartCard';
 import { TICK, GRID_STROKE, SURFACE, BAR_MAX, CHART_HEIGHT, HUE, CURSOR, DashTooltip, SeriesLegend } from '../dashboard/chartTheme';
 import { shortDate } from '../dashboard/range';
-import { DataTable, KeyValues, fmtPct, pendingText, useAdminPolled, type Column } from './shared';
+import { localDateKey } from '../../utils/dates';
+import { DataTable, KeyValues, fmtPct, pendingText, useAdminPolled, chartAsOf, type Column } from './shared';
 import { fmtUsd } from './spendText';
 
 // The Spend tab's series colours, in its order, so the two charts read as one system.
@@ -86,12 +87,12 @@ function Reconcile({ rc, loading }: { rc: BoxReconcile | null | undefined; loadi
 }
 
 /** The Spend tab's Boxes section: what the AWS boxes cost in the window. */
-export function AdminBoxCost({ from, to }: { from: string; to: string }) {
-  const report = useAdminPolled(useCallback(() => adminApi.boxCost(from, to), [from, to]), 5 * 60_000, { deps: [from, to] });
+export function AdminBoxCost({ days }: { days: number }) {
+  const report = useAdminPolled(useCallback(() => adminApi.boxCost(days), [days]), 5 * 60_000, { deps: [days] });
   const r = report.data;
   const t = r?.totals;
   const rows = (r?.days ?? []).map(d => ({ label: shortDate(d.day), active: d.active, idle: d.idle, overhead: d.pool + d.boot, orphan: d.orphan, storage: d.storage, total: d.total }));
-  const since = r?.meteredFrom ? r.meteredFrom.slice(0, 10) : null;
+  const since = r?.meteredFrom ? localDateKey(new Date(r.meteredFrom)) : null;
   const partial = r && since && since > r.window.since;
   // Idle as a share of the time someone owned the box, not of everything: pool and stray time are nobody's.
   const owned = t ? t.active + t.idle + t.boot : 0;
@@ -99,7 +100,7 @@ export function AdminBoxCost({ from, to }: { from: string; to: string }) {
   return (
     <>
       <ChartCard title="Boxes" value={t ? fmtUsd(t.total, { compact: true }) : undefined} stale={report.loading}
-        subtitle={r ? `${r.window.since} → ${r.window.until} (UTC) · EC2 compute and root volumes, metered from EC2 every few minutes, at the bill's effective rates${partial ? ` · metered from ${since} only` : ''}${!since ? ' · nothing metered in this window yet' : ''}` : pendingText(report)}
+        subtitle={r ? `${r.window.since} → ${r.window.until} (local) · hourly EC2 compute and storage at effective rates${partial ? ` · metered from ${since}` : ''}${!since ? ' · nothing metered in this window yet' : ''}${chartAsOf(report.fetchedAt)}` : pendingText(report)}
         table={r ? { columns: ['day', ...SERIES.map(s => s.label), 'total'], rows: rows.map(d => [d.label, ...SERIES.map(s => fmtUsd((d as Record<string, unknown>)[s.id] as number)), fmtUsd(d.total)]) } : undefined}>
         {t && r && <KeyValues items={[
           ['compute', `${fmtUsd(t.compute)} for ${fmtHours(t.runningHours)} running hours on ${plural(t.boxes, 'box', 'boxes')}: active ${fmtUsd(t.active)} · idle ${fmtUsd(t.idle)} · booting ${fmtUsd(t.boot)} · warm pool ${fmtUsd(t.pool)}${t.orphan > 0 ? ` · no termag row ${fmtUsd(t.orphan)}` : ''}`],

@@ -7,7 +7,7 @@ import type { SessionRow } from '../../services/api';
 import type { Project } from '../../types';
 import { DashboardSearch } from './DashboardSearch';
 
-vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { unixUsername: 'psecor' } }) }));
+vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ user: { unixUsername: 'ada' } }) }));
 vi.mock('../../observability', () => ({ trackEvent: () => {} }));
 vi.mock('../../hooks/useRecents', () => ({ useRecents: () => ({ rows: [], loading: false, refresh: () => {} }) }));
 vi.mock('../../services/api', () => ({ sessionsApi: { search: vi.fn() }, prsApi: { list: () => Promise.resolve({ connected: false }) } }));
@@ -24,7 +24,7 @@ const termag = {
   ],
 } as unknown as Project;
 const session = {
-  projectId: 'p1', projectName: 'termag', owner: 'psecor', access: 'owner', workstream: 'termag-tui', role: 'agent',
+  projectId: 'p1', projectName: 'termag', owner: 'ada', access: 'owner', workstream: 'termag-tui', role: 'agent',
   session: 'psecor-termag-termag-tui-agent', instanceId: 'box1', connected: true, alive: true, status: 'waiting', contextTokens: null,
   updatedAt: at(2), waitingReason: 'user_input', rateLimited: null, provider: 'claude', lastActiveAt: at(2),
 } as SessionRow;
@@ -75,7 +75,7 @@ describe('DashboardSearch', () => {
     type('tui');
     expect(document.querySelector('.palette-scroll')?.textContent).toContain('termag-tui');
     press('Enter');
-    expect(path).toBe('/?project=p1&ws=termag-tui');
+    expect(path).toBe('/labs?project=p1&ws=termag-tui');
     expect(input()).toBeNull();
   });
 });

@@ -26,13 +26,13 @@ function container(html: string, selector: string): Element {
 
 let clock = 0;
 let stop: () => void;
-let path = '/chat/abc';
+let path = '/abc';
 
 beforeEach(() => {
   recorded.length = 0;
   resetTouchScrollForTests();
   clock = 1_000_000;
-  path = '/chat/abc';
+  path = '/abc';
   stop = watchTouchScroll(document, () => path, () => clock);
 });
 afterEach(() => { stop(); document.body.innerHTML = ''; });
@@ -62,7 +62,7 @@ describe('ui.touch.scrolled', () => {
     pan(chat);
     scroll(chat); scroll(chat);
     touch('touchend', 0, chat);
-    path = '/';
+    path = '/labs';
     pan(term);
     scroll(term); scroll(term);
     expect(recorded.map(r => r.attributes)).toEqual([

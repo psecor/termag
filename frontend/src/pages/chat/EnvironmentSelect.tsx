@@ -32,8 +32,8 @@ import { Dialog } from '../../components/Dialog';
 import { Tooltip } from '../../components/Tooltip';
 import { LaunchChoice } from './LaunchChoice';
 
-export const NEW_ENVIRONMENT_HREF = '/chat/environments/new';
-export const ENVIRONMENTS_HREF = '/chat/environments';
+export const NEW_ENVIRONMENT_HREF = '/environments/new';
+export const ENVIRONMENTS_HREF = '/environments';
 
 /** Stacked layers, drawn as the drawer's box icon is (LaunchDrawer.tsx) so the triggers match. */
 function EnvironmentIcon() {

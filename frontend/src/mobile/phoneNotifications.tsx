@@ -1,7 +1,7 @@
 // The phone client's side of its notifications. /m runs
-// these hooks always. Under chat-phone-home-enabled, where phones land in the
+// these hooks always. Where phones land in the
 // chat instead, the chat renders PhoneNotificationUpkeep on a phone and
-// InferredNotificationTap wherever the flag is on (a Mac's installed Safari
+// InferredNotificationTap (a Mac's installed Safari
 // app gets no notificationclick either, and its needs-you taps open the chat).
 import { useEffect, useMemo, useRef } from 'react';
 import { useProjects } from '../contexts/ProjectContext';

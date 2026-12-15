@@ -4,11 +4,26 @@
 // back to its letter; the picker lists Automatic, the letters, each candidate once and an upload, and
 // Change icon… saves what was picked.
 import React, { act } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { glyphIconsOf, ProjectGlyph } from './ProjectGlyph';
 import { ChangeIconDialog, effectivePick, iconTiles, keyOfPick, pickOf, pickSrc, ProjectIconPicker, useRepoIconCandidates } from './ProjectIconPicker';
 import { RepoStep } from './RepoStep';
+import { isIconEmoji, loadEmoji, matchesEmoji } from './projectEmoji';
+const emojiFlag = vi.hoisted(() => ({ on: false }));
+const parentOverlay = vi.hoisted(() => ({ dismiss: null as null | (() => void), dismissable: false }));
+vi.mock('@launchpad-ui/components', async importOriginal => {
+  const actual = await importOriginal<typeof import('@launchpad-ui/components')>();
+  return { ...actual, ModalOverlay: (props: React.ComponentProps<typeof actual.ModalOverlay>) => {
+    if (!props.className?.toString().includes('pi-emoji-overlay')) {
+      parentOverlay.dismiss = () => props.onOpenChange?.(false);
+      parentOverlay.dismissable = !!props.isDismissable;
+    }
+    return <actual.ModalOverlay {...props} />;
+  } };
+});
+vi.mock('../../flags', async importOriginal => ({ ...await importOriginal<typeof import('../../flags')>(), useFlag: () => emojiFlag.on }));
 
 const mocks = vi.hoisted(() => ({
   icons: vi.fn(async (): Promise<unknown> => ({
@@ -20,21 +35,23 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('../../services/api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../services/api')>();
-  return { ...actual, userProjectsApi: { ...actual.userProjectsApi, icons: mocks.icons, setIcon: mocks.setIcon } };
+  return { ...actual, userProjectsApi: { ...actual.userProjectsApi, icons: mocks.icons, setIcon: mocks.setIcon, emoji: vi.fn(async () => []) } };
 });
 const listedIcon = vi.hoisted(() => ({ current: { choice: 'auto', imageId: null, src: null } as { choice: string; imageId: string | null; src: string | null } }));
-vi.mock('./simpleData', () => ({
-  useSimpleDataIfAny: () => ({
+vi.mock('./simpleData', () => {
+  const data = () => ({
     userProjects: {
       reload: mocks.reload,
       list: [{ id: 'up-1', name: 'termag', icon: listedIcon.current, repos: [{ repoKey: 'example-org/termag', name: 'termag', url: 'https://github.com/example-org/termag', defaultBranch: 'main' }] }],
     },
-  }),
-}));
+  });
+  return { useSimpleDataIfAny: data, useProjectsDataIfAny: data };
+});
 
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  emojiFlag.on = false;
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.clearAllMocks();
   host = document.createElement('div');
@@ -46,6 +63,52 @@ const render = (node: React.ReactNode) => act(() => root.render(node));
 const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
 
 const url = (id: string) => `data:image/png;base64,${id}`;
+
+describe('emoji icons', () => {
+  it('keeps the catalog available without Intl.Segmenter', async () => {
+    const segmenter = Intl.Segmenter;
+    try {
+      Object.defineProperty(Intl, 'Segmenter', { configurable: true, writable: true, value: undefined });
+      expect(isIconEmoji('🚀')).toBe(true);
+      expect(isIconEmoji('text')).toBe(false);
+      expect(isIconEmoji('')).toBe(false);
+      expect(isIconEmoji('🏽')).toBe(false);
+      const entries = await loadEmoji();
+      expect(entries.find(e => e.char === '🚀')?.short_names).toContain('rocket');
+    } finally {
+      Object.defineProperty(Intl, 'Segmenter', { configurable: true, writable: true, value: segmenter });
+    }
+  });
+  it('loads standard emoji and searches Slack shortcodes and names', async () => {
+    const entries = await loadEmoji();
+    expect(entries.length).toBeGreaterThan(1800);
+    expect(entries.find(e => e.char === '🚀')?.short_names).toContain('rocket');
+    expect(entries.find(e => e.char === '©️')?.short_names).toContain('copyright');
+    expect(entries.every(e => isIconEmoji(e.char))).toBe(true);
+    expect(entries.some(e => e.short_names.some(n => n.startsWith('skin-tone-')))).toBe(false);
+    expect(entries.some(e => matchesEmoji(e, ':rocket:'))).toBe(true);
+    expect(entries.filter(e => matchesEmoji(e, 'no-such-emoji-xyz'))).toEqual([]);
+  });
+  it.each(['©', '©️', '®️', '™️', '🚀', '🇺🇸', '1️⃣'])('accepts server-supported emoji %s', emoji => {
+    expect(isIconEmoji(emoji)).toBe(true);
+  });
+  it.each(['', 'text', '🏽', '🇺', '🚀🚀', '🚀' + '\u0301'.repeat(64)])('rejects server-unsupported emoji %s', emoji => {
+    expect(isIconEmoji(emoji)).toBe(false);
+  });
+  it('keeps a saved emoji selected even when the button is flagged off', async () => {
+    const pick = { choice: 'emoji' as const, emoji: '🚀' };
+    expect(pickOf({ ...pick, imageId: null })).toEqual(pick);
+    expect(glyphIconsOf({ icon: { ...pick, imageId: null }, repos: [] })).toEqual({ emoji: '🚀' });
+    render(<ProjectIconPicker repoKeys={[]} read={{ kind: 'ready', repos: [], upload: null }} value={pick} onChange={vi.fn()} uploads={[]} onUploaded={vi.fn()} />);
+    await flush();
+    expect(host.querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    expect(host.textContent).toContain(':rocket:');
+    expect(host.textContent).not.toContain('Emoji…');
+    emojiFlag.on = true;
+    render(<ProjectIconPicker repoKeys={[]} read={{ kind: 'ready', repos: [], upload: null }} value={pick} onChange={vi.fn()} uploads={[]} onUploaded={vi.fn()} />);
+    expect(host.textContent).toContain('Emoji…');
+  });
+});
 const repo = (repoKey: string, iconId: string | null = null) => ({
   repoKey, name: repoKey.split('/')[1], url: `https://github.com/${repoKey}`, defaultBranch: 'main', iconId, iconSrc: iconId ? url(iconId) : null,
 });
@@ -194,6 +257,17 @@ describe('the picker', () => {
 });
 
 describe("RepoStep's icon slot", () => {
+  it('leaves portaled emoji dialog keyboard events to the dialog', async () => {
+    const onAction = vi.fn(), onBack = vi.fn();
+    render(<RepoStep title="New project" catalog={{ kind: 'ready', repos: [] } as never} onRetryCatalog={vi.fn()} picked={[]} onPicked={vi.fn()} max={8}
+      action="Create" onAction={onAction} onBack={onBack} extra={createPortal(<input className="emoji-probe" />, document.body)} />);
+    const probe = document.querySelector('.emoji-probe')!;
+    await act(async () => {
+      probe.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      probe.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(onAction).not.toHaveBeenCalled(); expect(onBack).not.toHaveBeenCalled();
+  });
   it('keeps ↵ there for its own controls, not the step\'s Create', async () => {
     const onAction = vi.fn();
     render(<RepoStep title="New project “x”" catalog={{ kind: 'ready', repos: [] } as never} onRetryCatalog={vi.fn()} picked={[]} onPicked={vi.fn()} max={8}
@@ -205,6 +279,50 @@ describe("RepoStep's icon slot", () => {
 });
 
 describe('ChangeIconDialog', () => {
+  it('keeps the saved emoji available after selecting Letters with the flag off', async () => {
+    mocks.icons.mockResolvedValueOnce({ choice: 'emoji', emoji: '🚀', imageId: null, upload: null, repos: [] });
+    render(<ChangeIconDialog project={{ id: 'up-1', name: 'termag' }} onClose={vi.fn()} />);
+    await flush();
+    expect(document.querySelectorAll('input[value="emoji:🚀"]')).toHaveLength(1);
+    act(() => { document.querySelector<HTMLInputElement>('input[value="letter"]')!.click(); });
+    await flush();
+    expect(document.querySelector<HTMLInputElement>('input[value="letter"]')!.checked).toBe(true);
+    expect(document.querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    act(() => { document.querySelector<HTMLInputElement>('input[value="emoji:🚀"]')!.click(); });
+    expect(document.querySelector<HTMLInputElement>('input[value="emoji:🚀"]')!.checked).toBe(true);
+    expect(document.querySelectorAll('input[value="emoji:🚀"]')).toHaveLength(1);
+    expect([...document.querySelectorAll('button')].some(b => b.textContent === 'Emoji…')).toBe(false);
+  });
+
+  it('ignores parent dismissal while emoji is open, then restores dismissal after Escape', async () => {
+    emojiFlag.on = true;
+    const onClose = vi.fn();
+    render(<ChangeIconDialog project={{ id: 'up-1', name: 'termag' }} onClose={onClose} />);
+    await flush();
+    await act(async () => { [...document.querySelectorAll('button')].find(b => b.textContent === 'Emoji…')!.click(); });
+    await flush();
+    expect(document.querySelector('.pi-emoji-overlay')).not.toBeNull();
+    expect(parentOverlay.dismissable).toBe(false);
+    act(() => { parentOverlay.dismiss!(); });
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => { document.querySelector('.pi-emoji-overlay input')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    await flush();
+    expect(document.querySelector('.pi-emoji-overlay')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(parentOverlay.dismissable).toBe(true);
+    act(() => { parentOverlay.dismiss!(); });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it('retains the saved emoji tile when reopened', async () => {
+    mocks.icons.mockResolvedValueOnce({ choice: 'emoji', emoji: '🚀', imageId: null, upload: null, repos: [] });
+    render(<ChangeIconDialog project={{ id: 'up-1', name: 'termag' }} onClose={vi.fn()} />);
+    await flush();
+    const selected = document.querySelector<HTMLInputElement>('input[value="emoji:🚀"]');
+    expect(selected?.checked).toBe(true);
+    expect(document.querySelector('.pg-emoji')?.textContent).toBe('🚀');
+    expect(effectivePick([], { kind: 'ready', repos: [], upload: null }, [], { choice: 'emoji', emoji: '🚀' })).toEqual({ choice: 'emoji', emoji: '🚀' });
+  });
   it("reads the project's icons, saves the pick, and reloads the projects", async () => {
     const onClose = vi.fn();
     render(<ChangeIconDialog project={{ id: 'up-1', name: 'termag' }} onClose={onClose} />);

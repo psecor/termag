@@ -2,7 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import App from './App';
-import { shouldReloadForStaleChunk } from './utils/staleChunk';
+import { reloadForStaleChunk } from './utils/staleChunk';
 import { startClientBeacon } from './buildInfo';
 // Starts listening for beforeinstallprompt before the lazy /m chunk loads (mobile/install.ts).
 import './mobile/install';
@@ -14,15 +14,14 @@ import '@fontsource-variable/jetbrains-mono/wght.css';
 import '@fontsource-variable/jetbrains-mono/wght-italic.css';
 import './App.css';
 
-// A lazy route's chunk failed to load: the orchestrator rolled to a new build
+// A chunk or its CSS failed to preload: the orchestrator rolled to a new build
 // while this page was open and the old chunk names are gone (utils/staleChunk.ts).
-// Reload once to pick up the new page; otherwise let the error reach the
-// boundary, which explains and offers Reload.
-window.addEventListener('vite:preloadError', (e) => {
-  if (shouldReloadForStaleChunk(window.sessionStorage, Date.now())) {
-    e.preventDefault();
-    window.location.reload();
-  }
+// Start the guarded reload, but never preventDefault(): that makes Vite resolve
+// the import with undefined instead of rejecting, and React.lazy then crashes
+// reading `.default`. The import still rejects; lazyChunk sees the reload under
+// way and waits for it, and past the guard the app boundary shows its message.
+window.addEventListener('vite:preloadError', () => {
+  reloadForStaleChunk();
 });
 
 // Tell the backend which build this browser runs.

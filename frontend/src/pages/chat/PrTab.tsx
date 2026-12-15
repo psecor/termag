@@ -12,7 +12,9 @@ import { prsApi, type PrOverview, type PrRow } from '../../services/api';
 import { PRS_CHANGED_EVENT, rowLabel } from '../../utils/prPipeline';
 import { prGates, sessionPr, type GateStatus } from '../../chat/prGates';
 import { useChatAskViews } from '../../chat/askStore';
-import { sessionPrRefs } from '../../chat/sessionPrs';
+import { sessionPrRefs, type SessionPrRef } from '../../chat/sessionPrs';
+import type { AskView } from '../../chat/asks';
+import { useSimpleDataIfAny } from './simpleData';
 import { usePolled } from '../dashboard/useDashboardData';
 import { PrDetail } from '../dashboard/PrOverviewDialog';
 import { ReviewMenu } from './ReviewMenu';
@@ -24,6 +26,8 @@ import { isTicked, updateCard, useLatestCard } from '../../chat/reviewDrafts';
 import { postedAt, type PostedRound } from '../../chat/reviews';
 import type { PrPipelineResponse } from '../../services/api';
 import type { Project } from '../../types';
+import { FLAGS, useFlag } from '../../flags';
+import { DecisionsView } from './DecisionsView';
 
 const GATE_ICON: Record<Exclude<GateStatus, 'running'>, IconName> = { pass: 'check-circle', fail: 'cancel-circle', waiting: 'clock' };
 const GATE_WORD: Record<GateStatus, string> = { pass: 'passed', fail: 'failed', running: 'running', waiting: 'waiting' };
@@ -54,9 +58,28 @@ export function GateList({ pr }: { pr: Pick<PrOverview, 'checks' | 'reviewDecisi
   );
 }
 
+/**
+ * The UserProject whose files hold a choice's decisions: the publishing ask's project for a PR the
+ * picker took from an ask, the session's own for its PR. A choice whose ask project is not read
+ * yet names none, so the backend prefers the caller's own published ask rather than the session's.
+ */
+export function decisionProjectId(
+  choice: Pick<SessionPrRef, 'ask'> | null | undefined,
+  asks: ReadonlyMap<string, Pick<AskView, 'chat'>> | null | undefined,
+  userProjectOf: ((projectId: string) => { id: string } | null) | null | undefined,
+  ownUserProjectId: string | undefined,
+): string | undefined {
+  if (!choice?.ask) return ownUserProjectId;
+  const checkout = asks?.get(choice.ask.thread)?.chat?.projectId;
+  return (checkout ? userProjectOf?.(checkout)?.id : undefined) ?? undefined;
+}
+
 export function PrTab({ project, workstream }: { project: Project; workstream: string }) {
   const prs = usePolled(() => prsApi.list(), 60_000);
   const reviewsOn = useReviewsData().on;
+  const decisionsFlag = useFlag(FLAGS.simpleUiDecisions, false);
+  const chromeRefreshFlag = useFlag(FLAGS.chatChromeRefresh, false);
+  const decisionsOn = decisionsFlag && chromeRefreshFlag;
   // A review session's PR is the one under review, in GitHub's tabs.
   const review = useReviewOf(project.id, workstream);
   const { refresh } = prs;
@@ -67,6 +90,7 @@ export function PrTab({ project, workstream }: { project: Project; workstream: s
   }, [refresh]);
   const chat = `${project.id}|${workstream}`;
   const asks = useChatAskViews(chat);
+  const userProjectOf = useSimpleDataIfAny()?.userProjectOf;
   const own = useMemo(() => sessionPr(prs.data, project.id, workstream), [prs.data, project.id, workstream]);
   const loading = prs.data === null && prs.loading && !prs.error;
   const choices = useMemo(() => sessionPrRefs(own, asks?.values() ?? []), [own, asks]);
@@ -142,6 +166,7 @@ export function PrTab({ project, workstream }: { project: Project; workstream: s
         </section>
       )}
       <PrDetail key={`${row.repo}#${row.number}`} row={row} now={Date.now()} onChanged={changed} onLoaded={setOverview} listed={prs.data} />
+      {decisionsOn && row.repo && row.number != null && <section className="pr-panel-decisions"><h3>Decisions</h3><DecisionsView repo={row.repo} number={row.number} projectId={decisionProjectId(choice, asks, userProjectOf, project.userProjectId ?? undefined)} /></section>}
     </div>
   );
 }
@@ -179,7 +204,7 @@ function ReviewSessionPr({ project, workstream, row, prs, onChanged }: {
   const focused = at ? { ...at, at: focusAt } : null;
   return (
     <div className="pr-panel rv-panel-tabs">
-      <PrTabs row={row} prs={prs} onChanged={onChanged} drafts={drafts} focus={focused} tab={tab} onTab={setTab} />
+      <PrTabs row={row} prs={prs} onChanged={onChanged} drafts={drafts} focus={focused} tab={tab} onTab={setTab} projectId={project.userProjectId ?? undefined} />
     </div>
   );
 }

@@ -454,15 +454,15 @@ function decodeSegment(s: string): string {
 
 /** What a /chat route shows, or null for a route that is no tab's (Home, New session). */
 export function itemForRoute(pathname: string, search: string): OpenItemRef | null {
-  const chat = /^\/chat\/p\/([^/]+)\/?$/.exec(pathname);
+  const chat = /^\/p\/([^/]+)\/?$/.exec(pathname);
   if (chat) {
     const ws = new URLSearchParams(search).get('ws') || 'main';
     return { kind: 'chat', projectId: decodeSegment(chat[1]), workstream: ws };
   }
-  if (/^\/chat\/agents\/?$/.test(pathname)) return { kind: 'explorer', space: NO_SPACE_EXPLORER };
-  const explorer = /^\/chat\/files\/([^/]+)\/?$/.exec(pathname);
+  if (/^\/agents\/?$/.test(pathname)) return { kind: 'explorer', space: NO_SPACE_EXPLORER };
+  const explorer = /^\/files\/([^/]+)\/?$/.exec(pathname);
   if (explorer) return { kind: 'explorer', space: decodeSegment(explorer[1]) };
-  const file = /^\/chat\/f\/([^/]+)\/(.+)$/.exec(pathname);
+  const file = /^\/f\/([^/]+)\/(.+)$/.exec(pathname);
   if (file) return { kind: 'file', space: decodeSegment(file[1]), path: file[2].split('/').map(decodeSegment).join('/') };
   return null;
 }
@@ -478,8 +478,8 @@ export function itemHref(ref: OpenItemRef, tab?: string | null): string {
   let href: string;
   switch (ref.kind) {
     case 'chat': href = chatHref(ref.projectId, ref.workstream); break;
-    case 'file': href = `/chat/f/${encodeURIComponent(ref.space)}/${ref.path.split('/').map(encodeURIComponent).join('/')}`; break;
-    case 'explorer': href = ref.space === NO_SPACE_EXPLORER ? '/chat/agents' : `/chat/files/${encodeURIComponent(ref.space)}`; break;
+    case 'file': href = `/f/${encodeURIComponent(ref.space)}/${ref.path.split('/').map(encodeURIComponent).join('/')}`; break;
+    case 'explorer': href = ref.space === NO_SPACE_EXPLORER ? '/agents' : `/files/${encodeURIComponent(ref.space)}`; break;
   }
   return tab ? `${href}${href.includes('?') ? '&' : '?'}tab=${encodeURIComponent(tab)}` : href;
 }
