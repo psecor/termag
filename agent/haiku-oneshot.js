@@ -21,18 +21,19 @@ const OUTPUT_MAX_BYTES = 64 * 1024;
  * The call's argv: print mode on Haiku with `systemPrompt` in place of Claude
  * Code's, no tools, an empty strict MCP config, hooks off, no session file,
  * and only the user settings source, which the caller points at the
- * gateway-only scratch config. `--bare` is not used: it skips the gateway's
+ * gateway-only scratch config. `model` is Haiku but for a chat's summary
+ * (chat-summary.js), which is Sonnet. `--bare` is not used: it skips the gateway's
  * apiKeyHelper and the call never answers. `settingsEnv` goes in the same
  * `--settings` (Claude Code reads only the last): the call's telemetry
  * resource (chat-runner.js chatTelemetryEnv), which outranks the scratch
  * config's copy of the owner's.
  */
-function oneshotArgs(systemPrompt, settingsEnv = null) {
+function oneshotArgs(systemPrompt, settingsEnv = null, model = 'haiku') {
   return [
     '-p', '--setting-sources', 'user', '--tools', '',
     '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: {} }),
     '--no-session-persistence', '--settings', JSON.stringify({ disableAllHooks: true, ...(settingsEnv ? { env: settingsEnv } : {}) }),
-    '--model', 'haiku', '--system-prompt', systemPrompt, '--output-format', 'json',
+    '--model', model, '--system-prompt', systemPrompt, '--output-format', 'json',
   ];
 }
 
@@ -60,7 +61,7 @@ function resultText(stdout) {
  * where there is one, so the chat's own Claude keeps the CPU.
  */
 function askHaiku({
-  bin, env, cwd, systemPrompt, input, timeoutMs = ONESHOT_TIMEOUT_MS, settingsEnv = null,
+  bin, env, cwd, systemPrompt, input, timeoutMs = ONESHOT_TIMEOUT_MS, settingsEnv = null, model = 'haiku',
   spawn = childProcess.spawn, nice = fs.existsSync('/usr/bin/nice') ? '/usr/bin/nice' : null,
 }) {
   return new Promise(resolve => {
@@ -72,7 +73,7 @@ function askHaiku({
       if (timer) clearTimeout(timer);
       resolve(value);
     };
-    const args = oneshotArgs(systemPrompt, settingsEnv);
+    const args = oneshotArgs(systemPrompt, settingsEnv, model);
     const [cmd, argv] = nice ? [nice, ['-n', '10', bin, ...args]] : [bin, args];
     let child;
     try {

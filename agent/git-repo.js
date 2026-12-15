@@ -85,13 +85,27 @@ async function hasCommits(dir) {
 const GIT_INIT_SETTLE_ATTEMPTS = 20;
 const GIT_INIT_SETTLE_MS = 100;
 
+// loser can fail before the winner has written .git/HEAD, though, when `dir`
+// isn't a repo yet: so on "File exists" it waits for the winner, up to
+// INIT_RACE_WAIT_MS, before calling it a failure. The backend's copy
+// (services/gitRepo.ts, services/tmux.ts) runs its inits one after another, so
+// it has no such race.
+const INIT_RACE_WAIT_MS = 2000;
+const INIT_RACE_POLL_MS = 50;
+
 async function gitInit(dir) {
   try {
-    await execAsync(`git init ${shellEscape(dir)}`);
+    // C locale, so the "File exists" below is git's English on any box (Devin, #2426).
+    await execAsync(`git init ${shellEscape(dir)}`, { env: { ...process.env, LC_ALL: 'C' } });
   } catch (err) {
-    for (let i = 0; i < GIT_INIT_SETTLE_ATTEMPTS; i++) {
+    if (await isRepoRoot(dir)) return;
+    // A dir that is a file says "File exists" too, and no winner is coming.
+    const isDir = await fs.promises.stat(dir).then((s) => s.isDirectory(), () => false);
+    if (!isDir || !/File exists/.test(String(err.stderr || err.message))) throw err;
+    const deadline = Date.now() + INIT_RACE_WAIT_MS;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, INIT_RACE_POLL_MS));
       if (await isRepoRoot(dir)) return;
-      await new Promise(r => setTimeout(r, GIT_INIT_SETTLE_MS));
     }
     throw err;
   }

@@ -9,9 +9,9 @@ const os = require('os');
 const path = require('path');
 const { spawn, execFile: execFileCb } = require('child_process');
 const { promisify } = require('util');
-const { askEnv, askOfJob, createChatRunner, turnArgs } = require('./chat-runner');
+const { askEnv, askOfJob, createChatRunner, readCheckoutFacts, turnArgs } = require('./chat-runner');
 const { childEnv } = require('./chat-turn');
-const { CAPABILITIES, askChatCapable, chatOf, createAskChat, failureReason, turnResult, withReadOnlyNotice } = require('./ask-chat');
+const { ASK_BACKEND_FALLBACK_CAPABILITY, CAPABILITIES, askChatCapable, checkoutWaitMs, modelOf, chatOf, createAskChat, codexSourceRefusal, failureReason, turnResult, withFallbackNotice, withReadOnlyNotice } = require('./ask-chat');
 
 const execFile = promisify(execFileCb);
 const RUN = 'runaaaa0001';
@@ -74,6 +74,32 @@ test('an ask job is checked, and its commits are the asker\'s', () => {
   assert.equal(env.TERMAG_ASK_PR_DIR, '/c/prs');
   assert.equal(env.LD_PRELOAD, undefined, 'only the git identity and the PR paths come from a turn\'s env');
   assert.equal(env.TMUX, undefined);
+});
+
+test('a Codex ask carries the source checkout\'s verdict into its turn', () => {
+  assert.equal(askOfJob({ threadId: THREAD }).codexTreeRefused, undefined, 'a Claude ask has none');
+  const refused = askOfJob({ threadId: THREAD, codexTreeRefused: 'Codex runs only on the project\'s own tree' });
+  assert.equal(refused.codexTreeRefused, 'Codex runs only on the project\'s own tree', 'the clone\'s own check cannot make it');
+  assert.equal(askOfJob({ threadId: THREAD, codexTreeRefused: 'x'.repeat(5000) }).codexTreeRefused.length, 2000, 'a verdict is capped');
+  assert.equal(askOfJob({ threadId: THREAD, codexTreeRefused: 42 }).codexTreeRefused, undefined, 'only a string is a verdict');
+  assert.equal(askOfJob({ threadId: THREAD, codexTreeRefused: '' }).codexTreeRefused, undefined);
+});
+
+test('the source checkout is judged for a Codex ask, and an unreadable one is refused', async () => {
+  const facts = { repo: true, branch: 'vk/x', originUrl: 'git@github.com:acme/app.git', upstreamRef: null, upstreamMerge: null, mainWorktree: true, startedOnOrigin: 'origin/main' };
+  assert.equal(await codexSourceRefusal('/c/x', { engine: 'claude' }, async () => facts), null, 'a Claude ask is not gated here');
+  assert.equal(await codexSourceRefusal(null, { engine: 'codex' }, async () => facts), null, 'no source, no verdict');
+  assert.equal(await codexSourceRefusal('/c/x', { engine: 'codex' }, async () => facts), null, 'the project\'s own tree');
+  assert.equal(
+    await codexSourceRefusal('/c/x', { engine: 'codex' }, async () => { throw new Error('not a checkout'); }),
+    'Codex runs only on the project\'s own tree, and here the checkout was not checked. It runs with Full access and takes the tree\'s AGENTS.md and skills as instructions, so termag doesn\'t run it on code that isn\'t the project\'s; pick a Claude model for this chat',
+    'a checkout that could not be read is refused, not run',
+  );
+  assert.match(
+    await codexSourceRefusal('/c/x', { engine: 'codex' }, async () => ({ ...facts, codexConfigChanged: { ref: 'origin/main', files: ['AGENTS.md'] } })),
+    /^Codex runs only on the project's own tree.*differs from origin\/main \(AGENTS\.md\)/,
+    'a tree Codex reads differently from origin is refused',
+  );
 });
 
 test('the reply of a turn is Claude\'s last result, else an error that keeps the session', () => {
@@ -152,7 +178,8 @@ test('the runner hands an ask\'s finished turn to the hook once, before it is do
   assert.equal(r.findAsk(RUN), null);
   const person = [...b.procs.values()].find(p => p.meta.turnId !== turnId);
   assert.equal(person.meta.text, 'a person follows up');
-  assert.equal(person.meta.live, false, 'an ask\'s chat never takes messages into a running turn');
+  // ask-chat-steer-v1: the owner's own turn in an ask's chat reads their next messages, as any chat's does.
+  assert.equal(person.meta.live, true, 'the person\'s turn is live');
   b.finish(person.meta.turnId, []);
   await r.poll();
   assert.equal(done.length, 1);
@@ -308,18 +335,18 @@ case $mode in
 esac
 `;
 
-function askBox({ log, launchSettings } = {}) {
+function askBox({ log, launchSettings, stateRoot, agentConfig, spawned } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-'));
   fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true });
   fs.writeFileSync(path.join(home, '.local/bin/termag-subagent-run'), FAKE_RUNNER, { mode: 0o755 });
   fs.mkdirSync(path.join(home, 'proj'));
   const b = box();
   let a = null;
-  const chats = runner(home, b, { onTurnDone: (m, d) => a.onTurnDone(m, d), onDropped: j => a.onDropped(j), ...(launchSettings ? { launchSettings } : {}) });
+  const chats = runner(home, b, { onTurnDone: (m, d) => a.onTurnDone(m, d), onDropped: j => a.onDropped(j), ...(launchSettings ? { launchSettings } : {}), ...(stateRoot ? { stateDir: stateRoot } : {}) });
   const env = { ...process.env, HOME: home };
   a = createAskChat({
-    home, chats,
-    spawn: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }),
+    home, chats, stateRoot, agentConfig,
+    spawn: (cmd, args, opts) => { if (spawned) spawned.push({ args, env: opts.env }); return spawn(cmd, args, { ...opts, env }); },
     ...(log ? { log } : {}),
   });
   return { home, b, chats, a };
@@ -356,6 +383,27 @@ test('ask-chat: a push-mode clone\'s turn gets the thread, and no PR description
   assert.equal(fs.readFileSync(path.join(proc.dir, 'prompt.txt'), 'utf8'), 'please look', 'a clone not converted tells the turn nothing');
 });
 
+test("ask-chat: under a state_dir the jobs live there, and every runner phase is given that folder and this agent's config", async () => {
+  const spawned = [];
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-state-'));
+  const stateRoot = path.join(base, 'state');
+  const agentConfig = path.join(base, 'agent.config.json');
+  const { home, b, a, chats } = askBox({ stateRoot, agentConfig, spawned });
+  a.startRun(runMsg(RUN), path.join(home, 'proj'));
+  const proc = await until(() => [...b.procs.values()][0]);
+  assert.ok(fs.existsSync(path.join(stateRoot, 'subagent/jobs', `${RUN}.json`)));
+  assert.equal(fs.existsSync(path.join(home, '.termag/subagent')), false);
+  assert.equal(path.dirname(proc.dir), path.join(stateRoot, 'chats', 'turns'));
+  assert.equal(a.status({ runId: RUN }).known, true);
+  b.finish(proc.meta.turnId, [{ type: 'result', result: 'answer', is_error: false }]);
+  await until(async () => { await chats.poll(); return spawned.some(s => s.args[0] === '--report'); });
+  for (const s of spawned) {
+    assert.equal(s.env.TERMAG_STATE_DIR, stateRoot, s.args[0]);
+    assert.equal(s.env.TERMAG_AGENT_CONFIG, agentConfig, s.args[0]);
+  }
+  assert.deepEqual(spawned.map(s => s.args[0]), ['--prepare', '--report']);
+});
+
 test('ask-chat: the agent logs how long a new thread\'s clone took, as the runner timed it', async () => {
   const lines = [];
   const { home, b, a } = askBox({ log: line => lines.push(line) });
@@ -385,6 +433,7 @@ test("ask-chat: a run the orchestrator caps (a project from a shared environment
   const first = await until(() => [...b.procs.values()][0]);
   assert.equal(first.meta.mode, 'auto');
   assert.ok(first.meta.args.includes('--strict-mcp-config') && first.meta.args.includes('--setting-sources'), 'no .mcp.json, hooks or checkout settings');
+  assert.deepEqual(JSON.parse(first.meta.args[first.meta.args.indexOf('--mcp-config') + 1]), { mcpServers: {} });
   b.finish(first.meta.turnId, [{ type: 'system', subtype: 'init', session_id: 'sess-1234-abcd' }, { type: 'result', result: 'a', session_id: 'sess-1234-abcd' }]);
   chats.setSession('p1--wsask', { sessionId: 'sess-1234-abcd', cwd: first.meta.cwd });
   await chats.poll();
@@ -426,6 +475,24 @@ test('ask-chat: a run launches on the model ask-run names (termag ask --model), 
   }
 });
 
+test('ask-chat: an ask\'s effort (termag ask --effort) is its turn\'s --effort, kept on the job; anything else is none', async () => {
+  assert.ok(CAPABILITIES.includes('ask-effort-v1'));
+  const effortArg = (args) => (args.includes('--effort') ? args[args.indexOf('--effort') + 1] : null);
+  {
+    const { home, b, a } = askBox();
+    a.startRun(runMsg(RUN, { model: 'opus', effort: 'xhigh' }), path.join(home, 'proj'));
+    const proc = await until(() => [...b.procs.values()][0]);
+    assert.equal(effortArg(proc.meta.args), 'xhigh');
+    const kept = JSON.parse(fs.readFileSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`), 'utf8'));
+    assert.equal(kept.effort, 'xhigh', 'kept on the job, for a run prepared after a restart');
+  }
+  for (const effort of [undefined, 'default', 'ultra', '--model x', 7]) {
+    const { home, b, a } = askBox();
+    a.startRun(runMsg(RUN, effort === undefined ? {} : { effort }), path.join(home, 'proj'));
+    assert.equal(effortArg((await until(() => [...b.procs.values()][0])).meta.args), null, `no --effort for ${String(effort)}`);
+  }
+});
+
 test('ask-chat: a run on Fireworks (termag ask --model fireworks:<id>) goes to the runner on that backend, as an ask', async () => {
   assert.ok(CAPABILITIES.includes('ask-backend-v1'));
   const KIMI = 'accounts/fireworks/models/kimi-k3';
@@ -460,6 +527,88 @@ test('ask-chat: a run on Fireworks (termag ask --model fireworks:<id>) goes to t
   assert.equal(second.meta.args[second.meta.args.indexOf('--model') + 1], KIMI);
 });
 
+test('ask-chat: a Vercel ask and chat follow-up launch with the selected model and context', async () => {
+  const model = 'meta/muse-ember';
+  const displayId = `claude-code/${model}[1m]`;
+  const choice = { backend: 'vercel', model, fastModel: model, context: 1_048_576, models: 'W10=' };
+  const asked = [];
+  const { home, b, a, chats } = askBox({ launchSettings: async fields => {
+    asked.push(fields);
+    return { env: { ANTHROPIC_MODEL: displayId }, apiKeyHelper: '/h' };
+  } });
+  a.startRun(runMsg(RUN, choice), path.join(home, 'proj'));
+  const proc = await until(() => [...b.procs.values()][0]);
+  assert.deepEqual(asked, [choice]);
+  assert.equal(proc.meta.backend, 'vercel');
+  assert.equal(proc.meta.args[proc.meta.args.indexOf('--model') + 1], displayId);
+  b.finish(proc.meta.turnId, [{ type: 'system', subtype: 'init', session_id: 'sess-1234-abcd' }, { type: 'result', result: 'a', session_id: 'sess-1234-abcd' }]);
+  chats.setSession('p1--wsask', { sessionId: 'sess-1234-abcd', cwd: proc.meta.cwd });
+  await chats.poll();
+  const sent = await a.sendMessage({
+    chatKey: 'p1--wsask', projectId: 'p1', workstream: `ask-${THREAD}`, workstreamId: 'wsask', text: 'and this',
+    ...choice, ask: { threadId: THREAD, baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+  }, path.join(home, 'proj'));
+  const second = b.procs.get(sent.turnId);
+  assert.equal(second.meta.backend, 'vercel');
+  assert.equal(second.meta.args[second.meta.args.indexOf('--model') + 1], displayId);
+});
+
+test('ask-chat: a run on Codex (ask-codex-v1) goes to the chat runner on the codex engine, its profile and gateway, kept on the job; a person\'s message there too', async () => {
+  assert.ok(CAPABILITIES.includes('ask-codex-v1'));
+  const SOL = 'us.openai.gpt-6.2-sol';
+  const GATEWAY = 'https://gateway.example.test/openai/v1';
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-codex-'));
+  fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.local/bin/termag-subagent-run'), FAKE_RUNNER, { mode: 0o755 });
+  fs.mkdirSync(path.join(home, 'proj'));
+  const sent = [];
+  const sessions = new Map();
+  const chats = {
+    readSession: k => sessions.get(k) || {}, setSession: (k, v) => sessions.set(k, v),
+    sendMessage: async m => { sent.push(m); return { turnId: 't1' }; },
+  };
+  const env = { ...process.env, HOME: home };
+  const a = createAskChat({ home, chats, spawn: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }) });
+  a.startRun(runMsg(RUN, { engine: 'codex', model: SOL, codexGateway: GATEWAY, effort: 'high', live: true }), path.join(home, 'proj'));
+  await until(() => sent.length);
+  assert.deepEqual([sent[0].engine, sent[0].model, sent[0].codexGateway, sent[0].permissionMode, sent[0].effort], ['codex', SOL, GATEWAY, 'bypassPermissions', 'high']);
+  assert.equal(sent[0].ask.systemPrompt, 'RULES');
+  assert.equal(sent[0].ask.runId, RUN);
+  assert.equal(sent[0].backend, undefined);
+  const kept = JSON.parse(fs.readFileSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`), 'utf8'));
+  assert.deepEqual([kept.engine, kept.model, kept.codexGateway, kept.effort], ['codex', SOL, GATEWAY, 'high'], 'kept on the job, for a run prepared after a restart');
+  // A Claude tier or a Fireworks id is no Codex profile: dropped, so the runner refuses the turn (no profile) rather than guess.
+  sent.length = 0;
+  await a.sendMessage({
+    chatKey: 'p1--wsask', projectId: 'p1', workstream: `ask-${THREAD}`, workstreamId: 'wsask', text: 'and this',
+    engine: 'codex', model: 'opus', codexGateway: GATEWAY, ask: { threadId: THREAD, baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+  }, path.join(home, 'proj'));
+  assert.deepEqual([sent[0].engine, sent[0].model, sent[0].codexGateway], ['codex', undefined, GATEWAY]);
+});
+
+test('ask-chat: a Fireworks run with tool search (fireworks-tool-search-enabled) keeps it on the job and hands it to the launch settings', async () => {
+  const KIMI = 'accounts/fireworks/models/kimi-k3';
+  const FW = { env: { ANTHROPIC_BASE_URL: 'https://gw/fireworks/inference', ANTHROPIC_MODEL: KIMI }, apiKeyHelper: '/h' };
+  const asked = [];
+  const { home, b, a } = askBox({ launchSettings: async x => { asked.push(x); return FW; } });
+  a.startRun(runMsg(RUN, { backend: 'fireworks', model: KIMI, toolSearch: true }), path.join(home, 'proj'));
+  await until(() => [...b.procs.values()][0]);
+  assert.deepEqual(asked, [{ backend: 'fireworks', model: KIMI, toolSearch: true }]);
+  const kept = JSON.parse(fs.readFileSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`), 'utf8'));
+  assert.equal(kept.toolSearch, true, 'kept on the job, for a run prepared after a restart');
+});
+
+test('ask-chat: tool search is only for a backend, and only a true one', async () => {
+  const KIMI = 'accounts/fireworks/models/kimi-k3';
+  const asked = [];
+  const { home, b, a } = askBox({ launchSettings: async x => { asked.push(x); return { env: {}, apiKeyHelper: '/h' }; } });
+  a.startRun(runMsg(RUN, { backend: 'fireworks', model: KIMI, toolSearch: 'yes' }), path.join(home, 'proj'));
+  await until(() => [...b.procs.values()][0]);
+  assert.deepEqual(asked, [{ backend: 'fireworks', model: KIMI }]);
+  const kept = JSON.parse(fs.readFileSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`), 'utf8'));
+  assert.equal('toolSearch' in kept, false);
+});
+
 test('ask-chat: a Fireworks run on a box where Fireworks is not set up fails with the reason, never on Claude', async () => {
   const KIMI = 'accounts/fireworks/models/kimi-k3';
   const { home, b, a, chats } = askBox({ launchSettings: async () => { throw new Error('fireworks is not ready on this box: skipped on this box'); } });
@@ -468,6 +617,79 @@ test('ask-chat: a Fireworks run on a box where Fireworks is not set up fails wit
   const reported = await until(async () => { await chats.poll(); return outcome(); });
   assert.equal(b.procs.size, 0, 'no Claude was started');
   assert.match(reported, /fireworks is not ready on this box: skipped on this box/);
+});
+
+test('ask-backend-fallback-v1: modelOf passes a Fireworks run\'s fallback (no model, or a Claude one) and drops any other', () => {
+  assert.ok(CAPABILITIES.includes('ask-backend-fallback-v1'));
+  assert.equal(ASK_BACKEND_FALLBACK_CAPABILITY, 'ask-backend-fallback-v1');
+  const KIMI = 'accounts/fireworks/models/kimi-k3';
+  const of = extra => modelOf({ backend: 'fireworks', model: KIMI, ...extra }).backendFallback;
+  assert.deepEqual(of({ backendFallback: { model: null } }), { model: null });
+  assert.deepEqual(of({ backendFallback: {} }), { model: null }, 'no model is the box\'s default');
+  assert.deepEqual(of({ backendFallback: { model: 'sonnet' } }), { model: 'sonnet' });
+  assert.deepEqual(of({ backendFallback: { model: 'us.anthropic.claude-sonnet-5-5' } }), { model: 'us.anthropic.claude-sonnet-5-5' });
+  for (const bad of [undefined, null, true, 'sonnet', [], { model: KIMI }, { model: 'gpt-6' }, { model: 'opus;rm -rf' }]) {
+    assert.equal(of({ backendFallback: bad }), undefined, `fallback ${JSON.stringify(bad)}`);
+  }
+  assert.equal(modelOf({ backend: 'vercel', model: 'anthropic/claude-x', backendFallback: { model: null } }).backendFallback, undefined, 'Fireworks only');
+  assert.equal(modelOf({ model: 'sonnet', backendFallback: { model: null } }).backendFallback, undefined, 'none without a backend');
+  // Applied twice (the job keeps modelOf(msg), the send takes modelOf(job)): the same.
+  const once = modelOf({ backend: 'fireworks', model: KIMI, backendFallback: { model: 'sonnet' } });
+  assert.deepEqual(modelOf(once), once);
+});
+
+test('ask-backend-fallback-v1: a reply says where a defaulted turn ran, and a fallback leads it with a line', () => {
+  const r = { type: 'result', result: 'the answer', is_error: false };
+  assert.equal(withFallbackNotice(r, {}), r, 'a turn without a fallback: unchanged');
+  assert.equal(withFallbackNotice(r, { ranOn: 'bedrock' }), r);
+  assert.deepEqual(withFallbackNotice(r, { ranOn: 'fireworks' }), { ...r, ranOn: 'fireworks' });
+  const fell = withFallbackNotice(r, { ranOn: 'claude', fellBack: true, fallbackReason: 'fireworks is not ready on this box: skipped on this box' });
+  assert.equal(fell.ranOn, 'claude');
+  assert.equal(fell.fellBack, true);
+  assert.equal(fell.fallbackReason, 'fireworks is not ready on this box: skipped on this box');
+  assert.equal(fell.result, "[termag: Fireworks, termag's default, could not start on this box (fireworks is not ready on this box: skipped on this box), so this turn ran on Claude.]\n\nthe answer");
+  // A turn whose start says it never had a process ran nowhere, even with the fallback still in its meta (a meta.json
+  // the runner couldn't rewrite): no notice, no ranOn.
+  const fellMeta = { ranOn: 'claude', fellBack: true, fallbackReason: 'skipped' };
+  const log = `${JSON.stringify({ type: 'turn-start', turnId: 't1', ranOn: 'claude', notStarted: true })}\n${JSON.stringify({ type: 'error', message: 'could not start the turn: tmux: no server' })}\n`;
+  assert.equal(withFallbackNotice(r, fellMeta, log), r);
+  assert.equal(withFallbackNotice(r, fellMeta, `${JSON.stringify({ type: 'turn-start', turnId: 't1', ranOn: 'claude' })}\n`).fellBack, true, 'a turn that started keeps it');
+});
+
+test('ask-backend-fallback-v1: a defaulted run on a box where Fireworks is not set up runs on Claude, and its report says so', async () => {
+  const KIMI = 'accounts/fireworks/models/kimi-k3';
+  const { home, b, a, chats } = askBox({ launchSettings: async () => { throw new Error('fireworks is not ready on this box: skipped on this box'); } });
+  a.startRun(runMsg(RUN, { backend: 'fireworks', model: KIMI, backendFallback: { model: null } }), path.join(home, 'proj'));
+  const proc = await until(() => [...b.procs.values()][0]);
+  const kept = JSON.parse(fs.readFileSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`), 'utf8'));
+  assert.deepEqual(kept.backendFallback, { model: null }, 'kept on the job, for a run prepared after a restart');
+  assert.equal(proc.meta.backend, undefined, 'a Claude turn');
+  assert.equal(proc.meta.args.includes('--model'), false, "an ask's fallback is the box's default model");
+  assert.equal(proc.meta.ranOn, 'claude');
+  assert.equal(proc.meta.fellBack, true);
+  // Still an ask's turn.
+  assert.ok(proc.meta.args[proc.meta.args.indexOf('--append-system-prompt') + 1].includes('RULES'));
+  b.finish(proc.meta.turnId, [{ type: 'result', result: 'the answer', session_id: 'sess-1234-abcd' }]);
+  const reported = await until(async () => { await chats.poll(); return fs.existsSync(path.join(home, 'reported.json')) && JSON.parse(fs.readFileSync(path.join(home, 'reported.json'), 'utf8')); });
+  assert.equal(reported.ranOn, 'claude');
+  assert.equal(reported.fellBack, true);
+  assert.match(reported.result, /^\[termag: Fireworks, termag's default, could not start on this box \(fireworks is not ready on this box: skipped on this box\), so this turn ran on Claude\.\]\n\nthe answer$/);
+});
+
+test('ask-backend-fallback-v1: a defaulted run where Fireworks is set up runs there, and its report says ranOn fireworks', async () => {
+  const KIMI = 'accounts/fireworks/models/kimi-k3';
+  const FW = { env: { ANTHROPIC_BASE_URL: 'https://gw/fireworks/inference', ANTHROPIC_MODEL: KIMI }, apiKeyHelper: '/h' };
+  const { home, b, a, chats } = askBox({ launchSettings: async () => FW });
+  a.startRun(runMsg(RUN, { backend: 'fireworks', model: KIMI, backendFallback: { model: null } }), path.join(home, 'proj'));
+  const proc = await until(() => [...b.procs.values()][0]);
+  assert.equal(proc.meta.backend, 'fireworks');
+  assert.equal(proc.meta.ranOn, 'fireworks');
+  assert.equal(proc.meta.fellBack, undefined);
+  b.finish(proc.meta.turnId, [{ type: 'result', result: 'the answer', session_id: 'sess-1234-abcd' }]);
+  const reported = await until(async () => { await chats.poll(); return fs.existsSync(path.join(home, 'reported.json')) && JSON.parse(fs.readFileSync(path.join(home, 'reported.json'), 'utf8')); });
+  assert.equal(reported.ranOn, 'fireworks');
+  assert.equal(reported.fellBack, undefined);
+  assert.equal(reported.result, 'the answer');
 });
 
 test('ask-chat: a backend run with a model the runner cannot start is refused, not run on the default', async () => {
@@ -495,13 +717,16 @@ test('ask-chat: a run is prepared, runs as a turn in the thread\'s clone and is 
   assert.equal(proc.meta.cwd, repo);
   assert.equal(proc.meta.text, 'please look');
   assert.equal(proc.meta.ask.runId, RUN);
+  assert.equal(proc.meta.mode, 'bypassPermissions');
+  assert.equal(proc.meta.args.includes('--strict-mcp-config'), false, 'Claude can load the target box’s user MCP configuration');
   assert.equal(proc.meta.env.TERMAG_ASK_PR_BODY_FILE, path.join(repo, '.git/termag-pr-body.md'), 'where --report reads the PR description');
   assert.equal(proc.meta.env.TERMAG_ASK_PR_DIR, path.join(repo, '.git/termag-prs'));
   assert.equal(fs.readFileSync(path.join(home, 'threads', THREAD, 'system-prompt.txt'), 'utf8'), 'RULES');
   assert.equal(a.status({ runId: RUN }).stage, 'sent');
   b.finish(proc.meta.turnId, [{ type: 'result', subtype: 'success', is_error: false, result: 'the answer', session_id: 'sess-1234-abcd', num_turns: 1 }]);
   await a.onTurnDone(proc.meta, proc.dir);
-  const reported = await until(() => fs.existsSync(path.join(home, 'reported.json')) && JSON.parse(fs.readFileSync(path.join(home, 'reported.json'), 'utf8')));
+  // Read again until whole: the stub's report can be caught half written (CI, #2688).
+  const reported = await until(() => { try { return JSON.parse(fs.readFileSync(path.join(home, 'reported.json'), 'utf8')); } catch { return null; } });
   assert.equal(reported.result, 'the answer');
   await until(() => !fs.existsSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`)));
   await a.onTurnDone(proc.meta, proc.dir);
@@ -684,6 +909,22 @@ test('a stopped turn\'s reply carries the last text Claude wrote in it, never an
   assert.equal(turnResult(log([replay('A'), said('working'), result('done')])).result, 'done');
 });
 
+test('a usage-only verdict from a stopped Codex turn is not the reply: the ask keeps Codex\'s last message', () => {
+  const log = evs => evs.map(e => JSON.stringify(e)).join('\n');
+  const said = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'The build passed; tests are still running.' }] }, parent_tool_use_id: null };
+  // What codex-app.js emits when a stop takes the app server before its completion (codex-events.js keeps it as the
+  // result the chat prices the turn from).
+  const usageOnly = { type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Interrupted', usageOnly: true, usage: { input_tokens: 8, output_tokens: 184, cache_read_input_tokens: 10091, cache_creation_input_tokens: 10315 }, session_id: 'sess-1234-abcd', num_turns: 0 };
+  const r = turnResult(log([replay('run the tests'), said, usageOnly]));
+  assert.equal(r.subtype, 'error_turn_stopped');
+  assert.match(r.result, /stopped before Claude answered\.\n\nClaude's last message in this turn, before it stopped:\n\nThe build passed; tests are still running\.$/);
+  // A usage-only verdict alone says only that the turn stopped.
+  const alone = turnResult(log([replay('run the tests'), usageOnly]));
+  assert.equal(alone.result, "The ask's turn on the target box stopped before Claude answered.");
+  // The real result still wins when Codex answered: a usage-only verdict never replaces it.
+  assert.equal(turnResult(log([usageOnly, result('done')])).result, 'done');
+});
+
 test('a wake-up after the answer adds to the reply, never replaces it', () => {
   const log = evs => evs.map(e => JSON.stringify(e)).join('\n');
   const report = 'The full measurement report.';
@@ -705,6 +946,20 @@ test('a wake-up after the answer adds to the reply, never replaces it', () => {
   assert.equal(turnResult(log([result('A'), replay('a person\'s message'), result('C')])).result, 'C');
 });
 
+test('ask-chat-steer-v1 (runner): the owner\'s message joins the thread\'s live ask turn, and the turn still answers its ask', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-'));
+  const b = box();
+  const done = [];
+  const r = runner(home, b, { onTurnDone: async (meta) => { done.push(meta.ask.runId); } });
+  const { turnId } = await r.sendMessage(askJob(RUN, 'please look', { liveInput: true }));
+  assert.deepEqual(await r.sendMessage(askJob(null, 'and check the tests', { liveInput: true })), { queued: false, live: true, turnId });
+  assert.equal(r.findAsk(RUN).state, 'running', 'still the ask\'s turn');
+  b.finish(turnId, [{ type: 'result', result: 'answer', is_error: false }]);
+  await r.poll();
+  await r.poll();
+  assert.deepEqual(done, [RUN], 'reported once, for its ask');
+});
+
 test('steer (runner): only the ask a live turn answers now takes a follow-up, through its inbox, and the chain survives on disk', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-'));
   const b = box();
@@ -714,8 +969,7 @@ test('steer (runner): only the ask a live turn answers now takes a follow-up, th
   assert.equal(meta.live, true, 'an ask run can be a live turn');
   assert.ok(meta.args.includes('--replay-user-messages'));
 
-  // Nothing joins a running ask turn as a send: a person's message, or another ask.
-  assert.equal((await r.sendMessage(askJob(null, 'a person', { liveInput: true }))).queued, true);
+  // Another ask never joins a running ask turn as a send (the owner's message does: ask-chat-steer-v1, below).
   assert.equal((await r.sendMessage(askJob('runzzzz0009', 'another ask', { liveInput: true }))).queued, true);
   assert.equal(fs.existsSync(path.join(dir, 'inbox')), false);
 
@@ -984,6 +1238,24 @@ test("ask-chat: a person's message sent again with its send id starts one turn (
   assert.equal([...b.procs.values()].filter(p => p.meta.text === 'and this').length, 1);
 });
 
+test("ask-chat-steer-v1: the owner's message, sent through the chat-send RPC, joins the thread's running turn; a notice waits", async () => {
+  const { home, b, a, chats } = askBox();
+  a.startRun(runMsg(RUN), path.join(home, 'proj'));
+  const first = await until(() => [...b.procs.values()][0]);
+  b.finish(first.meta.turnId, [{ type: 'system', subtype: 'init', session_id: 'sess-1234-abcd' }, { type: 'result', result: 'a', session_id: 'sess-1234-abcd' }]);
+  chats.setSession('p1--wsask', { sessionId: 'sess-1234-abcd', cwd: first.meta.cwd });
+  await chats.poll();
+  const send = (text, extra) => a.sendMessage({
+    chatKey: 'p1--wsask', projectId: 'p1', workstream: `ask-${THREAD}`, workstreamId: 'wsask', text, ...extra,
+    ask: { threadId: THREAD, baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+  }, path.join(home, 'proj'));
+  const started = await send('please look', { liveInput: true });
+  assert.equal(started.queued, false);
+  assert.equal(b.procs.get(started.turnId).meta.live, true, 'the turn it starts reads stdin');
+  assert.deepEqual(await send('and the tests', { liveInput: true }), { queued: false, live: true, turnId: started.turnId });
+  assert.equal((await send('the ask is done', { liveInput: true, queueOnly: true })).queued, true, 'a notice never joins');
+});
+
 test('a user line the chat does not show as a message (a reminder, /compact\'s echo, a local command) keeps the reply', () => {
   const log = evs => evs.map(e => JSON.stringify(e)).join('\n');
   const report = 'The full measurement report.';
@@ -1080,4 +1352,224 @@ test('workflow scope: reading text that quotes the refusals gets no hint', () =>
     const log = logOf(replay('read the docs'), bashResult(docs, isError), result('Read them.'));
     assert.equal(withPushScopeNotice(turnResult(log), log).result, 'Read them.');
   }
+});
+
+// ask-codex-v1: the source checkout is judged before the thread's clone is made (review on #2171), and again after.
+function codexAskBox(readFacts) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-codex-src-'));
+  fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.local/bin/termag-subagent-run'), FAKE_RUNNER, { mode: 0o755 });
+  fs.mkdirSync(path.join(home, 'proj'));
+  const sent = [];
+  const sessions = new Map();
+  const chats = {
+    readSession: k => sessions.get(k) || {}, setSession: (k, v) => sessions.set(k, v),
+    sendMessage: async m => { sent.push(m); return { turnId: 't1' }; },
+    cancelAsk: async () => ({ stopped: false }),
+  };
+  const env = { ...process.env, HOME: home };
+  const a = createAskChat({ home, chats, readFacts, spawn: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }) });
+  const calls = () => { try { return fs.readFileSync(path.join(home, 'runner-calls'), 'utf8'); } catch { return ''; } };
+  return { home, sent, a, calls, jobs: path.join(home, '.termag/subagent/jobs') };
+}
+const OWN_TREE = { repo: true, branch: 'vk/x', originUrl: 'git@github.com:acme/app.git', upstreamRef: null, upstreamMerge: null, mainWorktree: true, startedOnOrigin: 'origin/main' };
+const FOREIGN_TREE = { ...OWN_TREE, codexConfigChanged: { ref: 'origin/main', files: ['AGENTS.md'] } };
+const CODEX_RUN = { engine: 'codex', model: 'us.openai.gpt-6.2-sol', codexGateway: 'https://gateway.example.test/openai/v1' };
+
+test('ask-chat: a Codex ask on a source checkout Codex may not run on is refused before its clone, and reported', async () => {
+  const read = [];
+  const { home, sent, a, calls } = codexAskBox(async cwd => { read.push(cwd); return FOREIGN_TREE; });
+  a.startRun(runMsg(RUN, CODEX_RUN), path.join(home, 'proj'));
+  const failed = await until(() => { try { return fs.readFileSync(path.join(home, 'failed.txt'), 'utf8'); } catch { return null; } });
+  assert.match(failed, /^Codex runs only on the project's own tree.*AGENTS\.md/);
+  assert.deepEqual(read, [path.join(home, 'proj')], 'the source checkout, read once');
+  assert.ok(!calls().includes('--prepare'), 'no clone was made');
+  assert.equal(sent.length, 0, 'no turn');
+  // A restart's reconcile does not prepare it again.
+  await a.reconcile();
+  assert.ok(!calls().includes('--prepare'));
+});
+
+test('ask-chat: canceled while the source checkout is read, a Codex ask is neither cloned nor reported', async () => {
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const { home, sent, a, calls } = codexAskBox(async () => { await gate; return FOREIGN_TREE; });
+  a.startRun(runMsg(RUN, CODEX_RUN), path.join(home, 'proj'));
+  await new Promise(r => setTimeout(r, 50));
+  await a.cancel({ runId: RUN });
+  assert.ok(!fs.existsSync(path.join(home, '.termag/subagent/jobs', `${RUN}.json`)), 'cancel dropped the job');
+  release();
+  await new Promise(r => setTimeout(r, 200));
+  assert.ok(!fs.existsSync(path.join(home, 'failed.txt')), 'nothing reported for a canceled ask');
+  assert.ok(!calls().includes('--prepare'));
+  assert.equal(sent.length, 0);
+});
+
+test('ask-chat: the project\'s own tree is cloned and run; a checkout that changes during the clone is still refused at the turn; a Claude ask is not gated', async () => {
+  let n = 0;
+  const { home, sent, a, calls } = codexAskBox(async () => (++n === 1 ? OWN_TREE : FOREIGN_TREE));
+  a.startRun(runMsg(RUN, CODEX_RUN), path.join(home, 'proj'));
+  await until(() => sent.length);
+  assert.ok(calls().includes('--prepare'), 'cloned');
+  assert.equal(n, 2, 'judged before and after the clone');
+  assert.match(sent[0].ask.codexTreeRefused, /^Codex runs only on the project's own tree/, 'the second verdict rides to the turn, which refuses it');
+  const claude = codexAskBox(async () => FOREIGN_TREE);
+  claude.a.startRun(runMsg('runbbbb0002', { model: 'opus' }), path.join(claude.home, 'proj'));
+  await until(() => claude.sent.length);
+  assert.equal(claude.sent[0].ask.codexTreeRefused, undefined);
+});
+
+test('ask-chat: a person\'s Codex message in an ask thread on a refused source is refused before the clone is made again', async () => {
+  const { home, sent, a, calls } = codexAskBox(async () => FOREIGN_TREE);
+  await assert.rejects(a.sendMessage({
+    chatKey: 'p1--wsask', projectId: 'p1', workstream: `ask-${THREAD}`, workstreamId: 'wsask', text: 'and this', ...CODEX_RUN,
+    ask: { threadId: THREAD, baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+  }, path.join(home, 'proj')), /^Error: Codex runs only on the project's own tree/);
+  assert.ok(!calls().includes('--prepare'));
+  assert.equal(sent.length, 0);
+  assert.ok(!fs.existsSync(path.join(home, '.termag/subagent/jobs')), 'no job written');
+});
+
+test('ask-chat: a person\'s Codex message waits for a pane checkout\'s first commit, as the thread\'s asks do', async () => {
+  // The thread's own ask is still waiting for that same checkout, so an unborn HEAD refused here would drop the
+  // person's message though the clone can still be made.
+  let reads = 0;
+  const { home, sent, a, calls } = codexAskBox(async () => (++reads === 1 ? { repo: true, unreadable: true } : OWN_TREE));
+  await a.sendMessage({
+    chatKey: 'p1--wsask', projectId: 'p1', workstream: `ask-${THREAD}`, workstreamId: 'wsask', text: 'and this', ...CODEX_RUN,
+    ask: { threadId: THREAD, baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+  }, path.join(home, 'proj'));
+  assert.ok(reads >= 3, 'an unborn HEAD was read again, not refused (and again after the clone)');
+  assert.ok(calls().includes('--prepare'), 'the checkout landed, then the clone was made');
+  assert.equal(sent.length, 1, 'the message ran');
+  assert.equal(sent[0].ask.codexTreeRefused, undefined, 'the landed checkout is the project\'s own tree');
+  // It landed inside the send's own wait: prepare has nothing to wait for.
+  const job = JSON.parse(fs.readFileSync(path.join(home, 'last-prepare-job.json'), 'utf8'));
+  assert.equal(job.waitForCheckout, false, 'no second wait once the source wait saw the first commit');
+  assert.equal(job.checkoutWaitS, undefined);
+});
+
+test('ask-chat: a person send still landing past its source bound hands prepare a bounded checkout wait', async () => {
+  // Without one, prepare skips the wait for a person's message (deploy/termag-subagent-run prepare_thread) and fails on
+  // the unborn HEAD it finds, dropping a message whose checkout lands inside the RPC. The job names the shorter wait the
+  // 60 s send allows; a child process, for the wait setting read at load (TERMAG_SUBAGENT_CHECKOUT_WAIT_S=1s).
+  const script = `
+    const path = require('path');
+    const fs = require('fs');
+    const os = require('os');
+    const { spawn } = require('child_process');
+    const { createAskChat } = require(path.join(process.argv[1], 'ask-chat.js'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-defer-'));
+    fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.local/bin/termag-subagent-run'), '#!/bin/sh\\nmode=$1; job=$2\\n' +
+      'cp "$job" "$HOME/last-prepare-job.json"\\n' +
+      't=$(sed -n "s/.*\\\\"threadId\\\\":\\\\"\\\\([a-z0-9]*\\\\)\\\\".*/\\\\1/p" "$job")\\n' +
+      'mkdir -p "$HOME/threads/$t/repo"\\n' +
+      'printf \\'{"repoDir":"%s","base":"b","repo":"o/r","fresh":true}\\\\n\\' "$HOME/threads/$t/repo"\\n', { mode: 0o755 });
+    const proj = path.join(home, 'proj');
+    fs.mkdirSync(proj);
+    const chats = { readSession: () => ({}), setSession: () => {}, sendMessage: async () => ({ turnId: 't1' }), cancelAsk: async () => ({ stopped: false }) };
+    const env = { ...process.env, HOME: home };
+    const a = createAskChat({ home, chats, readFacts: async () => ({ repo: true, unreadable: true }), spawn: (cmd, args, opts) => spawn(cmd, args, { ...opts, env }) });
+    const start = Date.now();
+    a.sendMessage({
+      chatKey: 'p1--wsask', projectId: 'p1', workstream: 'ask-${THREAD}', workstreamId: 'wsask', text: 'and this',
+      engine: 'codex', model: 'us.openai.gpt-6.2-sol', codexGateway: 'https://gateway.example.test/openai/v1',
+      ask: { threadId: '${THREAD}', baseSha: null, gitName: 'Ada', gitEmail: 'ada@example.com' },
+    }, proj).then(() => {
+      const job = JSON.parse(fs.readFileSync(path.join(home, 'last-prepare-job.json'), 'utf8'));
+      process.stdout.write(JSON.stringify({ waitForCheckout: job.waitForCheckout, checkoutWaitS: job.checkoutWaitS, elapsed: Date.now() - start }));
+    }).catch(e => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });
+  `;
+  const { stdout } = await execFile(process.execPath, ['-e', script, __dirname], { env: { ...process.env, TERMAG_SUBAGENT_CHECKOUT_WAIT_S: '1' }, timeout: 20000 });
+  const out = JSON.parse(stdout);
+  assert.equal(out.waitForCheckout, true, 'still landing: prepare is told to wait for the checkout');
+  assert.equal(out.checkoutWaitS, 20, 'on the bounded budget the send allows, not the runner\'s');
+  assert.ok(out.elapsed >= 1000 && out.elapsed < 10000, `the source wait was its short bound (${out.elapsed}ms)`);
+});
+
+test('ask-chat: a person send\'s source wait is bounded, and a checkout still landing past it defers instead of refusing', async () => {
+  // The send is awaited on the chat-send RPC, which the orchestrator drops after 60 s: an unborn HEAD held for the
+  // runner's full checkout wait would drop the RPC while the box went on to run the turn (Cursor, #2198). Past the
+  // shorter bound the wait must return no verdict, so the clone is made and the verdict taken again after it decides.
+  const start = Date.now();
+  const verdict = await codexSourceRefusal('/c/x', { engine: 'codex' }, async () => ({ repo: true, unreadable: true }), {
+    waitForCheckout: true, waitMs: 120, deferIfStillLanding: true,
+  });
+  const elapsed = Date.now() - start;
+  assert.equal(verdict, null, 'still landing past the bound: deferred, not refused as an unborn HEAD');
+  assert.ok(elapsed >= 120 && elapsed < 5000, `waited its short bound, not the runner's five minutes (${elapsed}ms)`);
+});
+
+test('ask-chat: a deferring source wait still refuses a checkout that landed on a tree Codex may not run on', async () => {
+  // Deferral is only for a checkout that is still landing. Once the first commit lands, the bounded wait judges it,
+  // so a checkout that turns out to be a foreign tree is refused here rather than cloned and refused later.
+  const start = Date.now();
+  const read = async () => (Date.now() - start < 600 ? { repo: true, unreadable: true } : FOREIGN_TREE);
+  const verdict = await codexSourceRefusal('/c/x', { engine: 'codex' }, read, {
+    waitForCheckout: true, waitMs: 2000, deferIfStillLanding: true,
+  });
+  assert.match(verdict ?? '', /^Codex runs only on the project's own tree/, 'the landed foreign tree is refused');
+});
+
+test('ask-chat: the source wait keeps one poll interval of grace for the runner\'s last checkout read', async () => {
+  // deploy/termag-subagent-run's wait_for_checkout steps two seconds and reads HEAD once more before its budget is
+  // spent, so an odd budget's last read lands a second past it: a checkout landing in that gap must be judged here,
+  // not refused first. A child process, for the wait setting read at load (TERMAG_SUBAGENT_CHECKOUT_WAIT_S=1s).
+  const script = `
+    const path = require('path');
+    const { codexSourceRefusal } = require(path.join(process.argv[1], 'ask-chat.js'));
+    const start = Date.now();
+    const own = { repo: true, branch: 'vk/x', originUrl: 'git@github.com:acme/app.git', upstreamRef: null, upstreamMerge: null, mainWorktree: true, startedOnOrigin: 'origin/main' };
+    // The first commit lands 1.5s in: after our budget (1s), before the runner's last read (2s).
+    const read = async () => (Date.now() - start < 1500 ? { repo: true, unreadable: true } : own);
+    codexSourceRefusal('/c/x', { engine: 'codex' }, read, { waitForCheckout: true })
+      .then(verdict => process.stdout.write(JSON.stringify({ verdict, elapsed: Date.now() - start })));
+  `;
+  const { stdout } = await execFile(process.execPath, ['-e', script, __dirname], { env: { ...process.env, TERMAG_SUBAGENT_CHECKOUT_WAIT_S: '1' }, timeout: 20000 });
+  const out = JSON.parse(stdout);
+  assert.equal(out.verdict, null, 'the checkout that landed after the budget is judged, not refused');
+  assert.ok(out.elapsed >= 1500, 'waited past the budget for the runner\'s last read');
+});
+
+test('ask-chat: a pane checkout that lands during the wait is judged once its first commit is there, not refused as an unborn HEAD', async () => {
+  // The real readCheckoutFacts, not a mock: an unborn HEAD (a fresh pane checkout) reads as unreadable until its
+  // first commit lands (review on #2171).
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ask-chat-unborn-'));
+  const origin = path.join(base, 'origin.git');
+  const seed = path.join(base, 'seed');
+  await execFile('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  await execFile('git', ['init', '-q', '-b', 'main', seed]);
+  await execFile('git', ['-C', seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  await execFile('git', ['-C', seed, 'remote', 'add', 'origin', origin]);
+  await execFile('git', ['-C', seed, 'push', '-q', 'origin', 'main']);
+  const { home, sent, a, calls } = codexAskBox(readCheckoutFacts);
+  const proj = path.join(home, 'proj');
+  await execFile('git', ['init', '-q', '-b', 'main', proj]);
+  await execFile('git', ['-C', proj, 'remote', 'add', 'origin', origin]);
+  assert.equal((await readCheckoutFacts(proj)).unreadable, true, 'an unborn HEAD is unreadable');
+  // The pane's fetch lands its first commit while the ask waits, as wait_for_checkout would see it.
+  const land = (async () => {
+    await new Promise(r => setTimeout(r, 300));
+    await execFile('git', ['-C', proj, 'fetch', '-q', 'origin']);
+    await execFile('git', ['-C', proj, 'reset', '-q', '--hard', 'origin/main']);
+    await execFile('git', ['-C', proj, 'config', 'branch.main.remote', 'origin']);
+    await execFile('git', ['-C', proj, 'config', 'branch.main.merge', 'refs/heads/main']);
+  })();
+  a.startRun(runMsg(RUN, CODEX_RUN), proj);
+  await until(() => sent.length, 10000);
+  await land;
+  assert.ok(calls().includes('--prepare'), 'the checkout landed, then the clone was made');
+  assert.equal(sent[0].ask.codexTreeRefused, undefined, 'the landed checkout is the project\'s own tree');
+  assert.ok(!fs.existsSync(path.join(home, 'failed.txt')), 'not refused while it was still landing');
+});
+
+test('ask-chat: the source wait honors the runner\'s checkout wait setting, else five minutes', () => {
+  assert.equal(checkoutWaitMs(undefined), 5 * 60 * 1000);
+  assert.equal(checkoutWaitMs(''), 5 * 60 * 1000);
+  assert.equal(checkoutWaitMs('30'), 30_000);
+  assert.equal(checkoutWaitMs(' 30 '), 30_000);
+  assert.equal(checkoutWaitMs('0'), 0, 'no wait, as the script: one look at the checkout');
+  assert.equal(checkoutWaitMs('-5'), 5 * 60 * 1000);
+  assert.equal(checkoutWaitMs('soon'), 5 * 60 * 1000);
 });

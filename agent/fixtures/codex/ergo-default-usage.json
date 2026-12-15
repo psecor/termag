@@ -1,0 +1,18 @@
+[
+  {
+    "inputTokens": 10095,
+    "cachedInputTokens": 0,
+    "cacheWriteInputTokens": 10091,
+    "outputTokens": 171,
+    "reasoningOutputTokens": 73,
+    "totalTokens": 10266
+  },
+  {
+    "inputTokens": 10319,
+    "cachedInputTokens": 10091,
+    "cacheWriteInputTokens": 224,
+    "outputTokens": 13,
+    "reasoningOutputTokens": 11,
+    "totalTokens": 10332
+  }
+]

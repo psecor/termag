@@ -7,11 +7,11 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { markOwnCheckout, startRefAttestsOwn } = require('./git-worktree-own');
+const { backfillUnmarkedPrBranches, bornInOwnWorktree, markOwnCheckout, ownUpstreamTrusted, startRefAttestsOwn } = require('./git-worktree-own');
 
 const run = promisify(execFile);
 
-test('a new branch-off records own and an origin upstream, and does not replace pr', async () => {
+test('a new branch-off records own, and replaces a foreign latch only when the start attests', async () => {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
   const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
   const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
@@ -38,10 +38,23 @@ test('a new branch-off records own and an origin upstream, and does not replace 
   await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
   assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/main');
 
+  // A start that does not attest (here a raw commit) leaves the foreign latch
+  // alone: only an attested start may replace it (Cursor Security, PR 2625).
   await git(project, 'config', '--local', 'branch.topic.termagCheckout', 'pr');
-  const kept = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
-  assert.deepEqual(kept, { marked: false, reason: 'pr' });
+  await git(project, 'config', '--local', 'branch.topic.remote', 'origin');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/pull/1/head');
+  const head = (await git(project, 'rev-parse', 'HEAD')).stdout.trim();
+  const kept = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: head }, { execFile: exec });
+  assert.deepEqual(kept, { marked: false, reason: 'start' });
   assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.termagCheckout')).stdout.trim(), 'pr');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/pull/1/head');
+
+  // An attested start replaces the latch: the branch name is reused as a fresh
+  // branch-off, so own and an origin upstream replace the pull ref.
+  const replaced = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(replaced, { marked: true });
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.termagCheckout')).stdout.trim(), 'own');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/topic');
 
   const local = path.join(dir, 'local');
   await run('git', ['init', '-q', '-b', 'main', local], { env });
@@ -52,6 +65,171 @@ test('a new branch-off records own and an origin upstream, and does not replace 
   assert.deepEqual(sideMarked, { marked: false, reason: 'start' });
   await assert.rejects(git(side, 'config', '--local', '--get', 'branch.side.termagCheckout'));
   await assert.rejects(git(side, 'config', '--local', '--get', 'branch.side.remote'));
+});
+
+test('a start ref that moved since the worktree was added is not marked own', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-moved-'));
+  const origin = path.join(dir, 'origin.git');
+  const project = path.join(dir, 'project');
+  await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+  await run('git', ['init', '-q', '-b', 'main', path.join(dir, 'seed')], { env });
+  const seed = path.join(dir, 'seed');
+  await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  await git(seed, 'remote', 'add', 'origin', origin);
+  await git(seed, 'push', '-q', 'origin', 'main');
+  await run('git', ['clone', '-q', origin, project], { env });
+
+  const topic = path.join(project, '.worktrees', 'topic');
+  await git(project, 'worktree', 'add', '-q', '-b', 'topic', topic, 'HEAD');
+  // The project's HEAD moves after the tree was made: attesting it now would
+  // bless the older commit the tree still holds.
+  await git(project, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'main moves');
+  const marked = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(marked, { marked: false, reason: 'moved' });
+  await assert.rejects(git(topic, 'config', '--local', '--get', 'branch.topic.termagCheckout'));
+  await assert.rejects(git(topic, 'config', '--local', '--get', 'branch.topic.remote'));
+});
+
+test('an attested start replaces a foreign upstream kept without a checkout marker', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-upstream-'));
+  const origin = path.join(dir, 'origin.git');
+  const project = path.join(dir, 'project');
+  await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+  await run('git', ['init', '-q', '-b', 'main', path.join(dir, 'seed')], { env });
+  const seed = path.join(dir, 'seed');
+  await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  await git(seed, 'remote', 'add', 'origin', origin);
+  await git(seed, 'push', '-q', 'origin', 'main');
+  await run('git', ['clone', '-q', origin, project], { env });
+
+  const topic = path.join(project, '.worktrees', 'topic');
+  await git(project, 'worktree', 'add', '-q', '-b', 'topic', topic, 'HEAD');
+  // A reused branch can keep a fork upstream without any pr/fork marker.
+  await git(project, 'config', '--local', 'branch.topic.remote', 'fork');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/topic');
+  const marked = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(marked, { marked: true });
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.termagCheckout')).stdout.trim(), 'own');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.remote')).stdout.trim(), 'origin');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/topic');
+
+  // A start that does not attest keeps the foreign upstream for the refusal.
+  await git(project, 'config', '--local', 'branch.topic.remote', 'fork');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/topic');
+  const head = (await git(project, 'rev-parse', 'HEAD')).stdout.trim();
+  const kept = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: head }, { execFile: exec });
+  assert.deepEqual(kept, { marked: false, reason: 'start' });
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.remote')).stdout.trim(), 'fork');
+
+  // A same-repository heads upstream under another remote name is inherited
+  // config (autoSetupMerge=inherit), not foreign evidence: keep it.
+  await git(project, 'config', '--local', 'remote.upstream.url', origin);
+  await git(project, 'config', '--local', 'branch.topic.remote', 'upstream');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/main');
+  const inherited = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(inherited, { marked: true });
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.remote')).stdout.trim(), 'upstream');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/main');
+});
+
+test('an attested start replaces a pull-shaped refs/heads upstream kept on a reused branch', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-refs-heads-pull-'));
+  const origin = path.join(dir, 'origin.git');
+  const project = path.join(dir, 'project');
+  await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+  const seed = path.join(dir, 'seed');
+  await run('git', ['init', '-q', '-b', 'main', seed], { env });
+  await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  await git(seed, 'remote', 'add', 'origin', origin);
+  await git(seed, 'push', '-q', 'origin', 'main');
+  await run('git', ['clone', '-q', origin, project], { env });
+
+  // git records these merge refs for a branch tracking origin/pr/<n> or
+  // origin/pull/<n>/head. markOwnCheckout must read them as pull evidence and
+  // replace them with the origin branch once the start attests (Cursor
+  // Security, PR 2625).
+  for (const [name, merge] of [['pr-shaped', 'refs/heads/pr/42'], ['pull-shaped', 'refs/heads/pull/42/head']]) {
+    const wt = path.join(project, '.worktrees', name);
+    await git(project, 'worktree', 'add', '-q', '-b', name, wt, 'HEAD');
+    await git(project, 'config', '--local', `branch.${name}.remote`, 'origin');
+    await git(project, 'config', '--local', `branch.${name}.merge`, merge);
+    const marked = await markOwnCheckout({ worktreePath: wt, branch: name, repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: true }, `${merge}: the attested start marks the checkout own`);
+    assert.equal((await git(wt, 'config', '--local', '--get', `branch.${name}.termagCheckout`)).stdout.trim(), 'own');
+    assert.equal((await git(wt, 'config', '--local', '--get', `branch.${name}.remote`)).stdout.trim(), 'origin', `${merge}: the remote is replaced`);
+    assert.equal((await git(wt, 'config', '--local', '--get', `branch.${name}.merge`)).stdout.trim(), `refs/heads/${name}`, `${merge}: the pull-shaped merge is replaced`);
+  }
+});
+
+test('a second pull-shaped merge value does not replace the real upstream', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-two-merges-'));
+  const origin = path.join(dir, 'origin.git');
+  const project = path.join(dir, 'project');
+  await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+  await run('git', ['init', '-q', '-b', 'main', path.join(dir, 'seed')], { env });
+  const seed = path.join(dir, 'seed');
+  await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  await git(seed, 'remote', 'add', 'origin', origin);
+  await git(seed, 'push', '-q', 'origin', 'main');
+  await run('git', ['clone', '-q', origin, project], { env });
+
+  const topic = path.join(project, '.worktrees', 'topic');
+  await git(project, 'worktree', 'add', '-q', '-b', 'topic', topic, 'HEAD');
+  // Git resolves @{upstream} from the FIRST merge value. A reused branch can
+  // carry a second pull-head entry; reading the last one (config --get) must
+  // not delete both and repoint the branch (Devin, PR 2625).
+  await git(project, 'config', '--local', 'remote.upstream.url', origin);
+  await git(project, 'config', '--local', 'branch.topic.remote', 'upstream');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/main');
+  await git(project, 'config', '--local', '--add', 'branch.topic.merge', 'refs/heads/pr/42');
+  const marked = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(marked, { marked: true });
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.remote')).stdout.trim(), 'upstream', 'the real remote is kept');
+  assert.deepEqual((await git(topic, 'config', '--local', '--get-all', 'branch.topic.merge')).stdout.trim().split('\n'),
+    ['refs/heads/main', 'refs/heads/pr/42'], 'both merge values are kept in order');
+});
+
+test('a repeated remote entry uses the last one, as git does', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-two-remotes-'));
+  const origin = path.join(dir, 'origin.git');
+  const project = path.join(dir, 'project');
+  await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+  await run('git', ['init', '-q', '-b', 'main', path.join(dir, 'seed')], { env });
+  const seed = path.join(dir, 'seed');
+  await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  await git(seed, 'remote', 'add', 'origin', origin);
+  await git(seed, 'push', '-q', 'origin', 'main');
+  await run('git', ['clone', '-q', origin, project], { env });
+
+  const topic = path.join(project, '.worktrees', 'topic');
+  await git(project, 'worktree', 'add', '-q', '-b', 'topic', topic, 'HEAD');
+  // Git resolves branch.<name>.remote from the LAST value (config --get), unlike
+  // merge (the first). A stale earlier remote must not make the start look
+  // foreign and drop the real same-repo upstream (Devin, PR 2625).
+  await git(project, 'config', '--local', 'remote.upstream.url', origin);
+  await git(project, 'config', '--local', 'branch.topic.remote', 'old-upstream');
+  await git(project, 'config', '--local', '--add', 'branch.topic.remote', 'upstream');
+  await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/main');
+  const marked = await markOwnCheckout({ worktreePath: topic, branch: 'topic', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+  assert.deepEqual(marked, { marked: true });
+  assert.deepEqual((await git(topic, 'config', '--local', '--get-all', 'branch.topic.remote')).stdout.trim().split('\n'),
+    ['old-upstream', 'upstream'], 'both remote values are kept');
+  assert.equal((await git(topic, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/main');
 });
 
 test('startRefAttestsOwn is an already-own branch or the main worktree current same-repo branch', () => {
@@ -80,6 +258,15 @@ test('startRefAttestsOwn is an already-own branch or the main worktree current s
   assert.equal(startRefAttestsOwn('refs/remotes/origin/pr/4', { originUrl: origin }), false);
   assert.equal(startRefAttestsOwn('refs/remotes/origin/pull/4/head', { originUrl: origin }), false);
   assert.equal(startRefAttestsOwn('refs/pull/4/head', { originUrl: origin }), false);
+  // A local branch named `pr/42` is a branch name, not a pull ref: it attests
+  // when it is the main worktree's current branch and tracks an ordinary
+  // origin branch, but not when its own upstream is a pull head (Devin, PR 2625).
+  assert.equal(startRefAttestsOwn('refs/heads/pr/42', {
+    originUrl: origin, currentBranch: 'pr/42', upstreamRemoteUrl: origin, upstreamMerge: 'refs/heads/main', upstreamRemote: 'origin',
+  }), true);
+  assert.equal(startRefAttestsOwn('refs/heads/pr/42', {
+    originUrl: origin, currentBranch: 'pr/42', upstreamRemoteUrl: origin, upstreamMerge: 'refs/heads/pr/42', upstreamRemote: 'origin',
+  }), false);
   assert.equal(startRefAttestsOwn('refs/tags/v1', { originUrl: origin }), false);
   assert.equal(startRefAttestsOwn('HEAD', { originUrl: origin }), false);
   assert.equal(startRefAttestsOwn(null, { originUrl: origin }), false);
@@ -453,6 +640,76 @@ test('an unmarked origin/<branch> is backfilled as pr and the new worktree stays
   await absent(project, 'branch.main.termagCheckout');
 });
 
+test('the backfill leaves a live worktree session\'s own pushed branches alone (observability-7)', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const marker = async (cwd, b) => { try { return (await git(cwd, 'config', '--local', '--get', `branch.${b}.termagCheckout`)).stdout.trim(); } catch { return ''; } };
+  const commit = (cwd, msg) => git(cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', msg);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-live-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await commit(seed, 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+
+    // A legacy same-repo PR branch, made in the main worktree and checked out nowhere: still backfilled.
+    await git(project, 'branch', 'legacy-pr');
+    await git(project, 'push', '-q', '-u', 'origin', 'legacy-pr');
+
+    // The first worktree session, and what its agent did there (no chat turn read it in between).
+    const first = path.join(project, '.worktrees', 'your-goal');
+    await git(project, 'worktree', 'add', '-q', '-b', 'your-goal', first, 'HEAD');
+    assert.equal((await markOwnCheckout({ worktreePath: first, branch: 'your-goal', repoPath: project, startPoint: 'HEAD' }, { execFile: exec })).marked, true);
+    await git(first, 'switch', '-q', '-c', 'ci-speedup', 'origin/main');
+    await git(first, 'push', '-q', '-u', 'origin', 'ci-speedup');
+    await git(first, 'switch', '-q', '-c', 'dev/ci-exp');
+    await git(first, 'push', '-q', '-u', 'origin', 'dev/ci-exp');
+    await git(first, 'switch', '-q', 'ci-speedup');
+    await commit(first, 'speedup');
+    // A worktree termag did not mark, with its branch pushed. Its chat is
+    // read-only either way, but the branch still gets the `pr` latch: left
+    // unmarked, a later main-worktree checkout would pass the own-tree check
+    // on its PR head's upstream shape.
+    const other = path.join(project, '.worktrees', 'other');
+    await git(project, 'worktree', 'add', '-q', '-b', 'other', other, 'origin/main');
+    await git(other, 'push', '-q', '-u', 'origin', 'other');
+
+    // The second worktree session's mark runs the backfill.
+    const second = path.join(project, '.worktrees', 'continuing');
+    await git(project, 'worktree', 'add', '-q', '-b', 'continuing', second, 'HEAD');
+    assert.equal((await markOwnCheckout({ worktreePath: second, branch: 'continuing', repoPath: project, startPoint: 'HEAD' }, { execFile: exec })).marked, true);
+    assert.equal(await marker(project, 'ci-speedup'), '', 'checked out in the first worktree, made there');
+    assert.equal(await marker(project, 'dev/ci-exp'), '', 'made there off ci-speedup, which it chains to your-goal');
+    assert.equal(await marker(project, 'other'), 'pr', 'a live checkout termag did not mark');
+    assert.equal(await marker(project, 'legacy-pr'), 'pr');
+    assert.equal(await marker(project, 'your-goal'), 'own');
+
+    // And the first session's chat keeps every tool on both branches.
+    const { checkoutOwnTree, readCheckoutFacts } = require('./chat-runner');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(first, run)), true);
+    await git(first, 'switch', '-q', 'dev/ci-exp');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(first, run)), true);
+    // A legacy PR branch switched to in that worktree stays read-only.
+    await git(first, 'switch', '-q', 'legacy-pr');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(first, run)), false);
+    // The hand-made worktree's branch keeps its `pr` latch: after the
+    // worktree is gone, checking it out on the main worktree stays read-only
+    // instead of passing the same-repo upstream shape.
+    await git(project, 'worktree', 'remove', '--force', other);
+    await git(project, 'checkout', '-q', 'other');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(project, run)), false);
+    await git(project, 'checkout', '-q', 'main');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a missing or non-symbolic origin/HEAD does not backfill main or master as pr', async () => {
   const { checkoutOwnTree, readCheckoutFacts } = require('./chat-runner');
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
@@ -616,4 +873,339 @@ test("a person's fresh origin/<default> is own whatever the main worktree is on;
   const unreachable = await add('unreachable', 'origin/main', true);
   assert.deepEqual(unreachable.marked, { marked: false, reason: 'start' });
   await absent(unreachable.tree, 'branch.unreachable.termagCheckout');
+});
+
+test('ownBaseCommit is a recorded commit, or a creation commit on origin\'s default branch, never a tip', async () => {
+  const { ownBaseCommit } = require('./git-worktree-own');
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const commit = (cwd, msg) => git(cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', msg);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-base-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    await run('git', ['clone', '-q', origin, project], { env });
+    await commit(project, 'init');
+    await git(project, 'push', '-q', '-u', 'origin', 'main');
+    const mainOid = (await git(project, 'rev-parse', 'main')).stdout.trim();
+
+    // No record: the creation commit, on the trunk, even after the tip moves.
+    await git(project, 'branch', 'legacy', 'origin/main');
+    await git(project, 'config', '--local', 'branch.legacy.termagCheckout', 'own');
+    await git(project, 'switch', '-q', 'legacy');
+    await commit(project, 'later work');
+    // An empty clone records no origin/HEAD: a branch merely named main is
+    // no trunk until the symref says so (Cursor Security, PR 2010).
+    assert.equal(await ownBaseCommit(exec, project, 'legacy'), null);
+    await git(project, 'remote', 'set-head', 'origin', 'main');
+    assert.equal(await ownBaseCommit(exec, project, 'legacy'), mainOid);
+    // No record and created off the trunk: no base.
+    await git(project, 'branch', 'off-trunk', 'legacy');
+    assert.equal(await ownBaseCommit(exec, project, 'off-trunk'), null);
+    // No reflog to read: no base.
+    await git(project, 'branch', 'no-log', 'main');
+    await git(project, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', 'refs/heads/no-log');
+    assert.equal(await ownBaseCommit(exec, project, 'no-log'), null);
+    // A record is the base when it names a commit here, and no base otherwise.
+    const later = (await git(project, 'rev-parse', 'legacy')).stdout.trim();
+    await git(project, 'config', '--local', 'branch.off-trunk.termagOwnBase', later);
+    assert.equal(await ownBaseCommit(exec, project, 'off-trunk'), later);
+    await git(project, 'config', '--local', 'branch.legacy.termagOwnBase', 'not-a-commit');
+    assert.equal(await ownBaseCommit(exec, project, 'legacy'), null, 'a bad record does not fall back to the reflog');
+    await git(project, 'config', '--local', 'branch.legacy.termagOwnBase', '0'.repeat(40));
+    assert.equal(await ownBaseCommit(exec, project, 'legacy'), null);
+    await git(project, 'switch', '-q', 'main');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a worktree-scoped fork remote on the start branch keeps the worktree unmarked', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-remote-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+
+    // The main checkout's effective upstream is a fork, for this worktree
+    // only. Git resolves @{upstream} through it while --local still says the
+    // shared origin / refs/heads entry (Cursor Security, PR 2625).
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+    const fork = path.join(dir, 'fork.git');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', fork], { env });
+    await git(project, 'remote', 'add', 'myfork', fork);
+    await git(project, 'update-ref', 'refs/remotes/myfork/main', 'refs/remotes/origin/main');
+    await git(project, 'config', '--worktree', 'branch.main.remote', 'myfork');
+    assert.equal((await git(project, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')).stdout.trim(), 'myfork/main');
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.main.remote')).stdout.trim(), 'origin');
+
+    const topic = path.join(project, '.worktrees', 'forked-start');
+    await git(project, 'worktree', 'add', '-q', '-b', 'forked-start', topic, 'HEAD');
+    const marked = await markOwnCheckout({ worktreePath: topic, branch: 'forked-start', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: false, reason: 'start' }, 'the effective fork remote is not this repository');
+    await assert.rejects(git(topic, 'config', '--local', '--get', 'branch.forked-start.termagCheckout'));
+    await assert.rejects(git(topic, 'config', '--local', '--get', 'branch.forked-start.remote'));
+
+    // With the override gone the same start attests, so the refusal above is
+    // about the effective remote, not the setup.
+    await git(project, 'config', '--worktree', '--unset', 'branch.main.remote');
+    const attested = await markOwnCheckout({ worktreePath: topic, branch: 'forked-start', repoPath: project, startPoint: 'HEAD' }, { execFile: exec });
+    assert.deepEqual(attested, { marked: true });
+    assert.equal((await git(topic, 'config', '--local', '--get', 'branch.forked-start.termagCheckout')).stdout.trim(), 'own');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an own branch whose worktree-scoped upstream is a fork or a pull ref is not trusted', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-trust-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+    const fork = path.join(dir, 'fork.git');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', fork], { env });
+    await git(project, 'remote', 'add', 'myfork', fork);
+    const wt = path.join(project, '.worktrees', 'topic');
+    await git(project, 'worktree', 'add', '-q', '-b', 'topic', wt, 'HEAD');
+    await git(project, 'config', '--local', 'branch.topic.remote', 'origin');
+    await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/topic');
+    assert.equal(await ownUpstreamTrusted(exec, wt, 'topic'), true, 'a same-repo origin upstream is trusted');
+
+    // A fork selected for this worktree only: the shared origin entry is not
+    // the upstream git resolves for this branch.
+    await git(wt, 'config', '--worktree', 'branch.topic.remote', 'myfork');
+    assert.equal(await ownUpstreamTrusted(exec, wt, 'topic'), false);
+
+    // The worktree supplies the first (and only) merge value: a pull ref.
+    await git(wt, 'config', '--worktree', '--unset', 'branch.topic.remote');
+    await git(project, 'config', '--local', '--unset', 'branch.topic.merge');
+    await git(wt, 'config', '--worktree', 'branch.topic.merge', 'refs/pull/9/head');
+    assert.equal((await git(wt, 'config', '--local', '--get', 'branch.topic.remote')).stdout.trim(), 'origin');
+    await assert.rejects(git(wt, 'config', '--local', '--get', 'branch.topic.merge'), 'the pull merge is worktree-scoped, invisible to --local');
+    assert.equal(await ownUpstreamTrusted(exec, wt, 'topic'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the pr backfill judges the first merge value git resolves, not a later worktree one', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-backfill-merge-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+
+    // A local branch of origin with no marker: the backfill stamps it `pr`.
+    await git(project, 'branch', 'topic', 'origin/main');
+    await git(project, 'config', '--local', 'branch.topic.remote', 'origin');
+    await git(project, 'config', '--local', 'branch.topic.merge', 'refs/heads/topic');
+
+    // A worktree appends a pull merge after the shared one. Git resolves
+    // @{upstream} from the FIRST value (`refs/heads/topic`); a last-value read
+    // sees only the pull ref, skips the stamp, and leaves the main checkout
+    // treating this unmarked origin branch as its own tree (Cursor Bugbot,
+    // PR 2625).
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+    await git(project, 'config', '--worktree', 'branch.topic.merge', 'refs/pull/9/head');
+    await backfillUnmarkedPrBranches(exec, project, { currentBranch: 'main' });
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.topic.termagCheckout')).stdout.trim(), 'pr');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a worktree-scoped own marker over a shared pr mark is not trusted', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-marker-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+
+    // The shared mark says this branch is a pull request's head; a hook sets a
+    // worktree-scoped `own` that the chat runner (which reads --local) never
+    // sees. The writer must judge the same shared mark the runner does, or it
+    // stamps a child `own` off a checkout the runner still refuses (Cursor
+    // Bugbot, PR 2625).
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+    await git(project, 'branch', 'topic', 'origin/main');
+    await git(project, 'config', '--local', 'branch.topic.termagCheckout', 'pr');
+    await git(project, 'config', '--worktree', 'branch.topic.termagCheckout', 'own');
+    const topic = path.join(project, '.worktrees', 'child');
+    await git(project, 'worktree', 'add', '-q', '-b', 'child', topic, 'origin/main');
+    const marked = await markOwnCheckout({ worktreePath: topic, branch: 'child', repoPath: project, startPoint: 'topic' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: false, reason: 'start' });
+    await assert.rejects(git(topic, 'config', '--local', '--get', 'branch.child.termagCheckout'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an upstream repair does not rewrite shared tracking beside a worktree override', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-repair-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+    const fork = path.join(dir, 'fork.git');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', fork], { env });
+    await git(project, 'remote', 'add', 'myfork', fork);
+    await git(project, 'update-ref', 'refs/remotes/myfork/main', 'refs/remotes/origin/main');
+
+    // A new branch inherits the source's tracking in shared config, and a
+    // checkout hook selects a fork remote for this worktree only. The repair
+    // must not rewrite the shared pair beside that override: that would pair
+    // the fork remote with the new branch name (`myfork/child`) instead of the
+    // inherited `myfork/main` (Devin, PR 2625).
+    const wt = path.join(project, '.worktrees', 'child');
+    await git(project, 'worktree', 'add', '-q', '-b', 'child', wt, 'HEAD');
+    await git(project, 'config', '--local', 'branch.child.remote', 'origin');
+    await git(project, 'config', '--local', 'branch.child.merge', 'refs/heads/main');
+    await git(wt, 'config', '--worktree', 'branch.child.remote', 'myfork');
+    const marked = await markOwnCheckout({ worktreePath: wt, branch: 'child', repoPath: project, startPoint: 'main' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: true });
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.child.merge')).stdout.trim(), 'refs/heads/main', 'shared tracking is left as inherited');
+    assert.equal((await git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')).stdout.trim(), 'myfork/main');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a reused PR branch keeps its origin-only worktree override and gets the missing merge back', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-origin-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+
+    // A leftover PR branch at the requested start: its shared pair tracks the
+    // pull head, and the checkout hook leaves `branch.topic.remote=origin` in
+    // this worktree's config. The latch cleanup unsets the shared pair; the
+    // repair must still write the merge so the reused branch has an upstream
+    // instead of being marked `own` with nowhere to push (Devin and Cursor,
+    // PR 2625).
+    await git(project, 'branch', 'topic', 'main');
+    await git(project, 'config', '--local', 'branch.topic.termagCheckout', 'pr');
+    await git(project, 'config', '--local', 'branch.topic.remote', 'origin');
+    await git(project, 'config', '--local', 'branch.topic.merge', 'refs/pull/9/head');
+    const wt = path.join(project, '.worktrees', 'topic');
+    await git(project, 'worktree', 'add', '-q', wt, 'topic');
+    await git(wt, 'config', '--worktree', 'branch.topic.remote', 'origin');
+    // The remote-tracking ref the rewritten upstream must resolve to.
+    await git(project, 'update-ref', 'refs/remotes/origin/topic', 'refs/remotes/origin/main');
+
+    const marked = await markOwnCheckout({ worktreePath: wt, branch: 'topic', repoPath: project, startPoint: 'main' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: true });
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.topic.termagCheckout')).stdout.trim(), 'own');
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.topic.merge')).stdout.trim(), 'refs/heads/topic');
+    assert.equal((await git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}')).stdout.trim(), 'origin/topic');
+    const { checkoutOwnTree, readCheckoutFacts } = require('./chat-runner');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(wt, run)), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a reused PR-shaped branch keeps the no-upstream fallback instead of a pull-shaped merge', async () => {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull };
+  const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { env });
+  const exec = (cmd, args, opts) => run(cmd, args, { ...opts, env });
+  const absent = async (cwd, key) => assert.rejects(git(cwd, 'config', '--local', '--get', key));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-own-scoped-pr-name-'));
+  try {
+    const origin = path.join(dir, 'origin.git');
+    const project = path.join(dir, 'project');
+    await run('git', ['init', '-q', '--bare', '-b', 'main', origin], { env });
+    const seed = path.join(dir, 'seed');
+    await run('git', ['init', '-q', '-b', 'main', seed], { env });
+    await git(seed, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    await git(seed, 'remote', 'add', 'origin', origin);
+    await git(seed, 'push', '-q', 'origin', 'main');
+    await run('git', ['clone', '-q', origin, project], { env });
+    await git(project, 'config', 'extensions.worktreeConfig', 'true');
+
+    // Same reused-branch shape as above, but the branch name is pull-shaped.
+    // Writing refs/heads/pr/42 as its merge would make upstreamIsPull refuse
+    // an otherwise writable own branch, so the repair must leave it on the
+    // no-upstream fallback (Devin, PR 2625).
+    await git(project, 'branch', 'pr/42', 'main');
+    await git(project, 'config', '--local', 'branch.pr/42.termagCheckout', 'pr');
+    await git(project, 'config', '--local', 'branch.pr/42.remote', 'origin');
+    await git(project, 'config', '--local', 'branch.pr/42.merge', 'refs/pull/42/head');
+    const wt = path.join(project, '.worktrees', 'pr42');
+    await git(project, 'worktree', 'add', '-q', wt, 'pr/42');
+    await git(wt, 'config', '--worktree', 'branch.pr/42.remote', 'origin');
+    await git(project, 'update-ref', 'refs/remotes/origin/pr/42', 'refs/remotes/origin/main');
+
+    const marked = await markOwnCheckout({ worktreePath: wt, branch: 'pr/42', repoPath: project, startPoint: 'main' }, { execFile: exec });
+    assert.deepEqual(marked, { marked: true });
+    assert.equal((await git(project, 'config', '--local', '--get', 'branch.pr/42.termagCheckout')).stdout.trim(), 'own');
+    await absent(project, 'branch.pr/42.merge');
+    await absent(project, 'branch.pr/42.remote');
+    await assert.rejects(git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'));
+    const { checkoutOwnTree, readCheckoutFacts } = require('./chat-runner');
+    assert.equal(checkoutOwnTree(await readCheckoutFacts(wt, run)), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

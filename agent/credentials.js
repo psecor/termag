@@ -28,7 +28,7 @@ const path = require('path');
 // block reaches boxes"). Not -v1: the option-A drafts used that name for a
 // token fetch.
 const BASE_CAPABILITIES = ['credentials-v1', 'github-broker-v1', 'telemetry-v1', 'telemetry-replay-v1', 'agent-telemetry-v1', 'mcp-broker-v1', 'fireworks-v1', 'bazel-cache-v2'];
-const PROVIDERS = ['claude-gateway', 'github', 'telemetry', 'agent-telemetry', 'mcp', 'fireworks', 'bazel-cache'];
+const PROVIDERS = ['claude-gateway', 'github', 'telemetry', 'agent-telemetry', 'mcp', 'fireworks', 'bazel-cache', 'cli-go'];
 
 const DEFAULT_SCRIPT = path.join(__dirname, '..', 'deploy', 'termag-credentials');
 // Where a launch finds the scripts. A launch the orchestrator types into a
@@ -70,6 +70,19 @@ const FIREWORKS_PI_MENU_CAPABILITY = 'fireworks-pi-menu-v1';
 const FIREWORKS_PI_MENU_MARKER = 'termag-credentials: fireworks-pi-menu-v1';
 const FIREWORKS_PI_LAUNCHER_MARKER = 'termag-pi-fireworks: fireworks-pi-menu-v1';
 
+// cli-go-v1: the script takes the cli-go provider, the per-box opt-in to the prebuilt Go termag
+// behind the launcher (`apply` writes ~/.config/termag/cli-go.enabled and starts
+// deploy/termag-cli-go-install; `remove` takes the marker out; both take a seq). Read from the
+// checkout's script, which applyCredential runs, and only when the installer it starts is there
+// too; read again at every hello, so a box update's reconcile is enough.
+const CLI_GO_CAPABILITY = 'cli-go-v1';
+const CLI_GO_MARKER = 'termag-credentials: cli-go-v1';
+// cli-go-fallback-v1: the script takes `fallback` in the cli-go apply, and the installer it starts
+// takes --ancestor-ok (main's newest build when CI has none for the checkout's key, on main). The
+// orchestrator sends `fallback` only to an agent that announces it.
+const CLI_GO_FALLBACK_CAPABILITY = 'cli-go-fallback-v1';
+const CLI_GO_FALLBACK_MARKER = 'termag-credentials: cli-go-fallback-v1';
+
 function scriptHas(marker, script = DEFAULT_SCRIPT, readFile = fs.readFileSync) {
   try {
     return String(readFile(script, 'utf8')).includes(marker);
@@ -106,6 +119,12 @@ function capabilitiesFor(script = DEFAULT_SCRIPT, readFile = fs.readFileSync, di
   return [
     ...BASE_CAPABILITIES,
     ...(scriptHas(MCP_AGENTS_MARKER, script, readFile) ? [MCP_AGENTS_CAPABILITY] : []),
+    ...(scriptHas(CLI_GO_MARKER, script, readFile) && scriptHas('termag-cli-go-install', path.join(path.dirname(script), 'termag-cli-go-install'), readFile)
+      ? [CLI_GO_CAPABILITY] : []),
+    ...(scriptHas(CLI_GO_MARKER, script, readFile) && scriptHas(CLI_GO_FALLBACK_MARKER, script, readFile)
+      && scriptHas('--ancestor-ok', path.join(path.dirname(script), 'termag-cli-go-install'), readFile)
+      ? [CLI_GO_FALLBACK_CAPABILITY] : []),
+    ...(bothHave('termag-credentials: vercel-gateway-v1', script, 'termag-credentials') ? ['vercel-gateway-v1'] : []),
     ...(bothHave(FIREWORKS_MENU_MARKER, script, 'termag-credentials') ? [FIREWORKS_MENU_CAPABILITY] : []),
     ...(bothHave(FIREWORKS_PI_MENU_MARKER, script, 'termag-credentials')
       && bothHave(FIREWORKS_PI_LAUNCHER_MARKER, launcher, 'termag-pi-fireworks')
@@ -140,14 +159,15 @@ function applyCredential(provider, payload, script) {
   return runCredentialsScript(['apply', provider], JSON.stringify(payload), script);
 }
 
-// What a credentials-remove frame carries besides its reason. Only bazel-cache's
-// has more: flushGeneration (so a raised flush reaches a box whose block is
-// off) and seq (so a remove older than the last apply is refused). The script
-// validates them; this only passes on what is there.
+// What a credentials-remove frame carries besides its reason. bazel-cache's has
+// flushGeneration (so a raised flush reaches a box whose block is off) and seq;
+// cli-go's has seq. A seq makes the script refuse a remove older than the last
+// step it applied. The script validates them; this only passes on what is there.
+const REMOVE_EXTRAS = { 'bazel-cache': ['flushGeneration', 'seq'], 'cli-go': ['seq'] };
 function removeExtras(msg) {
-  if (!msg || msg.provider !== 'bazel-cache') return {};
+  const keys = (msg && REMOVE_EXTRAS[msg.provider]) || [];
   const extras = {};
-  for (const key of ['flushGeneration', 'seq']) if (msg[key] !== undefined) extras[key] = msg[key];
+  for (const key of keys) if (msg[key] !== undefined) extras[key] = msg[key];
   return extras;
 }
 
@@ -165,6 +185,8 @@ module.exports = {
   installedDirs,
   MCP_AGENTS_CAPABILITY,
   MCP_AGENTS_MARKER,
+  CLI_GO_CAPABILITY,
+  CLI_GO_MARKER,
   FIREWORKS_MENU_CAPABILITY,
   FIREWORKS_MENU_MARKER,
   FIREWORKS_PI_MENU_CAPABILITY,

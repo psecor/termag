@@ -1,0 +1,188 @@
+{
+  "date": "2026-12-02",
+  "prices": "backend/src/services/usageSpend.ts priceRow (modelPricing.ts rates, 1-hour writes at 2x input); an unpriced model counts $0 (fallback-rate policy, never FALLBACK_PRICE)",
+  "buckets": {
+    "-home-u-termag-projects-p": {
+      "cwdHint": "/home/u/termag/projects/p",
+      "resolvesTo": { "project": "p", "workstream": "main" },
+      "mainOnly": {
+        "files": 1,
+        "models": {
+          "claude-opus-5-5": { "input": 1000, "output": 1000, "cacheRead": 1000000, "cacheCreate": 1000000, "cacheCreate1h": 600000, "calls": 1, "usd": 7.024 },
+          "claude-fable-5-2": { "input": 0, "output": 100000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 4 }
+        }
+      },
+      "withSubagents": {
+        "files": 2,
+        "models": {
+          "claude-opus-5-5": { "input": 1000, "output": 11000, "cacheRead": 1200000, "cacheCreate": 1100000, "cacheCreate1h": 700000, "calls": 2, "usd": 8.064 },
+          "claude-fable-5-2": { "input": 0, "output": 100000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 4 }
+        }
+      },
+      "costState": { "claude-opus-5-5": 8.064, "claude-fable-5-2": 4 }
+    },
+    "-home-u-termag-projects-p--worktrees-w1": {
+      "cwdHint": "/home/u/termag/projects/p/.worktrees/w1",
+      "resolvesTo": { "project": "p", "workstream": "w1" },
+      "note": "A second workstream of p, the chat that sent ask T1 (AgentThread T1's parent is (proj-p, w1)): the breakdown nests the ask under it (T5) and the per-workstream map folds it in (T6). Opus here and in main, so by model sums across workstreams",
+      "mainOnly": null,
+      "withSubagents": {
+        "files": 1,
+        "models": {
+          "claude-sonnet-5-5": { "input": 500000, "output": 100000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 2 },
+          "claude-opus-5-5": { "input": 250000, "output": 0, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 1 }
+        }
+      }
+    },
+    "-home-u--termag-subagent-threads-T1-repo": {
+      "cwdHint": "/home/u/.termag/subagent/threads/T1/repo",
+      "resolvesTo": { "project": "q", "workstream": "ask-T1", "via": "AgentThread T1 (projectId proj-q, on box1)" },
+      "mainOnly": null,
+      "withSubagents": {
+        "files": 1,
+        "models": {
+          "accounts/fireworks/models/glm-5p3-flash": { "backend": "fireworks", "input": 1000000, "output": 0, "cacheRead": 10000000, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0.45 },
+          "auto": { "input": 500000, "output": 0, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0, "unpricedTokens": 500000 }
+        }
+      }
+    }
+  },
+  "codex": {
+    "note": "Codex buckets (T15), keyed by the rollout's session_meta cwd. Without codexChats the scan reads ~/.codex only; with it, each chat's own CODEX_HOME too, one session id counted once. Each rollout's backend is its own session_meta model_provider: the chat home's config.toml now names Vercel (the chat switched, and that rewrote it), and its Bedrock-era rollouts stay bedrock. priceRow prices a Codex row with the analytics source's codexBedrockUsd card (T4), Bedrock only; a row on another backend (openai, vercel) has no card, so it is $0 with its tokens named. Codex's input_tokens already holds cached_input_tokens, and the scanner reports both as it always has, so priceRow takes the cached part out of input; bedrockCardUsd prices the chat's row the way the analytics source does (input minus cached, backend bedrock), which is now the row's usd. The nightly bucket (T15c) is an automation's thread, run in its own chat home's workspace, under no project: the scanner reports that home's chat key (`<projectId>--<workstreamId>`) on the bucket, and the resolver maps workstream id ws-p-nightly to its name. Its home's config.toml names Vercel, its rollout amazon-bedrock-runtime, so it is bedrock (the two-era rule). Automation homes are read only with codexChats, so its withoutChats is null",
+    "buckets": {
+      "/home/u/.termag/subagent/threads/T1/repo": {
+        "resolvesTo": { "project": "q", "workstream": "ask-T1", "via": "AgentThread T1 (projectId proj-q, on box1)" },
+        "withoutChats": {
+          "filesCount": 1,
+          "models": {
+            "us.openai.gpt-6.2-sol": { "backend": "bedrock", "input": 200000, "output": 10000, "cacheRead": 100000, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0.341, "unpricedTokens": 0, "bedrockCardUsd": 0.341 }
+          }
+        },
+        "withChats": {
+          "filesCount": 4,
+          "models": {
+            "us.openai.gpt-6.2-sol": { "backend": "bedrock", "input": 600000, "output": 35000, "cacheRead": 300000, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 3, "usd": 1.078, "unpricedTokens": 0, "bedrockCardUsd": 1.078 },
+            "openai/gpt-6.2": { "backend": "vercel", "input": 50000, "output": 5000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0, "unpricedTokens": 55000 }
+          }
+        }
+      },
+      "/home/u/termag/projects/p": {
+        "resolvesTo": { "project": "p", "workstream": "main" },
+        "withoutChats": {
+          "filesCount": 1,
+          "models": {
+            "us.openai.gpt-6.1-terra": { "backend": "openai", "input": 100000, "output": 10000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0, "unpricedTokens": 110000 }
+          }
+        },
+        "withChats": {
+          "filesCount": 1,
+          "models": {
+            "us.openai.gpt-6.1-terra": { "backend": "openai", "input": 100000, "output": 10000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0, "unpricedTokens": 110000 }
+          }
+        }
+      },
+      "/home/u/.termag/chats/automations/codex/proj-p--ws-p-nightly/home/workspace": {
+        "resolvesTo": { "project": "p", "workstream": "nightly", "via": "chat key proj-p--ws-p-nightly (workstream ws-p-nightly is nightly)" },
+        "chatKey": "proj-p--ws-p-nightly",
+        "withoutChats": null,
+        "withChats": {
+          "filesCount": 1,
+          "models": {
+            "us.openai.gpt-6.2-sol": { "backend": "bedrock", "input": 100000, "output": 10000, "cacheRead": 0, "cacheCreate": 0, "cacheCreate1h": 0, "calls": 1, "usd": 0.33, "unpricedTokens": 0, "bedrockCardUsd": 0.33 }
+          }
+        }
+      }
+    },
+    "totals": {
+      "withoutChats": { "usd": 0.341, "unpricedTokens": 110000 },
+      "withChats": { "usd": 1.408, "unpricedTokens": 165000, "bedrockCardUsd": 1.408 }
+    }
+  },
+  "summary": {
+    "note": "GET /api/usage/spend for the fixture user at 2026-12-02T18:00Z, subagents and Codex chats scanned (T4, services/usageSpendSummary.ts summarizeSpend): Claude's 15.514 (p's main and w1, and ask T1) plus the Codex chat row's 1.078 and p's nightly automation's 0.33 (T15c). Every bucket resolves to a project, so the unattributed share is 0; Auto, the openai pane row and the vercel row are unpriced tokens (priceRow has no card for them)",
+    "response": {
+      "month": { "usd": 16.922, "from": "2026-12-01", "to": "2026-12-02" },
+      "today": { "usd": 16.922, "date": "2026-12-02", "timeZone": "UTC", "from": "2026-12-02T00:00:00.000Z", "dayRowsUsd": 16.922 },
+      "byProvider": [
+        { "provider": "claude", "monthUsd": 15.514, "todayUsd": 15.514, "unpricedTokens": 500000 },
+        { "provider": "codex", "monthUsd": 1.408, "todayUsd": 1.408, "unpricedTokens": 165000 }
+      ],
+      "coverage": {
+        "estimatedTokens": 0,
+        "unpricedTokens": 665000,
+        "unpriced": [
+          { "provider": "claude", "model": "auto", "backend": "fireworks", "tokens": 500000 },
+          { "provider": "codex", "model": "us.openai.gpt-6.1-terra", "backend": "openai", "tokens": 110000 },
+          { "provider": "codex", "model": "openai/gpt-6.2", "backend": "vercel", "tokens": 55000 }
+        ],
+        "unattributedUsd": 0,
+        "attributableUsd": 16.922,
+        "unattributedShare": 0,
+        "excluded": { "cloudUsd": 0, "homeOrTmpUsd": 0 }
+      }
+    }
+  },
+  "breakdown": {
+    "note": "GET /api/usage/spend/breakdown for the fixture user at 2026-12-02T18:00Z, subagents and Codex chats scanned (T5, services/usageSpendBreakdown.ts buildBreakdown), the month to date: AgentThread T1 (target proj-q, sent from proj-p w1) nests under w1 with its Codex rows, so q has no row of its own; the openai pane rollout is p main's; every total equals the summary month and its unpriced tokens",
+    "project": {
+      "by": "project",
+      "from": "2026-12-01",
+      "to": "2026-12-02",
+      "total": { "usd": 16.922, "unpricedTokens": 665000, "days": { "2026-12-02": { "usd": 16.922, "unpricedTokens": 665000 } } },
+      "rows": [
+        { "projectId": "proj-p", "name": "p", "color": null, "kind": "repo", "usd": 16.922, "unpricedTokens": 665000, "days": { "2026-12-02": { "usd": 16.922, "unpricedTokens": 665000 } }, "workstreams": [{ "workstream": "main", "usd": 12.064, "unpricedTokens": 110000, "days": { "2026-12-02": { "usd": 12.064, "unpricedTokens": 110000 } }, "asks": [] }, { "workstream": "w1", "usd": 4.528, "unpricedTokens": 555000, "days": { "2026-12-02": { "usd": 4.528, "unpricedTokens": 555000 } }, "asks": [{ "threadId": "T1", "projectId": "proj-q", "workstream": "ask-T1", "title": "Review the flag", "parent": { "projectId": "proj-p", "workstream": "w1" }, "usd": 1.528, "unpricedTokens": 555000, "days": { "2026-12-02": { "usd": 1.528, "unpricedTokens": 555000 } } }] }, { "workstream": "nightly", "usd": 0.33, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 0.33, "unpricedTokens": 0 } }, "asks": [] }] }
+      ],
+      "unattributed": { "usd": 0, "unpricedTokens": 0, "days": {} },
+      "estimatedTokens": 0
+    },
+    "model": {
+      "by": "model",
+      "from": "2026-12-01",
+      "to": "2026-12-02",
+      "total": { "usd": 16.922, "unpricedTokens": 665000, "days": { "2026-12-02": { "usd": 16.922, "unpricedTokens": 665000 } } },
+      "rows": [
+        { "provider": "claude", "model": "claude-opus-5-5", "backend": "anthropic", "usd": 9.064, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 9.064, "unpricedTokens": 0 } } },
+        { "provider": "claude", "model": "claude-fable-5-2", "backend": "anthropic", "usd": 4, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 4, "unpricedTokens": 0 } } },
+        { "provider": "claude", "model": "claude-sonnet-5-5", "backend": "anthropic", "usd": 2, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 2, "unpricedTokens": 0 } } },
+        { "provider": "codex", "model": "us.openai.gpt-6.2-sol", "backend": "bedrock", "usd": 1.408, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 1.408, "unpricedTokens": 0 } } },
+        { "provider": "claude", "model": "accounts/fireworks/models/glm-5p3-flash", "backend": "fireworks", "usd": 0.45, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 0.45, "unpricedTokens": 0 } } },
+        { "provider": "claude", "model": "auto", "backend": "fireworks", "usd": 0, "unpricedTokens": 500000, "days": { "2026-12-02": { "usd": 0, "unpricedTokens": 500000 } } },
+        { "provider": "codex", "model": "us.openai.gpt-6.1-terra", "backend": "openai", "usd": 0, "unpricedTokens": 110000, "days": { "2026-12-02": { "usd": 0, "unpricedTokens": 110000 } } },
+        { "provider": "codex", "model": "openai/gpt-6.2", "backend": "vercel", "usd": 0, "unpricedTokens": 55000, "days": { "2026-12-02": { "usd": 0, "unpricedTokens": 55000 } } }
+      ],
+      "unattributed": null,
+      "estimatedTokens": 0
+    },
+    "backend": {
+      "by": "backend",
+      "from": "2026-12-01",
+      "to": "2026-12-02",
+      "total": { "usd": 16.922, "unpricedTokens": 665000, "days": { "2026-12-02": { "usd": 16.922, "unpricedTokens": 665000 } } },
+      "rows": [
+        { "backend": "anthropic", "usd": 15.064, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 15.064, "unpricedTokens": 0 } } },
+        { "backend": "bedrock", "usd": 1.408, "unpricedTokens": 0, "days": { "2026-12-02": { "usd": 1.408, "unpricedTokens": 0 } } },
+        { "backend": "fireworks", "usd": 0.45, "unpricedTokens": 500000, "days": { "2026-12-02": { "usd": 0.45, "unpricedTokens": 500000 } } },
+        { "backend": "openai", "usd": 0, "unpricedTokens": 110000, "days": { "2026-12-02": { "usd": 0, "unpricedTokens": 110000 } } },
+        { "backend": "vercel", "usd": 0, "unpricedTokens": 55000, "days": { "2026-12-02": { "usd": 0, "unpricedTokens": 55000 } } }
+      ],
+      "unattributed": null,
+      "estimatedTokens": 0
+    }
+  },
+  "sessions": {
+    "note": "GET /api/usage/spend/sessions for the fixture's workstreams at 2026-12-02T18:00Z (T6, services/usageSpendSessions.ts): subagents and Codex chats scanned: p's main (created before the month; its openai Codex pane row is unpriced), p's w1 (created that day, the chat that sent ask T1) with T1 folded in, and ask T1's own chat (GLM $0.45 and its Bedrock Codex turn $1.078); p's nightly automation (T15c), its Bedrock Codex thread $0.33; Auto and the vercel row count $0. They sum to more than the month because T1 counts both in w1 and in its own chat",
+    "workstreams": [
+      { "id": "ws-p-main", "projectId": "proj-p", "name": "main", "createdAt": "2026-11-01T00:00:00Z" },
+      { "id": "ws-p-w1", "projectId": "proj-p", "name": "w1", "createdAt": "2026-12-02T08:00:00Z" },
+      { "id": "ws-q-ask", "projectId": "proj-q", "name": "ask-T1", "createdAt": "2026-12-02T10:00:00Z" },
+      { "id": "ws-p-nightly", "projectId": "proj-p", "name": "nightly", "createdAt": "2026-11-15T00:00:00Z" }
+    ],
+    "response": { "ws-p-main": 12.064, "ws-p-w1": 4.528, "ws-q-ask": 1.528, "ws-p-nightly": 0.33 }
+  },
+  "totals": {
+    "note": "Claude's buckets only; Codex's are codex.totals",
+    "withSubagents": { "usd": 15.514, "unpricedTokens": 500000 },
+    "mainOnly": { "usd": 14.474, "unpricedTokens": 500000 },
+    "mainOnlyAt5mRate": { "usd": 12.674, "note": "today's ledger: no subagents, and every cache write priced at the 5-minute rate" }
+  }
+}

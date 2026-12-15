@@ -132,6 +132,46 @@ test('concurrent inits of one dir both succeed (init-wiki and tmux-create race)'
   }
 });
 
+// The race's worst case, made certain: the loser fails on "File exists" before the winner
+// has written .git/HEAD, so the dir isn't a repo yet when it fails. A `git` on PATH
+// fails the init that way, and runs the real one (the winner) only once gitInit has looked
+// for a repo and found none, so its first check always fails (Devin, #2426), or after 5 s
+// whatever happens. It says "File exists" only in the C locale, as git does in English,
+// and German otherwise, with LC_ALL German here, so gitInit must ask for C. Every other
+// command is git's.
+test('a losing init that fails before the winner has written HEAD waits for the winner', async () => {
+  const root = mkRoot();
+  const dir = path.join(root, 'proj');
+  fs.mkdirSync(dir);
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin);
+  const realGit = (await execAsync('command -v git')).stdout.trim();
+  const looked = path.join(root, 'looked');
+  fs.writeFileSync(path.join(bin, 'git'), [
+    '#!/bin/sh',
+    'if [ "$1" = init ]; then',
+    `  (n=0; while [ ! -e '${looked}' ] && [ $n -lt 100 ]; do sleep 0.05; n=$((n+1)); done; exec '${realGit}' "$@") >/dev/null 2>&1 &`,
+    '  why="Die Datei existiert bereits"; [ "$LC_ALL" = C ] && why="File exists"',
+    `  echo "fatal: cannot copy '/usr/share/git-core/templates/info/exclude' to '$2/.git/info/exclude': $why" >&2`,
+    '  exit 128',
+    'fi',
+    `'${realGit}' "$@"; rc=$?`,
+    `case "$*" in *rev-parse*) touch '${looked}';; esac`,
+    'exit $rc',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const { PATH, LC_ALL } = process.env;
+  process.env.PATH = `${bin}${path.delimiter}${PATH}`;
+  process.env.LC_ALL = 'de_DE.UTF-8';
+  try {
+    await gitInit(dir);
+  } finally {
+    process.env.PATH = PATH;
+    if (LC_ALL === undefined) delete process.env.LC_ALL; else process.env.LC_ALL = LC_ALL;
+  }
+  assert.ok(fs.existsSync(path.join(dir, '.git', 'HEAD')));
+});
+
 test('gitInit still fails when the dir cannot become a repo', async () => {
   const file = path.join(mkRoot(), 'not-a-dir');
   fs.writeFileSync(file, 'x');

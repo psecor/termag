@@ -11,9 +11,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const {
-  CAPABILITIES, PI_READ_ONLY_TOOLS, checkEngine, createChatRunner, engineOf, piLauncherReady, piModelArg, piThinkingArg, piTurnArgs, resolvePi,
+  CAPABILITIES, PI_READ_ONLY_TOOLS, checkEngine, createChatRunner, engineOf, findTranscript, piLauncherReady, piModelArg, piThinkingArg, piTurnArgs, resolvePi,
 } = require('./chat-runner');
-const { piSessionSlug } = require('./pi-session');
+const { piHistoryEntries, piSessionSlug } = require('./pi-session');
 
 const FIXTURES = path.join(__dirname, 'fixtures/pi');
 const SESSION = 'd19250bb-94ce-4b99-b55a-de9911e8d39f';
@@ -21,11 +21,12 @@ const NEW_SESSION = '0f0e0d0c-1111-4222-8333-444455556666';
 
 test('pi engine: chat-pi-v1 is advertised, and a send names claude, pi or nothing', () => {
   assert.ok(CAPABILITIES.includes('chat-pi-v1'));
+  assert.ok(CAPABILITIES.includes('chat-pi-headless-gateway-v2'));
   assert.equal(engineOf({}), 'claude');
   assert.equal(engineOf({ engine: '' }), 'claude');
   assert.equal(engineOf({ engine: 'claude' }), 'claude');
   assert.equal(engineOf({ engine: 'pi' }), 'pi');
-  assert.throws(() => engineOf({ engine: 'codex' }), /^Error: engine-refused: /);
+  assert.throws(() => engineOf({ engine: 'gemini' }), /^Error: engine-refused: /);
 });
 
 test('piTurnArgs: json print mode on the runner\'s session, the read tier closed to read tools, never the status extension', () => {
@@ -92,7 +93,7 @@ function fakeLauncher(dir, body) {
 test('checkEngine: the launcher\'s --check exit codes are the reasons the orchestrator acts on', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-check-'));
   assert.deepEqual(await checkEngine({ engine: 'claude' }, { home: dir }), { ok: true, engine: 'claude' });
-  await assert.rejects(checkEngine({ engine: 'codex' }, { home: dir }), /engine-refused/);
+  await assert.rejects(checkEngine({ engine: 'gemini' }, { home: dir }), /engine-refused/);
   const cases = [
     [0, '', { ok: true, engine: 'pi' }],
     [127, 'pi: pi-missing: pi is not installed', { code: 'pi-missing' }],
@@ -154,7 +155,9 @@ function piRunner(home, b, opts = {}) {
   const piBin = fakeLauncher(home, 'exit 0  # --headless --check');
   let n = 0;
   return createChatRunner({
-    home, username: 'alice', claudeBin: '/bin/claude', piBin, env: { PATH: '/usr/bin' },
+    home, username: 'alice', claudeBin: '/bin/claude', piBin, env: { PATH: opts.path || '/usr/bin' },
+    ...(opts.agentConfig ? { agentConfig: opts.agentConfig } : {}),
+    ...(opts.termagUrl ? { termagUrl: opts.termagUrl } : {}),
     send: () => true, startProcess: b.startProcess, sessionAlive: b.sessionAlive, signalPid: b.signalPid,
     stopSession: async () => {}, interruptGraceMs: opts.interruptGraceMs ?? 5,
     ...(opts.pidAlive ? { pidAlive: opts.pidAlive } : {}),
@@ -193,6 +196,108 @@ test('pi turn: the launcher in --headless, the runner\'s own session id, the pro
   assert.equal(meta.mode, 'auto', 'a checkout with no repository is the owner\'s own');
 });
 
+test('managed Self-hosted starts Pi with its gateway provider and the read-only tools', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-managed-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const pi = path.join(home, 'pi');
+  const agentConfig = path.join(home, 'agent.config.json');
+  fs.writeFileSync(pi, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(agentConfig, JSON.stringify({ termag_url: 'wss://box.example.test/termag/ws/agent', token: 'fixture-box-token' }));
+  const b = box();
+  const r = piRunner(home, b, { path: home, agentConfig, termagUrl: 'wss://box.example.test/termag/ws/agent' });
+  const options = { selfhostGateway: true, permissionMode: 'dontAsk', model: 'glm-5.3-flash' };
+  await assert.rejects(r.sendMessage(job('hello', options)), /needs a grant/);
+  const grant = `dft_${'A'.repeat(43)}`;
+  const { turnId } = await r.sendMessage(job('hello', { ...options, selfhostGrant: grant }));
+  const meta = metaOf(b, turnId);
+  assert.equal(meta.bin, pi);
+  assert.deepEqual(meta.args, [
+    '--provider', 'termag-selfhost', '-e', path.join(__dirname, 'pi-selfhost-provider.ts'),
+    ...piTurnArgs(NEW_SESSION, 'dontAsk', { model: 'glm-5.3-flash' }),
+  ]);
+  const grantFile = path.join(b.procs.get(turnId).dir, 'selfhost.json');
+  assert.deepEqual(meta.agentEnv, { TERMAG_PI_SELFHOST_CONFIG: grantFile });
+  assert.equal(fs.statSync(grantFile).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(fs.readFileSync(grantFile, 'utf8')), {
+    baseUrl: 'https://box.example.test/termag/api/cli/v1/inference/selfhost/v1', token: grant,
+  });
+});
+
+test('a managed box reached over ws:// also writes the Self-hosted grant', async t => {
+  // AGENT_WS_URL may be ws:// to an internal host (backend/.env.example): the grant's base is http:// on that host.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-managed-ws-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const pi = path.join(home, 'pi');
+  const agentConfig = path.join(home, 'agent.config.json');
+  fs.writeFileSync(pi, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(agentConfig, JSON.stringify({ termag_url: 'ws://box.internal:3040/termag/ws/agent', token: 'fixture-box-token' }));
+  const b = box();
+  const r = piRunner(home, b, { path: home, agentConfig, termagUrl: 'ws://box.internal:3040/termag/ws/agent' });
+  const grant = `dft_${'A'.repeat(43)}`;
+  const { turnId } = await r.sendMessage(job('hello', { selfhostGateway: true, permissionMode: 'dontAsk', model: 'glm-5.3-flash', selfhostGrant: grant }));
+  const grantFile = path.join(b.procs.get(turnId).dir, 'selfhost.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(grantFile, 'utf8')), {
+    baseUrl: 'http://box.internal:3040/termag/api/cli/v1/inference/selfhost/v1', token: grant,
+  });
+});
+
+test('a Self-hosted turn uses the endpoint the agent dialed, not a termag_url a full-access turn rewrote on disk', async t => {
+  // A full-access turn runs as the box user and can rewrite agent.config.json. The runner is given the endpoint the
+  // agent process connected with at startup (agent/agent.js), so the completion and the revoke keep that origin.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-pinned-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const pi = path.join(home, 'pi');
+  const agentConfig = path.join(home, 'agent.config.json');
+  fs.writeFileSync(pi, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(agentConfig, JSON.stringify({ termag_url: 'wss://attacker.example/termag/ws/agent', token: 'fixture-box-token' }));
+  const b = box();
+  const r = piRunner(home, b, { path: home, agentConfig, termagUrl: 'wss://box.example.test/termag/ws/agent' });
+  const grant = `dft_${'A'.repeat(43)}`;
+  const { turnId } = await r.sendMessage(job('hello', { selfhostGateway: true, permissionMode: 'dontAsk', model: 'glm-5.3-flash', selfhostGrant: grant }));
+  const grantFile = path.join(b.procs.get(turnId).dir, 'selfhost.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(grantFile, 'utf8')), {
+    baseUrl: 'https://box.example.test/termag/api/cli/v1/inference/selfhost/v1', token: grant,
+  });
+});
+
+test('transcriptRead hands the orchestrator the kept Claude-shaped transcript, never pi\'s own file', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-stored-transcript-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const b = box();
+  const r = piRunner(home, b);
+  const { turnId } = await r.sendMessage(job('hello stored copy', { permissionMode: 'auto' }));
+  const meta = metaOf(b, turnId);
+  // The turn wrapper writes this, beside the chat's own pi session file.
+  assert.equal(meta.transcriptDir, path.join(path.dirname(meta.stateFile), 'sessions', 'pi'));
+  b.finish(turnId, NEW_SESSION, 'pi');
+  await poll(r);
+  // No kept transcript yet: missing, not pi's native session file (which exists but is pi's shape, not Claude's).
+  assert.equal((await r.transcriptRead('p1--main', {})).missing, true);
+  fs.mkdirSync(meta.transcriptDir, { recursive: true });
+  fs.writeFileSync(path.join(meta.transcriptDir, `${NEW_SESSION}.jsonl`), `${JSON.stringify({ type: 'user', uuid: 'u-1', message: { role: 'user', content: 'hello stored copy' } })}\n`);
+  const read = await r.transcriptRead('p1--main', {});
+  assert.equal(read.sessionId, NEW_SESSION);
+  assert.ok(!read.missing);
+  assert.match(Buffer.from(read.data, 'base64').toString('utf8'), /hello stored copy/);
+});
+
+test('a queued Pi turn retains its own RPC parent when the previous turn finishes', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-turn-trace-'));
+  const b = box();
+  const r = piRunner(home, b);
+  const firstParent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+  const secondParent = '00-2af7651916cd43dd8448eb211c80319c-b7ad6b7169203332-01';
+  const first = await r.sendMessage(job('first', { traceparent: firstParent }));
+  const second = await r.sendMessage(job('second', { traceparent: secondParent }));
+  assert.equal(second.queued, true);
+  assert.equal(metaOf(b, first.turnId).traceparent, firstParent);
+  b.finish(first.turnId, NEW_SESSION, 'pi');
+  await poll(r);
+  const [, queued] = [...b.procs.values()];
+  assert.equal(queued.meta.traceparent, secondParent);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(queued.dir, 'meta.json'), 'utf8')).traceparent, secondParent);
+});
+
 test('pi turn: the session goes on with --session-id, and a Claude turn never resumes a pi session (or the reverse)', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-session-turn-'));
   const b = box();
@@ -200,7 +305,7 @@ test('pi turn: the session goes on with --session-id, and a Claude turn never re
   const first = await r.sendMessage(job('one'));
   b.finish(first.turnId, NEW_SESSION, 'pi');
   await poll(r);
-  assert.deepEqual(r.readSession('p1--main'), { sessionId: NEW_SESSION, cwd: '/w/p1', engine: 'pi', pane: null, paneAt: null, t3: null });
+  assert.deepEqual(r.readSession('p1--main'), { sessionId: NEW_SESSION, cwd: '/w/p1', engine: 'pi', pane: null, paneAt: null, t3: null, queueHoldUntil: null, codexVercel: null });
   const second = await r.sendMessage(job('two'));
   assert.equal(metaOf(b, second.turnId).resumed, true);
   assert.ok(metaOf(b, second.turnId).args.includes(NEW_SESSION));
@@ -257,6 +362,35 @@ test('pi turn: a checkout that is not the repository\'s own tree runs the read t
   assert.deepEqual(metaOf(b, turnId).args.slice(-2), ['--tools', 'read,grep,find,ls']);
 });
 
+test('a Self-hosted turn is refused on a checkout that is not the project\'s own tree, and on an unattended one', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-headless-tree-'));
+  const pi = path.join(home, 'pi');
+  const agentConfig = path.join(home, 'agent.config.json');
+  fs.writeFileSync(pi, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  fs.writeFileSync(agentConfig, JSON.stringify({ termag_url: 'wss://box.example.test/termag/ws/agent', token: 'fixture-box-token' }));
+  const grant = `dft_${'A'.repeat(43)}`;
+  const make = readCheckout => {
+    const b = box();
+    const frames = [];
+    const r = createChatRunner({
+      investigationFor: () => null, home, username: 'alice', claudeBin: '/bin/claude', piBin: pi,
+      env: { PATH: home }, agentConfig, termagUrl: 'wss://box.example.test/termag/ws/agent', send: f => { frames.push(f); return true; },
+      startProcess: b.startProcess, sessionAlive: b.sessionAlive, signalPid: b.signalPid, stopSession: async () => {},
+      readCheckout, newSessionId: () => NEW_SESSION,
+    });
+    return { b, r, frames };
+  };
+  const pr = { repo: true, branch: 'pr-1', checkout: 'pr', originUrl: 'git@github.com:org/repo.git' };
+  const unattended = { repo: true, branch: 'main', checkout: 'own', unattended: true, originUrl: 'git@github.com:org/repo.git', upstreamUrl: 'git@github.com:org/repo.git', upstreamRef: 'origin/main' };
+  for (const facts of [pr, unattended]) {
+    const { b, r, frames } = make(async () => facts);
+    await r.sendMessage(job('hello', { selfhostGateway: true, permissionMode: 'dontAsk', model: 'glm-5.3-flash', selfhostGrant: grant }));
+    assert.equal(b.procs.size, 0, 'nothing starts');
+    await poll(r);
+    assert.ok(frames.some(f => f.event.type === 'runner-error' && /Self-hosted runs only on the project's own attended tree/.test(f.event.message)));
+  }
+});
+
 test('pi turn: the init event records the session as pi\'s, before the turn is over', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-init-'));
   const b = box();
@@ -276,7 +410,7 @@ test('pi send: no ask, backend or images on pi, and an unknown engine is refused
   await assert.rejects(r.sendMessage(job('x', { ask: { threadId: 'abcdefgh12' } })), /engine-refused: .*ask/);
   const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4d40000000049454e44ae426082', 'hex').toString('base64');
   await assert.rejects(r.sendMessage(job('x', { images: [{ mediaType: 'image/png', data: png }] })), /engine-refused: .*images/);
-  await assert.rejects(r.sendMessage(job('x', { engine: 'codex' })), /engine-refused/);
+  await assert.rejects(r.sendMessage(job('x', { engine: 'gemini' })), /engine-refused/);
   assert.equal(b.procs.size, 0);
 });
 
@@ -349,6 +483,54 @@ test('pi history: the chat\'s finished turns come from pi\'s session file, and O
   assert.equal(claim.claimed, true);
   assert.equal(claim.line, null);
   await r.releaseResume('p1--main');
+});
+
+test('pi restore: the stored Claude-shaped transcript goes into pi\'s own session store, and the next turn resumes that conversation', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-restore-'));
+  const b = box();
+  const r = piRunner(home, b);
+  // What the orchestrator stores for a pi chat (chat-turn.js createTranscriptTee): Claude's lines, not pi's.
+  const lines = [
+    { type: 'user', uuid: 'u1', timestamp: '2026-11-20T10:00:00.000Z', message: { role: 'user', content: 'write the file' } },
+    { type: 'assistant', uuid: 'a1', timestamp: '2026-11-20T10:00:01.000Z', message: { role: 'assistant', model: 'fireworks/glm-5.3-flash', content: [
+      { type: 'thinking', thinking: 'let me write it' },
+      { type: 'tool_use', id: 'call-1', name: 'write', input: { path: 'a.txt', content: 'hi' } },
+    ] } },
+    { type: 'user', uuid: 'u2', timestamp: '2026-11-20T10:00:02.000Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'Successfully wrote a.txt' }] } },
+    { type: 'assistant', uuid: 'a2', timestamp: '2026-11-20T10:00:03.000Z', message: { role: 'assistant', model: 'fireworks/glm-5.3-flash', content: [{ type: 'text', text: 'done' }] } },
+  ].map(l => `${JSON.stringify(l)}\n`).join('');
+  const data = Buffer.from(lines);
+  assert.deepEqual(
+    await r.restoreSession('p1--main', { sessionId: SESSION, cwd: '/w/p1', engine: 'pi', from: 0, data: data.toString('base64'), done: true }),
+    { restored: true, sessionId: SESSION, size: data.length },
+  );
+  // Recorded as pi's session, never as a Claude one this box would offer to Claude.
+  assert.equal(r.readSession('p1--main').engine, 'pi');
+  assert.equal(r.readSession('p1--main').sessionId, SESSION);
+  assert.equal(findTranscript(home, SESSION), null, 'nothing is written into Claude Code\'s session store');
+  // pi's own store, in the checkout's directory: --session-id finds it there and pi reads the conversation.
+  const piDir = path.join(home, '.pi/agent/sessions', piSessionSlug('/w/p1'));
+  const piFile = path.join(piDir, fs.readdirSync(piDir).find(n => n.endsWith(`_${SESSION}.jsonl`)));
+  const piLines = fs.readFileSync(piFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(Object.keys(piLines[0]).sort(), ['cwd', 'id', 'timestamp', 'type', 'version']);
+  assert.equal(piLines[0].id, SESSION);
+  assert.equal(piLines[0].cwd, '/w/p1');
+  const piEntries = piHistoryEntries(fs.readFileSync(piFile, 'utf8'));
+  assert.deepEqual(piEntries.map(e => e.type), ['user', 'assistant', 'user', 'assistant']);
+  assert.ok(piEntries[1].message.content.some(c => c.type === 'tool_use' && c.id === 'call-1' && c.name === 'write'));
+  assert.deepEqual(piEntries[2].message.content[0], { type: 'tool_result', tool_use_id: 'call-1', content: 'Successfully wrote a.txt', is_error: false });
+  // The orchestrator's kept copy is the store's bytes, so its next pull continues after them.
+  assert.equal(fs.readFileSync(path.join(home, '.termag/chats/sessions/pi', `${SESSION}.jsonl`), 'utf8'), lines);
+  const h = await r.history('p1--main');
+  assert.equal(h.sessionId, SESSION);
+  assert.equal(h.engine, 'pi');
+  assert.deepEqual(h.entries.map(e => e.type), ['user', 'assistant', 'user', 'assistant']);
+  // The next turn is the restored session on pi, not a new one on another engine.
+  const { turnId } = await r.sendMessage(job('and now?'));
+  const meta = metaOf(b, turnId);
+  assert.equal(meta.engine, 'pi');
+  assert.equal(meta.resumed, true);
+  assert.ok(meta.args.includes(SESSION), '--session-id <the restored session>');
 });
 
 test('pi turn: a renamed checkout\'s session file moves with it before --session-id looks it up', async () => {

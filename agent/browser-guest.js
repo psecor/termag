@@ -415,6 +415,20 @@ function shadowOf(ip, port, pub, cwd, listeners, inside) {
 }
 
 /**
+ * The "is this process the checkout's" test: insideDir (deps' or the real
+ * one), and with `deps.excludeWorktrees` never inside `<dir>/.worktrees`,
+ * where a project's main checkout holds its other workstreams (portOwnership
+ * draws the same line). An attach grant's dir is the project's main checkout,
+ * so without this a workstream's rspack under .worktrees/ would count as the
+ * granted stack's. Browser panes keep plain insideDir.
+ */
+function checkoutInside(deps = {}) {
+  const inside = deps.insideDir || insideDir;
+  if (!deps.excludeWorktrees) return inside;
+  return (child, dir) => inside(child, dir) && !inside(child, path.join(dir, '.worktrees'));
+}
+
+/**
  * Of a slot's origins, the ones this workstream's checkout actually serves.
  * The front door is checked already; for each other one, whoever publishes or
  * listens on it must be this checkout's: a Docker publisher whose compose
@@ -423,14 +437,18 @@ function shadowOf(ip, port, pub, cwd, listeners, inside) {
  * it (webapp's dev server listens on every address, `*:30N2`, so another
  * workstream's stray process on this slot's port would otherwise be reached).
  * An origin whose listener is someone else's, or can't be told, is dropped;
- * one nothing listens on yet is kept (there is nothing to reach).
+ * one nothing listens on yet is kept (there is nothing to reach), unless
+ * `deps.requireListener` (an attach grant's check, grant-guard.js, which
+ * must not admit a port someone could bind after the look). With
+ * `deps.excludeWorktrees` (the grant's check too), a process under
+ * `<cwd>/.worktrees/` is not this checkout's (checkoutInside).
  * `{ origins, dropped: [{ origin, why }] }`.
  */
 async function ownedOrigins(slot, cwd, deps = {}) {
   const publisher = deps.dockerPublisher || dockerPublisher;
   const same = deps.sameDir || sameDir;
   const listeners = deps.listenersOn || listenersOn;
-  const inside = deps.insideDir || insideDir;
+  const inside = checkoutInside(deps);
   const origins = [];
   const dropped = [];
   for (const origin of slot.origins) {
@@ -446,7 +464,11 @@ async function ownedOrigins(slot, cwd, deps = {}) {
       continue;
     }
     const found = listeners(host, port);
-    if (found.length === 0) { origins.push(origin); continue; }
+    if (found.length === 0) {
+      if (deps.requireListener) dropped.push({ origin, why: 'nothing listens on it' });
+      else origins.push(origin);
+      continue;
+    }
     const theirs = found.find((l) => !l.cwd || !inside(l.cwd, cwd));
     if (theirs) dropped.push({ origin, why: theirs.pid === null ? 'its listener is not this user\'s' : `pid ${theirs.pid} runs outside the checkout` });
     else origins.push(origin);
@@ -619,7 +641,7 @@ async function resolveRecipe(recipe, cwd, deps = {}) {
   if (!same(front.workingDir, path.join(cwd, 'dev-stack'))) {
     return { ok: false, reason: 'other-workstream', ...(isPlainAbsolutePath(front.workingDir) ? { holder: front.workingDir } : {}) };
   }
-  if (shadowOf(slot.ip, slot.frontPort, front, cwd, deps.listenersOn || listenersOn, deps.insideDir || insideDir)) return { ok: false, reason: 'other-workstream' };
+  if (shadowOf(slot.ip, slot.frontPort, front, cwd, deps.listenersOn || listenersOn, checkoutInside(deps))) return { ok: false, reason: 'other-workstream' };
   const owned = await ownedOrigins(slot, cwd, deps);
   return { ok: true, origins: owned.origins, primaryUrl: slot.primaryUrl, ...(owned.dropped.length ? { dropped: owned.dropped } : {}) };
 }

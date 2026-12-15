@@ -28,6 +28,8 @@ const fs = require('fs');
 const path = require('path');
 
 const CAPABILITY = 'chat-confined-mcp-v1';
+/** The modes that keep every broker connector (chat-runner.js isOpenMode): an owner-trusted tree's, and auto. */
+const OPEN_MODES = new Set(['bypassPermissions', 'auto']);
 const RECORD = '.config/termag/mcp.json';
 const MAX_RECORD_BYTES = 256 * 1024;
 // Claude Code's own config, which a bypassPermissions turn loads; it holds a long history, so it may be large.
@@ -166,7 +168,9 @@ function turnMcp(home, mode, brokerMcp, paths, { loadsCheckoutConfig }, fsImpl =
   if (brokerMcp.connectors !== 'owner') return null;
   const all = brokerServers(home, brokerMcp.broker, paths, fsImpl);
   const allowed = brokerMcp.allow.filter(r => Object.prototype.hasOwnProperty.call(all, ruleServer(r)));
-  const keep = mode === 'dontAsk' ? new Set(allowed.map(ruleServer)) : new Set(Object.keys(all));
+  // Every connector only for an open mode (an owner-trusted tree, auto): any other turn, a read-only or review one
+  // (chat-runner.js ASKING_MODE) or a mode this doesn't know, keeps only the connectors it was let reach.
+  const keep = OPEN_MODES.has(mode) ? new Set(Object.keys(all)) : new Set(allowed.map(ruleServer));
   const servers = {};
   for (const name of Object.keys(all)) if (keep.has(name)) servers[name] = all[name];
   if (!Object.keys(servers).length) return null;
@@ -174,11 +178,21 @@ function turnMcp(home, mode, brokerMcp, paths, { loadsCheckoutConfig }, fsImpl =
   return { servers, allow: allowed.filter(kept), deny: brokerMcp.deny.filter(kept) };
 }
 
+/** Only the validated broker entries go in Codex's generated user config. */
+function codexMcpConfig(servers) {
+  return Object.keys(servers).sort().map(name => {
+    const server = servers[name];
+    const tools = server.enabledTools ? `enabled_tools = ${JSON.stringify(server.enabledTools)}\n` : '';
+    return `[mcp_servers.${JSON.stringify(name)}]\nurl = ${JSON.stringify(server.url)}\nhttp_headers_helper = ${JSON.stringify(server.headersHelper)}\n${tools}`;
+  }).join('\n');
+}
+
 module.exports = {
   CAPABILITY,
   TOOL_SEARCH,
   brokerMcpOf,
   brokerServers,
+  codexMcpConfig,
   claudeJsonBrokerNames,
   recordedConnectors,
   turnMcp,

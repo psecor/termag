@@ -257,7 +257,7 @@ function createGroupTracker({ request = null } = {}) {
  * run had when it failed: the browser's fallback is made from those, so it is
  * the same live and on a reload.
  */
-function readHeadings(file, fsImpl = fs) {
+function readHeadings(file, fsImpl = fs, sourceRoute) {
   let text = '';
   try { text = fsImpl.readFileSync(file, 'utf8'); } catch { return {}; }
   const out = {};
@@ -266,15 +266,16 @@ function readHeadings(file, fsImpl = fs) {
     let r;
     try { r = JSON.parse(line); } catch { continue; }
     if (!r || typeof r.runKey !== 'string' || Object.prototype.hasOwnProperty.call(out, r.runKey)) continue;
+    if (sourceRoute !== undefined && (r.sourceRoute ?? 'claude-haiku') !== sourceRoute) continue;
     if (typeof r.heading === 'string' && r.heading) out[r.runKey] = { heading: r.heading };
     else if (r.failed === true) out[r.runKey] = { failed: true, ...(Number.isInteger(r.calls) ? { calls: r.calls } : {}) };
   }
   return out;
 }
 
-/** The heading kept last, for the next group's `previous`; null for none. */
-function lastHeading(file, fsImpl = fs) {
-  const all = Object.values(readHeadings(file, fsImpl)).filter(r => r.heading);
+/** The heading kept last on this route, for the next group's `previous`; null for none. */
+function lastHeading(file, fsImpl = fs, sourceRoute) {
+  const all = Object.values(readHeadings(file, fsImpl, sourceRoute)).filter(r => r.heading);
   return all.length ? all[all.length - 1].heading : null;
 }
 

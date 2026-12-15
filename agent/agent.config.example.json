@@ -3,8 +3,10 @@
   "termag_url": "wss://your-domain.example.com/termag/ws/agent",
   "token": "paste-your-agent-token-here",
   "reconnect_interval_seconds": 5,
-  "_comment_path_remap": "Optional. Rewrite incoming /home/<user>/... paths from the backend. Useful on macOS where home dirs live under /Users/. Example: { \"/home/psecor\": \"/Users/psecor\" }",
+  "_comment_path_remap": "Optional. Rewrite incoming /home/<user>/... paths from the backend. Useful on macOS where home dirs live under /Users/. Example: { \"/home/ada\": \"/Users/ada\" }",
   "path_remap": {},
   "_comment_warm": "Optional. True on a warm-pool box that has no owner yet; reported to the backend in the agent's hello frame. Absent means false.",
-  "warm": false
+  "warm": false,
+  "_comment_state_dir": "Optional. Where the agent keeps chats, turns, chat-* folders and asks: absolute or ~/. Absent means ~/.termag. A second agent on the same box (scripts/stage) needs its own.",
+  "state_dir": null
 }

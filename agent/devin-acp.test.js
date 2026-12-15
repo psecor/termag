@@ -198,7 +198,7 @@ test('argv, environment, options and ids', () => {
   const ok = ['--devin', '/d', '--tier', 'read', '--cwd', '/ws', '--sessions', '/s', '--home', '/h'];
   assert.deepEqual(parseArgs(ok), { devin: '/d', tier: 'read', cwd: '/ws', sessions: '/s', home: '/h' });
   assert.throws(() => parseArgs(['--devin', '/d', '--tier', 'read', '--cwd', '/ws', '--sessions', '/s']), /own --home/);
-  assert.throws(() => parseArgs([...ok.slice(0, 2), '--tier', 'auto', ...ok.slice(4)]), /read or full/);
+  assert.throws(() => parseArgs([...ok.slice(0, 2), '--tier', 'auto', ...ok.slice(4)]), /read, approve or full/);
   assert.throws(() => parseArgs([...ok, '--session', 'not-prefixed']), /devin- session id/);
   assert.throws(() => parseArgs([...ok, '--session', 'devin-untagged-name']), /devin- session id/);
   assert.throws(() => parseArgs([...ok, '--prompt', 'x']), /bad argument/);

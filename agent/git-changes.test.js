@@ -174,7 +174,7 @@ test("with a branch, reads the repository's worktree on it rather than the check
 });
 
 test('branchArg takes a plain branch name and nothing else', () => {
-  for (const ok of ['main', 'feat/x', 'jonny/pr-info-refresh', 'a.b_c-1']) assert.equal(branchArg(ok), ok);
+  for (const ok of ['main', 'feat/x', 'jo/pr-info-refresh', 'a.b_c-1']) assert.equal(branchArg(ok), ok);
   for (const bad of ['', '-x', 'a b', 'a..b', 'a~1', 'a^', 'a:b', 'x@{1}', 'a\0b', 42, null, 'x'.repeat(256)]) assert.equal(branchArg(bad), null, String(bad));
 });
 

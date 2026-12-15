@@ -436,3 +436,24 @@ test('a real cursor turn that fails before its stream: cursor-agent\'s stderr is
   assert.equal(fs.existsSync(state), false);
   assert.equal(fs.existsSync(transcriptDir), false);
 });
+
+test('Cursor sees demo voice only in the eligible turn notice', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-voice-'));
+  const bin = path.join(home, 'cursor-agent');
+  fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
+  const b = box();
+  const r = cursorRunner(home, b, bin);
+  const { stripNotice } = require('./box-notice');
+  const text = 'Walk me through the feature.';
+  const first = await r.sendMessage(job(text, { demoVoiceContext: 'a'.repeat(32) }));
+  const { dir, meta } = b.procs.get(first.turnId);
+  const prompt = fs.readFileSync(path.join(dir, 'prompt.txt'), 'utf8');
+  assert.match(prompt, /narrated-demo\.md/);
+  assert.match(prompt, /Set the requested language in the recipe before checking eligibility/);
+  assert.equal(stripNotice(prompt), text);
+  assert.equal(meta.text, text);
+  b.finish(first.turnId, SESSION);
+  await poll(r);
+  const second = await r.sendMessage(job(text, { demoVoiceContext: 'demo_voice_disabled_for_this_job' }));
+  assert.doesNotMatch(fs.readFileSync(path.join(b.procs.get(second.turnId).dir, 'prompt.txt'), 'utf8'), /narrated-demo\.md/);
+});

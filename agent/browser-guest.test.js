@@ -179,6 +179,16 @@ test('ownedOrigins: only what this checkout serves; another\'s, or an owner it c
   const deps = (over) => ({ sameDir: (a, b) => a === b, insideDir: (c, d) => c === d || c.startsWith(`${d}/`), dockerPublisher: async () => none, listenersOn: () => [], ...over });
   // Nothing listening yet: kept; the front door is never asked again.
   assert.deepEqual(await ownedOrigins(slot, '/w', deps()), { origins: slot.origins, dropped: [] });
+  // A process under the checkout's .worktrees/ is another workstream's for a grant (excludeWorktrees); a pane keeps it as before.
+  const inWorktree = { listenersOn: (_h, p) => (p === 3012 ? [{ pid: 7, cwd: '/w/.worktrees/other' }] : []) };
+  assert.deepEqual((await ownedOrigins(slot, '/w', deps(inWorktree))).dropped, []);
+  assert.deepEqual((await ownedOrigins(slot, '/w', deps({ ...inWorktree, excludeWorktrees: true }))).dropped, [{ origin: '127.0.0.2:3012', why: 'pid 7 runs outside the checkout' }]);
+  assert.deepEqual((await ownedOrigins(slot, '/w', deps({ listenersOn: (_h, p) => (p === 3012 ? [{ pid: 7, cwd: '/w/static' }] : []), excludeWorktrees: true }))).dropped, []);
+  // An attach grant's look (requireListener): nothing listening is dropped, the front door still kept.
+  assert.deepEqual(await ownedOrigins(slot, '/w', deps({ requireListener: true })), {
+    origins: ['127.0.0.2:80'],
+    dropped: [{ origin: '127.0.0.2:3012', why: 'nothing listens on it' }, { origin: '127.0.0.2:8765', why: 'nothing listens on it' }],
+  });
   // Docker: this checkout's stack kept, another's left out.
   let r = await ownedOrigins(slot, '/w', deps({ dockerPublisher: on8765('/other/dev-stack') }));
   assert.deepEqual(r.dropped, [{ origin: '127.0.0.2:8765', why: 'published by another checkout' }]);

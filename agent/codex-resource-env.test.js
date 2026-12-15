@@ -81,3 +81,13 @@ test('carries the pane\'s Project files and My files from the RPC\'s files, each
   assert.equal(env.TERMAG_MY_FILES, 'ana-my-files');
 });
 
+
+test('spaceMemory: true (codex-pane-space-memory-enabled) becomes the bridge\'s TERMAG_PANE_SPACE_MEMORY=1; anything else, nothing', () => {
+  assert.deepEqual(codexResourceEnv({ project: 'web', workstream: 'main', spaceMemory: true }),
+    { TERMAG_PROJECT: 'web', TERMAG_WORKSTREAM: 'main', TERMAG_PANE_SPACE_MEMORY: '1' });
+  assert.deepEqual(codexResourceEnv({ spaceMemory: true }), { TERMAG_PANE_SPACE_MEMORY: '1' });
+  for (const spaceMemory of [false, 'true', 1, undefined]) assert.deepEqual(codexResourceEnv({ spaceMemory }), {});
+  // An agent started with it on (or a bridge's own env) never hands it to a pane whose start did not ask.
+  assert.equal(codexBridgeEnv({ TERMAG_PANE_SPACE_MEMORY: '1', HOME: '/h' }, codexResourceEnv({})).TERMAG_PANE_SPACE_MEMORY, undefined);
+  assert.equal(codexBridgeEnv({ HOME: '/h' }, codexResourceEnv({ spaceMemory: true })).TERMAG_PANE_SPACE_MEMORY, '1');
+});

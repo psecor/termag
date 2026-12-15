@@ -23,6 +23,16 @@
  *   untracked     how many untracked files (counts only, never names)
  *   lastCommitAt  HEAD's committer time, ISO
  *   origin        `git remote get-url origin`
+ *
+ * With `opts.unavailable` (a caller that asks for it: the PR lanes, which
+ * read every workstream on each /prs load), a directory that is gone or is
+ * not a checkout answers `{ unavailable: true, reason, detail }` instead of
+ * throwing, `reason` one of `missing` or `not-a-repository`. Those are
+ * states a workstream is expected to be in (its worktree removed, its repo
+ * never cloned), not failures of the read. A branch with no upstream or no
+ * commits yet already reads normally (`upstream`/`head` null). Every other
+ * caller still gets the error: some read a resolved answer without `dirty`
+ * as clean.
  */
 
 const fs = require('fs');
@@ -98,7 +108,35 @@ async function remoteContainsHead(cwd, upstream, deps) {
   }
 }
 
+/** Why `git status` could not read `cwd`, when that is an expected state; null for a real failure. */
+function unavailableReason(err, cwd, exists = fs.existsSync) {
+  const text = `${err && err.stderr ? err.stderr : ''}\n${err && err.message ? err.message : ''}`;
+  if (/cannot change to '.*': No such file or directory/i.test(text) || !exists(cwd)) return 'missing';
+  if (/not a git repository/i.test(text)) return 'not-a-repository';
+  return null;
+}
+
+/** git's first `fatal:` line, without the prefix, for an unavailable answer's `detail`. */
+function gitDetail(err) {
+  const text = String((err && err.stderr) || (err && err.message) || '');
+  const line = text.split('\n').map(l => l.trim()).find(l => /^fatal:/i.test(l)) || text.split('\n')[0] || '';
+  return line.replace(/^fatal:\s*/i, '').slice(0, 300);
+}
+
 async function gitBranchState(cwd, deps, opts = {}) {
+  if (opts.unavailable) {
+    try {
+      return await readBranchState(cwd, deps, opts);
+    } catch (err) {
+      const reason = unavailableReason(err, cwd, deps.exists);
+      if (!reason) throw err;
+      return { unavailable: true, reason, detail: gitDetail(err), branch: null, upstream: null, head: null, origin: null };
+    }
+  }
+  return readBranchState(cwd, deps, opts);
+}
+
+async function readBranchState(cwd, deps, opts = {}) {
   // `status` gets 5 s (it walks the work tree); the ref reads are cheap and get
   // 2 s each, run together, so the whole answer stays inside the backend's
   // 10 s RPC timeout (backend/src/services/prBranches.ts).
@@ -222,4 +260,4 @@ async function gitCheckoutFacts(cwd, deps, opts = {}) {
   return out;
 }
 
-module.exports = { gitBranchState, gitCheckoutFacts, parseStatusV2, parseWorktreeList };
+module.exports = { unavailableReason, gitBranchState, gitCheckoutFacts, parseStatusV2, parseWorktreeList };

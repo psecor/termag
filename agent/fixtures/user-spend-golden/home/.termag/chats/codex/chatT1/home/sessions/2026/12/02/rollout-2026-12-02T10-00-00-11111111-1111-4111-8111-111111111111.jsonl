@@ -1,0 +1,6 @@
+{"timestamp": "2026-12-02T10:00:00.000Z", "type": "session_meta", "payload": {"id": "11111111-1111-4111-8111-111111111111", "cwd": "/home/u/.termag/subagent/threads/T1/repo", "originator": "codex_app_server", "cli_version": "0.170.0", "model_provider": "amazon-bedrock-runtime"}}
+{"timestamp": "2026-12-02T10:00:00.100Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}}
+{"timestamp": "2026-12-02T10:00:00.200Z", "type": "turn_context", "payload": {"cwd": "/home/u/.termag/subagent/threads/T1/repo", "model": "us.openai.gpt-6.2-sol"}}
+{"timestamp": "2026-12-02T10:00:00.300Z", "type": "event_msg", "payload": {"type": "token_count", "info": null, "rate_limits": {}}}
+{"timestamp": "2026-12-02T10:00:05.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 200000, "cached_input_tokens": 100000, "output_tokens": 10000, "reasoning_output_tokens": 0, "total_tokens": 210000}}}}
+{"timestamp": "2026-12-02T10:01:05.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 300000, "cached_input_tokens": 200000, "output_tokens": 20000, "reasoning_output_tokens": 0, "total_tokens": 320000}}}}

@@ -269,7 +269,30 @@ function createDevinNormalizer({ now = () => Date.now(), turnTag = randomUUID().
         const t = track({ ...obj(e.toolCall), toolCallId: id });
         if (!t || t.tool.resulted) return [];
         t.tool.resulted = true;
-        return [...flushWords(), ...useTool(id, t.tool), toolResult(id, 'Denied: termag runs this turn read-only (no edits, no commands)', true)];
+        // The approve tier denies only what came before it could ask the person (devin-acp.js `ready`).
+        const why = e.tier === 'approve' ? "Denied: it asked before termag could put it to you" : 'Denied: termag runs this turn read-only (no edits, no commands)';
+        return [...flushWords(), ...useTool(id, t.tool), toolResult(id, why, true)];
+      }
+      // The approve tier's requests and answers (devin-acp.js, chat-approvals.js): the chat's Allow/Deny card. A deny
+      // ends the tool call it was about, which Devin may never report again, with why.
+      if (e.termag === 'approval') {
+        const ev = obj(e.event);
+        if (ev.type === 'permission-request' && str(ev.id)) {
+          // What the request is about, so a deny can draw the tool call even if Devin never sent it.
+          if (str(e.toolCallId)) track({ ...obj(e.toolCall), toolCallId: e.toolCallId });
+          return [...flushWords(), ev];
+        }
+        if (ev.type !== 'permission-answer' || !str(ev.id)) return [];
+        const id = str(e.toolCallId);
+        const t = !ev.allow && id ? track({ toolCallId: id }) : null;
+        if (!t || t.tool.resulted) return [...flushWords(), ev];
+        t.tool.resulted = true;
+        const why = ev.by === 'timeout' ? 'Denied: no answer came in time'
+          : ev.by === 'person' ? 'Denied by you in the chat'
+            : ev.by === 'oversize' ? 'Denied: too large to show you in the chat'
+              : ev.by === 'unseen' ? 'Denied: it showed nothing to put to you'
+                : ev.by === 'always-only' ? 'Denied: it could only be allowed for good, not once' : 'Denied: the turn stopped first';
+        return [...flushWords(), ev, ...useTool(id, t.tool), toolResult(id, why, true)];
       }
       if (e.termag === 'result') {
         const r = resultOf(e.stopReason);

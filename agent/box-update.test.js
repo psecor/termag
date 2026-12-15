@@ -1,7 +1,7 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { CAPABILITIES, BOX_UPDATE_UNIT, readCheckoutCommit, readCheckoutCommitDate, boxUpdateUnitLoaded, startBoxUpdate } = require('./box-update');
+const { CAPABILITIES, BOX_UPDATE_UNIT, readCheckoutCommit, readCheckoutCommitDate, boxUpdateUnitLoaded, startBoxUpdate, migrateMarkerPath } = require('./box-update');
 
 const SHA = 'a3f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c0';
 
@@ -16,7 +16,7 @@ function fakeExec(answer) {
 }
 
 test('the agent announces the box-update capability', () => {
-  assert.deepEqual(CAPABILITIES, ['box-update-v1']);
+  assert.deepEqual(CAPABILITIES, ['box-update-v1', 'box-update-migrate-v1']);
 });
 
 const CHECKOUT = '/home/ada/src/termag';
@@ -71,6 +71,61 @@ test('startBoxUpdate starts the unit without blocking and says so', async () => 
   assert.ok(calls[0].opts.timeout > 0, 'bounded');
 });
 
+test('startBoxUpdate with migrate leaves a marker for the unit, and takes it back when the start fails', async () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bu-'));
+  const env = { XDG_RUNTIME_DIR: dir };
+  const marker = migrateMarkerPath(env, 1000);
+  assert.equal(marker, path.join(dir, 'termag', 'box-update-migrate'));
+  const ok = fakeExec(async () => { assert.ok(fs.existsSync(marker), 'the marker is there before the unit starts'); return { stdout: '' }; });
+  await startBoxUpdate(ok.exec, { migrate: true, env });
+  assert.ok(fs.existsSync(marker));
+  fs.unlinkSync(marker);
+  await startBoxUpdate(ok.exec.bind(null), { env }).catch(() => {});
+  assert.ok(!fs.existsSync(marker), 'a plain start leaves no marker');
+  const bad = fakeExec(async () => { throw new Error('boom'); });
+  await assert.rejects(startBoxUpdate(bad.exec, { migrate: true, env }), /could not start/);
+  assert.ok(!fs.existsSync(marker), 'a failed start leaves no marker');
+});
+
+test('startBoxUpdate with migrate leaves no marker when a run is already in flight', async () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bu-'));
+  const env = { XDG_RUNTIME_DIR: dir };
+  const marker = migrateMarkerPath(env, 1000);
+  for (const state of ['active', 'activating']) {
+    const calls = [];
+    const exec = async (cmd, args) => {
+      calls.push(args.join(' '));
+      if (args.includes('is-active')) return { stdout: `${state}\n` };
+      return { stdout: '' };
+    };
+    const r = await startBoxUpdate(exec, { migrate: true, env });
+    assert.equal(r.ok, true);
+    assert.ok(!fs.existsSync(marker), `no marker while the unit is ${state}`);
+    assert.ok(calls.some((c) => /start/.test(c) && !/is-active/.test(c)), 'it still asks for the start');
+  }
+});
+
+test('startBoxUpdate reads a running oneshot from the failed is-active (exit 3, stdout activating)', async () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bu-'));
+  const env = { XDG_RUNTIME_DIR: dir };
+  const marker = migrateMarkerPath(env, 1000);
+  const exec = async (cmd, args) => {
+    if (args.includes('is-active')) { const e = new Error('Command failed: systemctl'); e.code = 3; e.stdout = 'activating\n'; throw e; }
+    return { stdout: '' };
+  };
+  await startBoxUpdate(exec, { migrate: true, env });
+  assert.ok(!fs.existsSync(marker), 'no marker while the oneshot is activating');
+  const inactive = async (cmd, args) => {
+    if (args.includes('is-active')) { const e = new Error('Command failed: systemctl'); e.code = 3; e.stdout = 'inactive\n'; throw e; }
+    return { stdout: '' };
+  };
+  await startBoxUpdate(inactive, { migrate: true, env });
+  assert.ok(fs.existsSync(marker), 'an inactive unit gets the marker');
+});
+
 test('a box without the unit yet gets a clear error, other failures the last systemctl line', async () => {
   const missing = fakeExec(async () => {
     const e = new Error('Command failed: systemctl');
@@ -98,4 +153,32 @@ test('readCheckoutCommitDate asks git for the committer date of HEAD and returns
   assert.equal(await readCheckoutCommitDate(bad.exec, CHECKOUT), null);
   const thrown = fakeExec(async () => { throw new Error('ENOENT'); });
   assert.equal(await readCheckoutCommitDate(thrown.exec, CHECKOUT), null);
+});
+
+const os = require('node:os');
+const fsp = require('node:fs');
+const nodePath = require('node:path');
+const { connectedUrlPath, connectedUrl, recordConnectedUrl } = require('./box-update');
+
+test('the connected URL is recorded without its query, atomically, mode 0600', () => {
+  const dir = fsp.mkdtempSync(nodePath.join(os.tmpdir(), 'agent-url-'));
+  const file = nodePath.join(dir, 'termag', 'agent-url');
+  try {
+    assert.equal(recordConnectedUrl('wss://orch.example.test/termag/ws/agent?token=secret', { env: { TERMAG_AGENT_URL_FILE: file } }), file);
+    assert.equal(fsp.readFileSync(file, 'utf8'), 'wss://orch.example.test/termag/ws/agent\n');
+    assert.equal(fsp.statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(fsp.readdirSync(nodePath.dirname(file)), ['agent-url'], 'no temp file left');
+    recordConnectedUrl('ws://127.0.0.1:3040/termag/ws/agent', { env: { TERMAG_AGENT_URL_FILE: file } });
+    assert.equal(fsp.readFileSync(file, 'utf8'), 'ws://127.0.0.1:3040/termag/ws/agent\n', 'a restart overwrites it');
+  } finally {
+    fsp.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the URL file sits in the runtime directory, and a failed write is null, never a throw', () => {
+  assert.equal(connectedUrlPath({ XDG_RUNTIME_DIR: '/run/user/7' }, 7), '/run/user/7/termag/agent-url');
+  assert.equal(connectedUrlPath({}, 9), '/run/user/9/termag/agent-url');
+  assert.equal(connectedUrl('wss://h/p?x=1'), 'wss://h/p');
+  const broken = { mkdirSync() { throw new Error('read-only'); }, unlinkSync() {} };
+  assert.equal(recordConnectedUrl('wss://h/p', { env: {}, uid: 1, fsImpl: broken }), null);
 });

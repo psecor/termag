@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
-const { childEnv, closingEvents, reportedExit, createLiveTracker, createMcpReloader, interruptLine, isMcpReloadReply, mcpReloadLine, pendingInbox, pendingInterrupts, runLive, sawResult, sessionIdFrom, userLine } = require('./chat-turn');
+const { childEnv, closingEvents, reportedExit, createLiveTracker, createMcpReloader, interruptLine, isMcpReloadReply, mcpReloadLine, pendingInbox, pendingInterrupts, runLive, sawResult, sessionIdFrom, stateRecord, userLine } = require('./chat-turn');
 
 test('closing: a failure without a result says why, every turn ends with turn-end', () => {
   assert.deepEqual(closingEvents({ code: 0, signal: null, result: true }), [{ type: 'turn-end', exitCode: 0, signal: null }]);
@@ -54,18 +54,35 @@ test('child env: no tmux variables, the agent\'s PATH', () => {
   assert.equal(turn.TERMAG_PROJECT_ID, 'proj1');
   assert.equal(turn.TERMAG_WORKSTREAM, 'main');
   assert.equal(turn.LD_PRELOAD, undefined);
+  const automation = childEnv({ HOME: '/h' }, '/p', null, { TERMAG_AUTOMATION_ID: 'auto1' });
+  assert.equal(automation.TERMAG_AUTOMATION_ID, 'auto1');
   // Its Project files and My files (project-files-v1) reach the engine, so `termag space` defaults to them.
   const files = childEnv({ HOME: '/h' }, '/p', null, { TERMAG_SPACE: 'ana-termag', TERMAG_MY_FILES: 'ana-my-files' });
   assert.equal(files.TERMAG_SPACE, 'ana-termag');
   assert.equal(files.TERMAG_MY_FILES, 'ana-my-files');
   // The turn's kind replaces one the agent's own environment carried.
   assert.equal(childEnv({ TERMAG_SESSION_KIND: 'interactive' }, '/p', null, { TERMAG_SESSION_KIND: 'chat' }).TERMAG_SESSION_KIND, 'chat');
+  // The turn's model and effort reach the engine for termag-pr-body's marker; the agent's own never do.
+  const marked = childEnv({ TERMAG_MODEL: 'stale', TERMAG_EFFORT: 'max' }, '/p', null, { TERMAG_MODEL: 'claude-opus-5-5' });
+  assert.equal(marked.TERMAG_MODEL, 'claude-opus-5-5');
+  assert.equal(marked.TERMAG_EFFORT, undefined);
   // An engine's own folders (a confined Cursor turn's HOME, its config folder): absolute paths, those two names only.
   const cursor = childEnv({ HOME: '/h' }, '/p', null, null, { HOME: '/h/.termag/chats/cursor-homes/k', CURSOR_CONFIG_DIR: '/h/.termag/chats/cursor-config/k', LD_PRELOAD: '/evil.so' });
   assert.equal(cursor.HOME, '/h/.termag/chats/cursor-homes/k');
   assert.equal(cursor.CURSOR_CONFIG_DIR, '/h/.termag/chats/cursor-config/k');
   assert.equal(cursor.LD_PRELOAD, undefined);
   assert.equal(childEnv({ HOME: '/h' }, '/p', null, null, { HOME: 'relative' }).HOME, '/h');
+});
+
+test('child env carries only the current job parent and only to engines that consume it', () => {
+  const traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+  const ambient = { TRACEPARENT: 'old', TRACESTATE: 'vendor=old', TERMAG_TRACEPARENT: 'old', HOME: '/h' };
+  const starting = (engine, parent) => childEnv(ambient, null, null, null, null, { engine, traceparent: parent });
+  assert.deepEqual(starting('claude', traceparent), { HOME: '/h', TRACEPARENT: traceparent });
+  assert.deepEqual(starting('pi', traceparent), { HOME: '/h', TERMAG_TRACEPARENT: traceparent });
+  assert.deepEqual(starting('cursor', traceparent), { HOME: '/h' });
+  assert.deepEqual(starting('claude', 'invalid'), { HOME: '/h' });
+  assert.deepEqual(starting('pi', undefined), { HOME: '/h' });
 });
 
 test('a real turn: prompt on stdin, the log framed, the session id kept, exit written', () => {
@@ -90,6 +107,23 @@ printf '{"type":"result","is_error":false}\\n'
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'exit'), 'utf8')), { code: 0, signal: null });
 });
 
+test('the chat-edit lease outlives the turn: the state write keeps queueHoldUntil (chat-queue-edit-v1)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-'));
+  const bin = path.join(dir, 'claude');
+  fs.writeFileSync(bin, `#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"sess-lease-aaaa"}\n'
+printf '{"type":"result","is_error":false}\n'
+`, { mode: 0o755 });
+  const state = path.join(dir, 'state.json');
+  fs.writeFileSync(state, JSON.stringify({ sessionId: 'sess-before-bbbb', cwd: dir, engine: 'claude', queueHoldUntil: 1234567890 }));
+  fs.writeFileSync(path.join(dir, 'prompt.txt'), 'x\n');
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ chatKey: 'k', bin, args: ['-p'], cwd: dir, path: process.env.PATH, text: 'x', resumed: false, stateFile: state }));
+  execFileSync(process.execPath, [path.join(__dirname, 'chat-turn.js'), dir], { env: { ...process.env } });
+  const after = JSON.parse(fs.readFileSync(state, 'utf8'));
+  assert.equal(after.sessionId, 'sess-lease-aaaa');
+  assert.equal(after.queueHoldUntil, 1234567890, 'an edit still open holds the queue across the turn end');
+});
+
 function turnMeta(dir, bin) {
   fs.writeFileSync(path.join(dir, 'prompt.txt'), 'x\n');
   fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ chatKey: 'k', bin, args: [], cwd: dir, path: process.env.PATH, text: 'x' }));
@@ -106,6 +140,31 @@ test('a hangup kills the child and the wrapper exits', async () => {
   assert.ok(fs.existsSync(pidFile));
   wrapper.kill('SIGTERM');
   const code = await new Promise(resolve => wrapper.once('exit', resolve));
+  assert.equal(code, 0);
+  assert.ok(fs.existsSync(path.join(dir, 'exit')));
+});
+
+test('a hangup that arrives as claude.pid is written is handled, so the pid file means the wrapper handles hangups', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-early-hup-'));
+  const bin = path.join(dir, 'claude');
+  fs.writeFileSync(bin, '#!/bin/sh\ntrap "exit 0" TERM\nsleep 30 &\nwait\n', { mode: 0o755 });
+  turnMeta(dir, bin);
+  // The preload sends the wrapper SIGHUP right after it writes claude.pid, as a hangup that lands the moment a poller sees the file.
+  const preload = path.join(dir, 'hup-on-pid.js');
+  fs.writeFileSync(preload, `const fs = require('fs');
+const write = fs.writeFileSync;
+fs.writeFileSync = function (file, ...rest) {
+  const out = write.call(this, file, ...rest);
+  if (String(file).endsWith('claude.pid')) process.kill(process.pid, 'SIGHUP');
+  return out;
+};
+`);
+  const wrapper = spawn(process.execPath, ['-r', preload, path.join(__dirname, 'chat-turn.js'), dir], { stdio: 'ignore' });
+  const [code, signal] = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { wrapper.kill('SIGKILL'); reject(new Error('wrapper did not exit')); }, 8000);
+    wrapper.once('exit', (c, sig) => { clearTimeout(timer); resolve([c, sig]); });
+  });
+  assert.equal(signal, null);
   assert.equal(code, 0);
   assert.ok(fs.existsSync(path.join(dir, 'exit')));
 });
@@ -451,6 +510,44 @@ function fakeLiveChild() {
 
 const tickMs = () => new Promise(r => setTimeout(r, 300));
 
+test('changing a live Claude goal interrupts the current query before sending the native command', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-goal-'));
+  const inbox = path.join(dir, 'inbox');
+  fs.mkdirSync(inbox);
+  fs.writeFileSync(path.join(dir, 'prompt.txt'), '/goal Run the tests');
+  const events = path.join(dir, 'events.jsonl');
+  fs.writeFileSync(events, '');
+  const { child, writes } = fakeLiveChild();
+  t.after(() => {
+    child.emit('exit', 0, null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  runLive(dir, child, events, 0);
+  fs.writeFileSync(path.join(inbox, '000001.json'), JSON.stringify({ text: '/goal clear', goalCommand: true }));
+  await tickMs();
+  assert.deepEqual(writes, [JSON.parse(userLine('/goal Run the tests')), JSON.parse(interruptLine(1)), JSON.parse(userLine('/goal clear'))]);
+  assert.deepEqual(fs.readdirSync(inbox), ['000001.accepted']);
+});
+
+test('a live /goal resume reaches Claude unchanged, as its own native command, after the same interrupt', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-goal-resume-'));
+  const inbox = path.join(dir, 'inbox');
+  fs.mkdirSync(inbox);
+  fs.writeFileSync(path.join(dir, 'prompt.txt'), '/goal Run the tests');
+  const events = path.join(dir, 'events.jsonl');
+  fs.writeFileSync(events, '');
+  const { child, writes } = fakeLiveChild();
+  t.after(() => {
+    child.emit('exit', 0, null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  runLive(dir, child, events, 0);
+  fs.writeFileSync(path.join(inbox, '000001.json'), JSON.stringify({ text: '/goal resume', goalCommand: true }));
+  await tickMs();
+  assert.deepEqual(writes, [JSON.parse(userLine('/goal Run the tests')), JSON.parse(interruptLine(1)), JSON.parse(userLine('/goal resume'))]);
+  assert.deepEqual(fs.readdirSync(inbox), ['000001.accepted']);
+});
+
 // The incident: Claude answers with one background task open; the task ends
 // (tasks: []) and only then does its task_notification wake Claude into a turn
 // of its own, which starts more background tasks and runs on. Closing stdin at
@@ -538,8 +635,110 @@ test('turn-start: a compact turn says so, and any other says nothing', () => {
   assert.equal(turnStartEvent({ text: 'hi', compactWindow: 200000 }).compactWindow, 200000);
   assert.equal('compactWindow' in turnStartEvent({ text: 'hi' }), false);
   assert.equal('compactWindow' in turnStartEvent({ text: 'hi', compactWindow: 'big' }), false);
+  assert.equal(turnStartEvent({ text: 'hi', modelWindow: 1048576 }).modelWindow, 1048576);
+  assert.equal('modelWindow' in turnStartEvent({ text: 'hi' }), false);
+  assert.equal('modelWindow' in turnStartEvent({ text: 'hi', modelWindow: '1M' }), false);
   // Whether the runner asks Haiku for this turn's tool-group headings: the browser waits for one only then.
   assert.equal(turnStartEvent({ text: 'hi', headings: true }).headings, true);
   assert.equal('headings' in turnStartEvent({ text: 'hi' }), false);
   assert.equal('headings' in turnStartEvent({ text: 'hi', headings: true, ask: { runId: 'r' } }), false, 'an ask\'s turn is never headed');
+});
+
+test('childEnv: a guest turn gets no TERMAG_* variable and no GitHub token, inherited or sent', () => {
+  const env = childEnv({ HOME: '/h', TERMAG_TOKEN: 'tmag_x', GH_TOKEN: 'gho', GITHUB_TOKEN: 'ghp', TMUX: 's' }, '/p', '/h/.termag/chat-guest-config/x', { TERMAG_PROJECT_ID: 'p1' }, null, { profile: 'guest' });
+  assert.deepEqual(env, { HOME: '/h', PATH: '/p', CLAUDE_CONFIG_DIR: '/h/.termag/chat-guest-config/x', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' });
+});
+
+test('turn-start carries the box clock as the turn starts, the time the chat stamps beside its message', () => {
+  const { turnStartEvent } = require('./chat-turn');
+  const at = new Date('2026-11-24T18:31:08.000Z');
+  assert.equal(turnStartEvent({ text: 'why?' }, at).at, '2026-11-24T18:31:08.000Z');
+  const now = turnStartEvent({ text: 'why?' }).at;
+  assert.ok(Number.isFinite(Date.parse(now)), 'an ISO time by default');
+});
+
+// chat-context-breakdown-enabled. Once Claude has answered, the turn asks Claude Code for its context
+// breakdown (get_context_usage: no model call), and stdin closes once the answer is in, or after a bounded wait.
+test('a live turn with contextBreakdown asks for Claude\'s breakdown once it has answered, then closes stdin on the reply', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-context-'));
+  fs.writeFileSync(path.join(dir, 'prompt.txt'), 'hi');
+  const events = path.join(dir, 'events.jsonl');
+  fs.writeFileSync(events, '');
+  const log = (...evs) => fs.appendFileSync(events, evs.map(e => `${JSON.stringify(e)}\n`).join(''));
+  let clock = 0;
+  const { child, writes, stdin } = fakeLiveChild();
+  runLive(dir, child, events, 0, { contextBreakdown: true, graceMs: 0, now: () => clock });
+  try {
+    await tickMs();
+    assert.deepEqual(writes.map(w => w.type), ['user'], 'nothing asked before Claude answers');
+    log({ type: 'assistant' }, { type: 'result', result: 'answer' });
+    await tickMs();
+    assert.deepEqual(writes.slice(1), [{ type: 'control_request', request_id: 'termag-context-1', request: { subtype: 'get_context_usage' } }]);
+    assert.equal(stdin.ended, false, 'stdin waits for the answer');
+    // A message before the answer goes in; the next answer asks again.
+    fs.mkdirSync(path.join(dir, 'inbox'));
+    fs.writeFileSync(path.join(dir, 'inbox/000001.json'), JSON.stringify({ text: 'and then?' }));
+    await tickMs();
+    assert.equal(writes[2].message.content, 'and then?');
+    log({ type: 'control_response', response: { subtype: 'success', request_id: 'termag-context-1', response: { categories: [] } } });
+    await tickMs();
+    assert.equal(stdin.ended, false, 'the message is still being answered');
+    log({ type: 'assistant' }, { type: 'result', result: 'answer 2' });
+    await tickMs();
+    assert.equal(writes[3].request_id, 'termag-context-2');
+    log({ type: 'control_response', response: { subtype: 'success', request_id: 'termag-context-2', response: { categories: [] } } });
+    await tickMs();
+    assert.equal(stdin.ended, true, 'closed once the reply is in');
+    assert.equal(writes.length, 4);
+  } finally { child.emit('exit', 0, null); }
+});
+
+test('a live turn closes stdin after the wait when Claude never answers the breakdown, and never asks without contextBreakdown', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-context-wait-'));
+  fs.writeFileSync(path.join(dir, 'prompt.txt'), 'hi');
+  const events = path.join(dir, 'events.jsonl');
+  fs.writeFileSync(events, '');
+  let clock = 0;
+  const { child, writes, stdin } = fakeLiveChild();
+  runLive(dir, child, events, 0, { contextBreakdown: true, contextWaitMs: 3000, graceMs: 0, now: () => clock });
+  try {
+    fs.appendFileSync(events, `${JSON.stringify({ type: 'result', result: 'answer' })}\n`);
+    await tickMs();
+    assert.equal(writes[1].request.subtype, 'get_context_usage');
+    clock += 2999;
+    await tickMs();
+    assert.equal(stdin.ended, false);
+    clock += 1;
+    await tickMs();
+    assert.equal(stdin.ended, true, 'an older Claude Code that never answers holds stdin no longer than the wait');
+  } finally { child.emit('exit', 0, null); }
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-context-off-'));
+  fs.writeFileSync(path.join(dir2, 'prompt.txt'), 'hi');
+  const events2 = path.join(dir2, 'events.jsonl');
+  fs.writeFileSync(events2, `${JSON.stringify({ type: 'result', result: 'answer' })}\n`);
+  const off = fakeLiveChild();
+  runLive(dir2, off.child, events2, 0, { graceMs: 0 });
+  try {
+    await tickMs();
+    await tickMs();
+    assert.deepEqual(off.writes.map(w => w.type), ['user']);
+    assert.equal(off.stdin.ended, true);
+  } finally { off.child.emit('exit', 0, null); }
+});
+
+// A native Claude-through-Bedrock PDF session holds document blocks the desktop's import cannot carry (claimT3), so
+// its marker belongs to the session: a later text turn that resumes it keeps it, and a new session drops it
+// (Cursor on #2366).
+test('stateRecord: a PDF marker goes with the session, surviving a later text turn that resumes it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-turn-pdf-'));
+  const stateFile = path.join(dir, 'state.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ sessionId: 'sess-pdf', cwd: '/w/p1', engine: 'codex', claudePdf: true }));
+  // A text follow-up on the same session: the marker stays, or the desktop adopts a thread with document blocks.
+  assert.equal(stateRecord('sess-pdf', { cwd: '/w/p1', engine: 'codex', stateFile }).claudePdf, true);
+  // A turn that names another session drops it with the session it described.
+  assert.equal(stateRecord('sess-new', { cwd: '/w/p1', engine: 'codex', stateFile }).claudePdf, undefined);
+  // A PDF turn's own record writes it, whatever the file said; no state file never invents one.
+  assert.equal(stateRecord('sess-new', { cwd: '/w/p1', engine: 'codex', stateFile, claudePdf: true }).claudePdf, true);
+  assert.equal(stateRecord('sess-x', { cwd: '/w/p1', engine: 'claude' }).claudePdf, undefined);
 });

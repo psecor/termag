@@ -53,9 +53,14 @@ function sniffAttachmentMime(buf) {
   return sniffImageMime(buf) || (isPdf(buf) ? PDF : null);
 }
 
-/** Where a chat's images live, as the `~/` path the browser asks read-image for. */
-function homePath(chatKey, id, mediaType) {
-  return `~/${IMAGES_ROOT}/${chatKey}/${id}.${EXT[mediaType]}`;
+/**
+ * Where a chat's images live, as the path the browser asks read-image for: `~/` under the home, else absolute.
+ * `root` is the store's folder (state-dir.js), `~/.termag/chat-images` by default.
+ */
+function homePath(chatKey, id, mediaType, { home = null, root = null } = {}) {
+  const rel = home && root ? path.relative(home, root) : IMAGES_ROOT;
+  const base = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? `~/${rel}` : root;
+  return `${base}/${chatKey}/${id}.${EXT[mediaType]}`;
 }
 
 /**
@@ -88,8 +93,9 @@ function attachmentName(raw) {
   return name || null;
 }
 
-function createImageStore(home, fsImpl = fs) {
-  const dirFor = chatKey => path.join(home, IMAGES_ROOT, chatKey);
+/** `root`: the images folder, `chat-images` under the agent's state folder (state-dir.js). */
+function createImageStore(home, fsImpl = fs, root = path.join(home, IMAGES_ROOT)) {
+  const dirFor = chatKey => path.join(root, chatKey);
   const fileFor = (chatKey, id, mediaType) => path.join(dirFor(chatKey), `${id}.${EXT[mediaType]}`);
 
   /** Keep one image for a chat; returns its reference. Idempotent: the name is the bytes' hash. */
@@ -102,7 +108,7 @@ function createImageStore(home, fsImpl = fs) {
       fsImpl.writeFileSync(tmp, buf, { mode: 0o600 });
       fsImpl.renameSync(tmp, file);
     }
-    return { id, mediaType, path: homePath(chatKey, id, mediaType), ...(name ? { name } : {}) };
+    return { id, mediaType, path: homePath(chatKey, id, mediaType, { home, root }), ...(name ? { name } : {}) };
   }
 
   /** The stream-json image (or, for a PDF, document) block for a stored reference, or null when the file is gone. */
@@ -116,6 +122,16 @@ function createImageStore(home, fsImpl = fs) {
       return { type: 'document', source, ...(title ? { title } : {}) };
     }
     return { type: 'image', source };
+  }
+
+  /**
+   * The stored copy's absolute path for a reference to an image (not a PDF), or null when it is not one or the file
+   * is gone: what a Codex turn hands Codex as a `localImage` input (chat-codex-images-v1).
+   */
+  function imageFile(chatKey, ref) {
+    if (!ref || !ID_RE.test(String(ref.id)) || !EXT[ref.mediaType] || ref.mediaType === PDF) return null;
+    const file = fileFor(chatKey, ref.id, ref.mediaType);
+    return fsImpl.existsSync(file) ? file : null;
   }
 
   /**
@@ -159,7 +175,29 @@ function createImageStore(home, fsImpl = fs) {
     return content === ev.message.content ? ev : { ...ev, message: { ...ev.message, content } };
   }
 
-  return { save, block, strip, stripEvent };
+  function hasPdf(chatKey) {
+    try {
+      return fsImpl.readdirSync(dirFor(chatKey), { withFileTypes: true })
+        .some(entry => entry.isFile() && entry.name.endsWith('.pdf') && ID_RE.test(entry.name.slice(0, -4)));
+    } catch (err) {
+      if (err.code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  return { save, block, imageFile, strip, stripEvent, hasPdf };
+}
+
+/**
+ * A message's images as the chat keeps them in history: `termag` references to this store's copies, never their
+ * bytes, for a transcript the runner writes itself (chat-turn.js createTranscriptTee, Codex's).
+ */
+function refBlocks(refs) {
+  if (!Array.isArray(refs)) return [];
+  return refs.filter(r => r && ID_RE.test(String(r.id)) && Object.hasOwn(EXT, r.mediaType) && typeof r.path === 'string')
+    .map(r => ({ type: r.mediaType === PDF ? 'document' : 'image',
+      source: { type: 'termag', media_type: r.mediaType, id: r.id, path: r.path },
+      ...(r.mediaType === PDF && attachmentName(r.name) ? { title: attachmentName(r.name) } : {}) }));
 }
 
 /** A user message's content: its images (and PDFs) first, then its text (the order the Messages API recommends). */
@@ -168,4 +206,4 @@ function userContent(text, blocks) {
   return [...blocks, ...(text ? [{ type: 'text', text }] : [])];
 }
 
-module.exports = { CAPABILITIES, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PDF_PAGES, PDF, createImageStore, decodeImages, homePath, sniffAttachmentMime, userContent };
+module.exports = { CAPABILITIES, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_PDF_PAGES, PDF, createImageStore, decodeImages, homePath, refBlocks, sniffAttachmentMime, userContent };

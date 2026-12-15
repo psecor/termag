@@ -1,0 +1,7 @@
+# Written by termag before every chat turn (agent/chat-runner.js codexChatHome); edits here are replaced.
+check_for_update_on_startup = false
+model_provider = "vercel"
+model = "openai/gpt-6.2"
+
+[model_providers.vercel]
+base_url = "https://gateway.example/vercel/v1"

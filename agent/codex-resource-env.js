@@ -16,7 +16,10 @@ const SPAWN_KEYS = ['TERMAG_SPAWN_ID', 'TERMAG_SPAWN_ROOT', 'TERMAG_SPAWN_DEPTH'
   'TERMAG_SPAWN_PARENT_PROJECT', 'TERMAG_SPAWN_PARENT_WORKSTREAM', 'TERMAG_SPAWN_PARENT_BOX'];
 // The pane's Project files and My files (project-files-v1).
 const FILES_KEYS = ['TERMAG_SPACE', 'TERMAG_MY_FILES'];
-const KEYS = ['TERMAG_PROJECT', 'TERMAG_WORKSTREAM', ...SPAWN_KEYS, ...FILES_KEYS];
+// Space memory in the pane (codex-pane-space-memory-enabled): the bridge loads it only under this one
+// (agent/codex-pane-memory.js), set when the orchestrator's payload says `spaceMemory: true`.
+const PANE_MEMORY_KEY = 'TERMAG_PANE_SPACE_MEMORY';
+const KEYS = ['TERMAG_PROJECT', 'TERMAG_WORKSTREAM', ...SPAWN_KEYS, ...FILES_KEYS, PANE_MEMORY_KEY];
 const SPACE_NAME = /^[a-z0-9-]{2,40}$/;
 
 /**
@@ -61,10 +64,15 @@ function spawnEnv(spawn) {
  * TERMAG_WORKSTREAM}` when the payload names both and both are ids, else `{}`
  * (an older orchestrator sends neither; a bad value drops the pair, never
  * the launch), plus a spawned workstream's TERMAG_SPAWN_* (spawnEnv) and the
- * pane's Project files and My files (filesEnv).
+ * pane's Project files and My files (filesEnv), and TERMAG_PANE_SPACE_MEMORY=1
+ * when the payload says `spaceMemory: true` (backend services/codexPaneMemory.ts).
  */
 function codexResourceEnv(payload) {
-  const spawn = { ...spawnEnv(payload && payload.spawn), ...filesEnv(payload && payload.files) };
+  const spawn = {
+    ...spawnEnv(payload && payload.spawn),
+    ...filesEnv(payload && payload.files),
+    ...(payload && payload.spaceMemory === true ? { [PANE_MEMORY_KEY]: '1' } : {}),
+  };
   const project = payload && payload.project;
   const workstream = payload && payload.workstream;
   if (typeof project !== 'string' || typeof workstream !== 'string') return spawn;

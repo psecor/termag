@@ -38,6 +38,11 @@
 //   read  (dontAsk: anything not an owner-trusted own tree): mode `ask`. A permission request is allowed only for
 //         a look (ACP kinds read, search, think) and refused otherwise; the turn offers Devin terminals and refuses
 //         every one, so no command runs; if Devin reports any mode but ask, the turn is cancelled and stopped.
+//   approve  (chat-approvals.js, review-chat-approvals-enabled): mode `smart`, as the lab's review pane runs Devin
+//         (backend services/reviewers.ts), as the box user (its HOME). Devin runs what smart judges safe itself, and
+//         every permission request it makes goes to the person in the chat (--approvals, the turn's folder) and waits
+//         for Allow or Deny; no answer in time is a deny. If Devin reports any mode but smart, the turn is stopped, as
+//         the read tier's is: bypass would run everything unasked.
 //   full  (bypassPermissions: an owner-trusted own tree): mode `bypass`, as the box user (its HOME), and anything
 //         Devin still asks is allowed. Its cwd is the chat's folder too, so none of the checkout's own config (hooks,
 //         rules, MCP servers, for Devin and the seven tools it imports from) loads: the own-tree check vouches only
@@ -46,8 +51,12 @@
 const { spawn } = require('child_process');
 const { randomBytes } = require('crypto');
 const fs = require('fs');
+const path = require('path');
+const { createApprovals, devinRequestFields } = require('./chat-approvals');
 
-const TIER_MODES = Object.freeze({ read: 'ask', full: 'bypass' });
+const TIER_MODES = Object.freeze({ read: 'ask', approve: 'smart', full: 'bypass' });
+/** The tiers a mode change stops: any mode but theirs would run more than the person agreed to. */
+const HELD_TIERS = new Set(['read', 'approve']);
 /** What a read-only turn lets Devin do when it asks (ACP tool kinds): look, never change, run or fetch. */
 const READ_KINDS = new Set(['read', 'search', 'think']);
 /**
@@ -80,12 +89,13 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i];
     const v = argv[i + 1];
-    if (!/^--(devin|tier|cwd|sessions|home|session)$/.test(k) || typeof v !== 'string') throw new Error(`devin-acp: bad argument ${String(k).slice(0, 40)}`);
+    if (!/^--(devin|tier|cwd|sessions|home|session|approvals)$/.test(k) || typeof v !== 'string') throw new Error(`devin-acp: bad argument ${String(k).slice(0, 40)}`);
     out[k.slice(2)] = v;
   }
   if (!out.devin || !out.cwd || !out.sessions) throw new Error('devin-acp: needs --devin, --cwd and --sessions');
-  if (!Object.prototype.hasOwnProperty.call(TIER_MODES, out.tier)) throw new Error('devin-acp: --tier is read or full');
+  if (!Object.prototype.hasOwnProperty.call(TIER_MODES, out.tier)) throw new Error('devin-acp: --tier is read, approve or full');
   if (out.tier === 'read' && !out.home) throw new Error('devin-acp: a read-only turn needs its own --home');
+  if (out.tier === 'approve' && !(out.approvals && path.isAbsolute(out.approvals))) throw new Error('devin-acp: an approve turn needs its turn folder as --approvals');
   if (out.session != null && !devinIdOf(out.session)) throw new Error('devin-acp: --session is a devin- session id');
   return out;
 }
@@ -112,9 +122,10 @@ function safeText(text) {
 }
 
 /** The option of a permission request that allows (once, else always) or refuses it; null when it offers none. */
-function optionFor(options, allow) {
+function optionFor(options, allow, { onceOnly = false } = {}) {
   const list = Array.isArray(options) ? options.filter(o => o && typeof o.optionId === 'string') : [];
-  const kinds = allow ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
+  // onceOnly (the approve tier): an Allow grants this one call, never later ones the person won't see (no allow_always).
+  const kinds = allow ? (onceOnly ? ['allow_once'] : ['allow_once', 'allow_always']) : ['reject_once', 'reject_always'];
   for (const kind of kinds) {
     const o = list.find(x => x.kind === kind);
     if (o) return o.optionId;
@@ -151,9 +162,19 @@ function modeOfUpdate(update) {
  * The turn, against an `acp` already spawned ({ stdin, stdout, kill, onExit }). `write` takes stdout's lines,
  * `warn` stderr's. Resolves to the exit code.
  */
-function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
+function runTurn({ args, text, acp, write, warn, setTimer = setTimeout, approvalsFor = null }) {
   const tier = args.tier;
   const want = TIER_MODES[tier];
+  const line = obj => write(`${JSON.stringify(obj)}\n`);
+  // The approve tier's requests, put to the person (chat-approvals.js); each event goes out as a termag line with the
+  // tool call it is about, for devin-events.js.
+  const emitApproval = (ev, ctx) => line({
+    termag: 'approval', toolCallId: (ctx && ctx.toolCallId) || null, event: ev,
+    ...(ev.type === 'permission-request' && ctx && ctx.toolCall && { toolCall: ctx.toolCall }),
+  });
+  const approvals = tier === 'approve'
+    ? (approvalsFor || (emit => createApprovals({ dir: args.approvals, engine: 'devin', emit })))(emitApproval)
+    : null;
   let nextId = 0;
   const pending = new Map();
   let sessionId = null;
@@ -161,7 +182,6 @@ function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
   let finished = false;
   let resolveDone;
   const done = new Promise(r => { resolveDone = r; });
-  const line = obj => write(`${JSON.stringify(obj)}\n`);
   const send = obj => { try { acp.stdin.write(`${JSON.stringify(obj)}\n`); } catch { /* Devin is gone; its exit ends the turn */ } };
   const request = (method, params) => new Promise((resolve, reject) => {
     const id = ++nextId;
@@ -171,6 +191,7 @@ function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
   const finish = (code, message) => {
     if (finished) return;
     finished = true;
+    if (approvals) approvals.cancelAll(code === 0 ? 'ended' : 'stopped');
     for (const p of pending.values()) p.reject(new Error('Devin is gone'));
     pending.clear();
     // An answered turn closes Devin's stdin, which ends it; a failed or stopped one stops it at once.
@@ -185,15 +206,43 @@ function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
     acp.onExit(() => { if (message) warn(`${message}\n`); resolveDone(code); });
   };
   const answer = (id, result) => send({ jsonrpc: '2.0', id, result });
+  // Each tool call as Devin has described it so far (session/update tool_call and tool_call_update), by its id.
+  const calls = new Map();
+  const rememberCall = (u) => {
+    if (!u || typeof u !== 'object' || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update')) return;
+    if (typeof u.toolCallId !== 'string' || (!calls.has(u.toolCallId) && calls.size >= 500)) return;
+    const kept = calls.get(u.toolCallId) || {};
+    for (const k of ['toolCallId', 'kind', 'title', 'rawInput', 'content', 'locations']) if (u[k] != null) kept[k] = u[k];
+    calls.set(u.toolCallId, kept);
+  };
   const refuse = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 
   const onRequest = (m) => {
     const p = m.params && typeof m.params === 'object' ? m.params : {};
+    if (m.method === 'session/request_permission' && approvals && ready) {
+      const asked = p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {};
+      const toolCallId = typeof asked.toolCallId === 'string' ? asked.toolCallId : null;
+      // ACP's toolCall here is an update: what Devin said of the call before (its tool_call and updates) fills in what
+      // this one leaves out, so the card shows all Allow would run.
+      const toolCall = { ...(toolCallId && calls.get(toolCallId)), ...Object.fromEntries(Object.entries(asked).filter(([, v]) => v != null)) };
+      const fields = devinRequestFields({ ...p, toolCall });
+      // Never put to the person, and denied at once: a request with nothing to show of what it would run (`unseen`), and
+      // one an Allow couldn't grant for this call alone, as it offers no allow_once (`always-only`).
+      const refusal = !fields.command && !fields.path && !fields.input ? 'unseen'
+        : optionFor(p.options, true, { onceOnly: true }) ? null : 'always-only';
+      const opened = approvals.open(refusal ? { ...fields, refuse: refusal } : fields, { toolCallId, toolCall });
+      opened.answered.then(({ allow }) => {
+        if (finished) return;
+        const optionId = optionFor(p.options, allow, { onceOnly: true });
+        answer(m.id, { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } });
+      });
+      return;
+    }
     if (m.method === 'session/request_permission') {
       const toolCall = p.toolCall && typeof p.toolCall === 'object' ? p.toolCall : {};
       const ok = ready && allows(tier, toolCall);
       const optionId = optionFor(p.options, ok);
-      line({ termag: 'permission', toolCallId: typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : null, kind: toolCall.kind ?? null, title: toolCall.title ?? null, allowed: Boolean(ok && optionId), toolCall });
+      line({ termag: 'permission', toolCallId: typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : null, kind: toolCall.kind ?? null, title: toolCall.title ?? null, allowed: Boolean(ok && optionId), toolCall, tier });
       answer(m.id, { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } });
       return;
     }
@@ -219,11 +268,13 @@ function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
     if (m.method !== 'session/update' || !ready) return;
     const p = m.params || {};
     if (p.sessionId !== sessionId) return;
+    // The approve tier keeps what Devin says of each tool call, for a permission request that leaves some of it out.
+    if (approvals) rememberCall(p.update);
     const mode = modeOfUpdate(p.update);
-    if (tier === 'read' && mode && mode !== want) {
+    if (HELD_TIERS.has(tier) && mode && mode !== want) {
       line({ termag: 'left-mode', mode, want });
       send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
-      finish(1, `Devin left ${want} mode for ${mode}; termag stopped this read-only turn`);
+      finish(1, `Devin left ${want} mode for ${mode}; termag stopped this ${tier === 'read' ? 'read-only' : 'approve-first'} turn`);
       return;
     }
     write(`${raw}\n`);
@@ -244,6 +295,8 @@ function runTurn({ args, text, acp, write, warn, setTimer = setTimeout }) {
   acp.onExit((code, signal) => {
     if (!finished) {
       finished = true;
+      // Devin went before the person answered: what waits is denied, so the chat's card closes.
+      if (approvals) approvals.cancelAll('ended');
       for (const p of pending.values()) p.reject(new Error('Devin is gone'));
       pending.clear();
       warn(`devin acp exited ${signal || code} before the turn was over\n`);
@@ -336,9 +389,15 @@ function main(argv) {
   const turn = runTurn({ args, text, acp, write: s => process.stdout.write(s), warn: s => process.stderr.write(s) });
   // A stop (chat-turn.js signals the turn's process group: Devin gets it too) cancels the prompt and ends the turn.
   for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(sig, () => turn.cancel());
-  turn.done.then(code => process.exit(code));
+  // Exit once stdout has taken every line before it (an approval's last answer included): a pipe writes later. A stdout
+  // already broken (its reader gone) may never call back: the timer exits anyway.
+  turn.done.then((code) => {
+    process.exitCode = code;
+    setTimeout(() => process.exit(code), 2000).unref();
+    process.stdout.write('', () => process.exit(code));
+  });
 }
 
-module.exports = { runTurn, parseArgs, devinEnv, safeText, optionFor, allows, sessionIdOf, devinIdOf, modeOfUpdate, TIER_MODES, READ_KINDS, ID_PREFIX };
+module.exports = { runTurn, parseArgs, devinEnv, safeText, optionFor, allows, sessionIdOf, devinIdOf, modeOfUpdate, TIER_MODES, HELD_TIERS, READ_KINDS, ID_PREFIX };
 
 if (require.main === module) main(process.argv.slice(2));

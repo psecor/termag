@@ -6,7 +6,7 @@ const { promisify } = require('node:util');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { gitBranchState, gitCheckoutFacts, parseStatusV2, parseWorktreeList } = require('./git-branch-state');
+const { gitBranchState, gitCheckoutFacts, parseStatusV2, parseWorktreeList, unavailableReason } = require('./git-branch-state');
 
 const execFileAsync = promisify(execFile);
 
@@ -130,6 +130,41 @@ test('gitBranchState rejects a directory that is not a checkout', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-branch-state-none-'));
   await assert.rejects(gitBranchState(dir, { execFile: execFileAsync }));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('gitBranchState with unavailable answers a missing directory and a non-checkout instead of throwing', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-branch-state-unavail-'));
+  const missing = await gitBranchState(path.join(dir, 'gone'), { execFile: execFileAsync }, { unavailable: true });
+  assert.equal(missing.unavailable, true);
+  assert.equal(missing.reason, 'missing');
+  assert.equal(missing.branch, null);
+  assert.equal('dirty' in missing, false, 'an unavailable answer never reads as clean');
+  // A temp dir inside a checkout would be a checkout; only assert where it is not.
+  const inRepo = await execFileAsync('git', ['-C', dir, 'rev-parse', '--git-dir']).then(() => true, () => false);
+  if (!inRepo) {
+    const plain = await gitBranchState(dir, { execFile: execFileAsync }, { unavailable: true });
+    assert.deepEqual([plain.unavailable, plain.reason], [true, 'not-a-repository']);
+  }
+  // Without the option it is still an error, for the callers that read a resolved answer as clean.
+  await assert.rejects(gitBranchState(path.join(dir, 'gone'), { execFile: execFileAsync }));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('gitBranchState reads an unborn branch with no upstream normally, unavailable or not', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-branch-state-unborn-'));
+  await execFileAsync('git', ['init', '-q', '-b', 'main', dir]);
+  for (const opts of [{}, { unavailable: true }]) {
+    const got = await gitBranchState(dir, { execFile: execFileAsync }, opts);
+    assert.equal(got.unavailable, undefined);
+    assert.deepEqual([got.branch, got.upstream, got.head, got.aheadOfBase], ['main', null, null, null]);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('unavailableReason leaves a real failure (a timeout in a present checkout) an error', () => {
+  const err = Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM', stderr: '' });
+  assert.equal(unavailableReason(err, '/x', () => true), null);
+  assert.equal(unavailableReason(err, '/x', () => false), 'missing');
 });
 
 test('an upstream whose remote ref is gone is not "pushed": no ahead/behind line, and origin says no', async () => {

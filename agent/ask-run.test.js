@@ -109,6 +109,23 @@ test('startAskRun writes a private job file and starts the runner detached', () 
   assert.equal(fs.readFileSync(path.join(home, '.termag', 'subagent', 'jobs', 'cmsg00000001.pid'), 'utf8'), '4242');
 });
 
+test("startAskRun under a state_dir keeps the job there and hands the runner that folder and this agent's config", () => {
+  const { spawn, calls } = fakeSpawn(process.pid);
+  const stateRoot = path.join(home, '.termag-stage', 'state');
+  const agentConfig = path.join(home, '.termag-stage', 'agent.config.json');
+  startAskRun(msg(), cwd, { home, spawn, stateRoot, agentConfig });
+  const jobFile = path.join(stateRoot, 'subagent', 'jobs', 'cmsg00000001.json');
+  assert.ok(fs.existsSync(jobFile));
+  assert.equal(fs.existsSync(path.join(home, '.termag')), false);
+  assert.deepEqual(calls[0].args, [jobFile]);
+  assert.equal(calls[0].opts.env.TERMAG_STATE_DIR, stateRoot);
+  assert.equal(calls[0].opts.env.TERMAG_AGENT_CONFIG, agentConfig);
+  // Status and cancel read the same folder; the default one knows nothing of the run.
+  const fsImpl = { readFileSync: (p, enc) => (String(p).startsWith('/proc/') ? `bash\0${runnerPath(home)}\0${jobFile}\0` : fs.readFileSync(p, enc)) };
+  assert.equal(askRunStatus({ runId: 'cmsg00000001' }, { home, stateRoot, kill: () => {}, fsImpl }).running, true);
+  assert.deepEqual(askRunStatus({ runId: 'cmsg00000001' }, { home }), { running: false, known: false });
+});
+
 test('startAskRun refuses a checkout that is not there', () => {
   const { spawn, calls } = fakeSpawn();
   assert.throws(() => startAskRun(msg(), path.join(home, 'gone'), { home, spawn }), /does not exist/);

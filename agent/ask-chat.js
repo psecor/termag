@@ -40,15 +40,30 @@ const askRun = require('./ask-run');
 const { sessionIdFrom } = require('./chat-turn');
 const { userMessageKind } = require('./tool-group-headings');
 const { WORKFLOW_SCOPE_HINT, isWorkflowScopeRefusal } = require('./workflow-scope');
+const { backendFallbackOf, codexTreeRefusal, readCheckoutFacts } = require('./chat-runner');
 
 // ask-model-v1: an ask-run's `model` (termag ask --model) is the turn's --model.
 // ask-backend-v1: an ask-run's, or a person's message's, `backend` (termag ask --model fireworks:<id>) goes to the
 // chat runner with its model, fast model, window and menu, as a chat-send's does (chat-runner.js backendOf).
-const CAPABILITIES = ['ask-chat-v1', 'ask-steer-v1', 'ask-model-v1', 'ask-backend-v1'];
+// ask-effort-v1: an ask-run's, or a person's message's, `effort` (termag ask --effort) is the turn's --effort, as a
+// chat-send's is (chat-runner.js claudeEffortArg; the runner checks it again, and an engine that takes none drops it).
+// ask-codex-v1: an ask-run's, or a person's message's, `engine: 'codex'` (the thread's chat is a Codex chat: termag ask
+// on a Codex chat's GPT model) goes to the chat runner with its model's
+// us.openai profile and the gateway, as a Codex chat-send's does; the runner runs the ask's turn on Codex (codex-app.js).
+// ask-backend-fallback-v1: an ask-run's, or a person's message's, `backendFallback` (the orchestrator defaulted the turn to
+// Fireworks; nobody picked a model) goes to the chat runner with the backend, which runs the turn on Claude where Fireworks
+// can't start (chat-runner.js chat-backend-fallback-v1), and the reply leads with that (withFallbackNotice).
+const ASK_BACKEND_FALLBACK_CAPABILITY = 'ask-backend-fallback-v1';
+const CAPABILITIES = ['ask-chat-v1', 'ask-steer-v1', 'ask-model-v1', 'ask-backend-v1', 'ask-effort-v1', 'ask-codex-v1', ASK_BACKEND_FALLBACK_CAPABILITY];
+/** The chat's effort levels (chat-runner.js EFFORT_LEVELS); anything else, Default included, is no effort. */
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** The job's `effort`, when it is one of the levels; none runs at the model's default. */
+function effortOf(msg) {
+  return typeof msg.effort === 'string' && EFFORT_LEVELS.includes(msg.effort) ? { effort: msg.effort } : {};
+}
 /** An ask-run `model` the chat runner may launch with (chat-runner.js claudeModelArg): a tier alias or a US Anthropic profile id. */
 const LAUNCH_MODEL = /^(opus|sonnet|haiku|us\.anthropic\.claude-[A-Za-z0-9._:-]{1,80})$/;
-/** A model backend's model (chat-runner.js BACKEND_MODEL), which the chat runner checks again. */
-const BACKEND_MODEL = /^accounts\/[a-z0-9-]+\/(?:models|routers)\/[A-Za-z0-9._-]{1,120}$/;
+const { codexBedrockModel } = require('./chat-engines');
 /**
  * The job's launch: on a model backend (`backend` and its `model`, with the
  * fast model, window and menu when named), or a Claude `model` this runner
@@ -56,23 +71,97 @@ const BACKEND_MODEL = /^accounts\/[a-z0-9-]+\/(?:models|routers)\/[A-Za-z0-9._-]
  * runner can't start is refused there, so a Fireworks turn never runs on Claude.
  */
 function modelOf(msg) {
+  // ask-codex-v1: on Codex, with its profile and the gateway; the runner refuses a turn missing either (notReady), so
+  // a Codex ask never runs on Claude instead.
+  if (msg.engine === 'codex') {
+    return {
+      engine: 'codex',
+      ...(codexBedrockModel(msg.model) ? { model: msg.model } : {}),
+      ...(typeof msg.codexGateway === 'string' && msg.codexGateway ? { codexGateway: msg.codexGateway } : {}),
+    };
+  }
   if (typeof msg.backend === 'string' && msg.backend) {
     return {
       backend: msg.backend, model: typeof msg.model === 'string' ? msg.model : null,
-      ...(typeof msg.fastModel === 'string' && BACKEND_MODEL.test(msg.fastModel) ? { fastModel: msg.fastModel } : {}),
+      ...(typeof msg.fastModel === 'string' ? { fastModel: msg.fastModel } : {}),
       ...(Number.isInteger(msg.context) && msg.context > 0 ? { context: msg.context } : {}),
       ...(typeof msg.models === 'string' && msg.models ? { models: msg.models } : {}),
+      // fireworks-tool-search-enabled (chat-runner.js backendOf): MCP tool search on the backend.
+      ...(msg.toolSearch === true ? { toolSearch: true } : {}),
+      // ask-backend-fallback-v1: Fireworks only, with no model (the box's default) or a Claude one the runner takes.
+      ...(backendFallbackOf(msg.backend, msg.backendFallback) ? { backendFallback: backendFallbackOf(msg.backend, msg.backendFallback) } : {}),
     };
   }
   return typeof msg.model === 'string' && LAUNCH_MODEL.test(msg.model) ? { model: msg.model } : {};
 }
 const RUN_ID_RE = /^[a-z0-9]{8,40}$/;
+/**
+ * ask-codex-v1: a Codex ask runs Full access on the thread's clone, whose tree
+ * is seeded from the source workstream's commit, so the clone's own check
+ * (chat-runner.js codexTreeRefusal) can pass on a tree a Codex chat on the
+ * source is refused for: a same-repo PR workstream's clone tracks
+ * origin/<default> while its tree is the PR commit. Judge the source here,
+ * where the checkout is known, and carry the verdict to the turn.
+ */
+async function codexSourceRefusal(source, msg, readFacts = readCheckoutFacts, {
+  waitForCheckout = false, waitMs = CHECKOUT_WAIT_MS, deferIfStillLanding = false, canceled = null, deferred = null,
+} = {}) {
+  if (!source || !msg || modelOf(msg).engine !== 'codex') return null;
+  // A checkout that could not be read is refused, not run: readCheckoutFacts already reports an unreadable
+  // checkout as facts codexTreeRefusal refuses, so a throw here is unexpected and must not drop the verdict.
+  let facts = null;
+  try { facts = await readFacts(source); } catch { facts = null; }
+  // A pane checkout leaves the project askable while its fetch still runs (deploy/termag-subagent-run
+  // wait_for_checkout): the worktree is there but its first commit is not, which readCheckoutFacts reports as
+  // unreadable. Wait for it, as --prepare would, rather than refuse an ask the clone can still make.
+  const landing = f => Boolean(f) && f.repo === true && f.unreadable === true;
+  if (waitForCheckout && landing(facts)) {
+    // The runner's wait_for_checkout (deploy/termag-subagent-run) reads HEAD once more before its budget is spent,
+    // in steps of two seconds: an odd budget's last read lands a second past it. Give this verdict one poll interval
+    // of grace, so it never precedes a read the clone's own wait would still make (a checkout landing in that gap is
+    // not refused). A zero budget is the one look the script gives, so it takes no grace. A deferring wait (a
+    // person's send, below) takes none either: its expiry is not a refusal.
+    const grace = waitMs > 0 && !deferIfStillLanding ? CHECKOUT_POLL_MS : 0;
+    const deadline = Date.now() + waitMs + grace;
+    while (landing(facts) && Date.now() < deadline && !(canceled && canceled())) {
+      await new Promise(resolve => setTimeout(resolve, CHECKOUT_POLL_MS));
+      try { facts = await readFacts(source); } catch { facts = null; }
+    }
+    // A person's message rides the chat-send RPC, which the orchestrator answers within 60 s (backend
+    // services/chatRunner.ts CHAT_SEND_TIMEOUT_MS), and the clone and turn start need part of that budget too:
+    // past this shorter wait the checkout is still landing, so do not refuse an unborn HEAD — the clone's own
+    // wait and the verdict taken again after it (sendMessage) decide. `deferred` tells sendMessage to hand
+    // prepare the remaining, bounded wait (the job's checkoutWaitS) rather than let it skip the wait and fail.
+    if (deferIfStillLanding && landing(facts)) { if (deferred) deferred.value = true; return null; }
+  }
+  return codexTreeRefusal(facts);
+}
 const PHASES_MARKER = 'Phases: ask-chat-v1';
 const TRUSTED_MODE = 'bypassPermissions';
 /** An ask's mode: its own, or the lower one the orchestrator capped it at (ask-run.js CAPPED_MODES). */
 const askMode = (capped) => (askRun.CAPPED_MODES.includes(capped) ? capped : TRUSTED_MODE);
 // The script waits up to five minutes for a checkout to land, then clones.
 const PREPARE_TIMEOUT_MS = 15 * 60 * 1000;
+// The same wait (deploy/termag-subagent-run CHECKOUT_WAIT_S, polled as its wait_for_checkout does), for the source
+// verdict that now runs before the clone: a pane checkout's first commit may not have landed when the ask arrives.
+// The runner inherits this process's env, so the wait it will use is this one (TERMAG_SUBAGENT_CHECKOUT_WAIT_S, in
+// seconds); unset or unusable, the script's own default of five minutes.
+const CHECKOUT_WAIT_MS = checkoutWaitMs(process.env.TERMAG_SUBAGENT_CHECKOUT_WAIT_S);
+function checkoutWaitMs(v) {
+  const s = Number(v);
+  return typeof v === 'string' && v.trim() !== '' && Number.isFinite(s) && s >= 0 ? s * 1000 : 5 * 60 * 1000;
+}
+const CHECKOUT_POLL_MS = 1000;
+// A person's message is answered by the chat-send RPC, which the orchestrator drops after 60 s (backend
+// services/chatRunner.ts CHAT_SEND_TIMEOUT_MS); the clone and the turn's start need part of that budget. So
+// its source wait is bounded well inside it, and past the bound the wait defers instead of refusing (a
+// message that is still landing is judged again after the clone, not dropped while the box answers).
+const PERSON_SEND_CHECKOUT_WAIT_MS = 15_000;
+// Still landing past that bound, the send hands its prepare a bounded checkout wait of its own (the job's
+// checkoutWaitS, deploy/termag-subagent-run wait_for_checkout): without one prepare skips the wait for a person's
+// message and fails on the unborn HEAD it finds, dropping the message though the clone could still be made. The two
+// waits together stay well inside the 60 s RPC, leaving room for the clone and the turn's start.
+const PERSON_SEND_PREPARE_WAIT_S = 20;
 const STOPPED = 'The ask\'s turn on the target box stopped before Claude answered.';
 const STOPPED_FOLLOW_UP = 'The ask\'s turn on the target box stopped before Claude answered this follow-up.';
 
@@ -80,7 +169,7 @@ const STOPPED_FOLLOW_UP = 'The ask\'s turn on the target box stopped before Clau
 // the way (a question, a request for more boxes): its last such text follows.
 const STOPPED_LAST_TEXT = 'Claude\'s last message in this turn, before it stopped:';
 
-function jobsDir(home) { return path.join(askRun.stateDir(home), 'jobs'); }
+function jobsDir(home, stateRoot) { return path.join(askRun.stateDir(home, stateRoot), 'jobs'); }
 
 /** Only a runner that has the phases: an older install keeps the headless run. */
 function askChatCapable(home, fsImpl = fs) {
@@ -171,6 +260,9 @@ function turnResult(log, after = null) {
     if (i >= from && isAnswerText(ev)) said = contentText(ev.message.content).trim() || said;
     if (ev && ev.type === 'result') {
       if (i < from) continue;
+      // A usage-only verdict (a stop that took Codex before its completion, codex-app.js writeResult) is the chat's
+      // cost, not the ask's answer: leave it to the partial-answer fallback below.
+      if (ev.usageOnly === true) continue;
       // An error result ends its attempt: an error, or an answer after one, starts the reply over.
       if (ev.is_error === true || (result && result.is_error === true)) texts = [];
       result = ev;
@@ -231,6 +323,37 @@ function withReadOnlyNotice(result, readOnly, fix) {
   return { ...result, result: `${notice}\n\n${typeof result.result === 'string' ? result.result : ''}` };
 }
 
+/**
+ * ask-backend-fallback-v1: the reply of a turn the orchestrator defaulted to
+ * Fireworks says where it ran (`ranOn`, and `fellBack` with its reason when
+ * Fireworks could not start on the box and Claude answered), as the turn's
+ * start recorded it (chat-runner.js fallbackReport). A fallback also leads
+ * the reply with a line, so the asker's inbox shows it whatever the
+ * orchestrator does with the fields. A turn without a fallback is unchanged.
+ */
+function withFallbackNotice(result, meta, log = '') {
+  if (!meta || (meta.ranOn !== 'fireworks' && meta.ranOn !== 'claude')) return result;
+  // A turn whose start says it never had a process ran nowhere, whatever its meta still says (chat-runner.js clears
+  // it there, best effort): its log is the turn's own word, appended before the start failure is reported.
+  if (neverStarted(log)) return result;
+  if (meta.fellBack !== true) return { ...result, ranOn: meta.ranOn };
+  const reason = typeof meta.fallbackReason === 'string' && meta.fallbackReason ? meta.fallbackReason : 'it is not set up';
+  const notice = `[termag: Fireworks, termag's default, could not start on this box (${reason}), so this turn ran on Claude.]`;
+  return { ...result, ranOn: 'claude', fellBack: true, fallbackReason: reason, result: `${notice}\n\n${typeof result.result === 'string' ? result.result : ''}` };
+}
+
+/** Whether a turn's log (events.jsonl) has its start saying no process ran (chat-runner.js `notStarted`). */
+function neverStarted(log) {
+  for (const line of String(log || '').split('\n')) {
+    if (!line.includes('"notStarted"')) continue;
+    try {
+      const ev = JSON.parse(line);
+      if (ev && ev.type === 'turn-start' && ev.notStarted === true) return true;
+    } catch { /* not an event */ }
+  }
+  return false;
+}
+
 /** A tool result's text: a string, or its text blocks. */
 function toolResultText(block) {
   const c = block && block.content;
@@ -272,8 +395,9 @@ function failureReason(err) {
   return (err && err.message) || 'the thread could not be prepared';
 }
 
-function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
-  const jobs = jobsDir(home);
+function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {}, readFacts = readCheckoutFacts, stateRoot, agentConfig }) {
+  const jobs = jobsDir(home, stateRoot);
+  const runnerEnv = () => askRun.runnerEnv({ stateRoot, agentConfig });
   const logs = path.join(path.dirname(jobs), 'logs');
   const jobFile = runId => path.join(jobs, `${runId}.json`);
   const readJob = file => { try { return JSON.parse(fsImpl.readFileSync(file, 'utf8')); } catch { return null; } };
@@ -299,7 +423,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
     const fd = fsImpl.openSync(path.join(logs, `${logName}.log`), 'a', 0o600);
     let child;
     try {
-      child = spawn(askRun.runnerPath(home), args, { detached: true, stdio: ['ignore', fd, fd], cwd: home });
+      child = spawn(askRun.runnerPath(home), args, { detached: true, stdio: ['ignore', fd, fd], cwd: home, env: runnerEnv() });
     } finally {
       fsImpl.closeSync(fd);
     }
@@ -323,7 +447,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       // Its own process group (execFile drops `detached`): git inherits the
       // thread lock's fd, so stopping only the script would leave the clone
       // holding the lock.
-      const child = spawn(askRun.runnerPath(home), ['--prepare', file], { detached: true, stdio: ['ignore', 'pipe', 'pipe'], cwd: home });
+      const child = spawn(askRun.runnerPath(home), ['--prepare', file], { detached: true, stdio: ['ignore', 'pipe', 'pipe'], cwd: home, env: runnerEnv() });
       if (runId) preparing.set(runId, child);
       let out = '';
       let err = '';
@@ -391,6 +515,25 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
 
   async function prepareAndSend(runId) {
     const file = jobFile(runId);
+    // ask-codex-v1: a Codex ask whose source checkout Codex may not run on is refused before its clone is made, so a
+    // refused ask costs no clone. The same verdict is taken again after the clone (below) and carried to the turn,
+    // which refuses on either, so the guard stays fail-closed if the checkout changed while the clone was made.
+    const queued = readJob(file);
+    if (!queued) { log(`[ASK] run ${runId}: canceled before its clone was prepared`); return; }
+    // A pane checkout's first commit may still be landing: wait for it as --prepare does, so the verdict judges a
+    // checkout rather than an unborn HEAD. Canceled meanwhile, cancelAsk removed the job and nothing is reported.
+    const early = await codexSourceRefusal(queued.cwd, queued, readFacts, { waitForCheckout: true, canceled: () => !readJob(file) });
+    if (!readJob(file)) { log(`[ASK] run ${runId}: canceled while its source checkout was checked`); return; }
+    if (early) {
+      // Reporting, so a restart's reconcile does not prepare it again, and a cancel goes to the reporter.
+      setStage(file, 'reporting');
+      log(`[ASK] run ${runId}: refused before its clone: ${early}`);
+      try {
+        const pid = spawnPhase(['--fail', file, early], runId);
+        fsImpl.writeFileSync(path.join(jobs, `${runId}.pid`), String(pid), { mode: 0o600 });
+      } catch (err) { log(`[ASK] run ${runId}: could not report the failure: ${err.message}`); }
+      return;
+    }
     let prep;
     try {
       prep = await prepare(file, runId);
@@ -404,6 +547,11 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
     if (typeof prep.cloneSeconds === 'number') log(`[ASK] run ${runId}: the thread's clone took ${prep.cloneSeconds}s`);
     const job = readJob(file);
     if (!job) { log(`[ASK] run ${runId}: canceled while its clone was prepared`); return; }
+    // ask-codex-v1: the source checkout, judged before the clone's own check can accept its tree.
+    const refused = await codexSourceRefusal(job.cwd, job, readFacts);
+    // Canceled while that ran: cancelAsk removed the job and found no turn to stop, so dispatching now would
+    // run an ask the asker already canceled (chat-runner.js cancelAsk).
+    if (!readJob(file)) { log(`[ASK] run ${runId}: canceled while its source checkout was checked`); return; }
     try {
       pointSession(job.chat.chatKey, prep, job.resumeSessionId);
       fsImpl.writeFileSync(systemPromptFile(prep.repoDir), job.systemPrompt || '', { mode: 0o600 });
@@ -412,15 +560,18 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
         chatKey: job.chat.chatKey, cwd: prep.repoDir, text: job.prompt,
         projectId: job.chat.projectId, project: job.chat.project, workstream: job.chat.workstream, workstreamId: job.chat.workstreamId,
         permissionMode: askMode(job.permissionMode), ...(job.spaceMemory ? { spaceMemory: job.spaceMemory } : {}),
-        // The turn's --model (termag ask --model, else the thread chat's stored choice), and its backend when on one;
-        // none is the box's default.
+        // The turn's --model (termag ask --model, else the thread chat's stored choice), and its backend when on one,
+        // or the Codex engine and its gateway (ask-codex-v1); none is the box's default.
         ...modelOf(job),
+        // Its --effort (termag ask --effort, else the thread chat's kept one), as the orchestrator sent it; none is the default.
+        ...effortOf(job),
         // live: the turn reads stdin as it runs, so a later ask on the thread can join it (steerRun).
         ...(job.live === true ? { liveInput: true } : {}),
         ask: {
           threadId: job.threadId, runId, systemPrompt: job.systemPrompt, gitName: job.gitName, gitEmail: job.gitEmail, ...cloneLayout(prep),
           // Who asked, for the turn's telemetry resource (chat-runner.js askTelemetryOf checks it).
           ...(job.telemetry ? { telemetry: job.telemetry } : {}),
+          ...(refused ? { codexTreeRefused: refused } : {}),
         },
       });
       log(`[ASK] run ${runId} on thread ${job.threadId}: ${sent.queued ? 'queued in' : 'started in'} chat ${job.chat.chatKey}`);
@@ -436,6 +587,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       ...askRun.buildJob(msg, cwd), mode: 'chat', chat: chatOf(msg), stage: 'preparing',
       ...(msg.live === true ? { live: true } : {}),
       ...modelOf(msg),
+      ...effortOf(msg),
       ...(msg.spaceMemory && typeof msg.spaceMemory === 'object' ? { spaceMemory: msg.spaceMemory } : {}),
       ...(msg.telemetry && typeof msg.telemetry === 'object' ? { telemetry: msg.telemetry } : {}),
     };
@@ -506,6 +658,17 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
     async sendMessage(msg, cwd) {
       const chat = { chatKey: msg.chatKey, projectId: msg.projectId, project: msg.project, workstream: msg.workstream, workstreamId: msg.workstreamId };
       const a = msg.ask || {};
+      // ask-codex-v1: a person's message in a Codex ask thread, judged on the source checkout as the asks are, before
+      // its clone is made again: refused, it costs no clone and runs nothing. Judged again after the clone, as an ask is.
+      // This send is awaited on the chat-send RPC (agent.js), which the orchestrator drops after 60 s, so the wait for a
+      // pane checkout's first commit is bounded well inside that: past it the message defers to the clone's own wait
+      // and the verdict taken after it, rather than hanging the RPC or failing on an unborn HEAD (Cursor, #2198). The
+      // thread's asks have no RPC and keep the full wait.
+      const deferred = { value: false };
+      const early = await codexSourceRefusal(cwd, msg, readFacts, {
+        waitForCheckout: true, waitMs: Math.min(CHECKOUT_WAIT_MS, PERSON_SEND_CHECKOUT_WAIT_MS), deferIfStillLanding: true, deferred,
+      });
+      if (early) throw new Error(early);
       const job = askRun.buildJob({
         runId: 'person0000', threadId: a.threadId, prompt: msg.text, baseSha: a.baseSha || null,
         gitName: a.gitName, gitEmail: a.gitEmail,
@@ -513,7 +676,11 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       ensureDirs();
       const file = path.join(jobs, `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.json`);
       writeJob(file, {
-        runId: '', threadId: job.threadId, cwd, baseSha: job.baseSha, waitForCheckout: false,
+        runId: '', threadId: job.threadId, cwd, baseSha: job.baseSha,
+        // The clone waits for the checkout as the asks do when the source wait above left it still landing, on the
+        // shorter budget the send's RPC allows; otherwise the checkout was read and there is nothing to wait for.
+        waitForCheckout: deferred.value,
+        ...(deferred.value ? { checkoutWaitS: PERSON_SEND_PREPARE_WAIT_S } : {}),
         // A clone made again for this message pushes as the thread's asks do.
         ...(typeof a.pushBranch === 'string' && askRun.isPushBranch(a.pushBranch) ? { pushBranch: a.pushBranch, gitEmail: job.gitEmail } : {}),
         // And is capped as they are: its prepare installs no repo git hooks (termag-subagent-run).
@@ -528,18 +695,25 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
         fsImpl.rmSync(file, { force: true });
       }
       pointSession(chat.chatKey, prep, null);
+      const refused = await codexSourceRefusal(cwd, msg, readFacts);
       let systemPrompt = '';
       try { systemPrompt = fsImpl.readFileSync(systemPromptFile(prep.repoDir), 'utf8'); } catch { /* a thread cloned again: none */ }
       return chats.sendMessage({
         // The chat's choice, as the orchestrator sent it: a Claude model, or a backend and its model (the thread's asks' choice).
-        ...chat, cwd: prep.repoDir, text: msg.text, permissionMode: askMode(a.permissionMode), ...modelOf(msg), images: msg.images,
+        ...chat, cwd: prep.repoDir, text: msg.text, permissionMode: askMode(a.permissionMode), ...modelOf(msg), ...effortOf(msg), images: msg.images,
         // A repeat of this id is answered as the send that first carried it (chat-send-ids.js).
         sendId: msg.sendId,
+        traceparent: msg.traceparent,
+        // ask-chat-steer-v1: the owner's message can join the thread's running turn, and the turn it starts reads
+        // what they send next, as the orchestrator chose (routes/chat.ts chatSendDelivery). A notice waits its turn.
+        ...(msg.liveInput === true ? { liveInput: true } : {}),
+        ...(msg.queueOnly === true ? { queueOnly: true } : {}),
         ...(msg.spaceMemory && typeof msg.spaceMemory === 'object' ? { spaceMemory: msg.spaceMemory } : {}),
         ask: {
           threadId: job.threadId, systemPrompt, gitName: job.gitName, gitEmail: job.gitEmail, ...cloneLayout(prep),
           // Who asked, for the turn's telemetry resource: the same session as the thread's asks.
           ...(a.telemetry && typeof a.telemetry === 'object' ? { telemetry: a.telemetry } : {}),
+          ...(refused ? { codexTreeRefused: refused } : {}),
         },
       });
     },
@@ -579,7 +753,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       let text = '';
       try { text = fsImpl.readFileSync(path.join(dir, 'events.jsonl'), 'utf8'); } catch { /* never started */ }
       const resultFile = path.join(jobs, `${runId}.result.json`);
-      fsImpl.writeFileSync(resultFile, JSON.stringify(withPushScopeNotice(withReadOnlyNotice(turnResult(text, t.after), meta.readOnly, meta.readOnlyFix), text)), { mode: 0o600 });
+      fsImpl.writeFileSync(resultFile, JSON.stringify(withFallbackNotice(withPushScopeNotice(withReadOnlyNotice(turnResult(text, t.after), meta.readOnly, meta.readOnlyFix), text), meta, text)), { mode: 0o600 });
       setStage(file, 'reporting');
       const pid = spawnPhase(['--report', file, resultFile], runId);
       fsImpl.writeFileSync(path.join(jobs, `${runId}.pid`), String(pid), { mode: 0o600 });
@@ -599,7 +773,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       if (job && job.stage === 'superseded') return { running: false, known: true, stage: job.stage, supersededBy: job.supersededBy };
       // live: a turn a follow-up can join (steerRun); anything else holds the clone without taking messages.
       if (job && job.mode === 'chat' && job.stage !== 'reporting') return { running: true, known: true, stage: job.stage, mode: 'chat', live: job.live === true };
-      return askRun.askRunStatus(msg, { home, fsImpl });
+      return askRun.askRunStatus(msg, { home, fsImpl, stateRoot });
     },
 
     /** ask-run-cancel: drop the job (so nothing reports), then take the run out of its chat. */
@@ -608,7 +782,7 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
       const job = /^[a-z0-9]{8,40}$/.test(runId) ? readJob(jobFile(runId)) : null;
       // The turn is the follow-up's now; a cancel of that one stops it.
       if (job && job.stage === 'superseded') return { stopped: false, stage: job.stage, supersededBy: job.supersededBy };
-      if (!job || job.mode !== 'chat' || job.stage === 'reporting') return askRun.cancelAskRun(msg, { home, fsImpl });
+      if (!job || job.mode !== 'chat' || job.stage === 'reporting') return askRun.cancelAskRun(msg, { home, fsImpl, stateRoot });
       fsImpl.rmSync(jobFile(runId), { force: true });
       const child = preparing.get(runId);
       if (child && child.pid) {
@@ -652,4 +826,5 @@ function createAskChat({ home, chats, spawn, fsImpl = fs, log = () => {} }) {
   };
 }
 
-module.exports = { CAPABILITIES, PHASES_MARKER, askChatCapable, chatOf, createAskChat, failureReason, turnResult, turnTarget, withPushScopeNotice, withReadOnlyNotice };
+module.exports = {
+  effortOf, modelOf, CAPABILITIES, ASK_BACKEND_FALLBACK_CAPABILITY, PHASES_MARKER, askChatCapable, checkoutWaitMs, chatOf, createAskChat, codexSourceRefusal, failureReason, turnResult, turnTarget, withFallbackNotice, withPushScopeNotice, withReadOnlyNotice };

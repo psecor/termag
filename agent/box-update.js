@@ -10,8 +10,11 @@
 // should be small and proven.
 
 const fs = require('fs');
+const path = require('path');
 
-const CAPABILITIES = ['box-update-v1'];
+// box-update-migrate-v1: the box-update RPC takes `migrate`, which runs the update
+// without its pull (startBoxUpdate; deploy/termag-box-update reads the marker).
+const CAPABILITIES = ['box-update-v1', 'box-update-migrate-v1'];
 const BOX_UPDATE_UNIT = 'termag-box-update.service';
 
 /**
@@ -81,10 +84,24 @@ async function boxUpdateUnitLoaded(execFile) {
  * checkout predates the unit fails with an error that says so, which the
  * orchestrator logs rather than retries.
  */
-async function startBoxUpdate(execFile) {
+async function startBoxUpdate(execFile, { migrate = false, env = process.env, uid } = {}) {
+  const marker = migrateMarkerPath(env, uid);
+  // A run already in flight reconciles anyway, and a marker left for a start
+  // systemd merges into it would stay and be taken by the next, unrelated run.
+  let wrote = false;
+  if (migrate && !(await boxUpdateRunning(execFile))) {
+    try {
+      fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(marker, '', { mode: 0o600 });
+      wrote = true;
+    } catch (err) {
+      throw new Error(`could not leave the migration marker at ${marker}: ${err.message}`);
+    }
+  }
   try {
     await execFile('systemctl', ['--user', 'start', '--no-block', BOX_UPDATE_UNIT], { timeout: 10_000 });
   } catch (err) {
+    if (wrote) { try { fs.unlinkSync(marker); } catch { /* already gone */ } }
     const text = String((err && (err.stderr || err.message)) || '').trim();
     const detail = text.split('\n').filter(Boolean).pop() || 'systemctl failed';
     if (/not found|could not be found|no such/i.test(detail)) {
@@ -95,4 +112,62 @@ async function startBoxUpdate(execFile) {
   return { ok: true, started: true, unit: BOX_UPDATE_UNIT };
 }
 
-module.exports = { CAPABILITIES, BOX_UPDATE_UNIT, readCheckoutCommit, readCheckoutCommitDate, boxUpdateUnitLoaded, startBoxUpdate };
+/** True while the update unit is running: `is-active` prints `active` or `activating` (a running oneshot; it exits non-zero for that state). */
+async function boxUpdateRunning(execFile) {
+  try {
+    const { stdout } = await execFile('systemctl', ['--user', 'is-active', BOX_UPDATE_UNIT], { timeout: 10_000 });
+    return /^(active|activating)$/.test(String(stdout || '').trim());
+  } catch (err) {
+    // A oneshot that is running is `activating`, and is-active exits non-zero for it
+    // (3) while still printing the state, which execFile carries on the error.
+    return /^(active|activating)$/.test(String((err && err.stdout) || '').trim());
+  }
+}
+
+/**
+ * The marker a migration-only start leaves for the unit: in the runtime
+ * directory beside the connected-URL file. deploy/termag-box-update takes it
+ * (and removes it) at the start of an update run and then does not pull, so a
+ * box already on the image's commit stays there. TERMAG_BOX_UPDATE_MIGRATE_FILE
+ * overrides, for tests.
+ */
+function migrateMarkerPath(env = process.env, uid = process.getuid ? process.getuid() : 0) {
+  return env.TERMAG_BOX_UPDATE_MIGRATE_FILE || path.join(env.XDG_RUNTIME_DIR || `/run/user/${uid}`, 'termag', 'box-update-migrate');
+}
+
+/**
+ * Where this agent records the URL it dials the orchestrator on: beside its
+ * local socket, in the user's runtime directory (tmpfs, so a file never
+ * outlives the boot whose agent wrote it). deploy/termag-box-update reads it
+ * to see an agent still running on a `termag_url` the config no longer holds,
+ * which it reads only at start. TERMAG_AGENT_URL_FILE overrides, for tests.
+ */
+function connectedUrlPath(env = process.env, uid = process.getuid ? process.getuid() : 0) {
+  return env.TERMAG_AGENT_URL_FILE || path.join(env.XDG_RUNTIME_DIR || `/run/user/${uid}`, 'termag', 'agent-url');
+}
+
+/** The URL without its query, so nothing but the address is written (a token may ride in it). */
+function connectedUrl(termagUrl) {
+  return String(termagUrl || '').split('?')[0];
+}
+
+/**
+ * Writes the URL this process connects with, atomically, mode 0600. Never
+ * throws: a box where the directory is not writable just cannot be compared.
+ * Returns the path written, or null.
+ */
+function recordConnectedUrl(termagUrl, { env = process.env, uid, fsImpl = fs } = {}) {
+  const file = connectedUrlPath(env, uid);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fsImpl.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fsImpl.writeFileSync(tmp, `${connectedUrl(termagUrl)}\n`, { mode: 0o600 });
+    fsImpl.renameSync(tmp, file);
+    return file;
+  } catch {
+    try { fsImpl.unlinkSync(tmp); } catch { /* nothing to clean */ }
+    return null;
+  }
+}
+
+module.exports = { migrateMarkerPath, connectedUrlPath, connectedUrl, recordConnectedUrl, CAPABILITIES, BOX_UPDATE_UNIT, readCheckoutCommit, readCheckoutCommitDate, boxUpdateUnitLoaded, startBoxUpdate };

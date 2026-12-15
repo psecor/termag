@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isSendId, sentAnswer, withSent, SEND_IDS_MAX } = require('./chat-send-ids');
+const { isSendId, sentAnswer, sentReceipt, withSent, SEND_IDS_MAX } = require('./chat-send-ids');
 const { createChatRunner } = require('./chat-runner');
 
 test('send ids: only short ids of letters, digits and hyphens', () => {
@@ -28,6 +28,16 @@ test('send ids: the answer kept for an id, the newest SEND_IDS_MAX kept', () => 
   // Garbage on disk reads as nothing sent.
   assert.equal(sentAnswer('nope', 'send-id-1'), null);
   assert.equal(sentAnswer([{ id: 'send-id-1' }, null], 'send-id-1'), null);
+});
+
+test('a refused route does not supersede a recoverable receipt', () => {
+  const answer = { queued: false, turnId: 't1' };
+  let list = withSent([], 'send-one', answer, 'a'.repeat(43));
+  list = withSent(list, 'send-two', { queued: false, turnId: 't2', notStarted: true }, 'b'.repeat(43));
+  assert.equal(sentReceipt(list, 'send-one').superseded, undefined);
+  list = withSent(list, 'send-three', { queued: true }, 'b'.repeat(43));
+  assert.equal(sentReceipt(list, 'send-one').superseded, true);
+  assert.deepEqual(sentAnswer(list, 'send-one'), answer);
 });
 
 function box() {
@@ -69,6 +79,22 @@ test('runner: a new session\'s first message sent twice with its id starts one t
   const again = await r.sendMessage(job('connect the MCP server', { sendId: 'first-msg-0001' }));
   assert.deepEqual(again, { ...first, duplicate: true });
   assert.equal(turnsFor(b, 'connect the MCP server'), 1);
+});
+
+test('runner: retries acknowledge the accepted send without reviving a superseded model choice', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-send-choice-'));
+  const b = box();
+  const r = runner(home, b);
+  const first = job('first route', { sendId: 'first-msg-choice', choiceKey: 'a'.repeat(43) });
+  const newer = job('second route', { choiceKey: 'b'.repeat(43) });
+  const answer = await r.sendMessage(first);
+  assert.deepEqual(await r.sendMessage(first), { ...answer, duplicate: true }, 'an identical retry can recover the choice');
+  assert.deepEqual(await r.sendMessage({ ...first, choiceKey: newer.choiceKey }), { ...answer, duplicate: true, staleChoice: true });
+
+  assert.equal((await r.sendMessage(newer)).queued, true, 'a newer choice can be accepted without a send ID');
+  const restarted = runner(home, b);
+  assert.deepEqual(await restarted.sendMessage(first), { ...answer, duplicate: true, staleChoice: true });
+  assert.equal(turnsFor(b, 'first route'), 1);
 });
 
 test('runner: a send repeated while the first is still starting its turn waits for it and starts none of its own', async () => {

@@ -1,0 +1,1 @@
+{ "env": { "CLAUDE_CODE_USE_BEDROCK": "", "CLAUDE_CODE_USE_VERTEX": "", "ANTHROPIC_BASE_URL": "" } }

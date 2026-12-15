@@ -1,0 +1,41 @@
+{
+  "codexVersion": "0.170.0",
+  "model": "us.openai.gpt-6.2-astra",
+  "tools": 200,
+  "firstRequest": {
+    "eager": {
+      "namespaces": [
+        "clock[2]",
+        "collaboration[6]",
+        "mcp__probe[200]"
+      ],
+      "toolSearch": false,
+      "toolsBytes": 305964,
+      "bodyBytes": 338746
+    },
+    "deferred": {
+      "namespaces": [
+        "clock[2]",
+        "collaboration[6]"
+      ],
+      "toolSearch": true,
+      "toolsBytes": 19305,
+      "bodyBytes": 52177
+    }
+  },
+  "deferredCall": {
+    "searched": true,
+    "loaded": [
+      "lookup_widget_inventory"
+    ],
+    "mcpCalls": [
+      {
+        "name": "lookup_widget_inventory",
+        "args": {
+          "param_0": "ABC-123"
+        }
+      }
+    ],
+    "item": "mcpToolCall completed"
+  }
+}

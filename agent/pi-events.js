@@ -181,6 +181,10 @@ function createPiNormalizer({ now = Date.now } = {}) {
             message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: ev.toolCallId, content: contentText(ev.result && ev.result.content), is_error: ev.isError === true }] },
           }];
         }
+        case 'compaction_start':
+          return [{ type: 'system', subtype: 'status', status: 'compacting' }];
+        case 'compaction_end':
+          return [{ type: 'system', subtype: 'status', status: null }];
         case 'auto_retry_end':
           if (ev.success === false) error = typeof ev.finalError === 'string' && ev.finalError ? ev.finalError : (typeof ev.errorMessage === 'string' && ev.errorMessage ? ev.errorMessage : 'pi gave up retrying the model');
           return [];

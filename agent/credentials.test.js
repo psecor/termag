@@ -167,6 +167,48 @@ test('a bazel-cache remove passes reason, flushGeneration and seq on stdin; othe
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'stdin'), 'utf8')), { reason: 'gone' });
 });
 
+test('advertises cli-go-v1 only when the script carries its marker and the installer is beside it', () => {
+  const { CLI_GO_MARKER } = require('./credentials');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'termag-cred-'));
+  const script = stubScript(dir, 'exit 0');
+  assert.ok(!capabilitiesFor(script).includes('cli-go-v1'));
+  fs.writeFileSync(script, `#!/bin/sh\n# ${CLI_GO_MARKER}\n`);
+  // The marker, but no installer for apply to start: an apply would leave Node anyway, so nothing is advertised.
+  assert.ok(!capabilitiesFor(script).includes('cli-go-v1'));
+  fs.writeFileSync(path.join(dir, 'termag-cli-go-install'), '#!/usr/bin/env bash\n# termag-cli-go-install -- ...\n');
+  assert.ok(capabilitiesFor(script).includes('cli-go-v1'));
+  // The real script and installer carry them.
+  assert.ok(capabilitiesFor(undefined, undefined, path.join(__dirname, '..', 'deploy')).includes('cli-go-v1'));
+});
+
+test('advertises cli-go-fallback-v1 only with cli-go-v1, its own marker, and an installer that takes --ancestor-ok', () => {
+  const { CLI_GO_MARKER } = require('./credentials');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'termag-cred-'));
+  const script = stubScript(dir, 'exit 0');
+  fs.writeFileSync(script, `#!/bin/sh\n# ${CLI_GO_MARKER}\n`);
+  fs.writeFileSync(path.join(dir, 'termag-cli-go-install'), '#!/usr/bin/env bash\n# termag-cli-go-install -- ...\n');
+  assert.ok(!capabilitiesFor(script).includes('cli-go-fallback-v1'));
+  fs.writeFileSync(script, `#!/bin/sh\n# ${CLI_GO_MARKER}\n# termag-credentials: cli-go-fallback-v1\n`);
+  // The script's marker, but an installer from before --ancestor-ok: not advertised.
+  assert.ok(!capabilitiesFor(script).includes('cli-go-fallback-v1'));
+  fs.writeFileSync(path.join(dir, 'termag-cli-go-install'), '#!/usr/bin/env bash\n# termag-cli-go-install -- ... --ancestor-ok\n');
+  assert.ok(capabilitiesFor(script).includes('cli-go-fallback-v1'));
+  assert.ok(capabilitiesFor(undefined, undefined, path.join(__dirname, '..', 'deploy')).includes('cli-go-fallback-v1'));
+});
+
+test('cli-go applies and removes through the script; a remove passes its seq on', async () => {
+  const { removeExtras } = require('./credentials');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'termag-cred-'));
+  const script = stubScript(dir, `echo "$@" > "${dir}/argv"; cat > "${dir}/stdin"`);
+  await applyCredential('cli-go', { seq: 1731760000001 }, script);
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'argv'), 'utf8').trim(), 'apply cli-go');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'stdin'), 'utf8')), { seq: 1731760000001 });
+  const frame = { type: 'credentials-remove', provider: 'cli-go', reason: 'box-cli-go-enabled is off', seq: 1731760000002, flushGeneration: 9 };
+  await removeCredential('cli-go', script, frame.reason, removeExtras(frame));
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'argv'), 'utf8').trim(), 'remove cli-go');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'stdin'), 'utf8')), { reason: 'box-cli-go-enabled is off', seq: 1731760000002 });
+});
+
 test('unknown providers never reach the script', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'termag-cred-'));
   const script = stubScript(dir, `touch "${dir}/ran"`);

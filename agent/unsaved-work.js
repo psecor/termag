@@ -5,7 +5,8 @@
  * hibernates an idle box, and a box with any finding, or a scan that failed,
  * waits the long limit (90 days) before an automatic terminate.
  *
- * Read-only. Walks the git repos under ~/termag/projects and ~/src (a repo,
+ * Read-only. Walks the git repos under ~/termag/projects, ~/src and the ask
+ * clones under ~/.termag/subagent/threads (a repo,
  * its `.worktrees/*` and repos nested up to MAX_DEPTH below a root), plus every
  * worktree `git worktree list` names for those repos wherever it lives, and
  * counts per checkout: changed or untracked files (`git status --porcelain`),
@@ -19,7 +20,7 @@ const path = require('path');
 const { countKept } = require('./host-sample');
 
 const CAPABILITIES = ['unsaved-work-v1'];
-const ROOTS = [['termag', 'projects'], ['src']];
+const ROOTS = [['termag', 'projects'], ['src'], ['.termag', 'subagent', 'threads']];
 const MAX_DEPTH = 3;
 // Build output and caches, skipped only inside a repo: a project of its own
 // may well be called `build` or `vendor`. node_modules is skipped everywhere.

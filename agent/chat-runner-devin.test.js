@@ -117,7 +117,7 @@ test('resolveDevin and chat-engine-check: the override, the installer\'s ~/.loca
   fs.writeFileSync(installed, '#!/bin/sh\n', { mode: 0o755 });
   assert.equal(resolveDevin({ home, env: { PATH: dir } }), installed);
   assert.deepEqual(await checkEngine({ engine: 'devin' }, { home, env: {} }), {
-    ok: false, engine: 'devin', code: 'auth-missing', remedy: 'Devin is not signed in on this box: run devin auth login in a terminal there',
+    ok: false, engine: 'devin', code: 'auth-missing', remedy: "Devin isn't signed in on this box. Run `devin auth login` in a terminal there, then Retry.",
   });
   fs.mkdirSync(path.join(home, '.local', 'share', 'devin'), { recursive: true });
   fs.writeFileSync(path.join(home, '.local', 'share', 'devin', 'credentials.toml'), 'x');
@@ -172,10 +172,18 @@ function devinRunner(home, b, devinBin) {
 }
 const job = (text, extra = {}) => ({ chatKey: 'p1--review-12', cwd: '/w/p1', text, projectId: 'p1', workstream: 'review-12', engine: 'devin', ...extra });
 async function poll(r) { await r.poll(); await r.poll(); }
-function devinHome(prefix) {
+/** The box user's Devin login (chat-runner.js devinLogin), as `devin auth login` leaves it. */
+const loginOf = home => path.join(home, '.local', 'share', 'devin', 'credentials.toml');
+function signIn(home) {
+  fs.mkdirSync(path.dirname(loginOf(home)), { recursive: true });
+  fs.writeFileSync(loginOf(home), 'x');
+}
+/** A box with the Devin CLI, signed in unless `signedOut`. */
+function devinHome(prefix, { signedOut = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const bin = path.join(home, 'devin');
   fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
+  if (!signedOut) signIn(home);
   return { home, bin };
 }
 
@@ -286,6 +294,69 @@ test('devin turn with no Devin CLI on the box: the turn ends with why, and start
   assert.equal(b.procs.has(turnId), false, 'nothing started');
   await poll(r);
   assert.match(JSON.stringify(await r.history('p1--review-12')), /the Devin CLI is not installed on this box/);
+});
+
+test("a read-only devin turn on a box Devin isn't signed in on: the turn ends with how to sign in and starts nothing; signed in, Retry runs it", async () => {
+  const { home, bin } = devinHome('devin-signed-out-', { signedOut: true });
+  const b = box();
+  const r = devinRunner(home, b, bin);
+  const { turnId } = await r.sendMessage(job('review it', { permissionMode: 'dontAsk' }));
+  assert.equal(b.procs.has(turnId), false, 'Devin never started');
+  await poll(r);
+  const h = await r.history('p1--review-12');
+  // The turn the chat draws: started, the reason, over (so the chat offers Retry, which resends the prompt).
+  assert.deepEqual(h.turn.events.map(e => e.event.type), ['turn-start', 'runner-error', 'turn-end']);
+  assert.equal(h.turn.events[0].event.text, 'review it');
+  const errors = h.turn.events.filter(e => e.event.type === 'runner-error').map(e => e.event.message);
+  assert.deepEqual(errors, ["could not start the turn: Devin isn't signed in on this box. Run `devin auth login` in a terminal there, then Retry."]);
+  assert.doesNotMatch(JSON.stringify(h), /Please log in to use Devin/);
+  // The person signs in and presses Retry: the same message, now on a signed-in box, runs.
+  signIn(home);
+  const retried = await r.sendMessage(job('review it', { permissionMode: 'dontAsk' }));
+  const { meta } = b.procs.get(retried.turnId);
+  assert.ok(meta.args.includes('--home'));
+  const linked = path.join(meta.args[meta.args.indexOf('--home') + 1], '.local', 'share', 'devin', 'credentials.toml');
+  assert.equal(fs.readlinkSync(linked), loginOf(home), "the turn's HOME links the new login");
+});
+
+test("a dangling login link reads as signed out; a full-access devin turn with no login file is left to Devin", async () => {
+  const { home, bin } = devinHome('devin-dangling-', { signedOut: true });
+  fs.mkdirSync(path.dirname(loginOf(home)), { recursive: true });
+  fs.symlinkSync(path.join(home, 'gone.toml'), loginOf(home));
+  const b = box();
+  const r = devinRunner(home, b, bin);
+  const ro = await r.sendMessage(job('one'));
+  assert.equal(b.procs.has(ro.turnId), false);
+  await poll(r);
+  assert.match(JSON.stringify(await r.history('p1--review-12')), /Devin isn't signed in on this box/);
+  // The box user's own Devin may be signed in some other way (its own environment): the turn starts.
+  const full = await r.sendMessage(job('fix it', { permissionMode: 'bypassPermissions' }));
+  assert.equal(b.procs.has(full.turnId), true);
+});
+
+test("chat-permission-answer: the person's answer goes to the running turn's own request, once, and nowhere else", async () => {
+  const { home, bin } = devinHome('devin-approval-answer-');
+  const b = box();
+  const r = devinRunner(home, b, bin);
+  const { turnId } = await r.sendMessage(job('review it'));
+  const { dir } = b.procs.get(turnId);
+  // What the turn's process wrote when Devin asked (chat-approvals.js).
+  fs.mkdirSync(path.join(dir, 'approvals'));
+  fs.writeFileSync(path.join(dir, 'approvals', 'p1.json'), JSON.stringify({ type: 'permission-request', id: 'p1', expiresAt: new Date(Date.now() + 60_000).toISOString() }));
+  fs.writeFileSync(path.join(dir, 'approvals', 'p9.json'), JSON.stringify({ type: 'permission-request', id: 'p9', expiresAt: new Date(Date.now() - 1).toISOString() }));
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p9', allow: true }), { answered: false, reason: 'expired' });
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId: 'other-turn', id: 'p1', allow: true }), { answered: false, reason: 'no-turn' });
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p2', allow: true }), { answered: false, reason: 'no-approval' });
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p1', allow: 'yes' }), { answered: false, reason: 'no-approval' });
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p1', allow: false }), { answered: true });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'approvals', 'p1.answer.json'), 'utf8')).allow, false);
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p1', allow: true }), { answered: false, reason: 'answered' });
+  await assert.rejects(r.answerApproval('../x', { turnId, id: 'p1', allow: true }), /bad chatKey/);
+  // Once the turn is over, nothing waits for an answer.
+  b.init(turnId, SESSION);
+  b.finish(turnId, SESSION);
+  await poll(r);
+  assert.deepEqual(await r.answerApproval('p1--review-12', { turnId, id: 'p1', allow: true }), { answered: false, reason: 'no-turn' });
 });
 
 // --- chat-turn.js itself, on the devin engine ---

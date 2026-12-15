@@ -42,8 +42,22 @@ function runnerPath(home) {
   return path.join(home, '.local', 'bin', RUNNER);
 }
 
-function stateDir(home) {
-  return path.join(home, '.termag', 'subagent');
+/** The asks' jobs, logs and thread clones, under the agent's state folder (state-dir.js). */
+function stateDir(home, root = path.join(home, '.termag')) {
+  return path.join(root, 'subagent');
+}
+
+/**
+ * The runner's environment: the state folder it keeps threads, jobs and logs
+ * under, and the config of the agent that started it, which its report goes
+ * through. Without them a second agent's runner would report to the first's server.
+ */
+function runnerEnv({ stateRoot, agentConfig, env = process.env } = {}) {
+  return {
+    ...env,
+    ...(stateRoot ? { TERMAG_STATE_DIR: stateRoot } : {}),
+    ...(agentConfig ? { TERMAG_AGENT_CONFIG: agentConfig } : {}),
+  };
 }
 
 /** The capability is announced only where termag-reconcile installed the runner. */
@@ -108,10 +122,10 @@ function buildJob(msg, cwd) {
  * an agent restart (KillMode=process) leaves it running. Returns the pid.
  */
 function startAskRun(msg, cwd, deps) {
-  const { home, spawn, fsImpl = fs } = deps;
+  const { home, spawn, fsImpl = fs, stateRoot, agentConfig } = deps;
   const job = buildJob(msg, cwd);
   if (!fsImpl.existsSync(cwd)) throw new Error(`the project checkout ${cwd} does not exist on this box`);
-  const dir = stateDir(home);
+  const dir = stateDir(home, stateRoot);
   const jobs = path.join(dir, 'jobs');
   const logs = path.join(dir, 'logs');
   fsImpl.mkdirSync(jobs, { recursive: true, mode: 0o700 });
@@ -121,7 +135,7 @@ function startAskRun(msg, cwd, deps) {
   const logFd = fsImpl.openSync(path.join(logs, `${job.runId}.log`), 'a', 0o600);
   let child;
   try {
-    child = spawn(runnerPath(home), [jobFile], { detached: true, stdio: ['ignore', logFd, logFd], cwd: home });
+    child = spawn(runnerPath(home), [jobFile], { detached: true, stdio: ['ignore', logFd, logFd], cwd: home, env: runnerEnv({ stateRoot, agentConfig }) });
   } finally {
     fsImpl.closeSync(logFd);
   }
@@ -137,10 +151,10 @@ function startAskRun(msg, cwd, deps) {
  * reused pid can be another process, or a later ask's runner.
  */
 function askRunStatus(msg, deps) {
-  const { home, fsImpl = fs, kill = process.kill.bind(process) } = deps;
+  const { home, fsImpl = fs, kill = process.kill.bind(process), stateRoot } = deps;
   const runId = typeof msg.runId === 'string' ? msg.runId : '';
   if (!ID.test(runId)) throw new Error('runId is not a message id');
-  const jobs = path.join(stateDir(home), 'jobs');
+  const jobs = path.join(stateDir(home, stateRoot), 'jobs');
   let pid;
   try {
     pid = Number(fsImpl.readFileSync(path.join(jobs, `${runId}.pid`), 'utf8').trim());
@@ -177,4 +191,4 @@ function cancelAskRun(msg, deps) {
 }
 
 module.exports = {
-  CAPPED_MODES, CAPABILITIES, MODE_CAP_CAPABILITY, MODE_CAP_MARKER, askModeCapable, PUSH_CAPABILITY, PUSH_MARKER, RUNNER, runnerPath, stateDir, askRunnerInstalled, askPushCapable, isPushBranch, buildJob, startAskRun, askRunStatus, cancelAskRun };
+  CAPPED_MODES, CAPABILITIES, MODE_CAP_CAPABILITY, MODE_CAP_MARKER, askModeCapable, PUSH_CAPABILITY, PUSH_MARKER, RUNNER, runnerPath, runnerEnv, stateDir, askRunnerInstalled, askPushCapable, isPushBranch, buildJob, startAskRun, askRunStatus, cancelAskRun };

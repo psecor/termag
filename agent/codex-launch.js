@@ -7,9 +7,15 @@
 // A tool update stops a pane's Codex for a new
 // binary, and the orchestrator relaunches the pane with the conversation the
 // box saw in it (`resumeSessionId` on codex-session-start): then the line is
-// `codex resume <id>`, the same client with the same flags. The id is a
-// thread id Codex minted (a UUID); anything else is ignored and the pane
-// starts fresh, as it did before resumes existed.
+// `codex resume <id>`, the same client. Reconstruction and a rename resume the
+// thread the pane's bridge recorded (agent/codex-pane-threads.js) the same way.
+// The id is a thread id Codex minted (a UUID); anything else is ignored and the
+// pane starts fresh, as it did before resumes existed.
+//
+// A resume carries no `-a`: Codex refuses an approval override on a resumed
+// remote thread ("Permission overrides are not supported when resuming a
+// remote task", codex-cli 0.172) and exits to the shell, and the thread keeps
+// the policy it was started with anyway.
 //
 // With it the orchestrator may send a `notice`: one line saying the tool was
 // updated and why (backend/src/services/toolUpdate/notice.ts), printed before
@@ -35,8 +41,10 @@ function noticeCommand(notice) {
 
 /** The pane's launch line; `resumeSessionId` only when it is a Codex thread id, `notice` only when NOTICE_SAFE. */
 function codexPaneCommand({ remoteUrl, cwd, resumeSessionId, notice }) {
-  const resume = isCodexSessionId(resumeSessionId) ? `resume ${resumeSessionId} ` : '';
-  return `${noticeCommand(notice)}codex ${resume}--remote ${remoteUrl} --no-alt-screen -C ${shellEscape(cwd)} -a on-request`;
+  const resume = isCodexSessionId(resumeSessionId);
+  return resume
+    ? `${noticeCommand(notice)}codex resume ${resumeSessionId} --remote ${remoteUrl} --no-alt-screen -C ${shellEscape(cwd)}`
+    : `${noticeCommand(notice)}codex --remote ${remoteUrl} --no-alt-screen -C ${shellEscape(cwd)} -a on-request`;
 }
 
 module.exports = { codexPaneCommand, isCodexSessionId, noticeCommand };

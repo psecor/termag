@@ -1100,6 +1100,7 @@ test('parseFireworksParam: nothing said, off, malformed models dropped, default 
   assert.equal(parseFireworksParam({ models: [{ id: '../../etc' }] }), null);
   assert.deepEqual(parseFireworksParam({ models: [{ id: KIMI, context: 262144 }, { id: FLASH, context: 'big' }, { id: 'nope' }], defaultModel: FLASH }),
     { models: [{ id: KIMI, context: 262144 }, { id: FLASH, context: null }], defaultModel: FLASH });
+  assert.deepEqual(parseFireworksParam({ models: [{ id: 'auto' }] }), { models: [{ id: 'auto', context: null }], defaultModel: 'auto' });
   assert.equal(parseFireworksParam({ models: [{ id: KIMI }], defaultModel: 'accounts/x/models/gone' }).defaultModel, KIMI);
 });
 

@@ -182,6 +182,12 @@ test('readHeadings / appendHeading / lastHeading: written once each, failures wi
   fs.appendFileSync(file, 'not json\n');
   assert.deepEqual(readHeadings(file), { 'run:tool:a': { heading: 'Find the bug' }, 'run:tool:b': { failed: true, calls: 1 } }, 'the first answer stands');
   assert.equal(lastHeading(file), 'Find the bug', 'a failure is no previous heading');
+  appendHeading(file, { runKey: 'run:tool:c', sourceRoute: 'claude-haiku', heading: 'Inspect the fixture' });
+  appendHeading(file, { runKey: 'run:tool:d', sourceRoute: 'bedrock gpt-sol', heading: 'Compare the gateway responses' });
+  assert.equal(lastHeading(file, fs, 'claude-haiku'), 'Inspect the fixture');
+  assert.equal(lastHeading(file, fs, 'bedrock gpt-sol'), 'Compare the gateway responses');
+  assert.equal(lastHeading(file, fs, 'bedrock gpt-astra'), null);
+  assert.equal(readHeadings(file)['run:tool:d'].heading, 'Compare the gateway responses');
   for (let i = 0; i < HEADINGS_KEPT * 2; i++) appendHeading(file, { runKey: `run:tool:x${i}`, heading: `H${i}` });
   const kept = readHeadings(file);
   assert.equal(Object.keys(kept).length, HEADINGS_KEPT);

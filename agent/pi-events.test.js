@@ -399,3 +399,11 @@ for (const { version: PIN, session: PIN_SESSION } of PINNED_SETS) {
     assert.equal(piUserEntryId(text), prompts[0].uuid);
   });
 }
+
+test('pi compaction status follows its lifecycle before the agent settles', () => {
+  const n = createPiNormalizer();
+  const push = event => n.push(JSON.stringify(event));
+  assert.deepEqual(push({ type: 'compaction_start', reason: 'threshold' }), [{ type: 'system', subtype: 'status', status: 'compacting' }]);
+  assert.deepEqual(push({ type: 'compaction_end', aborted: true }), [{ type: 'system', subtype: 'status', status: null }]);
+  assert.equal(push({ type: 'agent_settled' })[0].type, 'result');
+});

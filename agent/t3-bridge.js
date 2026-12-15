@@ -185,7 +185,7 @@ const FIREWORKS_INSTANCE = 'termag-fireworks';
 const CREDENTIALS_SCRIPT = path.join(__dirname, '..', 'deploy', 'termag-credentials');
 const FIREWORKS_PI_PROVIDER = 'termag-fireworks';
 // The shape the gateway and termag-credentials accept (services/fireworksGateway.ts FIREWORKS_MODEL_ID).
-const FIREWORKS_MODEL_RE = /^accounts\/[a-z0-9-]+\/(?:models|routers)\/[A-Za-z0-9._-]+$/;
+const FIREWORKS_MODEL_RE = /^(?:accounts\/[a-z0-9-]+\/(?:models|routers)\/[A-Za-z0-9._-]+|auto)$/;
 
 /**
  * t3-ensure's `fireworks` (routes/cliT3Prisma.ts): undefined when the

@@ -7,8 +7,11 @@
  * and memory can be read against it, and how many
  * SSH and SSM sessions are open, which the orchestrator's idle sweep counts
  * as the box being in use, and how many tunnels
- * are open (`tunnels: { t3, port }`; an open port forward counts as busy (a preview link's tunnel doesn't)
- * too). Carried on the `hello` and answered by the
+ * are open (`tunnels: { t3, port, grant, git }`). The idle sweep reads an open
+ * port forward or git transfer as busy. It doesn't read `grant`: an attach
+ * grant's forwards are reported apart and never hold the box up, only the
+ * load they cause does. Neither does a t3
+ * relay or a preview link's tunnel. Carried on the `hello` and answered by the
  * `host-sample` RPC. Linux's /proc and POSIX df; anything unreadable is null,
  * never a guess. The parsers are pure and tested.
  */
@@ -87,8 +90,10 @@ function countSshSessions(procDir = '/proc') {
 
 /**
  * The sample, synchronous (the hello is sent synchronously); every field null
- * when unreadable. `tunnels`, the open t3 and port tunnels' counts as
- * `{ t3, port }`, is carried as given when given.
+ * when unreadable. `tunnels`, the open t3, port and git (the sync's git
+ * transport) tunnels' counts as `{ t3, port, grant, git }` (grant: attach
+ * grants' forwards, counted apart from the owner's `port`), is carried as
+ * given when given.
  */
 function sampleHostSync(home, { tunnels } = {}) {
   const read = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return null; } };
@@ -105,7 +110,7 @@ function sampleHostSync(home, { tunnels } = {}) {
     load1: parseLoadavg(read('/proc/loadavg')),
     keptCheckouts: countKept(home),
     sshSessions: countSshSessions(),
-    ...(tunnels ? { tunnels: { t3: tunnels.t3, port: tunnels.port } } : {}),
+    ...(tunnels ? { tunnels: { t3: tunnels.t3, port: tunnels.port, ...(tunnels.grant !== undefined ? { grant: tunnels.grant } : {}), ...(tunnels.git !== undefined ? { git: tunnels.git } : {}) } } : {}),
     sampledAt: new Date().toISOString(),
   };
 }

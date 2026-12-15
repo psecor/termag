@@ -16,17 +16,30 @@ function isSendId(v) {
   return typeof v === 'string' && SEND_ID_RE.test(v);
 }
 
+function isChoiceKey(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+
+function sentReceipt(list, id) {
+  return Array.isArray(list) ? list.find(e => e && e.id === id && e.answer && typeof e.answer === 'object') : null;
+}
+
 /** The answer given for `id`, or null when this chat took no send with it. */
 function sentAnswer(list, id) {
-  if (!Array.isArray(list)) return null;
-  const hit = list.find(e => e && e.id === id && e.answer && typeof e.answer === 'object');
-  return hit ? hit.answer : null;
+  return sentReceipt(list, id)?.answer ?? null;
+}
+
+/** Keep the receipt even when its route can no longer be written back to the workflow. */
+function supersedeChoices(list, choiceKey) {
+  if (!choiceKey || !Array.isArray(list)) return list;
+  return list.map(e => e?.choiceKey && e.choiceKey !== choiceKey ? { ...e, superseded: true } : e);
 }
 
 /** `list` with `id`'s answer added, keeping the newest SEND_IDS_MAX. */
-function withSent(list, id, answer) {
+function withSent(list, id, answer, choiceKey) {
   const kept = Array.isArray(list) ? list.filter(e => e && isSendId(e.id) && e.id !== id) : [];
-  return [...kept, { id, answer }].slice(-SEND_IDS_MAX);
+  const accepted = answer.notStarted !== true ? choiceKey : null;
+  return [...supersedeChoices(kept, accepted), { id, answer, ...(choiceKey && { choiceKey }) }].slice(-SEND_IDS_MAX);
 }
 
 /** `list` without `ids`: sends whose message was dropped before it reached Claude (Stop, a cleared chat). */
@@ -35,4 +48,4 @@ function withoutSent(list, ids) {
   return Array.isArray(list) ? list.filter(e => e && isSendId(e.id) && !gone.has(e.id)) : [];
 }
 
-module.exports = { isSendId, sentAnswer, withSent, withoutSent, SEND_IDS_MAX };
+module.exports = { isSendId, isChoiceKey, sentReceipt, sentAnswer, supersedeChoices, withSent, withoutSent, SEND_IDS_MAX };

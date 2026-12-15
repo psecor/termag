@@ -56,6 +56,7 @@ function setup(opts = {}) {
     home, username: 'alice', claudeBin: '/bin/claude', env: { PATH: '/usr/bin' },
     send: f => { frames.push(f); return true; }, isOpen: () => true,
     startProcess: async (meta, dir) => {
+      if (world.failStart) throw new Error('tmux: could not start');
       sessions.add(meta.session);
       fs.appendFileSync(path.join(dir, 'events.jsonl'), `${JSON.stringify({ type: 'turn-start', text: meta.text })}\n`);
       procs.set(meta.turnId, { meta, dir });
@@ -234,6 +235,23 @@ test('an untrusted turn gets the index too; an ask\'s prompt comes first; the na
   assert.equal(s.world.calls[0][3], '--session', 'a bad space name is dropped: the box default');
 });
 
+test('negative: a turn that fails to start keeps its memory notice for the next turn, which tells it once, ahead of a newer one (review 4646479469)', async () => {
+  const { world, turn, runner, procs } = setup();
+  await turn('first');
+  world.generation = 2;
+  world.failStart = true;
+  const failed = await runner.sendMessage({ chatKey: 'p1--main', cwd: '/w/p1', text: 'second', projectId: 'p1', workstream: 'main', permissionMode: 'bypassPermissions' });
+  await runner.poll();
+  assert.equal(procs.has(failed.turnId), false, 'the turn never started');
+  world.failStart = false;
+  world.generation = 3;
+  const t3 = await turn('third');
+  assert.match(t3.prompt, /gen-2\)[^]*gen-3\)/, 'the lost notice leads, then the newer one');
+  assert.ok(t3.prompt.endsWith('\n\nthird'));
+  const t4 = await turn('fourth');
+  assert.equal(t4.prompt, 'fourth', 'told once it has started');
+});
+
 test('no CLI on the box: nothing loads, and the turn runs', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'space-memory-'));
   const lines = [];
@@ -311,8 +329,8 @@ test('chat-send keeps { space: null } on the job, and drops anything that is not
 
 test('agent.js hands chat-send\'s spaceMemory to the runner (it copies the fields it passes one by one)', () => {
   const src = fs.readFileSync(path.join(__dirname, 'agent.js'), 'utf8');
-  const handler = /case 'chat-send': \{[\s\S]*?chats\.sendMessage\(\{([\s\S]*?)\}\)\);/.exec(src);
-  assert.ok(handler, 'the chat-send handler calls chats.sendMessage({ … })');
+  const handler = /function chatSendArgs\(msg, cwd\) \{\s*return \{([\s\S]*?)\n  \};/.exec(src);
+  assert.ok(handler, 'chatSendArgs maps fields passed to the runner');
   assert.match(handler[1], /spaceMemory: msg\.spaceMemory/);
 });
 
@@ -443,4 +461,30 @@ test('a compact turn stays a bare /compact: the session\'s frozen index, no CLI 
   await runner.poll();
   const t2 = await turn('after', { spaceMemory: { space: 'design' } });
   assert.match(t2.prompt, /^<space-memory-notice>\n.*gen-2/);
+});
+
+test('a space turn (exact) never takes the box default in place of its own space (review 4590636453)', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'space-memory-exact-'));
+  const world = { on: true, generation: 1, calls: [], fail: false, unreachable: ['payments'] };
+  const lines = [];
+  const m = createSpaceMemory({ home, execFile: fakeCli(world), bin: process.execPath, log: l => lines.push(l) });
+  // The box no longer reaches payments: the CLI answers with its default, team.
+  const first = await m.forTurn({ chatKey: 'p1--ws1', sessionId: null, space: 'payments', exact: true });
+  assert.deepEqual(first, { appendPrompt: null, notice: null });
+  assert.equal(m.sessionViewOf('p1--ws1'), null);
+  assert.ok(lines.some(l => /answered for team, not payments/.test(l)));
+  // An ordinary chat still falls back, as before.
+  const plain = await m.forTurn({ chatKey: 'p1--ws9', sessionId: null, space: 'payments' });
+  assert.match(plain.appendPrompt, /Shared memory of team/);
+  // Reached again: its own space loads; then a later fallback keeps the session's own view, not team's.
+  world.unreachable = [];
+  const own = await m.forTurn({ chatKey: 'p1--ws2', sessionId: null, space: 'payments', exact: true });
+  assert.match(own.appendPrompt, /Shared memory of payments/);
+  const view = JSON.stringify(m.sessionViewOf('p1--ws2'));
+  world.unreachable = ['payments'];
+  world.generation = 2;
+  const later = await m.forTurn({ chatKey: 'p1--ws2', sessionId: 's1', space: 'payments', exact: true });
+  assert.match(later.appendPrompt, /Shared memory of payments/);
+  assert.equal(later.notice, null);
+  assert.equal(JSON.stringify(m.sessionViewOf('p1--ws2')), view);
 });

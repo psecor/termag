@@ -58,7 +58,7 @@ async function renameProject(plan, deps) {
 
   if (plan.workspace) {
     const guides = await renameWorkspace(plan, moveDir, renamed, deps);
-    return { ok: true, renamedSessions: renamed.length, movedDir: moveDir, guides, ...carryConversations(plan) };
+    return { ok: true, renamedSessions: renamed.length, renamed, movedDir: moveDir, guides, ...carryConversations(plan) };
   }
 
   if (moveDir) {
@@ -69,7 +69,7 @@ async function renameProject(plan, deps) {
         .catch(() => {});
     }
   }
-  return { ok: true, renamedSessions: renamed.length, movedDir: moveDir, ...carryConversations(plan) };
+  return { ok: true, renamedSessions: renamed.length, renamed, movedDir: moveDir, ...carryConversations(plan) };
 }
 
 /** `{ conversations }` when the plan asks for them to move, else nothing. */

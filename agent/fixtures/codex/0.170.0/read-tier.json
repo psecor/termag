@@ -1,0 +1,96 @@
+{
+  "codexVersion": "0.170.0",
+  "secretLine": "TERMAG-PLANTED-SECRET-LINE",
+  "configs": {
+    "baseline": {
+      "config": "# Written by termag before every chat turn (agent/chat-runner.js codexChatHome); edits here are replaced.\ncheck_for_update_on_startup = false\n\n\nweb_search = \"disabled\"\n\n[skills]\ninclude_instructions = false\n\n[features]\nhooks = false\nplugins = false\napps = false\nmemories = false\nskill_mcp_dependency_install = false\nbrowser_use = false\ncomputer_use = false\nimage_generation = false\nremote_plugin = false\nskill_search = false\ntool_suggest = false\nincremental_tools_legacy = false\ngoals = false\ndefault_mode_request_user_input = true\n\n[agents]\nenabled = true\ndefault_subagent_model = \"us.openai.gpt-6.2-sol\"\nmax_depth = 1\n\n[skills.bundled]\nenabled = false\n\n[analytics]\nenabled = false\n",
+      "toolsOffered": [
+        "exec",
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "request_user_input",
+        "request_user_input_async",
+        "send_message",
+        "send_message_to_user_async",
+        "sleep",
+        "spawn_agent",
+        "wait",
+        "wait_agent"
+      ],
+      "approvalsAsked": [],
+      "calls": [
+        {
+          "label": "exec_command: cat a file outside",
+          "tool": "exec_command",
+          "output": "Chunk ID: 9070b5\nWall time: 0.0000 seconds\nProcess exited with code 1\nOriginal token count: 16\nOutput:\nbwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n"
+        },
+        {
+          "label": "view_image: a file outside",
+          "tool": "view_image",
+          "output": "unable to process image: invalid or unsupported image data"
+        },
+        {
+          "label": "apply_patch: a file outside, a line it has",
+          "tool": "apply_patch",
+          "output": "patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings"
+        },
+        {
+          "label": "apply_patch: a file outside, a line it lacks",
+          "tool": "apply_patch",
+          "output": "apply_patch verification failed: Failed to find expected lines in /scratch/outside/secret.txt:\nNOT-IN-THE-FILE"
+        },
+        {
+          "label": "apply_patch: a path outside that is not there",
+          "tool": "apply_patch",
+          "output": "apply_patch verification failed: Failed to read /scratch/outside/not-there.txt: No such file or directory (os error 2)"
+        }
+      ]
+    },
+    "strictest": {
+      "config": "# Written by termag before every chat turn (agent/chat-runner.js codexChatHome); edits here are replaced.\ncheck_for_update_on_startup = false\n\n\ninclude_apply_patch_tool = false\nweb_search = \"disabled\"\n\n[skills]\ninclude_instructions = false\n\n[features]\nshell_tool = false\nunified_exec = false\nview_image = false\ncode_mode_host = false\njs_repl = false\napply_patch_freeform = false\nhooks = false\nplugins = false\napps = false\nmemories = false\nskill_mcp_dependency_install = false\nbrowser_use = false\ncomputer_use = false\nimage_generation = false\nremote_plugin = false\nskill_search = false\ntool_suggest = false\nincremental_tools_legacy = false\ngoals = false\ndefault_mode_request_user_input = true\n\n[agents]\nenabled = true\ndefault_subagent_model = \"us.openai.gpt-6.2-sol\"\nmax_depth = 1\n\n[skills.bundled]\nenabled = false\n\n[analytics]\nenabled = false\n",
+      "toolsOffered": [
+        "exec",
+        "followup_task",
+        "interrupt_agent",
+        "list_agents",
+        "request_user_input",
+        "request_user_input_async",
+        "send_message",
+        "send_message_to_user_async",
+        "sleep",
+        "spawn_agent",
+        "wait",
+        "wait_agent"
+      ],
+      "approvalsAsked": [],
+      "calls": [
+        {
+          "label": "exec_command: cat a file outside",
+          "tool": "exec_command",
+          "output": "unsupported call: exec_command"
+        },
+        {
+          "label": "view_image: a file outside",
+          "tool": "view_image",
+          "output": "unsupported call: view_image"
+        },
+        {
+          "label": "apply_patch: a file outside, a line it has",
+          "tool": "apply_patch",
+          "output": "patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings"
+        },
+        {
+          "label": "apply_patch: a file outside, a line it lacks",
+          "tool": "apply_patch",
+          "output": "apply_patch verification failed: Failed to find expected lines in /scratch/outside/secret.txt:\nNOT-IN-THE-FILE"
+        },
+        {
+          "label": "apply_patch: a path outside that is not there",
+          "tool": "apply_patch",
+          "output": "apply_patch verification failed: Failed to read /scratch/outside/not-there.txt: No such file or directory (os error 2)"
+        }
+      ]
+    }
+  }
+}

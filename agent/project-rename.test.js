@@ -31,7 +31,7 @@ test('renames each session by exact name and moves the directory', async () => {
     fromDir: path.join(root, 'projects', 'old'),
     toDir: path.join(root, 'projects', 'new'),
   }, exec);
-  assert.deepEqual(result, { ok: true, renamedSessions: 2, movedDir: true });
+  assert.deepEqual(result, { ok: true, renamedSessions: 2, renamed: [{ from: 'u-old-agent', to: 'u-new-agent' }, { from: 'u-old-ctrl', to: 'u-new-ctrl' }], movedDir: true });
   assert.deepEqual(exec.calls, [
     ['tmux', 'rename-session', '-t', '=u-old-agent', '--', 'u-new-agent'],
     ['tmux', 'rename-session', '-t', '=u-old-ctrl', '--', 'u-new-ctrl'],
@@ -49,7 +49,8 @@ test('skips sessions and a directory that are not there, so a retry converges', 
     fromDir: path.join(root, 'old'),
     toDir: path.join(root, 'new'),
   }, exec);
-  assert.deepEqual(result, { ok: true, renamedSessions: 0, movedDir: false });
+  // The pairs tmux renamed: agent.js moves a Codex pane's thread record only for those (Cursor security review on #2465).
+  assert.deepEqual(result, { ok: true, renamedSessions: 0, renamed: [], movedDir: false });
 });
 
 test('refuses to move onto an existing directory before renaming anything', async () => {
@@ -115,7 +116,7 @@ test('a workspace project moves with every checkout and worktree still working, 
       guides: [{ dir: to, content: GUIDE('new') }, { dir: path.join(to, '.worktrees', 'fix'), content: GUIDE('new / fix') }],
     },
   }, { execFile: execFileAsync });
-  assert.deepEqual(result, { ok: true, renamedSessions: 0, movedDir: true, guides: 1 });
+  assert.deepEqual(result, { ok: true, renamedSessions: 0, renamed: [], movedDir: true, guides: 1 });
   assert.equal(await status(path.join(to, 'web')), '## main');
   assert.equal(await status(path.join(to, 'api')), '## main');
   assert.equal(await status(path.join(to, '.worktrees', 'fix', 'web')), '## e2e/fix');

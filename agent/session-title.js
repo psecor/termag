@@ -76,6 +76,6 @@ async function generateTitle({ bin, env, cwd, prompt, timeoutMs = TITLE_TIMEOUT_
 }
 
 module.exports = {
-  generateTitle, parseTitleResult, sessionTitle, titleArgs, titlePrompt,
+  generateTitle, parseTitleResult, sessionTitle, titleArgs, titleFrom, titlePrompt,
   TITLE_LINE_MAX_BYTES, TITLE_MESSAGE_MAX_CHARS, TITLE_SYSTEM_PROMPT, TITLE_TIMEOUT_MS,
 };

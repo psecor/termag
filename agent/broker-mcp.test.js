@@ -160,6 +160,15 @@ test('turn: dontAsk loads only the servers it allows tools of, auto loads them a
   assert.deepEqual(auto.deny, ['mcp__atlassian__getAccessibleAtlassianResources']);
 });
 
+test('turn: a review turn (default, chat-runner.js ASKING_MODE) keeps only the servers it allows tools of, as dontAsk does', () => {
+  const home = homeWith({ slack: entry('abc123'), atlassian: entry('def456'), custom: entry('ghi789') });
+  const review = turnMcp(home, 'default', owner(['mcp__slack__slack_search_*']), PATHS, CONFINED);
+  assert.deepEqual(Object.keys(review.servers), ['slack']);
+  assert.deepEqual(review.allow, ['mcp__slack__slack_search_*']);
+  // A mode this doesn't know falls to that too, never to every connector (review, #1923).
+  for (const mode of ['review-bypass', 'plan', 'someday']) assert.deepEqual(Object.keys(turnMcp(home, mode, owner(['mcp__slack__slack_search_*']), PATHS, CONFINED).servers), ['slack'], mode);
+});
+
 test('turn: a dontAsk turn with no allowed tool, or no servers, is what it was before (null)', () => {
   const home = homeWith({ custom: entry('ghi789') });
   assert.equal(turnMcp(home, 'dontAsk', owner([]), PATHS, CONFINED), null);

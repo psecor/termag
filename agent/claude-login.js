@@ -207,10 +207,15 @@ function createClaudeLogin({
     clearExpire();
     // Nobody has to poll. A navigate-away leaves the CLI at the paste prompt
     // until this fires. unref so a quiet box does not stay alive for it.
+    // Wait only what is left: a timer may fire a fraction of a millisecond before its deadline, and
+    // expireIfNeeded expires only at or past it. A one-shot timer that fired early would otherwise leave the
+    // sign-in open forever, so re-arm for the remainder.
+    const left = startedAt ? Math.max(0, ttlMs - (now() - startedAt)) : ttlMs;
     expireTimer = setTimeout(() => {
       expireTimer = null;
+      if (proc && startedAt && now() - startedAt < ttlMs) { armExpire(); return; }
       expireIfNeeded();
-    }, ttlMs);
+    }, left);
     if (typeof expireTimer.unref === 'function') expireTimer.unref();
   }
 

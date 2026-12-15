@@ -18,6 +18,14 @@
  * Inert until the orchestrator sends a `port` target, which it does only for
  * a box advertising `port-forward-v1`.
  *
+ * Grantee mode: a `port`
+ * target with `grant: { id, dir, ports: [{ name, port }] }` (name `app` or
+ * `rspack`) is an attach grant's forward, by
+ * someone other than the owner, sent only to a box advertising
+ * `port-forward-grant-v1`. grant-guard.js decides it before the port guard
+ * does; its tunnels are counted apart (`grant` in the host sample) and its log
+ * lines say `grant=<id>`. A target without `grant` is the owner's, as ever.
+ *
  * A preview link's relay sends
  * `{ kind: 'preview', port, confine }`, only to a box advertising
  * `preview-link-v1`: the same path through port-guard's checkPreviewPort,
@@ -32,6 +40,7 @@
 const fs = require('fs');
 const net = require('net');
 const portGuard = require('./port-guard');
+const grantGuard = require('./grant-guard');
 const { dockerBindings: defaultDockerBindings } = require('./local-listeners');
 const DOCKER_SOCKET = '/var/run/docker.sock';
 // A Docker publish bound to one of these takes a dial to the port on loopback: the wildcards, and loopback itself.
@@ -51,7 +60,7 @@ const CONFINE_REASON = 'Start this app with `termag preview run` to share it mor
  * `termag ssh -L`.
  */
 function capabilities({ canCheckPorts = portGuard.canCheckPorts } = {}) {
-  return canCheckPorts() ? [...CAPABILITIES, PREVIEW_CAPABILITY] : [];
+  return canCheckPorts() ? [...CAPABILITIES, PREVIEW_CAPABILITY, grantGuard.GRANT_CAPABILITY] : [];
 }
 const CONNECT_TIMEOUT_MS = 10_000;
 /**
@@ -65,9 +74,10 @@ const MAX_PAYLOAD = 1024 * 1024;
 
 /**
  * A tunnel-open target: `{ kind: 't3' }` for the desktop bridge's `'t3'`,
- * `{ kind: 'port', port }` for a forward, `{ kind: 'preview', port, confine }`
- * for a preview link (confine null, or `{ checkout }` an absolute path), null
- * for any other shape.
+ * `{ kind: 'port', port }` for a forward (`{ kind: 'port', port, grant }` for
+ * an attach grant's, grant exactly grant-guard.js's grantOf shape),
+ * `{ kind: 'preview', port, confine }` for a preview link (confine null, or
+ * `{ checkout }` an absolute path), null for any other shape.
  */
 function tunnelTarget(target) {
   if (target === 't3') return { kind: 't3' };
@@ -75,6 +85,10 @@ function tunnelTarget(target) {
   if (target.kind !== 'port' && target.kind !== 'preview') return null;
   const { port } = target;
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (target.grant !== undefined) {
+    const grant = target.kind === 'port' ? grantGuard.grantOf(target.grant) : null;
+    return grant ? { kind: 'port', port, grant } : null;
+  }
   if (target.kind === 'port') return { kind: 'port', port };
   const { confine } = target;
   if (confine === null || confine === undefined) return { kind: 'preview', port, confine: null };
@@ -103,6 +117,8 @@ function connectLocal(host, port, { netImpl = net, timeoutMs = CONNECT_TIMEOUT_M
  *                                 its bearer, the ws library's WebSocket
  *   checkPort, clearPortCache     port-guard.js's, injectable for tests
  *   checkPreviewPort              port-guard.js's, for preview targets
+ *   checkGrant, clearGrant        grant-guard.js's check and clear, for a
+ *                                 grantee's forward (grantGuardDeps: its deps)
  *   netImpl, now, log, connectTimeoutMs, stallMs, pingMs, closeTimeoutMs
  */
 function createPortTunnels(deps) {
@@ -120,18 +136,22 @@ function createPortTunnels(deps) {
     dockerBindings = (p) => (fs.existsSync(DOCKER_SOCKET) ? defaultDockerBindings(p).catch(() => null) : Promise.resolve([])),
     connectTimeoutMs = CONNECT_TIMEOUT_MS, stallMs = TUNNEL_STALL_MS, pingMs = TUNNEL_PING_MS, closeTimeoutMs = TUNNEL_CLOSE_TIMEOUT_MS,
   } = deps;
+  const grants = grantGuard.createGrantGuard({ checkPort, clearPortCache, ...deps.grantGuardDeps });
+  const { checkGrant = grants.check, clearGrant = grants.clear } = deps;
   // Forwards: the host sample's `port` count, which the idle sweep reads as busy.
   const tunnels = new Set();
   // Preview tunnels, apart: an open preview is no person at the box, so it never counts as busy.
   const previewTunnels = new Set();
+  // Grantees' forwards, apart from the owner's (the host sample's `grant`).
+  const grantTunnels = new Set();
 
-  const refused = (port, code, reason, label = 'FORWARD') => {
-    log(`[${label}] refused port=${port} code=${code} reason=${reason}`);
+  const refused = (port, code, reason, label = 'FORWARD', grantId = null) => {
+    log(`[${label}]${grantId ? ` grant=${grantId}` : ''} refused port=${port} code=${code} reason=${reason}`);
     return { ok: false, code, reason };
   };
 
   /** Connect to a checked port: the socket, or the refusal to answer (the guard's verdict cleared for the next look). */
-  async function connectChecked(port, dialHost, label) {
+  async function connectChecked(port, dialHost, label, grantId = null) {
     try {
       return { sock: await connectLocal(dialHost, port, { netImpl, timeoutMs: connectTimeoutMs }) };
     } catch (err) {
@@ -139,36 +159,50 @@ function createPortTunnels(deps) {
       // the next tunnel looks again.
       clearPortCache(port);
       const code = err && err.code;
-      if (code === 'ECONNREFUSED') return { refusal: refused(port, 'port_closed', `nothing accepts connections on port ${port}`, label) };
-      return { refusal: refused(port, 'tunnel_failed', `connecting to port ${port} failed (${code || 'error'})`, label) };
+      if (code === 'ECONNREFUSED') return { refusal: refused(port, 'port_closed', `nothing accepts connections on port ${port}`, label, grantId) };
+      return { refusal: refused(port, 'tunnel_failed', `connecting to port ${port} failed (${code || 'error'})`, label, grantId) };
     }
   }
 
-  async function openTunnel({ tunnelId, port } = {}) {
+  /** A grantee's dial: grant-guard.js's verdict, its detail in the log and only its reason on the wire. */
+  async function grantVerdict(grant, port) {
+    const v = await checkGrant(grant, port);
+    if (v.ok) return v;
+    log(`[FORWARD] grant=${grant.id} refused port=${port} code=${v.code} reason=${v.why}: ${v.detail}`);
+    return { ok: false, code: v.code, reason: v.reason };
+  }
+
+  async function openTunnel({ tunnelId, port, grant = null } = {}) {
     if (typeof tunnelId !== 'string' || !TUNNEL_ID_RE.test(tunnelId)) throw new Error('bad tunnel id');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('bad port');
-    const verdict = await checkPort(port);
-    if (!verdict.ok) return refused(port, verdict.code, verdict.reason);
-    const connected = await connectChecked(port, verdict.dialHost, 'FORWARD');
-    if (connected.refusal) return connected.refusal;
+    if (grant !== null && !grantGuard.grantOf(grant)) throw new Error('bad grant');
+    const grantId = grant ? grant.id : null;
+    const tag = grant ? `[FORWARD] grant=${grantId}` : '[FORWARD]';
+    const verdict = grant ? await grantVerdict(grant, port) : await checkPort(port);
+    if (!verdict.ok) return grant ? verdict : refused(port, verdict.code, verdict.reason);
+    const connected = await connectChecked(port, verdict.dialHost, 'FORWARD', grantId);
+    if (connected.refusal) {
+      if (grant) clearGrant(grant, port);
+      return connected.refusal;
+    }
     const { sock } = connected;
     const { ws, opened } = dialBack({ WebSocket, termagUrl, token, tunnelId, closeTimeoutMs, maxPayload: MAX_PAYLOAD });
     let isOpen = false;
     const end = pipeStream(ws, sock, {
-      WebSocket, tunnels, now, log, stallMs, pingMs, closeTimeoutMs,
+      WebSocket, tunnels: grant ? grantTunnels : tunnels, now, log, stallMs, pingMs, closeTimeoutMs,
       onClose: ({ code, bytesIn, bytesOut, durationMs }) => {
-        if (isOpen) log(`[FORWARD] close port=${port} bytesIn=${bytesIn} bytesOut=${bytesOut} durationMs=${durationMs} code=${code}`);
+        if (isOpen) log(`${tag} close port=${port} bytesIn=${bytesIn} bytesOut=${bytesOut} durationMs=${durationMs} code=${code}`);
       },
     });
     try {
       await opened;
     } catch (err) {
       end();
-      log(`[FORWARD] dial-back failed port=${port}: ${err.message}`);
+      log(`${tag} dial-back failed port=${port}: ${err.message}`);
       throw err;
     }
     isOpen = true;
-    log(`[FORWARD] open port=${port} dialHost=${verdict.dialHost}`);
+    log(`${tag} open port=${port} dialHost=${verdict.dialHost}`);
     return { ok: true, port, dialHost: verdict.dialHost };
   }
 
@@ -230,14 +264,18 @@ function createPortTunnels(deps) {
     return { ok: true, port, dialHost: verdict.dialHost };
   }
 
-  return { openTunnel, openPreviewTunnel, openTunnels: () => tunnels.size, openPreviewTunnels: () => previewTunnels.size };
+  return {
+    openTunnel, openPreviewTunnel,
+    openTunnels: () => tunnels.size, openPreviewTunnels: () => previewTunnels.size, openGrantTunnels: () => grantTunnels.size,
+  };
 }
 
 /**
  * The `tunnel-open` RPC, routed by target: t3's form goes to the desktop
  * bridge exactly as before (an error where the box has no t3 command), a
- * `port` target to the forward, which needs no t3 at all. Any other shape
- * is an error, thrown for the RPC to answer.
+ * `port` target to the forward, which needs no t3 at all. Any other shape is
+ * an error, thrown for the RPC
+ * to answer.
  */
 async function openTunnelRpc(msg, { t3, portTunnels }) {
   const target = tunnelTarget(msg && msg.target);
@@ -247,6 +285,7 @@ async function openTunnelRpc(msg, { t3, portTunnels }) {
     return t3.openTunnel({ tunnelId: msg.tunnelId, target: msg.target });
   }
   if (target.kind === 'preview') return portTunnels.openPreviewTunnel({ tunnelId: msg.tunnelId, port: target.port, confine: target.confine });
+  if (target.grant) return portTunnels.openTunnel({ tunnelId: msg.tunnelId, port: target.port, grant: target.grant });
   return portTunnels.openTunnel({ tunnelId: msg.tunnelId, port: target.port });
 }
 

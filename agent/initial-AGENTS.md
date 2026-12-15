@@ -75,16 +75,22 @@ common operational tasks.>
 <Optional. APIs, webhooks, real-time events, anything other projects
 consume. Tabular: event/endpoint, payload shape, when emitted.>
 
+## Termag skills
+
+On a termag box, termag installs its guides as skills in your agent's skills directory, `<skills>` below:
+`~/.claude/skills` for Claude Code, `~/.agents/skills` for Codex, `~/.cursor/skills` for Cursor,
+`~/.pi/agent/skills` for pi. Where your agent has no copy of one, run the `--help` its section names.
+
 ## Overlapping work
 
-On a termag box, read the `termag-overlap` skill (`~/.claude/skills/termag-overlap/SKILL.md`) when you
+Read the `termag-overlap` skill (`<skills>/termag-overlap/SKILL.md`) when you
 start planning a task and before you open a PR. It lists open PRs and recent commits on the default
-branch that touch the same files, flags or names, so you can tell the user before building something twice.
+branch that touch the same files, flags or names, so you can tell the user before building something twice. Without the skill: `termag-overlap --help`.
 
 ## Sharing files
 
-On a termag box, read the `termag-spaces` skill (`~/.claude/skills/termag-spaces/SKILL.md`) before sharing
-a file with a person, saving a plan that should outlive the session, handing files to another agent or box, or saving what you make (Project files, or My files).
+Read the `termag-spaces` skill (`<skills>/termag-spaces/SKILL.md`) before sharing
+a file with a person, saving a plan that should outlive the session, handing files to another agent or box, or saving what you make (Project files, or My files). Without the skill: `termag space --help`.
 
 ## Gotchas
 
@@ -95,13 +101,14 @@ a file with a person, saving a plan that should outlive the session, handing fil
 
 ## Delegating work
 
-On a termag box, `termag ask <box>/<project>` runs a headless Claude Code turn on a clone
-of one of your own projects' pushed code, with your access, network and tools on its box (no
-sandbox), and hands back its reply and a draft PR. Run it on a new box
-(`termag project create … --new-box --from …`) unless the ask is small and mostly reads
+On a termag box, `termag ask <box>/<project>` runs a headless turn on the thread's model
+(`--model` picks one, such as `codex:<model>`; else termag's default for your asks, or the asking
+chat's model, else the box's) on a clone of one of your own projects' pushed code, with your
+access, network and tools on its box (no sandbox), and hands back its reply and a draft PR. Run it
+on a new box (`termag project create … --new-box --from …`) unless the ask is small and mostly reads
 code; a `--thread` follow-up goes to the box and project its thread started on. Read the
-`agent-ask` skill (`~/.claude/skills/agent-ask/SKILL.md`) before spinning up a subagent or
-delegating work.
+`agent-ask` skill (`<skills>/agent-ask/SKILL.md`), or `termag ask --help` without it, before
+spinning up a subagent or delegating work.
 
 ## Related
 

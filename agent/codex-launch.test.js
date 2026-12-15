@@ -12,9 +12,9 @@ test('a fresh pane gets the --remote client, as it always has', () => {
     "codex --remote ws://127.0.0.1:4100 --no-alt-screen -C '/home/ada/it'\\''s' -a on-request");
 });
 
-test('a tool update\'s relaunch resumes the conversation by its id, with the same flags', () => {
+test('a relaunch resumes the conversation by its id, without the approval override Codex refuses on a remote resume', () => {
   assert.equal(codexPaneCommand({ remoteUrl: 'ws://127.0.0.1:4100', cwd: '/home/ada/web', resumeSessionId: ID }),
-    `codex resume ${ID} --remote ws://127.0.0.1:4100 --no-alt-screen -C '/home/ada/web' -a on-request`);
+    `codex resume ${ID} --remote ws://127.0.0.1:4100 --no-alt-screen -C '/home/ada/web'`);
 });
 
 test('anything but a Codex thread id starts fresh, never reaches the line', () => {
@@ -28,7 +28,7 @@ test('anything but a Codex thread id starts fresh, never reaches the line', () =
 test('a tool update\'s notice prints once, before the client', () => {
   const notice = '[termag] Codex was updated to 0.130.0 (automatic nightly run); resuming your session.';
   assert.equal(codexPaneCommand({ remoteUrl: 'ws://127.0.0.1:1', cwd: '/w', resumeSessionId: ID, notice }),
-    `printf '%s\\n' '${notice}'; codex resume ${ID} --remote ws://127.0.0.1:1 --no-alt-screen -C '/w' -a on-request`);
+    `printf '%s\\n' '${notice}'; codex resume ${ID} --remote ws://127.0.0.1:1 --no-alt-screen -C '/w'`);
 });
 
 test('a notice that is not safe to type is dropped, and the client starts all the same', () => {

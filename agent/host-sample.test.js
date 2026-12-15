@@ -76,5 +76,9 @@ test('ssh sessions: counted from a /proc tree, unreadable entries skipped, null 
 test('sampleHostSync carries the open tunnels as { t3, port } when given, and nothing when not', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-tunnels-'));
   assert.deepEqual(sampleHostSync(home, { tunnels: { t3: 2, port: 5 } }).tunnels, { t3: 2, port: 5 });
+  // Attach grants' forwards, apart from the owner's port count.
+  assert.deepEqual(sampleHostSync(home, { tunnels: { t3: 0, port: 1, grant: 3 } }).tunnels, { t3: 0, port: 1, grant: 3 });
+  // Git transfers through the orchestrator hold the box too.
+  assert.deepEqual(sampleHostSync(home, { tunnels: { t3: 0, port: 0, git: 1 } }).tunnels, { t3: 0, port: 0, git: 1 });
   assert.equal('tunnels' in sampleHostSync(home), false);
 });

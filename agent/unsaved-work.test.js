@@ -69,6 +69,107 @@ test('a clean pushed clone has nothing to report', async () => {
   assert.deepEqual(r, { scanned: 1, repos: [], errors: [], keptCheckouts: 0 });
 });
 
+for (const state of ['clean', 'dirty', 'unpushed', 'stashed']) {
+  test(`ask clones: ${state} work is scanned in the thread's repository`, async (t) => {
+    const home = fs.realpathSync(tempHome());
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const dir = cleanClone(home, '.termag/subagent/threads/thread-1/repo');
+    const remote = git(dir, 'remote', 'get-url', 'origin').trim();
+    t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
+    if (state === 'dirty') fs.writeFileSync(path.join(dir, 'new.txt'), 'local work\n');
+    if (state === 'unpushed') {
+      fs.writeFileSync(path.join(dir, 'a.txt'), 'local commit\n');
+      git(dir, 'add', 'a.txt');
+      git(dir, 'commit', '-qm', 'local only');
+    }
+    if (state === 'stashed') {
+      fs.writeFileSync(path.join(dir, 'a.txt'), 'stashed work\n');
+      git(dir, 'stash', '-q');
+    }
+
+    const before = git(dir, 'status', '--porcelain');
+    const r = await scanUnsavedWork(execFileAsync, home);
+    assert.deepEqual(r, {
+      scanned: 1,
+      repos: state === 'clean' ? [] : [{
+        path: dir, dirty: state === 'dirty' ? 1 : 0,
+        unpushed: state === 'unpushed' ? 1 : 0, stashes: state === 'stashed' ? 1 : 0,
+      }],
+      errors: [], keptCheckouts: 0,
+    });
+    assert.equal(git(dir, 'status', '--porcelain'), before);
+  });
+}
+
+test('ask clones: a broken repository is reported as an error', async (t) => {
+  const home = fs.realpathSync(tempHome());
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.termag/subagent/threads/broken/repo');
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+  const r = await scanUnsavedWork(execFileAsync, home);
+  assert.equal(r.scanned, 1);
+  assert.deepEqual(r.repos, []);
+  assert.equal(r.errors.length, 1);
+  assert.equal(r.errors[0].path, dir);
+});
+
+test('ask clones: a legacy bundle clone without remote refs is conservatively unpushed', async (t) => {
+  const home = fs.realpathSync(tempHome());
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.termag/subagent/threads/bundle/repo');
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'bundled work\n');
+  git(dir, 'add', 'a.txt');
+  git(dir, 'commit', '-qm', 'bundle commit');
+  git(dir, 'branch', '-m', 'ask');
+  assert.equal(git(dir, 'for-each-ref', 'refs/remotes').trim(), '');
+  const r = await scanUnsavedWork(execFileAsync, home);
+  assert.deepEqual(r, {
+    scanned: 1, repos: [{ path: dir, dirty: 0, unpushed: 1, stashes: 0 }],
+    errors: [], keptCheckouts: 0,
+  });
+});
+
+test('ask clones: a published non-default base needs remote-tracking evidence, and local commits still count', async (t) => {
+  const home = fs.realpathSync(tempHome());
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const source = cleanClone(home, 'source');
+  const remote = git(source, 'remote', 'get-url', 'origin').trim();
+  t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
+  git(source, 'switch', '-qc', 'release');
+  fs.writeFileSync(path.join(source, 'release.txt'), 'published base\n');
+  git(source, 'add', 'release.txt');
+  git(source, 'commit', '-qm', 'release');
+  git(source, 'push', '-q', '-u', 'origin', 'release');
+  const base = git(source, 'rev-parse', 'HEAD').trim();
+
+  const dir = path.join(home, '.termag/subagent/threads/release/repo');
+  fs.mkdirSync(dir, { recursive: true });
+  git(dir, 'init', '-q');
+  git(dir, 'fetch', '-q', '--no-tags', `file://${source}`, `${base}:refs/termag/start`);
+  git(dir, 'remote', 'add', 'origin', remote);
+  git(dir, 'fetch', '-q', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main');
+  git(dir, 'checkout', '-qb', 'ask', base);
+  git(dir, 'update-ref', '-d', 'refs/termag/start');
+  const finding = { path: dir, dirty: 0, unpushed: 1, stashes: 0 };
+  assert.deepEqual(await scanUnsavedWork(execFileAsync, home), {
+    scanned: 1, repos: [finding], errors: [], keptCheckouts: 0,
+  });
+
+  // A real fetch supplies publication evidence; an arbitrary base SHA cannot.
+  git(dir, 'fetch', '-q', '--no-tags', 'origin', 'refs/heads/release:refs/remotes/origin/release');
+  assert.deepEqual(await scanUnsavedWork(execFileAsync, home), {
+    scanned: 1, repos: [], errors: [], keptCheckouts: 0,
+  });
+  fs.writeFileSync(path.join(dir, 'local.txt'), 'not published\n');
+  git(dir, 'add', 'local.txt');
+  git(dir, 'commit', '-qm', 'local only');
+  assert.deepEqual(await scanUnsavedWork(execFileAsync, home), {
+    scanned: 1, repos: [finding], errors: [], keptCheckouts: 0,
+  });
+});
+
 test('untracked files count even when git config hides them from status', async () => {
   const home = tempHome();
   const dir = cleanClone(home, 'src/hidden');

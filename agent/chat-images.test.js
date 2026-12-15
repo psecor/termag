@@ -80,6 +80,19 @@ test('runner: a PDF goes to Claude only; a send on another backend is refused', 
   assert.deepEqual(line.message.content[0], { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: PDF.toString('base64') }, title: 'spec.pdf' });
 });
 
+test("store: under a state_dir the reference's path names the file the store wrote, which read-image serves", async () => {
+  const { readImageRpc } = require('./read-image');
+  const home = tmp('img-state-');
+  const store = createImageStore(home, fs, path.join(home, '.termag-stage/state/chat-images'));
+  const ref = store.save('p1--main', PNG, 'image/png');
+  assert.equal(ref.path, `~/.termag-stage/state/chat-images/p1--main/${sha(PNG)}.png`);
+  assert.ok(fs.existsSync(path.join(home, '.termag-stage/state/chat-images/p1--main', `${sha(PNG)}.png`)));
+  const read = await readImageRpc({ path: ref.path }, { home });
+  assert.equal(read.data, PNG.toString('base64'));
+  // The default store keeps the path it always had.
+  assert.equal(createImageStore(home).save('p1--main', PNG, 'image/png').path, `~/.termag/chat-images/p1--main/${sha(PNG)}.png`);
+});
+
 test('store: an image is kept once under its hash, read back as a block, and stripped to a reference', () => {
   const home = tmp('chat-img-store-');
   const store = createImageStore(home);

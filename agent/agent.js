@@ -21,7 +21,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const net = require('net');
-const { sendKeysArgv, enterArgv, captureArgv, tailLines, parseForeground, newSessionArgv, newSessionOptionArgvs, windowSizeOptionArgv, attachSessionArgv, mouseOptionArgv, tmuxSessionTarget, CAPABILITIES: TMUX_CAPABILITIES } = require('./tmux-args');
+const { captureArgv, tailLines, parseForeground, foregroundCommandLine, foregroundArgv, isOrphanRemoteClient, newSessionArgv, newSessionOptionArgvs, windowSizeOptionArgv, attachSessionArgv, mouseOptionArgv, tmuxSessionTarget, tmuxPaneTarget, CAPABILITIES: TMUX_CAPABILITIES } = require('./tmux-args');
 const worktreeFetch = require('./worktree-fetch');
 const hostSample = require('./host-sample');
 const unsavedWork = require('./unsaved-work');
@@ -34,22 +34,29 @@ const { writeFileRpc } = require('./write-file');
 const { gitBranchState, gitCheckoutFacts } = require('./git-branch-state');
 const gitChanges = require('./git-changes');
 const paneSubagents = require('./pane-subagents');
+const { createPaneKeySender } = require('./pane-keys');
 const gitWorktreePr = require('./git-worktree-pr');
 const gitWorktreeOwn = require('./git-worktree-own');
+const { removeGitWorktree } = require('./git-worktree-remove');
+const { addWorktree, clearPendingFinalize, execFileGroup, resumePendingAdd } = require('./git-worktree-add');
 const briefing = require('./briefing-digest');
-const { dialArgs, refusedForWantOfQueryToken, redialDelayMs, DRAIN_CLOSE_CODE } = require('./agent-dial');
+const { dialArgs, refusedForWantOfQueryToken, redialDelayMs, nextTokenRefusals, closeLine, agentVersionValue, DRAIN_CLOSE_CODE } = require('./agent-dial');
 const credentials = require('./credentials');
 const { planOnClaim, planOnClaimRetry, onClaimRetryKey, renderOnClaimEnv, createStatusForwarder } = require('./on-claim');
 const boxUpdate = require('./box-update');
 const toolUpdate = require('./tool-update');
-const { codexPaneCommand } = require('./codex-launch');
+const { createCodexPanes } = require('./codex-pane');
+const { createPaneThreads, findRollout, codexHomeOf } = require('./codex-pane-threads');
+const { findBridgeProcesses, inspectStray, pidAlive } = require('./codex-bridge-procs');
 const askRun = require('./ask-run');
 const askChat = require('./ask-chat');
+const { resolveStateDir } = require('./state-dir');
 const projectClone = require('./project-clone');
 const environmentPrepare = require('./environment-prepare');
 const environmentRun = require('./environment-run');
 const workspace = require('./workspace');
 const chatRunner = require('./chat-runner');
+const { chatResumeClaim } = require('./chat-resume-claim');
 const chatFiles = require('./chat-files');
 const boxNotice = require('./box-notice');
 const spaceMemory = require('./space-memory');
@@ -57,6 +64,7 @@ const spaceSyncRpc = require('./space-sync');
 const browserPane = require('./browser-pane');
 const browserGuest = require('./browser-guest');
 const { codexResourceEnv, codexBridgeEnv } = require('./codex-resource-env');
+const { traceparentOf } = require('./trace-context');
 const { CLIPBOARD_MAX_BYTES, writeClipboardMailbox, clipboardPasteImage } = require('./clipboard-mailbox');
 const readImage = require('./read-image');
 const paneHistory = require('./pane-history');
@@ -65,12 +73,15 @@ const runnerWrapper = require('./claude-runner-wrapper');
 const claudeLogin = require('./claude-login');
 const t3Bridge = require('./t3-bridge');
 const portTunnel = require('./port-tunnel');
+const { helloCapabilities } = require('./hello-capabilities');
 const previewRunsMod = require('./preview-runs');
 const previewSocket = require('./preview-socket');
 const previewListenersRpc = require('./preview-listeners');
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+// tmux-send-keys: one send at a time per pane, a literal line's Enter after a settle (pane-keys.js).
+const sendPaneKeys = createPaneKeySender({ exec: argv => execFileAsync('tmux', argv) });
 
 // Load config. Resolution order:
 //   1. process.argv[2] (explicit path, useful for systemd unit per-user configs)
@@ -94,13 +105,88 @@ if (!termag_url || !token) {
   console.error('termag_url and token are required in agent.config.json');
   process.exit(1);
 }
+// Chats, turns and asks (state-dir.js): ~/.termag unless the config names another, as the staging mirror's does.
+let STATE_DIR;
+try {
+  STATE_DIR = resolveStateDir(config.state_dir, process.env.HOME || os.homedir());
+} catch (err) {
+  console.error(`agent.config.json: ${err.message}`);
+  process.exit(1);
+}
+fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+// termag_url is read only here; record what this process connects with so
+// termag-box-update can restart an agent whose config has moved on since.
+boxUpdate.recordConnectedUrl(termag_url);
 
 // Optional path remap: rewrite incoming paths (cwd/dir) so the agent can run
 // on a host where the backend's hardcoded /home/<user>/... layout doesn't
 // exist (e.g. macOS, where home dirs live under /Users/).
 //
 // Config example:
-//   "path_remap": { "/home/psecor": "/Users/psecor" }
+//   "path_remap": { "/home/ada": "/Users/ada" }
+/** A chat-send's fields as the chat runner's sendMessage takes them (chat-runner.js). */
+function chatSendArgs(msg, cwd) {
+  return {
+  chatKey: msg.chatKey, cwd, text: msg.text, projectId: msg.projectId, project: msg.project, workstream: msg.workstream,
+  workstreamId: msg.workstreamId, permissionMode: msg.permissionMode, paneProbe: msg.paneProbe,
+  liveInput: msg.liveInput === true, queueOnly: msg.queueOnly === true, model: msg.model, images: msg.images, orchestrator: msg.orchestrator === true,
+  backend: msg.backend, fastModel: msg.fastModel, context: msg.context, models: msg.models, toolSearch: msg.toolSearch === true, backendFallback: msg.backendFallback, titles: msg.titles === true, headings: msg.headings === true, effort: msg.effort,
+  engine: msg.engine, selfhostGateway: msg.selfhostGateway === true, selfhostGrant: msg.selfhostGrant,
+  showEngineSwitch: msg.showEngineSwitch === true,
+  requireFullPolicy: msg.requireFullPolicy === true,
+  genUiPrompt: msg.genUiPrompt,
+  genUiHint: msg.genUiHint,
+  boxNotices: msg.boxNotices === true, notice: msg.notice,
+  // chat-sender-v1 (chat-sender.js): who sent this in a chat with people in it, and who is in it; the runner checks both.
+  from: msg.from, people: msg.people,
+  spaceMemory: msg.spaceMemory,
+  planSpend: msg.planSpend === true,
+  healSession: msg.healSession === true,
+  // chat-context-breakdown-enabled: ask Claude Code for its context breakdown once the turn answers.
+  contextBreakdown: msg.contextBreakdown === true,
+  // chat-handoff-v1: the handoff's write turn, { id, mode } (agent/chat-handoff.js); the runner checks it.
+  ...(msg.handoff != null ? { handoff: msg.handoff } : {}),
+  // chat-agents-panel-v1: the turn hears of its Agents panel and `termag launch` (chat-runner.js AGENTS_PANEL_PROMPT).
+  agentsPanel: msg.agentsPanel === true,
+  agentsLaunch: msg.agentsLaunch === true,
+  // A space orchestrator's turn (chat-guest-v1): its profile and who wrote the prompt, which the runner
+  // checks before any open mode (chat-guest.js). Passed as sent: the runner reads absent as "not a space turn".
+  profile: msg.profile, promptAuthorUserId: msg.promptAuthorUserId, ownerUserId: msg.ownerUserId,
+  mixed: msg.mixed, elevated: msg.elevated, memoryChecked: msg.memoryChecked,
+  // The browser's id for a message it may send again: a repeat is answered as the first send was (chat-send-ids.js).
+  sendId: msg.sendId,
+  choiceKey: msg.choiceKey,
+  traceparent: msg.traceparent,
+  // chat-confined-mcp-v1: which broker connectors the turn may reach (broker-mcp.js).
+  brokerMcp: msg.brokerMcp,
+  // chat-approvals-v1: a review chat's turn on a pull request's checkout runs the review tier.
+  approvals: msg.approvals === true,
+  // chat-review-bypass-v1: No prompts on that review chat, which the orchestrator checked for this send.
+  reviewBypass: msg.reviewBypass === true,
+  reviewBypassBranch: msg.reviewBypassBranch,
+  // The PR's base repository: the checkout's origin must be it (chat-runner.js onPullRequestBranch).
+  reviewBypassRepo: msg.reviewBypassRepo,
+  // When the orchestrator read the choice for this send (its clock), against No prompts' off (reviewBypassOff).
+  reviewBypassCheckedAt: msg.reviewBypassCheckedAt,
+  reviewBypassRefused: msg.reviewBypassRefused,
+  ownerTurn: msg.ownerTurn === true,
+  // A Restart's continuation: only its owner's turn starts it (chat-runner.js sendMessage).
+  continuation: msg.continuation === true,
+  // chat-unattended-v1: a turn nobody is watching (a session follow's update) never asks: read-only instead.
+  unattended: msg.unattended === true,
+  // An automatic turn (an ask's completion notice) is never left waiting on a question (chat-runner.js codexAsksPerson).
+  noQuestions: msg.noQuestions === true,
+  // project-files-v1: the turn's Project files and My files (TERMAG_SPACE, TERMAG_MY_FILES).
+  files: msg.files,
+  demoVoiceContext: msg.demoVoiceContext,
+  liveDemoVoiceContext: msg.liveDemoVoiceContext,
+  // chat-codex-v2: a Codex turn's gateway (`<gateway>/openai/v1`); without it the turn refuses.
+  codexGateway: msg.codexGateway,
+  claudePdf: msg.claudePdf === true,
+  automationRun: msg.automationRun === true,
+  automationId: msg.automationId,
+  };
+}
 function remapPath(p) {
   if (!p || typeof p !== 'string') return p;
   for (const [from, to] of Object.entries(path_remap)) {
@@ -109,6 +195,11 @@ function remapPath(p) {
     }
   }
   return p;
+}
+
+/** Whether a tmux session of exactly this name exists (`=name`: tmux would prefix-match). */
+function tmuxHasSession(name) {
+  return execAsync(`tmux has-session -t ${shellEscape(`=${name}`)} 2>/dev/null`).then(() => true, () => false);
 }
 
 function remapGuides(guides) {
@@ -205,6 +296,16 @@ function withUsageSources(result, fromDir, toDir) {
 // backend delays scans instead of stacking child processes and sockets.
 const TMUX_QUERY_TIMEOUT_MS = 10_000;
 const STATUS_HTTP_TIMEOUT_MS = 10_000;
+
+// The backend waits 90 s for a `git-worktree-add` that fetches (routes/workstreams.ts),
+// and the fetch before the add shares that wait (worktree-fetch.js FETCH_TIMEOUT_MS).
+// The add gets what the fetch left, less room for the ownership marking and HEAD read
+// that follow it; a plain add keeps git-worktree-add.js's ADD_TIMEOUT_MS.
+const FETCHING_ADD_DEADLINE_MS = 90_000;
+const ADD_FINALIZE_RESERVE_MS = 20_000;
+// Below this, starting a checkout (and cleaning up its kill) cannot pay for
+// itself; the caller has effectively run out of time.
+const MIN_ADD_BUDGET_MS = 2_000;
 
 function tmuxQuery(args) {
   return execFileAsync('tmux', args, { timeout: TMUX_QUERY_TIMEOUT_MS, killSignal: 'SIGKILL' });
@@ -506,6 +607,10 @@ const chats = chatRunner.createChatRunner({
   home: process.env.HOME || os.homedir(),
   // The box token a confined turn's broker connectors send (broker-mcp.js), read by termag-mcp-headers.
   agentConfig: path.resolve(configPath),
+  // The endpoint this process dialed (never re-read from the config file, which a full-access turn can rewrite):
+  // a Self-hosted turn's inference base URL and its revoke come from it (Security review, #2271).
+  termagUrl: termag_url,
+  stateDir: STATE_DIR,
   username: process.env.USER || os.userInfo().username,
   isOpen: () => Boolean(liveSocket && liveSocket.readyState === WebSocket.OPEN),
   send: (frame) => {
@@ -540,6 +645,8 @@ const askChats = askChat.createAskChat({
   chats,
   spawn,
   log: (line) => console.log(line),
+  stateRoot: STATE_DIR,
+  agentConfig: path.resolve(configPath),
 });
 // One Claude Enterprise sign-in for this box (claude-login.js). The one-time
 // code is written to that CLI's stdin and is not logged.
@@ -834,7 +941,6 @@ function ensureClipboardShim() {
 
 // Active PTY streams: streamId → { pty, tmuxSessionName }
 const streams = new Map();
-const codexBridges = new Map();
 
 function shellEscape(str) {
   return `'${str.replace(/'/g, "'\\''")}'`;
@@ -873,63 +979,58 @@ async function getFreePort() {
   });
 }
 
+// A Codex agent pane's bridge and client (agent/codex-pane.js): readiness
+// before the client is typed, one bridge per pane, and the pane's thread
+// recorded (agent/codex-pane-threads.js) so a relaunch resumes exactly it.
+const codexPaneThreads = createPaneThreads();
+const codexPanes = createCodexPanes({
+  // No shell between the agent and the bridge, so a stop signals the bridge
+  // itself, and its stdout is read line by line rather than buffered.
+  spawnBridge: ({ sessionName, cwd, port, env }) => spawn(process.execPath, [
+    path.join(__dirname, 'codex-status-bridge.js'),
+    '--session', sessionName,
+    '--cwd', cwd,
+    '--listen-port', String(port),
+    '--listen-only',
+    '--status-endpoint', getStatusEndpoint(),
+    // Its stdin is this agent's pipe: the bridge (and its app server) end
+    // when the agent does, however it ends (codex-status-bridge.js).
+    '--exit-with-stdin',
+  // detached: the bridge leads its own process group, which its app server
+  // joins, so a stuck bridge is killed with its server (codex-pane.js signalGroup).
+  ], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true }),
+  // A previous agent's bridges for the pane (codex-pane.js stopStrays).
+  strayBridges: (sessionName) => findBridgeProcesses(sessionName),
+  inspectStray: (pid) => inspectStray(pid),
+  alive: (pid) => pidAlive(pid),
+  sendKeys: (sessionName, keys) => execFileAsync('tmux', ['send-keys', '-t', sessionName, ...keys]),
+  paneForeground: async (sessionName) => (await execFileAsync('tmux', ['display-message', '-p', '-t', tmuxPaneTarget(sessionName, true), '#{pane_current_command}'])).stdout.trim(),
+  paneThreads: codexPaneThreads,
+  rolloutExists: (threadId) => findRollout(codexHomeOf(process.env), threadId) !== null,
+  log: (m) => console.log(m),
+});
+const codexBridges = codexPanes.bridges;
+
 function stopCodexBridge(sessionName) {
-  const bridge = codexBridges.get(sessionName);
-  if (!bridge) return;
-  codexBridges.delete(sessionName);
-  try { bridge.child.kill('SIGTERM'); } catch { /* ignore */ }
+  return codexPanes.stop(sessionName);
 }
 
-async function startCodexSession(sessionName, cwd, resourceEnv = {}, resumeSessionId = null, notice = null) {
-  stopCodexBridge(sessionName);
-
-  const port = await getFreePort();
-  const remoteUrl = `ws://127.0.0.1:${port}`;
-  const bridgePath = path.join(__dirname, 'codex-status-bridge.js');
-  const child = exec(
-    [
-      'node',
-      shellEscape(bridgePath),
-      '--session',
-      shellEscape(sessionName),
-      '--cwd',
-      shellEscape(cwd),
-      '--listen-port',
-      String(port),
-      '--listen-only',
-      '--status-endpoint',
-      shellEscape(getStatusEndpoint()),
-    ].join(' '),
-    // Pass the bearer token via env, NOT argv: process command lines are
-    // world-readable (/proc/<pid>/cmdline, ps) on shared hosts, but environ is
-    // readable only by the owner + root. The bridge reads TERMAG_STATUS_BEARER_TOKEN.
-    // TERMAG_PROJECT / TERMAG_WORKSTREAM (resourceEnv, both or neither) reach
-    // the app server the bridge starts through termag-agent-otel, which puts
+async function startCodexSession(sessionName, cwd, { resourceEnv = {}, resumeSessionId = null, resumeThread = false, keepThread = false, paneKey = null, notice = null, traceparent = undefined } = {}) {
+  // Pass the bearer token via env, NOT argv: process command lines are
+  // world-readable (/proc/<pid>/cmdline, ps) on shared hosts, but environ is
+  // readable only by the owner + root. The bridge reads TERMAG_STATUS_BEARER_TOKEN.
+  // TERMAG_PROJECT / TERMAG_WORKSTREAM (resourceEnv, both or neither) reach
+  // the app server the bridge starts through termag-agent-otel, which puts
     // them on its resource as termag.project / termag.workstream;
     // the agent's own environment never carries them.
-    // TERMAG_SESSION_KIND=interactive, as the resource says: the app server is
-    // where Codex's commands run, so the tools it starts inherit it.
-    { cwd, env: { ...codexBridgeEnv(process.env, resourceEnv), TERMAG_STATUS_BEARER_TOKEN: token } },
-  );
-
-  codexBridges.set(sessionName, { child, port, remoteUrl });
-  child.on('exit', () => {
-    const current = codexBridges.get(sessionName);
-    if (current?.child === child) {
-      codexBridges.delete(sessionName);
-    }
-  });
-
-  await execAsync(`tmux send-keys -t ${shellEscape(sessionName)} C-c`);
-  await wait(200);
-  await execAsync(`tmux send-keys -t ${shellEscape(sessionName)} ${shellEscape('clear')} Enter`);
-  await wait(200);
+  // TERMAG_SESSION_KIND=interactive, as the resource says: the app server is
+  // where Codex's commands run, so the tools it starts inherit it.
+  const env = { ...codexBridgeEnv(process.env, resourceEnv), TERMAG_STATUS_BEARER_TOKEN: token, TERMAG_TRACEPARENT: traceparentOf(traceparent) };
   // `codex resume <id>` when a tool update's relaunch names the pane's
-  // conversation (agent/codex-launch.js); otherwise a fresh client.
-  // A tool update's notice prints first, after the clear (codex-launch.js checks it).
-  const codexCmd = codexPaneCommand({ remoteUrl, cwd, resumeSessionId, notice });
-  await execAsync(`tmux send-keys -t ${shellEscape(sessionName)} ${shellEscape(codexCmd)} Enter`);
-  return { ok: true, remoteUrl, port };
+  // conversation, or when a relaunch asks for the one this pane recorded
+  // (resumeThread); otherwise a fresh client (agent/codex-launch.js). A tool
+  // update's notice prints first, after the clear (codex-launch.js checks it).
+  return codexPanes.start(sessionName, cwd, { getPort: getFreePort, env, resumeSessionId, resumeThread, keepThread, paneKey, notice });
 }
 
 credentials.configure({ agentConfig: path.resolve(configPath) });
@@ -986,12 +1087,14 @@ const portTunnels = portTunnel.createPortTunnels({
   termagUrl: termag_url, token, WebSocket, log: (m) => console.log(m),
   listenerConfined: (port, checkout) => previewRuns.listenerConfined(port, remapPath(checkout)),
   acceptedConfined: (dial, checkout, opts) => previewRuns.acceptedConfined(dial, remapPath(checkout), opts),
+  // An attach grant's deny list: every Codex bridge's port, where its app server listens (agent/grant-guard.js).
+  grantGuardDeps: { agentPorts: () => [...codexBridges.values()].map((b) => b.port) },
 });
 
 /** The host sample, with the open tunnels the orchestrator's idle sweep counts as busy. */
 function hostSampleNow() {
   return hostSample.sampleHostSync(os.homedir() || process.env.HOME || '/', {
-    tunnels: { t3: t3 ? t3.openTunnels() : 0, port: portTunnels.openTunnels() },
+    tunnels: { t3: t3 ? t3.openTunnels() : 0, port: portTunnels.openTunnels(), grant: portTunnels.openGrantTunnels() },
   });
 }
 
@@ -1081,50 +1184,28 @@ function sendHello(ws) {
       // Claude and GitHub setup (docs/stage.md). The tmux capability
       // is announced either way: any agent of this version runs tmux-create's
       // `command`. box-update only where the unit it starts is installed.
-      capabilities: [
-        ...(config.credentials === false ? [] : credentials.CAPABILITIES),
-        ...TMUX_CAPABILITIES,
-        ...paneHistory.CAPABILITIES,
-        ...(boxUpdateCapable ? boxUpdate.CAPABILITIES : []),
-        ...toolUpdate.capabilities(toolUpdateComponents),
-        // ask-v1 only where termag-reconcile installed termag-subagent-run.
-        ...(askRun.askRunnerInstalled(os.homedir() || process.env.HOME || '/') ? askRun.CAPABILITIES : []),
-        ...(askChats.capable() ? askChat.CAPABILITIES : []),
-        ...(askRun.askPushCapable(os.homedir() || process.env.HOME || '/') ? [askRun.PUSH_CAPABILITY] : []),
-        // ask-mode-cap-v1: this agent and its runner run a capped ask (a shared environment's project) below bypassPermissions.
-        ...(askRun.askModeCapable(os.homedir() || process.env.HOME || '/') ? [askRun.MODE_CAP_CAPABILITY] : []),
-        ...(projectCloneCapable ? projectClone.CAPABILITIES : []),
-        ...(projectCloneCapable ? workspace.CAPABILITIES : []),
-        ...environmentRun.CAPABILITIES,
-        // A pool box's prepare; refused unless this agent is a warm one.
-        ...(config.warm === true ? environmentPrepare.CAPABILITIES : []),
-        ...hostSample.CAPABILITIES,
-        ...unsavedWork.CAPABILITIES,
-        ...gitChanges.CAPABILITIES,
-        ...paneSubagents.CAPABILITIES,
-        ...conversationMove.CAPABILITIES,
-        ...(process.platform === 'linux' ? diskGrow.CAPABILITIES : []),
-        ...softwareInventory.CAPABILITIES,
-        ...briefing.CAPABILITIES,
-        ...chatRunner.CAPABILITIES,
-        ...chatFiles.CAPABILITIES,
-        ...claudeLogin.CAPABILITIES,
-        ...gitWorktreePr.CAPABILITIES,
-        ...worktreeFetch.CAPABILITIES,
-        ...readImage.CAPABILITIES,
-        ...spaceMemory.CAPABILITIES,
-        ...spaceSyncRpc.CAPABILITIES,
-        ...claudeTrust.CAPABILITIES,
-        ...browserPaneCapabilities(),
-        // Answered whether or not there is a Chromium: it looks for one.
-        browserPane.CHROMIUM_CAPABILITY,
-        // Reads Docker and the checkout only, so it needs no guest browser.
-        ...browserGuest.CHECK_CAPABILITIES,
-        ...wrapperCapabilities,
-        ...(t3 ? t3Bridge.CAPABILITIES : []),
-        ...(t3 && t3Updatable ? t3Bridge.UPDATE_CAPABILITIES : []),
-        ...portForwardCapabilities,
-      ],
+      // The list itself is built in hello-capabilities.js, which the
+      // orchestrator's canary test calls at its fullest.
+      capabilities: helloCapabilities({
+        credentialsOn: config.credentials !== false,
+        boxUpdateCapable,
+        toolComponents: toolUpdateComponents,
+        askRunnerInstalled: askRun.askRunnerInstalled(os.homedir() || process.env.HOME || '/'),
+        askChats: askChats.capable(),
+        askPushCapable: askRun.askPushCapable(os.homedir() || process.env.HOME || '/'),
+        askModeCapable: askRun.askModeCapable(os.homedir() || process.env.HOME || '/'),
+        projectCloneCapable,
+        warm: config.warm === true,
+        isLinux: process.platform === 'linux',
+        browserPaneCaps: browserPaneCapabilities(),
+        wrapperCapabilities,
+        t3Installed: !!t3,
+        t3Updatable,
+        portForwardCaps: portForwardCapabilities,
+        // The harness-switch capabilities, which only the running runner can
+        // answer: a box with the Claude Codex gateway announces them.
+        chatCapabilities: [...chats.claudeCodexCapabilities(), ...chats.fireworksCodexCapabilities()],
+      }),
     }));
   } catch (err) {
     console.error('[AGENT] Failed to send hello:', err.message);
@@ -1135,6 +1216,10 @@ let tokenInQuery = false;
 // Drain closes in a row (agent-dial.js redialDelayMs); a connection that lasts
 // resets it.
 let drainCloses = 0;
+// Token refusals in a row (agent-dial.js nextTokenRefusals): the redial backs
+// off to 10 min. The legacy query-token handshake's close keeps the streak, so
+// a query-only orchestrator's refusal is not mistaken for the first.
+let tokenRefusals = 0;
 const DRAIN_STREAK_RESET_MS = 10_000;
 
 /**
@@ -1153,7 +1238,7 @@ async function markUnattended(worktreePath, branch) {
 }
 
 function connect() {
-  const { url, options } = dialArgs(termag_url, token, { tokenInQuery });
+  const { url, options } = dialArgs(termag_url, token, { tokenInQuery, agentVersion: agentVersionValue(require('./package.json').version, agentCommit) });
   console.log(`[AGENT] Connecting to ${termag_url.replace(/\?.*/, '')}${tokenInQuery ? ' (token in query, for an older orchestrator)' : ''}...`);
 
   const ws = new WebSocket(url, options);
@@ -1283,13 +1368,17 @@ function connect() {
           // "C-c" is text, not Ctrl-C. Without it — the historical default that
           // Slack /t and the Claude launch rely on — tmux parses key names.
           // `-l` applies to every argument in an invocation, so Enter must be a
-          // separate send (matches backend/src/services/tmux.ts sendKeys).
+          // separate send, and it goes a moment after the text: Cursor's
+          // composer keeps a line whose Enter came too soon. Sends to one pane
+          // queue, so none lands between a line and its Enter (pane-keys.js).
+          // `interruptFirst` (pane-interrupt-v1) puts the C-c of a launch typed
+          // into a shell ahead of the text, in this one queued send.
           //
           // argv via execFile, never a shell string: the shell version escaped
           // `'` twice and typed `'\''` for every apostrophe.
           const { sessionName, keys, withEnter, literal } = msg;
-          await execFileAsync('tmux', sendKeysArgv(sessionName, keys, { literal: !!literal, withEnter: !!withEnter }));
-          if (literal && withEnter) await execFileAsync('tmux', enterArgv(sessionName));
+          const exact = msg.exact === true;
+          await sendPaneKeys(sessionName, keys, { literal: !!literal, withEnter: !!withEnter, exact, interruptFirst: msg.interruptFirst === true });
           respond(ws, requestId, { ok: true });
           break;
         }
@@ -1321,10 +1410,33 @@ function connect() {
           try {
             // pane_dead first, so a pane whose process has exited is not
             // reported as a live Claude just because the name stuck.
-            const { stdout } = await execAsync(
-              `tmux list-panes -t ${shellEscape(sessionName)} -F '#{pane_dead} #{pane_current_command}'`
-            );
-            respond(ws, requestId, parseForeground(stdout));
+            const format = '#{pane_dead} #{pane_current_command}';
+            const argv = msg.exact === true
+              ? ['display-message', '-p', '-t', tmuxPaneTarget(sessionName, true), format]
+              : ['list-panes', '-t', sessionName, '-F', format];
+            const { stdout } = await execFileAsync('tmux', argv);
+            const foreground = parseForeground(stdout);
+            // A Codex probe (exact, the chat's pane engine): an npm launcher
+            // reads `node`, so resolve the real command line for the
+            // orchestrator, and classify it here, where the entry script's
+            // symlink can be followed: `codex` says whether Node runs Codex
+            // or an unrelated job whose arguments merely name it. Other
+            // probes keep the plain name.
+            if (msg.exact === true && !foreground.dead) {
+              const resolved = await foregroundCommandLine(sessionName, foreground.cmd);
+              foreground.cmd = resolved.cmd;
+              if (typeof resolved.codex === 'boolean') foreground.codex = resolved.codex;
+            }
+            // A dead --remote client of a bridge this agent no longer runs
+            // (an agent restart stops every bridge): it sits at "Reconnect
+            // failed" for good, and the orchestrator relaunches its pane
+            // (agentRuntime.ts orphanBridgeClient). Only such a client: a
+            // standalone Codex or any other job is never reported.
+            if (!foreground.dead && !codexBridges.has(sessionName)) {
+              const argv = await foregroundArgv(sessionName);
+              if (isOrphanRemoteClient(argv, [...codexBridges.values()].map((b) => b.port))) foreground.codexOrphan = true;
+            }
+            respond(ws, requestId, foreground);
           } catch {
             // Session doesn't exist or tmux not available
             respond(ws, requestId, { cmd: null, dead: false });
@@ -1371,7 +1483,9 @@ function connect() {
         }
 
         case 'project-rename': {
-          for (const { from } of msg.sessions ?? []) stopCodexBridge(from);
+          // Each bridge is gone before its session and folder move; its pane's thread record follows below.
+          // In parallel: each is bounded at 7 s, and the RPC's deadline covers one (Bugbot on #2465).
+          await Promise.all((msg.sessions ?? []).map(({ from }) => stopCodexBridge(from)));
           const result = await renameProject(
             {
               sessions: msg.sessions,
@@ -1383,7 +1497,19 @@ function connect() {
             },
             { execFile: execFileAsync },
           );
-          respond(ws, requestId, withUsageSources(result, msg.fromDir, msg.toDir));
+          // A record follows only a session tmux renamed: one it refused (the new
+          // name is another project's live session) leaves both records alone.
+          // A gone pane's record moves only into a name with no live session
+          // and no record, as on tmux-rename-session (Cursor security review on #2465).
+          const { renamed: renamedPairs = [], ...answer } = result;
+          const tookName = new Set(renamedPairs.map(p => p.from));
+          const renameDirs = { fromDir: remapPath(msg.fromDir), toDir: remapPath(msg.toDir) };
+          for (const { from, to } of msg.sessions ?? []) {
+            if (!from || !to || from === to) continue;
+            if (tookName.has(from)) codexPanes.renamed(from, to, renameDirs);
+            else if (!(await tmuxHasSession(from)) && !(await tmuxHasSession(to))) codexPanes.renamed(from, to, renameDirs, { overwrite: false });
+          }
+          respond(ws, requestId, withUsageSources(answer, msg.fromDir, msg.toDir));
           break;
         }
 
@@ -1465,7 +1591,13 @@ function connect() {
           // to HEAD). The worktree lives inside the main project dir so it
           // travels along on rename and stays grouped with its parent.
           const projectDir = remapPath(msg.projectDir);
+          // The caller's clock starts now; a fetch below spends part of its wait.
+          const startedAt = Date.now();
           const { worktreeName, branch, baseRef, initRepo, fetch, attended, readOnly } = msg;
+          // When this call must be done for its caller: the backend's 90 s wait
+          // less the ownership marking and HEAD read that follow the add. A plain
+          // add has no such shared deadline (its own caller's wait is shorter).
+          const addDeadline = fetch === undefined ? undefined : startedAt + FETCHING_ADD_DEADLINE_MS - ADD_FINALIZE_RESERVE_MS;
           if (!projectDir || !worktreeName || !branch) {
             throw new Error('projectDir, worktreeName, and branch are required');
           }
@@ -1500,25 +1632,82 @@ function connect() {
           // second orchestrator (docs/stage.md) adopt a workstream the first
           // one created; a path holding anything else still fails below.
           if (fs.existsSync(worktreePath)) {
+            let resume = null;
+            let reused = false;
             try {
               const { stdout } = await execAsync(`git -C ${shellEscape(worktreePath)} rev-parse --abbrev-ref HEAD`);
               if (stdout.trim() === branch) {
-                // A reused run worktree is as unattended as a new one (below).
-                if (worktreeFetch.marksUnattended(fetched, attended, fresh)) await markUnattended(worktreePath, branch);
-                // A Read only pick never keeps an own mark an earlier create left on this tree.
-                if (!worktreeFetch.marksOwn(readOnly)) await worktreeFetch.clearOwn(execFileAsync, worktreePath, branch);
-                // The fetch above ran all the same; say so, and where this tree is.
-                respond(ws, requestId, {
-                  ok: true, path: worktreePath, existing: true,
-                  ...(fetched === null ? {} : { fetched, baseSha: await worktreeFetch.headSha(execFileAsync, worktreePath) }),
-                });
-                break;
+                // A killed add that git had registered but not finalized (a post-checkout
+                // hook hung, or git died while populating) left a record of that attempt.
+                // Do not adopt it as an unmarked tree (a Full access session would be read
+                // only) or as a half-populated one: resume it (git-worktree-add.js).
+                resume = await resumePendingAdd(execFileAsync, { projectDir, worktreePath, branch, ref, deadline: addDeadline });
+                if (!resume) {
+                  // A reused run worktree is as unattended as a new one (below).
+                  if (worktreeFetch.marksUnattended(fetched, attended, fresh)) await markUnattended(worktreePath, branch);
+                  // A Read only pick never keeps an own mark an earlier create left on this tree.
+                  if (!worktreeFetch.marksOwn(readOnly)) await worktreeFetch.clearOwn(execFileAsync, worktreePath, branch);
+                  reused = true;
+                }
               }
             } catch { /* not a worktree: let git worktree add report it */ }
+            if (reused) {
+              // The fetch above ran all the same; say so, and where this tree is.
+              respond(ws, requestId, {
+                ok: true, path: worktreePath, existing: true,
+                ...(fetched === null ? {} : { fetched, baseSha: await worktreeFetch.headSha(execFileAsync, worktreePath) }),
+              });
+              break;
+            }
+            if (resume && resume.action === 'inconclusive') {
+              // A record exists but this add cannot prove the tree now (unreadable
+              // HEAD/tip, a different ref, an unreadable checkout, no time left).
+              // Do not hand a session an unverified tree and do not drop the record.
+              throw new Error(`a previous worktree add for ${worktreePath} was interrupted and cannot be verified yet; try again`);
+            }
+            if (resume && resume.action === 'complete') {
+              // The checkout completed and this box made it. Write the same ownership a
+              // fresh add would (below), so a Full access session is not read-only, then
+              // drop the record. If marking throws, the record stays for the next try.
+              if (worktreeFetch.marksOwn(readOnly)) {
+                await gitWorktreeOwn.markOwnCheckout({
+                  worktreePath, branch, repoPath: projectDir, startPoint: ref,
+                  fetchedDefault: attended === true && fresh,
+                }, { execFile: execFileAsync });
+              } else {
+                await worktreeFetch.clearOwn(execFileAsync, worktreePath, branch);
+              }
+              if (worktreeFetch.marksUnattended(fetched, attended, fresh)) await markUnattended(worktreePath, branch);
+              clearPendingFinalize(worktreePath);
+              respond(ws, requestId, {
+                ok: true, path: worktreePath, existing: true,
+                ...(fetched === null ? {} : { fetched, baseSha: await worktreeFetch.headSha(execFileAsync, worktreePath) }),
+              });
+              break;
+            }
+            // resume.action === 'reuse': this attempt's half-populated checkout was
+            // removed (or could not be), so a fresh add runs below instead of adopting it.
           }
-          await execAsync(
-            `git -C ${shellEscape(projectDir)} worktree add -b ${shellEscape(branch)} ${shellEscape(worktreePath)} ${shellEscape(ref)}`
-          );
+          // Prunes a stale registration, or drops a leftover branch with no work of its own, then
+          // retries (at most twice); anything else throws with the cause and git's line (git-worktree-add.js).
+          // A fetching add gets exactly the time the fetch (and any retry work)
+          // left before addDeadline: the fixed plain-add wait would either kill a
+          // large checkout early (Devin) or, as a floor, finish after the caller
+          // gave up (Cursor, PR 2625). With no time left, fail before starting a
+          // checkout whose kill would leave another orphan tree.
+          let addBudget;
+          if (fetch !== undefined) {
+            addBudget = addDeadline - Date.now();
+            if (addBudget < MIN_ADD_BUDGET_MS) {
+              throw new Error(`not enough of the caller's wait left to add ${worktreePath}; try again`);
+            }
+          }
+          const { recovered } = await addWorktree(
+            { projectDir, worktreePath, branch, ref, ...(addBudget === undefined ? {} : { timeoutMs: addBudget }) },
+            // The add runs in its own process group so its timeout kills git's
+            // checkout child too (execFileGroup); the reads stay plain.
+            { execFile: execFileAsync, execFileGroup: execFileGroup });
+          if (recovered.length) console.log(`[AGENT] git-worktree-add ${worktreePath}: recovered (${recovered.join(', ')})`);
           // The chat runner trusts a branch-off only once this proof is written,
           // and only when `ref` is already marked own or is the main worktree's
           // current same-repo branch, or is origin's default branch fetched
@@ -1549,6 +1738,7 @@ function connect() {
           if (worktreeFetch.marksUnattended(fetched, attended, fresh)) await markUnattended(worktreePath, branch);
           respond(ws, requestId, {
             ok: true, path: worktreePath,
+            ...(recovered.length ? { recovered } : {}),
             ...(fetched === null ? {} : { fetched, baseSha: await worktreeFetch.headSha(execFileAsync, worktreePath) }),
           });
           break;
@@ -1563,6 +1753,17 @@ function connect() {
           respond(ws, requestId, await gitWorktreePr.addPrWorktree({
             projectDir, worktreeName: msg.worktreeName, ...(worktreePath ? { worktreePath } : {}),
             branch: msg.branch, number: msg.number, sameRepo: msg.sameRepo === true, headOid: msg.headOid,
+            // A review chat's own branch when the PR's is already here (worktree-pr-review-branch-v1).
+            ...(msg.reviewBranch !== undefined ? { reviewBranch: msg.reviewBranch } : {}),
+          }, { execFile: execFileAsync }));
+          break;
+        }
+
+        case 'git-worktree-pr-catch-up': {
+          // A review's checkout brought to its PR's head before a later round reads it (worktree-pr-catch-up-v1):
+          // only a worktree on a branch marked pr or fork, hooks off, the mark untouched (git-worktree-pr.js).
+          respond(ws, requestId, await gitWorktreePr.catchUpPrWorktree({
+            projectDir: remapPath(msg.projectDir), worktreeName: msg.worktreeName, number: msg.number, headOid: msg.headOid,
           }, { execFile: execFileAsync }));
           break;
         }
@@ -1585,15 +1786,26 @@ function connect() {
           // than an error, since a workstream pair may be only partly alive.
           const { from, to } = msg;
           if (!from || !to) throw new Error('from and to are required');
+          // The workstream's checkout before and after (a newer orchestrator
+          // sends both): a Codex pane's thread record moves with it, bound to
+          // the new checkout. Without them it is bound to none and never resumed.
+          const renameDirs = { fromDir: remapPath(msg.fromDir), toDir: remapPath(msg.toDir) };
           // `=name` is an exact match: without it tmux prefix-matches, so a
           // missing `foo` would silently rename `foo-bar` (same trap as #220).
-          try {
-            await execAsync(`tmux has-session -t ${shellEscape(`=${from}`)} 2>/dev/null`);
-          } catch {
+          const hasSession = tmuxHasSession;
+          if (!(await hasSession(from))) {
+            // The pane is already gone, but its Codex thread record outlives
+            // it and the next reconstruction looks it up under the new name
+            // (Devin on #2465). Only into a free name: never over a live
+            // session's or another record (agent/codex-pane-threads.js rename).
+            if (!(await hasSession(to))) codexPanes.renamed(from, to, renameDirs, { overwrite: false });
             respond(ws, requestId, { ok: true, renamed: false });
             break;
           }
           await execAsync(`tmux rename-session -t ${shellEscape(`=${from}`)} ${shellEscape(to)}`);
+          // Only once tmux took the new name: a refused rename (the name is
+          // another project's live session) leaves both records alone.
+          codexPanes.renamed(from, to, renameDirs);
           // The pane history log rides the rename. The pipe's `cat >>` holds
           // the file open, and an open fd follows the inode across a rename —
           // so moving the path moves the writer with it; without this, reads
@@ -1629,22 +1841,16 @@ function connect() {
           const worktreePath = typeof msg.worktreePath === 'string' && path.isAbsolute(msg.worktreePath)
             ? remapPath(msg.worktreePath)
             : `${projectDir}/.worktrees/${worktreeName}`;
-          // The directory may already be gone: removed by hand, or by a
-          // `git worktree remove` run outside termag. `worktree remove` then
-          // fails with "is not a working tree", and the backend turns any
-          // failure here into a 409 *before* deleting the Workstream row, so
-          // the UI could never remove the orphan. Treat "already gone" as
-          // done: drop git's stale bookkeeping and carry on to the branch.
-          let alreadyRemoved = false;
-          if (!fs.existsSync(worktreePath)) {
-            await execAsync(`git -C ${shellEscape(projectDir)} worktree prune`);
-            alreadyRemoved = true;
-          } else {
-            const forceFlag = force ? ' --force' : '';
-            await execAsync(
-              `git -C ${shellEscape(projectDir)} worktree remove${forceFlag} ${shellEscape(worktreePath)}`
-            );
-          }
+          // Idempotent (git-worktree-remove.js): a directory that is gone, or
+          // one git says "is not a working tree", is already removed. The
+          // backend turns any failure here into a 409 before deleting the
+          // Workstream row, and the automation sweep asks again every tick,
+          // so either used to fail forever. git's refusal of a worktree it
+          // does know (uncommitted changes without force) still throws.
+          const { alreadyRemoved, leftover, pruneError } = await removeGitWorktree(
+            { projectDir, worktreePath, force: !!force }, { execFile: execFileAsync });
+          if (pruneError) console.warn(`[AGENT] git worktree prune in ${projectDir} failed: ${pruneError}`);
+          if (leftover) console.warn(`[AGENT] ${leftover} is no longer a git worktree; left its files on disk`);
           let branchDeleteWarning = null;
           if (branch) {
             const flag = force ? '-D' : '-d';
@@ -1664,7 +1870,14 @@ function connect() {
               console.error(`[AGENT] branch ${flag} ${branch} failed: ${branchDeleteWarning}`);
             }
           }
-          respond(ws, requestId, { ok: true, branchDeleteWarning, alreadyRemoved });
+          respond(ws, requestId, { ok: true, branchDeleteWarning, alreadyRemoved, leftover });
+          // The error path logs; so must the success: this RPC force-removes a
+          // worktree and its branch, and a box owner root-causing a vanished
+          // checkout should not have to infer this call from the end state.
+          console.log(`[AGENT] git-worktree-remove ${worktreePath}`
+            + `${force ? ' (force)' : ''}`
+            + `${branch ? ` (branch ${branch})` : ''}`
+            + `${alreadyRemoved ? ' (already gone)' : ''}`);
           break;
         }
 
@@ -1737,7 +1950,9 @@ function connect() {
           }
           // verifyRemote: also ask origin whether it holds HEAD (the spawn lifecycle's retire check).
           // base: the commit a spawned checkout was made from, counted against when there is no origin (#453).
-          respond(ws, requestId, await gitBranchState(cwd, { execFile: execFileAsync }, { verifyRemote: msg.verifyRemote === true, base: msg.base }));
+          // unavailable: a caller that takes `{ unavailable: true, reason }` for a missing directory or a
+          // non-repository instead of an error (the PR lanes); every other caller still gets the error.
+          respond(ws, requestId, await gitBranchState(cwd, { execFile: execFileAsync }, { verifyRemote: msg.verifyRemote === true, base: msg.base, unavailable: msg.unavailable === true }));
           break;
         }
 
@@ -1773,7 +1988,18 @@ function connect() {
           // pane; checked as a Codex thread id there.
           // notice: the line that says why (a tool update's relaunch); an older
           // orchestrator sends none.
-          const result = await startCodexSession(sessionName, cwd, codexResourceEnv(msg), msg.resumeSessionId, msg.notice);
+          // resumeThread: resume the thread this pane recorded, when there is
+          // one it can trust (reconstruction, a rename); an older orchestrator
+          // sends none, and the pane starts fresh as before.
+          const result = await startCodexSession(sessionName, cwd, {
+            resourceEnv: codexResourceEnv(msg),
+            resumeSessionId: msg.resumeSessionId,
+            resumeThread: msg.resumeThread === true,
+            keepThread: msg.keepThread === true,
+            paneKey: typeof msg.paneKey === 'string' && msg.paneKey ? msg.paneKey : null,
+            notice: msg.notice,
+            traceparent: msg.traceparent,
+          });
           respond(ws, requestId, result);
           break;
         }
@@ -1781,7 +2007,10 @@ function connect() {
         case 'codex-session-stop': {
           const { sessionName } = msg;
           if (!sessionName) throw new Error('sessionName is required');
-          stopCodexBridge(sessionName);
+          await stopCodexBridge(sessionName);
+          // A removal (stopAgentSessions): the pane's thread record goes too, so
+          // a workstream that reuses the name never resumes it (Devin on #2465).
+          if (msg.forgetThread === true) codexPanes.forget(sessionName);
           respond(ws, requestId, { ok: true });
           break;
         }
@@ -2101,22 +2330,8 @@ function connect() {
             respond(ws, requestId, await askChats.sendMessage(msg, cwd));
             break;
           }
-          respond(ws, requestId, await chats.sendMessage({
-            chatKey: msg.chatKey, cwd, text: msg.text, projectId: msg.projectId, project: msg.project, workstream: msg.workstream,
-            workstreamId: msg.workstreamId, permissionMode: msg.permissionMode, paneProbe: msg.paneProbe,
-            liveInput: msg.liveInput === true, model: msg.model, images: msg.images, orchestrator: msg.orchestrator === true,
-            backend: msg.backend, fastModel: msg.fastModel, context: msg.context, models: msg.models, titles: msg.titles === true, headings: msg.headings === true, effort: msg.effort,
-            engine: msg.engine,
-            genUiPrompt: msg.genUiPrompt,
-            genUiHint: msg.genUiHint,
-            boxNotices: msg.boxNotices === true, notice: msg.notice,
-            spaceMemory: msg.spaceMemory,
-            planSpend: msg.planSpend === true,
-            // The browser's id for a message it may send again: a repeat is answered as the first send was (chat-send-ids.js).
-            sendId: msg.sendId,
-            // chat-confined-mcp-v1: which broker connectors the turn may reach (broker-mcp.js).
-            brokerMcp: msg.brokerMcp,
-          }));
+          const args = chatSendArgs(msg, cwd);
+          respond(ws, requestId, await chats.sendMessage(args));
           break;
         }
 
@@ -2133,15 +2348,29 @@ function connect() {
           // Whether a turn on this engine could start now (chat-pi-v1): for
           // pi, termag-pi-headless --check (the owner's AWS SSO session,
           // the broker). Runs no model; at most about 10 s.
-          respond(ws, requestId, await chatRunner.checkEngine({ engine: msg.engine }, { home: process.env.HOME || os.homedir() }));
+          respond(ws, requestId, await chatRunner.checkEngine({ engine: msg.engine }, { home: process.env.HOME || os.homedir(), agentConfig: path.resolve(configPath) }));
+          break;
+        }
+
+        case 'chat-codex-checkout': {
+          // chat-codex-checkout-v1: whether a regular owner's Codex turn may run on this chat's checkout,
+          // and why not (chat-runner.js codexTreeRefusal and turnModeFor). The orchestrator's migration reads
+          // it before moving a turn, so a pull request's review chat or an unattended Auto-capped tree keeps
+          // Claude. Only the box can say: the checkout's markers are git's, on the box.
+          if (typeof msg.cwd !== 'string' || !msg.cwd) {
+            respond(ws, requestId, { ok: false, refusal: 'the checkout was not named' });
+            break;
+          }
+          respond(ws, requestId, await chats.codexCheckout(remapPath(msg.cwd), { chatKey: msg.chatKey, compact: msg.compact === true, model: msg.model }));
           break;
         }
 
         case 'chat-session-restore': {
           // A chat continued from a terminated box: its stored session, written
           // here in pieces so the next turn resumes it.
+          // `engine` is the chat's (pi restores into pi's own session store).
           const cwd = remapPath(msg.cwd);
-          respond(ws, requestId, await chats.restoreSession(msg.chatKey, { sessionId: msg.sessionId, cwd, from: msg.from, data: msg.data, done: msg.done === true }));
+          respond(ws, requestId, await chats.restoreSession(msg.chatKey, { sessionId: msg.sessionId, cwd, from: msg.from, data: msg.data, done: msg.done === true, engine: msg.engine }));
           break;
         }
 
@@ -2152,20 +2381,38 @@ function connect() {
           // the parked queue. Without a probe (an older backend) the boolean
           // stands: a live chat resumes a queue parked across an agent restart.
           const paneProbe = msg.paneProbe;
-          const noted = paneProbe === 'claude' || paneProbe === 'shell' || paneProbe === 'other' || paneProbe === 'unknown'
+          const noted = paneProbe === 'claude' || paneProbe === 'codex' || paneProbe === 'shell' || paneProbe === 'other' || paneProbe === 'unknown'
             ? await chats.notePane(msg.chatKey, paneProbe)
             : null;
           if (noted ? noted.resume : msg.resumeQueue) await chats.resumeQueue(msg.chatKey);
           const cwd = remapPath(msg.cwd);
-          const history = await chats.history(msg.chatKey);
+          // Before history: it is one of the parts its version covers, and
+          // sinceVersion needs the version that the reply this answers would
+          // carry (chat-history-version-v1).
           const checkout = msg.requireCheckout && cwd ? await chatRunner.checkoutReady(cwd, execFileAsync) : true;
+          const history = await chats.history(msg.chatKey, { after: msg.after, sinceVersion: msg.sinceVersion, checkoutReady: checkout });
           respond(ws, requestId, { ...history, checkoutReady: checkout });
+          break;
+        }
+
+        case 'chat-status': {
+          // Whether the chat's turn is still running, without reading its
+          // transcript (chat-status-v1): the browser asks this to settle a
+          // turn-end it missed (agent/chat-runner.js status).
+          respond(ws, requestId, await chats.status(msg.chatKey));
           break;
         }
 
         case 'chat-history-before': {
           // Older history than the page the browser has (chat-history-pages-v1).
           respond(ws, requestId, await chats.historyBefore(msg.chatKey, msg.before, msg.cursor));
+          break;
+        }
+
+        case 'chat-tool-result': {
+          // A tool_result's whole body, which history handed out as a head
+          // (chat-tool-result-v1).
+          respond(ws, requestId, await chats.toolResult(msg.chatKey, { sessionId: msg.sessionId, uuid: msg.uuid, toolUseId: msg.toolUseId }));
           break;
         }
 
@@ -2201,7 +2448,7 @@ function connect() {
           // and a parked queue may start: that Claude is gone, so this is not
           // a second writer on it. A miss never clears a claim.
           const paneProbe = msg.paneProbe;
-          if (paneProbe !== 'claude' && paneProbe !== 'shell' && paneProbe !== 'other' && paneProbe !== 'unknown') {
+          if (paneProbe !== 'claude' && paneProbe !== 'codex' && paneProbe !== 'shell' && paneProbe !== 'other' && paneProbe !== 'unknown') {
             throw new Error('bad paneProbe');
           }
           const noted = await chats.notePane(msg.chatKey, paneProbe);
@@ -2216,15 +2463,10 @@ function connect() {
           // chat-resume-release. The reply's `line` is what to type: the same
           // permission surface a turn would use for this checkout, never a
           // bare `claude --resume`. cwd is remapped; the mode is the
-          // orchestrator's ceiling, and turnModeFor applies the tree.
-          respond(ws, requestId, await chats.claimResume(msg.chatKey, {
-            cwd: remapPath(msg.cwd),
-            permissionMode: msg.permissionMode,
-            backend: msg.backend, model: msg.model, fastModel: msg.fastModel, context: msg.context, models: msg.models,
-            // The pane's telemetry resource names them (chat-runner.js chatTelemetryEnv); an older orchestrator sends neither.
-            project: msg.project, workstream: msg.workstream,
-            brokerMcp: msg.brokerMcp,
-          }));
+          // orchestrator's ceiling, and turnModeFor applies the tree. The
+          // frame's fields are copied one by one in chat-resume-claim.js, so
+          // the chat's `files` reach the launcher (as they do for chat-send).
+          await chatResumeClaim({ chats, respond, ws, requestId, remapPath }, msg);
           break;
         }
 
@@ -2246,8 +2488,68 @@ function connect() {
           break;
         }
 
+        case 'chat-queue-drop': {
+          // One queued message dropped by its send id (chat-queue-edit-v1); the orchestrator checked ownership.
+          respond(ws, requestId, await chats.queueDrop(msg.chatKey, { sendId: msg.sendId }));
+          break;
+        }
+
+        case 'chat-queue-replace': {
+          // One queued message's text replaced by its send id (chat-queue-edit-v1). The grant rides
+          // along as a send's does: the server re-checked No prompts for the new words (routes/chat.ts).
+          // Who the replacement is from rides as a send's does too: the editor's own record, which
+          // queueReplace re-binds the queued job's sender to (Agentic Security Review on #2618).
+          respond(ws, requestId, await chats.queueReplace(msg.chatKey, {
+            sendId: msg.sendId, text: msg.text, from: msg.from, people: msg.people,
+            reviewBypass: msg.reviewBypass, reviewBypassBranch: msg.reviewBypassBranch, reviewBypassRepo: msg.reviewBypassRepo,
+            reviewBypassCheckedAt: msg.reviewBypassCheckedAt, reviewBypassRefused: msg.reviewBypassRefused,
+          }));
+          break;
+        }
+
+        case 'chat-queue-hold': {
+          // The queue held past a turn's end for a lease, or released (chat-queue-edit-v1).
+          respond(ws, requestId, await chats.queueHold(msg.chatKey, {
+            holdMs: msg.holdMs, projectId: msg.projectId, workstream: msg.workstream, workstreamId: msg.workstreamId,
+          }));
+          break;
+        }
+
+        case 'chat-drop-sender': {
+          // A chat member removed or gone (chat-drop-sender-v1): their messages that haven't gone in are dropped; a
+          // running turn stays. The orchestrator checked it is the chat's owner's box.
+          respond(ws, requestId, await chats.dropSender(msg.chatKey, { userId: msg.userId }));
+          break;
+        }
+
+        case 'chat-summary': {
+          // A summary of the chat for a new shared chat (chat-summary-v1): one Sonnet call off the chat, never a
+          // turn (chat-runner.js summarize). The orchestrator checked it is the chat's owner, on the owner's box.
+          respond(ws, requestId, await chats.summarize(msg.chatKey, { focus: msg.focus, project: msg.project, workstream: msg.workstream }));
+          break;
+        }
+
+        case 'chat-review-bypass-off': {
+          // No prompts turned off (chat-review-bypass-v1): queued messages lose their grant (chat-runner.js reviewBypassOff).
+          respond(ws, requestId, chats.reviewBypassOff(msg.chatKey, msg.at));
+          break;
+        }
+
+        case 'chat-question-answer': {
+          // The person's answers to what the chat's Codex turn asked (chat-questions.js); the orchestrator checked ownership.
+          respond(ws, requestId, await chats.answerQuestion(msg.chatKey, { turnId: msg.turnId, id: msg.id, answers: msg.answers === null ? null : msg.answers }));
+          break;
+        }
+
+        case 'chat-permission-answer': {
+          // The person's Allow or Deny for what the chat's turn asked (chat-approvals.js); the orchestrator checked ownership.
+          // answeredBy: who answered (the owner, or a chat member with Can approve), recorded on the answer's event.
+          respond(ws, requestId, await chats.answerApproval(msg.chatKey, { turnId: msg.turnId, id: msg.id, allow: msg.allow, answeredBy: msg.answeredBy }));
+          break;
+        }
+
         case 'chat-interrupt': {
-          respond(ws, requestId, await chats.interrupt(msg.chatKey, { scope: msg.scope === 'turn' ? 'turn' : 'all' }));
+          respond(ws, requestId, await chats.interrupt(msg.chatKey, { scope: msg.scope === 'turn' ? 'turn' : 'all', ...(msg.sendId !== undefined ? { sendId: msg.sendId } : {}) }));
           break;
         }
 
@@ -2273,6 +2575,14 @@ function connect() {
             chatKey: msg.chatKey, cwd: remapPath(msg.cwd), projectId: msg.projectId, project: msg.project, workstream: msg.workstream,
             workstreamId: msg.workstreamId, permissionMode: msg.permissionMode, paneProbe: msg.paneProbe,
             model: msg.model, backend: msg.backend, fastModel: msg.fastModel, context: msg.context, models: msg.models,
+            toolSearch: msg.toolSearch === true, backendFallback: msg.backendFallback, engine: msg.engine, codexGateway: msg.codexGateway, orchestrator: msg.orchestrator === true,
+            genUiPrompt: msg.genUiPrompt, genUiHint: msg.genUiHint, agentsPanel: msg.agentsPanel === true, brokerMcp: msg.brokerMcp, ownerTurn: msg.ownerTurn === true, unattended: msg.unattended === true,
+            // Where an unattended Full access compact sends its requests and telemetry (chat-compact-isolated-v1): the
+            // orchestrator's gateway URL and OTLP endpoint, never the box user's settings' (chat-runner.js compactRoutesOf).
+            isolatedCompact: msg.isolatedCompact,
+            // The run's strict MCP config and investigation guidance, as its turns have them (agent/chat-runner.js
+            // confinedAutomation): a compact that dropped it would use host-wide guidance, and miss the warm cache.
+            automationRun: msg.automationRun === true,
           }));
           break;
         }
@@ -2362,9 +2672,10 @@ function connect() {
           // update restarts this agent, so it cannot run in this process, and
           // the unit is a oneshot systemd serializes (agent/box-update.js).
           // `target` is the commit the orchestrator wants the box on, for the
-          // log only; the script pulls main whatever the target says.
+          // log only; the script pulls main whatever the target says, unless
+          // `migrate` is set: then it reconciles the checkout as it is.
           const target = typeof msg.target === 'string' ? msg.target.slice(0, 12) : null;
-          const result = await boxUpdate.startBoxUpdate(execFileAsync);
+          const result = await boxUpdate.startBoxUpdate(execFileAsync, { migrate: msg.migrate === true });
           console.log(`[BOX-UPDATE] started ${result.unit}${target ? ` (target ${target})` : ''}; this agent runs ${agentCommit ? agentCommit.slice(0, 12) : 'unknown'}`);
           respond(ws, requestId, { ...result, agentCommit });
           break;
@@ -2394,7 +2705,7 @@ function connect() {
             respond(ws, requestId, result);
             break;
           }
-          const result = askRun.startAskRun(msg, remapPath(msg.cwd), { home: os.homedir(), spawn });
+          const result = askRun.startAskRun(msg, remapPath(msg.cwd), { home: os.homedir(), spawn, stateRoot: STATE_DIR, agentConfig: path.resolve(configPath) });
           console.log(`[ASK] run ${msg.runId} on thread ${msg.threadId} started (pid ${result.pid})`);
           respond(ws, requestId, result);
           break;
@@ -2443,8 +2754,10 @@ function connect() {
 
         case 'usage-scan': {
           // `since` (YYYY-MM-DD) trims the response, never the cache. Older
-          // backends send {} and get everything, as before.
-          const result = await usageScanner.scan({ since: msg.since });
+          // backends send {} and get everything, as before. `subagents: true`
+          // (usage-scan-v2) folds each session's subagent logs in; `codexChats:
+          // true` (usage-scan-codex-chats) reads each Codex chat's own CODEX_HOME too.
+          const result = await usageScanner.scan({ since: msg.since, subagents: msg.subagents === true, codexChats: msg.codexChats === true });
           respond(ws, requestId, result);
           break;
         }
@@ -2517,11 +2830,12 @@ function connect() {
     tokenInQuery = retryWithQueryToken;
     if (openedAt && Date.now() - openedAt > DRAIN_STREAK_RESET_MS) drainCloses = 0;
     drainCloses = code === DRAIN_CLOSE_CODE ? drainCloses + 1 : 0;
-    const delayMs = retryWithQueryToken ? 0 : redialDelayMs(code, drainCloses, reconnect_interval_seconds);
+    tokenRefusals = nextTokenRefusals(tokenRefusals, code, reason, retryWithQueryToken);
+    const delayMs = retryWithQueryToken ? 0 : redialDelayMs(code, drainCloses, reconnect_interval_seconds, Math.random, tokenRefusals);
     if (retryWithQueryToken) {
       console.log('[AGENT] Orchestrator wants the token in the query string; redialling that way');
     } else {
-      console.log(`[AGENT] Disconnected (${code}). Reconnecting in ${(delayMs / 1000).toFixed(1)}s...`);
+      console.log(closeLine(code, reason, delayMs, tokenRefusals));
     }
     stopContextScanner();
     stopRateLimitScanner();

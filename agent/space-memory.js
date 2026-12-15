@@ -84,8 +84,8 @@ function removeTree(dir, fsImpl) {
   fsImpl.rmSync(dir, { recursive: true, force: true });
 }
 
-function createSpaceMemory({ home, execFile = promisify(execFileCb), fsImpl = fs, log = () => {}, env = process.env, bin = null }) {
-  const root = path.join(home, '.termag/chats');
+function createSpaceMemory({ home, execFile = promisify(execFileCb), fsImpl = fs, log = () => {}, env = process.env, bin = null, stateDir = path.join(home, '.termag') }) {
+  const root = path.join(stateDir, 'chats');
   const termag = bin || path.join(home, '.local/bin/termag');
   const dirOf = chatKey => path.join(root, `${chatKey}.space-memory`);
   const readJson = file => { try { return JSON.parse(fsImpl.readFileSync(file, 'utf8')); } catch { return null; } };
@@ -125,7 +125,36 @@ function createSpaceMemory({ home, execFile = promisify(execFileCb), fsImpl = fs
    * space. A chat's space never changes now, so neither does what a turn
    * names; a new session (Clear) loads the same one.
    */
-  async function forTurn({ chatKey, sessionId, space = null, none = false }) {
+  /*
+   * `exact`: a space orchestrator's turn (chat-guest.js) takes memory only of the space it names. The CLI falls back to
+   * the box's default space when the box no longer reaches the named one (a grant removed), and that space's prompt
+   * and memory must never reach a guest of this one (review 4590636453): such an answer is dropped, and the session's
+   * view (session.json, which the CLI rewrote for the other space) is put back as it was.
+   */
+  /*
+   * A notice is told once, and the CLI moves the session's view on as it answers one. So it stays pending in the
+   * session's memory dir until the turn's process has started (noticeDelivered): a turn that fails before then
+   * (telemetry, a guest's path refusal, an engine not ready) leaves it for the next turn, ahead of any newer one
+   * (review 4646479469). A new session wipes the dir, and its pending notice with it: its prompt is fresh.
+   */
+  async function forTurn(opts) {
+    const r = await answerFor(opts);
+    const file = path.join(dirOf(opts.chatKey), 'notice.pending');
+    let pending = null;
+    try { pending = fsImpl.readFileSync(file, 'utf8') || null; } catch { /* none pending */ }
+    const notice = pending && r.notice && pending !== r.notice ? `${pending}\n${r.notice}` : pending || r.notice;
+    if (notice && notice !== pending) {
+      try { fsImpl.writeFileSync(file, notice, { mode: 0o600 }); } catch (err) { log(`[MEMORY] ${opts.chatKey}: keeping the notice: ${err.message}`); }
+    }
+    return { ...r, notice: notice || null };
+  }
+
+  /** The turn that carried the chat's pending notice started: it is told. */
+  function noticeDelivered(chatKey) {
+    try { fsImpl.rmSync(path.join(dirOf(chatKey), 'notice.pending'), { force: true }); } catch { /* the next turn tells it again */ }
+  }
+
+  async function answerFor({ chatKey, sessionId, space = null, none = false, exact = false }) {
     const named = typeof space === 'string' && SPACE_RE.test(space) ? space : null;
     const dir = dirOf(chatKey);
     let owner = readJson(path.join(dir, 'owner.json'));
@@ -150,7 +179,19 @@ function createSpaceMemory({ home, execFile = promisify(execFileCb), fsImpl = fs
       }), { mode: 0o600 });
       return { appendPrompt: had ? fsImpl.readFileSync(promptFile, 'utf8') : null, notice };
     }
-    const r = await ask(pinned || named, path.join(dir, 'session.json'));
+    const sessionFile = path.join(dir, 'session.json');
+    const want = pinned || named;
+    let before = null;
+    if (exact) { try { before = fsImpl.readFileSync(sessionFile); } catch { before = null; } }
+    let r = exact && !want ? null : await ask(want, sessionFile);
+    if (exact && want && r && r.space !== want) {
+      log(`[MEMORY] ${chatKey}: the CLI answered for ${typeof r.space === 'string' ? r.space : 'another space'}, not ${want}; nothing of it loads`);
+      try {
+        if (before) fsImpl.writeFileSync(sessionFile, before, { mode: 0o600 });
+        else fsImpl.rmSync(sessionFile, { force: true });
+      } catch (err) { log(`[MEMORY] ${chatKey}: restoring the session view: ${err.message}`); }
+      r = null;
+    }
     if (r && r.kind === 'start' && typeof r.index === 'string') {
       if (fresh && !sessionId) {
         fsImpl.writeFileSync(promptFile, r.index, { mode: 0o600 });
@@ -196,7 +237,12 @@ function createSpaceMemory({ home, execFile = promisify(execFileCb), fsImpl = fs
     try { return fsImpl.readFileSync(path.join(dir, 'prompt.md'), 'utf8') || null; } catch { return null; }
   }
 
-  return { forTurn, dirOf, frozenPromptFor };
+  /** The session's view as the CLI keeps it (`session.json`: space, generation, files rel → etag), or null. */
+  function sessionViewOf(chatKey) {
+    return readJson(path.join(dirOf(chatKey), 'session.json'));
+  }
+
+  return { forTurn, noticeDelivered, dirOf, frozenPromptFor, sessionViewOf };
 }
 
 /**
