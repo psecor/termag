@@ -39,7 +39,7 @@ vi.mock('../services/mcpConnectorStore', () => ({
   catalogNamesForUser: vi.fn(async () => ['acme-docs']),
 }));
 const mcpEventsOn = { value: true };
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => mcpEventsOn.value) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => mcpEventsOn.value) }));
 
 interface RouteLayer { route?: { path: string; methods: Record<string, boolean>; stack: { handle: RequestHandler }[] } }
 

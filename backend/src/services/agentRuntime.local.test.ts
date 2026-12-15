@@ -18,6 +18,7 @@ const prisma = {
 vi.mock('../db', () => ({ prisma }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => false),
+  projectAgentCapabilities: vi.fn(() => []),
   instanceAgentTransport: vi.fn(() => null),
   sendForProject: vi.fn(async () => ({})),
 }));

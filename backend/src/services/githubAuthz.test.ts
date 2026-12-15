@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { decideGithubRequest, oncePerUser, type AuthzDeps } from './githubAuthz';
-import type { AuthzBox } from './gatewayAuthz';
+import { OWNER_SUSPENDED_MESSAGE, type AuthzBox } from './gatewayAuthz';
 
 const BOX_TOKEN = 'tmag_box_token_sentinel_0123456789'; // gitleaks:allow (test sentinel)
 const OWNER_TOKEN = 'gho_OWNERsentinelOWNERsentinel0123'; // gitleaks:allow (test sentinel)
@@ -58,6 +58,44 @@ describe('decideGithubRequest', () => {
     expect(await decideGithubRequest(req('DELETE', '/api/v3/repos/o/r/actions/runs/9/logs'), deps())).toMatchObject({ allow: true });
     expect(await decideGithubRequest(req('GET', '/api/v3/repos/o/r/actions/runs/9/jobs'), deps())).toMatchObject({ allow: true });
     expect(await decideGithubRequest(req('GET', '/api/v3/repos/o/r/check-runs/7/annotations'), deps())).toMatchObject({ allow: true });
+  });
+
+  describe('an Actions log download, where the orchestrator serves logs', () => {
+    const TICKET_URL = 'https://termag.example/termag/api/cli/v1/github-broker/actions-logs/T';
+    const served = (over: Parameters<typeof deps>[0] = {}, url: string | null = TICKET_URL) => {
+      const actionsLogUrl = vi.fn(async (_box: AuthzBox, _path: string) => url);
+      return { d: { ...deps(over), actionsLogUrl }, actionsLogUrl };
+    };
+
+    it('redirects the box to a ticket for exactly the path it asked for', async () => {
+      const { d, actionsLogUrl } = served();
+      const got = await decideGithubRequest(req('GET', '/api/v3/repos/o/r/actions/jobs/128613805764/logs', { authorization: `token ${BOX_TOKEN}` }), d);
+      expect(got).toMatchObject({ allow: false, status: 302, headers: { location: TICKET_URL } });
+      expect(actionsLogUrl).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner1', instanceId: 'inst1' }), '/repos/o/r/actions/jobs/128613805764/logs');
+      // The redirect never carries the owner's token: the orchestrator fetches with it.
+      expect(JSON.stringify(got)).not.toContain(OWNER_TOKEN);
+    });
+
+    it('checks the box, the owner and SSO first, as for any API call', async () => {
+      const path = '/api/v3/repos/example-org/termag/actions/runs/9/logs';
+      expect(await decideGithubRequest(req('GET', path, { authorization: basic('tmag_other') }), served().d)).toMatchObject({ allow: false, status: 401 });
+      expect(await decideGithubRequest(req('GET', path), served({ owner: null }).d)).toMatchObject({ allow: false, status: 403 });
+      expect(await decideGithubRequest(req('GET', path), served({ box: { userId: 'u', instanceId: 'i', managed: false } }).d)).toMatchObject({ allow: false, status: 403 });
+      const sso = { ...served().d, ownerOrgs: async () => ({ 'example-org': { status: 'sso-required' as const, ssoUrl: null } }) };
+      expect(await decideGithubRequest(req('GET', path), sso)).toMatchObject({ allow: false, status: 403, message: expect.stringContaining('SAML SSO') });
+    });
+
+    it('refuses it as before when the orchestrator gives no URL (flag off, or no AGENT_WS_URL)', async () => {
+      const got = await decideGithubRequest(req('GET', '/api/v3/repos/o/r/actions/runs/9/attempts/2/logs'), served({}, null).d);
+      expect(got).toMatchObject({ allow: false, status: 404, message: expect.stringMatching(/Actions log downloads/) });
+    });
+
+    it('leaves every other request alone', async () => {
+      const { d, actionsLogUrl } = served();
+      expect(await decideGithubRequest(req('DELETE', '/api/v3/repos/o/r/actions/runs/9/logs'), d)).toMatchObject({ allow: true });
+      expect(await decideGithubRequest(req('GET', '/api/v3/repos/o/r/actions/runs/9/jobs'), d)).toMatchObject({ allow: true });
+      expect(actionsLogUrl).not.toHaveBeenCalled();
+    });
   });
 
   it('asks for a box token, and refuses an unknown one', async () => {
@@ -268,5 +306,13 @@ describe('decideGithubRequest: the environment pool rule', () => {
     expect(warm).toMatchObject({ allow: false, status: 403, message: expect.stringMatching(/managed box/) });
     const owned = await decideGithubRequest(req('POST', '/example-org/termag.git/git-receive-pack'), { ...poolDeps(), record: vi.fn(), boxForToken: async () => ({ userId: 'owner1', instanceId: 'inst1', managed: true }) });
     expect(owned).toMatchObject({ allow: true, headers: { 'x-termag-user': 'owner1' } });
+  });
+});
+
+describe('decideGithubRequest, owner suspended', () => {
+  it('refuses with the reason', async () => {
+    const box = { userId: 'owner1', instanceId: 'inst1', managed: false, ownerRefusal: OWNER_SUSPENDED_MESSAGE } as const;
+    expect(await decideGithubRequest(req('GET', '/api/v3/user'), deps({ box })))
+      .toMatchObject({ allow: false, status: 403, message: OWNER_SUSPENDED_MESSAGE });
   });
 });

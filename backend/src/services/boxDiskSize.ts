@@ -6,7 +6,8 @@
  * for (`--disk`, the New box disk field); else the repositories'
  * `.termag/environment.json` `resources.diskGiB`, the largest across a
  * multi-repo project's (services/repoEnvironment.ts reads it); else the
- * default, BOX_ROOT_VOLUME_GB (120). The launch never goes under the box
+ * configured default, BOX_ROOT_VOLUME_GB (120 when unset; deployment
+ * configuration, so a deployment may set more). The launch never goes under the box
  * image's own snapshot, which EC2 refuses (boxProvisioner.amiWithDisk), and
  * hibernation adds the RAM on top (planHibernation).
  *

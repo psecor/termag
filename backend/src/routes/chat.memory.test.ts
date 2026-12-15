@@ -34,8 +34,8 @@ vi.mock('../services/sessionAccess', () => ({
 }));
 // Only `termag ask --model` is on (an ask chat runs on its stored tier), unless a test turns it off.
 const askModel = vi.hoisted(() => ({ on: true }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => key === 'ask-model-choice-enabled' && askModel.on) }));
-vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksOfferedTo: vi.fn(async () => null) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async (key: string) => key === 'ask-model-choice-enabled' && askModel.on) }));
+vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksToolSearchForBox: vi.fn(async () => false), fireworksOfferedTo: vi.fn(async () => null) }));
 vi.mock('../services/automations/chatGate', () => ({ runChatRefusalFor: vi.fn(async () => null), RUN_CHAT_REFUSAL_TEXT: {} }));
 const place = vi.hoisted(() => ({ value: { space: { id: 's1', name: 'design' }, reachable: true } as { space: { id: string; name: string } | null; reachable: boolean } }));
 // turnMemorySpace's answer from the chat's place (services/chatSpace.ts); undefined when it can't be read.

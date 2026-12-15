@@ -23,7 +23,7 @@ vi.mock('./agentRegistry', () => ({
   getConnectedAgents,
   sendForProject: vi.fn(),
 }));
-vi.mock('./featureFlags', () => ({ boolVariation }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation }));
 
 const { carriesConversations, movedUsageSources, RENAME_CONVERSATIONS_CAPABILITY } = await import('./renameConversations');
 const { moveUsageSources } = await import('./tokenUsageSampler');

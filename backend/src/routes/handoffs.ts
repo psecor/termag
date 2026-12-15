@@ -17,12 +17,12 @@
  * on), read for the owner and the box.
  */
 import { isSetupOff, setupOffRefusal } from '../services/boxSetup';
+import { refuseUnreadySessions } from '../services/sessionGate';
 import { Router } from 'express';
 import { prisma } from '../db';
 import { kindRefusal, projectKindTraits } from '../services/projectKind';
 import { requireAuth, requireAuthOrAgentToken } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
-import { refuseParkedBox } from '../middleware/parkedBox';
 import { refuseUnreadySetup } from '../middleware/unreadySetup';
 import {
   ABORTABLE_HANDOFF_STATES,
@@ -47,7 +47,7 @@ import { findSecretsInText } from '../services/secretPatterns';
 import { powerStateError } from '../services/boxPowerPolicy';
 import { boolVariation } from '../services/featureFlags';
 import { resolveProjectRoot } from '../services/projectPaths';
-import { getStatus } from '../services/status';
+import { getStatus, markAgentPaneStopped } from '../services/status';
 import * as tmux from '../services/tmux';
 import { PROVIDERS } from '../providers/registry';
 import { RouteResult, sendResult } from './routeResult';
@@ -78,6 +78,32 @@ function handoffView(r: HandoffRow, withBody = false) {
     launchedAt: r.launchedAt,
     doneAt: r.doneAt,
   };
+}
+
+const WAKE_FLAG = 'box-wake-on-action-enabled';
+/** A hand-off on a box in one of these waits for it, with WAKE_FLAG: asleep (this request wakes it) or on its way up. */
+const WAIT_FOR_BOX = new Set(['stopped', 'hibernated', 'starting', 'awaiting-agent']);
+const ASLEEP = new Set(['stopped', 'hibernated']);
+const COMING_UP = new Set(['starting', 'awaiting-agent', 'ready']);
+
+/** A box coming back from hibernation, whose RAM (and its pane's agent) survives, not a cold boot. */
+export function resumesFromHibernation(box: { status: string; hibernatedAt: Date | null }): boolean {
+  return box.status === 'hibernated' || (box.status !== 'stopped' && box.hibernatedAt != null);
+}
+
+/**
+ * Wake the caller's own sleeping box for a hand-off recorded on it (RFC "Don't make people wait on a box", row 7):
+ * the owner-only start the Boxes list uses (powerOwnedBox). Null once it's waking, the refusal otherwise. A start
+ * refused because something else woke it first still counts as waking.
+ */
+async function wakeForHandoff(user: Express.User, box: { id: string; name: string; status: string }): Promise<string | null> {
+  if (!ASLEEP.has(box.status)) return null;
+  const asked = await (await import('./instances')).powerOwnedBox(user, box.id, 'start');
+  if (asked.status < 300) return null;
+  const now = await prisma.instance.findUnique({ where: { id: box.id }, select: { status: true } }).catch(() => null);
+  if (now && COMING_UP.has(now.status)) return null;
+  const why = (asked.body as { error?: unknown } | null)?.error;
+  return `Couldn't wake ${box.name}: ${typeof why === 'string' ? why.replace(/\.$/, '') : 'the start was refused'}`;
 }
 
 /** The refusal for a handoff whose text carries something secret-shaped, or null. */
@@ -118,7 +144,7 @@ export async function startHandoff(
   const project = await prisma.project.findFirst({
     where: { id: target.projectId, userId: user.id, archived: false },
     include: {
-      instance: { select: { id: true, name: true, kind: true, hostHome: true, status: true, setupEnabled: true } },
+      instance: { select: { id: true, name: true, kind: true, hostHome: true, status: true, setupEnabled: true, rehibernatePending: true, hibernatedAt: true } },
       workstreams: { where: { name: target.workstream }, include: { workflows: { select: { type: true, provider: true } } } },
     },
   });
@@ -129,8 +155,20 @@ export async function startHandoff(
     return { status: 403, body: { error: `agent handoff is not enabled for you on this box (feature flag ${HANDOFF_FLAG})`, code: 'handoff_disabled' } };
   }
   if (isSetupOff(project.instance)) return setupOffRefusal('Hand off');
-  const parked = powerStateError(project.instance.status);
+  // A person's hand-off on their sleeping box, with box-wake-on-action-enabled: the box is woken and the hand-off
+  // recorded now, in `requested`, where the sweep holds it until the agent is connected and at its prompt (or the
+  // 30-minute request timeout aborts it). An agent's own hand-off (a body) needs its box up to write the file, so it
+  // never waits.
+  // Not a box the 60-day hibernation refresh is waking: it goes straight back down (rehibernatePending), and the
+  // hand-off would wait out its timeout (Devin on #2387).
+  const waitForBox = !req.body && WAIT_FOR_BOX.has(project.instance.status) && !project.instance.rehibernatePending
+    && (await boolVariation(WAKE_FLAG, user, false));
+  const parked = waitForBox ? null : powerStateError(project.instance.status);
   if (parked) return { status: 409, body: { error: parked } };
+  // A project still setting up has no agent to wake into: the person route's refuseUnreadySetup says so, and the CLI's
+  // hand-off, which has no such middleware, must not wake the box for nothing (Devin on #2387).
+  const unready = waitForBox ? refuseUnreadySessions({ id: project.id, setupStatus: project.setupStatus }) : null;
+  if (unready) return { status: 409, body: { error: unready.message } };
   const ws = project.workstreams[0];
   if (!ws) return { status: 404, body: { error: 'Workstream not found' } };
   const wf = ws.workflows.find(w => w.type === 'agent');
@@ -138,7 +176,7 @@ export async function startHandoff(
 
   const from = resolveAgentProvider(wf.provider, user.defaultAgentProvider);
   if (!canHandOffFrom(from)) {
-    return { status: 400, body: { error: `${PROVIDERS[from]?.displayName ?? from} cannot be handed off from termag: it has no way to write its handoff (the metaterm tools reach Claude Code and pi only). Switch agent restarts it without one.` } };
+    return { status: 400, body: { error: `${PROVIDERS[from]?.displayName ?? from} cannot be handed off from termag: it has no way to write its handoff (the metaterm tools reach Claude Code, Cursor and pi only). Switch agent restarts it without one.` } };
   }
   if (req.provider && !canRestartInto(req.provider)) {
     return { status: 400, body: { error: 'Choose one of the offered agents' } };
@@ -149,7 +187,7 @@ export async function startHandoff(
   const toProvider = plan.mode === 'restart' && req.provider && req.provider !== from ? req.provider : null;
 
   const host = { userId: user.id, instanceId: project.instanceId };
-  if (!isProjectAgentConnected(host)) return { status: 503, body: { error: 'Box agent is not connected' } };
+  if (!waitForBox && !isProjectAgentConnected(host)) return { status: 503, body: { error: 'Box agent is not connected' } };
 
   // The note lands in the prompt file beside the body, so both are scanned.
   const refusal = secretRefusal([req.body, req.note].filter(Boolean).join('\n'));
@@ -197,6 +235,28 @@ export async function startHandoff(
     return { status: 409, body: { error: `a handoff of this agent is already ${open.state} (${open.id})`, code: 'handoff_open', handoffId: open.id } };
   }
   let row = created.row!;
+  // Woken after the row is made, so a second hand-off (handoff_open, above) never wakes the box. A refused wake fails
+  // the row, as a prompt file that can't be written does.
+  if (waitForBox) {
+    const wakeRefused = await wakeForHandoff(user, project.instance);
+    // Guarded like the prompt file's write: an abort while the box was being asked wins, and is never undone.
+    const failed = wakeRefused
+      ? await prisma.agentHandoff.updateMany({ where: { id: row.id, state: 'requested' }, data: { state: 'failed', reason: wakeRefused.slice(0, 500), doneAt: new Date() } })
+      : null;
+    const now = await prisma.agentHandoff.findUnique({ where: { id: row.id } });
+    if (!now || now.state === 'aborted') return { status: 409, body: { error: `handoff ${row.id} was aborted while its box was being woken`, code: 'handoff_aborted' } };
+    row = now;
+    if (wakeRefused) {
+      if (failed?.count) publishHandoff(row, session, project.instanceId);
+      return { status: 409, body: { error: `${wakeRefused}. Start it, then hand off again.` } };
+    }
+    // A cold boot: the pane's last status is from before the box went down (power settling and a disconnect leave it),
+    // and an `idle` there would have the sweep type the request into the new boot's shell before the agent is back.
+    // Marked not running, as a restart does, until the new agent's first post (Devin on #2387). Not a resume from
+    // hibernation (hibernatedAt is kept through its start): RAM comes back with the agent still at its prompt, which
+    // won't post again, so its `idle` is true and is what the sweep waits on (Bugbot on #2387).
+    if (!resumesFromHibernation(project.instance)) markAgentPaneStopped(session, project.instanceId);
+  }
   if (req.body) {
     try {
       await writePromptFile(row, req.body, { name: project.name, instanceId: project.instanceId, hostHome: project.instance.hostHome }, user.unixUsername);
@@ -217,6 +277,8 @@ export async function startHandoff(
     body: {
       handoff: handoffView(row),
       ...(plan.fallback ? { note: plan.fallback } : {}),
+      // Held while its box wakes: the box's name, for the strip ("waiting for <box> to wake").
+      ...(waitForBox ? { waking: project.instance.name } : {}),
     },
   };
 }
@@ -353,7 +415,8 @@ async function abortFor(user: Express.User, id: string): Promise<RouteResult> {
 
 export function handoffsRouter(): Router {
   const router = Router();
-  router.post('/projects/:projectId/workstreams/:id/handoff', requireAuth, refuseParkedBox('projectId'), refuseUnreadySetup('projectId'), asyncHandler(async (req, res) => {
+  // No refuseParkedBox: startHandoff refuses a parked box itself, unless box-wake-on-action-enabled lets it wait.
+  router.post('/projects/:projectId/workstreams/:id/handoff', requireAuth, refuseUnreadySetup('projectId'), asyncHandler(async (req, res) => {
     sendResult(res, await personHandoffFor(req.user!, req.params.projectId, req.params.id, req.body));
   }));
   router.post('/handoffs', requireAuthOrAgentToken, asyncHandler(async (req, res) => {

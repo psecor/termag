@@ -1,6 +1,7 @@
 import { Router, RequestHandler } from 'express';
 import { prisma } from '../db';
 import { requireAuth } from '../middleware/auth';
+import { asyncHandler } from '../middleware/errors';
 
 
 function dayKey(d: Date): string {
@@ -98,7 +99,7 @@ export function contextRouter(): Router {
     res.json({ dateAxis, projects });
   };
 
-  router.get('/series', requireAuth, series);
+  router.get('/series', requireAuth, asyncHandler(series));
 
   return router;
 }

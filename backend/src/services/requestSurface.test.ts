@@ -65,6 +65,8 @@ describe('surfaceMiddleware', () => {
     expect(await get({ 'X-Termag-Client': 'web/0123456789ab' })).toEqual({ surface: 'web', context: 'web' });
     expect(await get({ 'X-Termag-Client': 'mobile/0123456789ab' })).toEqual({ surface: 'mobile', context: 'mobile' });
     expect(await get({ 'User-Agent': 'termag-cli/1.4.0' })).toEqual({ surface: 'cli', context: 'cli' });
+    // The Go build is the CLI to a flag: its own Software kind, but surface `cli`.
+    expect(await get({ 'User-Agent': 'termag-cli-go/1.4.0+0123abcd' })).toEqual({ surface: 'cli', context: 'cli' });
     expect(await get({ 'User-Agent': 'termag-tui/1.4.0' })).toEqual({ surface: 'tui', context: 'tui' });
     expect(await get({ 'User-Agent': 'metaterm/0.9.1' })).toEqual({ surface: 'metaterm', context: 'metaterm' });
     expect(await get({ 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) termagBeta/0.1.252 Chrome/152.0.0.0 Electron/44.0.0 Safari/537.36' }))

@@ -87,3 +87,19 @@ export async function openBytes(
   }
   return plaintext;
 }
+
+/**
+ * Seal and open one tiny message at start-up, so the first real one does not
+ * pay for the KMS client's credentials, TLS handshake and keyring setup (and,
+ * for a caching manager, its first cache fill). Throws when the key is not
+ * usable or the value does not round-trip; the caller decides whether that
+ * matters.
+ */
+export async function warmMaterials(
+  materials: KeyringNode | NodeMaterialsManager, encryptionContext: Record<string, string>,
+): Promise<void> {
+  const plaintext = Buffer.from('termag startup warm-up');
+  const sealed = await sealBytes(materials, plaintext, encryptionContext);
+  const opened = await openBytes(materials, sealed, encryptionContext, 'startup warm-up value did not open under its own context');
+  if (!opened.equals(plaintext)) throw new Error('startup warm-up value did not round-trip');
+}

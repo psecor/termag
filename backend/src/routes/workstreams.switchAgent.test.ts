@@ -7,6 +7,7 @@ import { isProjectAgentConnected } from '../services/agentRegistry';
 import { ensureAgentSessionsAndLaunch, stopAgentPane } from '../services/agentRuntime';
 import { clearMilestoneTimer, notifyStatusChange, setStatus, updateStatusMeta } from '../services/status';
 import { startWorkstreamAgent } from '../services/workstreamAgent';
+import { vercelLaunchFor } from '../services/vercelGateway';
 
 vi.mock('../db', () => ({
   prisma: { workstream: { findFirst: vi.fn() }, workflow: { update: vi.fn(async () => ({})) } },
@@ -14,12 +15,16 @@ vi.mock('../db', () => ({
 // The viewer is offered Fireworks unless a test says otherwise (services/fireworksFlag.ts fireworksOfferedTo).
 const offered = vi.hoisted(() => ({ value: { defaultModel: 'accounts/fireworks/models/kimi-k3', fastModel: 'accounts/fireworks/models/kimi-k3', models: [{ id: 'accounts/fireworks/models/kimi-k3', label: 'Kimi K3', context: null }] } as unknown }));
 vi.mock('../services/fireworksFlag', () => ({ fireworksOfferedTo: vi.fn(async () => offered.value) }));
+vi.mock('../services/vercelGateway', () => ({ vercelOfferedTo: async () => true, vercelLaunchFor: vi.fn() }));
 vi.mock('../middleware/auth', () => ({
   requireAuth: vi.fn((req: Request, _res: Response, next: NextFunction) => { req.user = { id: 'u1', unixUsername: 'ada' } as never; next(); }),
 }));
 vi.mock('../middleware/parkedBox', () => ({ refuseParkedBox: () => (_q: Request, _s: Response, next: NextFunction) => next() }));
 vi.mock('../middleware/unreadySetup', () => ({ refuseUnreadySetup: () => (_q: Request, _s: Response, next: NextFunction) => next() }));
-vi.mock('../services/agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn() }));
+vi.mock('../services/agentRegistry', () => ({
+  isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn(),
+  projectAgentCapabilities: () => ['vercel-gateway-v1'],
+}));
 vi.mock('../services/agentRuntime', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/agentRuntime')>()),
   stopAgentPane: vi.fn(async () => {}),
@@ -137,6 +142,21 @@ describe('POST /api/projects/:projectId/workstreams/:id/agent', () => {
     expect(res.body.changed).toBe(false);
     expect(update).not.toHaveBeenCalled();
     expect(ensureAgentSessionsAndLaunch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the current pane and workflow if Vercel refuses the switch, and launches after the owner connects', async () => {
+    const error = { error: 'Add your Vercel AI Gateway API key in Settings → Credentials.', code: 'vercel-key-required' } as const;
+    vi.mocked(vercelLaunchFor).mockResolvedValueOnce({ ok: false, status: 409, body: error });
+    expect(await switchTo('claude', undefined, 'vercel')).toMatchObject({ statusCode: 409, body: error });
+    expect(vercelLaunchFor).toHaveBeenCalledWith('u1', 'box1', ['vercel-gateway-v1'], null);
+    expect(update).not.toHaveBeenCalled();
+    expect(stopAgentPane).not.toHaveBeenCalled();
+    vi.mocked(vercelLaunchFor).mockResolvedValueOnce({
+      ok: true, launch: { backend: 'vercel', model: 'meta/muse-ember', fastModel: 'meta/muse-ember', context: 1_048_576, models: '[]' },
+    });
+    expect(await switchTo('claude', undefined, 'vercel')).toMatchObject({ statusCode: 200, body: { changed: true } });
+    expect(stopAgentPane).toHaveBeenCalledOnce();
+    expect(ensureAgentSessionsAndLaunch).toHaveBeenCalledOnce();
   });
 
   it('refuses agents the picker does not offer, without touching anything', async () => {
@@ -260,6 +280,18 @@ describe('POST /api/projects/:projectId/workstreams/:id/agent', () => {
     expect((await switchTo('claude', undefined, null, 'sonnet')).body).toMatchObject({ changed: false });
     for (const bad of ['gpt-5', 42, 'accounts/fireworks/models/kimi-k3']) expect((await switchTo('claude', undefined, null, bad)).statusCode).toBe(400);
     expect((await switchTo('cursor', undefined, null, 'sonnet')).statusCode).toBe(400);
+  });
+
+  it('stores Nexus Auto by its documented id when the canonical resource id is picked', async () => {
+    const previous = offered.value;
+    offered.value = { defaultModel: 'auto', fastModel: 'auto', models: [{ id: 'auto', label: 'Fireworks Auto', context: null }] };
+    try {
+      findFirst.mockResolvedValue(workstreamRow({ provider: 'claude', backend: 'fireworks', model: 'auto' }) as never);
+      const res = await switchTo('claude', undefined, 'fireworks', 'accounts/fireworks/routers/auto');
+      expect(res.body).toMatchObject({ changed: false, model: 'auto' });
+    } finally {
+      offered.value = previous;
+    }
   });
 
   it('starts an agent on a model backend in a workstream without one', async () => {

@@ -7,11 +7,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const db = vi.hoisted(() => {
-  type Row = { id: string; projectId: string; workstreamId: string; senderId: string; text: string; model: string | null; backend: string | null; effort: string | null; claimedAt: Date | null; error: string | null; createdAt: Date; images?: unknown; imageTypes?: string[]; boxStartedAt?: Date | null };
+  type Row = { id: string; projectId: string; workstreamId: string; senderId: string; text: string; model: string | null; backend: string | null; effort: string | null; claimedAt: Date | null; error: string | null; createdAt: Date; images?: unknown; imageTypes?: string[]; boxStartedAt?: Date | null; sendId?: string | null; queue?: boolean };
   const state = { rows: [] as Row[], n: 0 };
   const match = (r: Row, w: Record<string, unknown>) => (w.id === undefined || r.id === w.id)
     && (w.workstreamId === undefined || r.workstreamId === w.workstreamId)
     && (w.senderId === undefined || r.senderId === w.senderId)
+    && (w.sendId === undefined || (r.sendId ?? null) === w.sendId)
+    && (w.createdAt === undefined || r.createdAt < (w.createdAt as { lt: Date }).lt)
     && (w.error === undefined || (w.error !== null && typeof w.error === 'object' ? r.error !== null : r.error === w.error))
     && (w.OR === undefined || (w.OR as Array<{ claimedAt: null | { lt: Date } }>).some(o => (o.claimedAt === null ? r.claimedAt === null : r.claimedAt != null && r.claimedAt < o.claimedAt.lt)));
   const prisma = {
@@ -40,7 +42,7 @@ const db = vi.hoisted(() => {
 });
 vi.mock('../db', () => ({ prisma: db.prisma }));
 
-import { deliverHeld, HELD_CLAIM_STALE_MS, HELD_IMAGES_MAX, HELD_MAX, heldFor, heldImage, holdMessage, takeRefused, type DeliverOutcome, type HeldMessage } from './chatHeld';
+import { deliverHeld, HELD_CLAIM_STALE_MS, HELD_IMAGES_MAX, HELD_MAX, heldFor, heldImage, holdMessage, onHeldRefused, takeRefused, type DeliverOutcome, type HeldMessage, type HeldRefused } from './chatHeld';
 
 const k = { projectId: 'p1', workstreamId: 'ws1', senderId: 'owner' };
 
@@ -76,6 +78,25 @@ describe('held messages', () => {
     expect(await heldFor('ws1')).toMatchObject([{ id: 'm1', text: 'bad model', error: 'unknown model' }]);
   });
 
+  it('tells who sent a message the chat refuses for good, and its send id, so a comment batch is taken back', async () => {
+    await holdMessage(k, { text: 'batch', sendId: '0b6f3c1e-4b7a-4d2e-9f00-3a1b2c3d4e5f' });
+    await holdMessage(k, { text: 'fine' });
+    const heard: HeldRefused[] = [];
+    const stop = onHeldRefused(m => { heard.push(m); });
+    try {
+      await deliverHeld('ws1', async m => (m.text === 'batch' ? { kind: 'refused', error: 'no images here' } : { kind: 'sent' }));
+    } finally { stop(); }
+    expect(heard).toEqual([{ id: 'm1', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', sendId: '0b6f3c1e-4b7a-4d2e-9f00-3a1b2c3d4e5f' }]);
+  });
+
+  it('keeps a Queue send as Queue, for its delivery to send it so (Devin, #2808)', async () => {
+    await holdMessage(k, { text: 'the comments', queue: true });
+    await holdMessage(k, { text: 'fix the build' });
+    const got: Array<boolean | undefined> = [];
+    await deliverHeld('ws1', async m => { got.push(m.queue); return { kind: 'sent' }; });
+    expect(got).toEqual([true, undefined]);
+  });
+
   it('a live claim (another process) is left alone; a stale one is taken over', async () => {
     await holdMessage(k, { text: 'one' });
     db.state.rows[0].claimedAt = new Date();
@@ -84,6 +105,24 @@ describe('held messages', () => {
     expect(send).not.toHaveBeenCalled();
     db.state.rows[0].claimedAt = new Date(Date.now() - HELD_CLAIM_STALE_MS - 1000);
     expect(await deliverHeld('ws1', send)).toBe(1);
+  });
+
+  // a new session's first message carries a send id, and a retry whose answer was lost sends it again.
+  it('the same send held twice is one row, answered as the first; another id or none is another message', async () => {
+    expect(await holdMessage(k, { text: 'fix the build', sendId: 'send-0001' })).toEqual({ id: 'm1', position: 1 });
+    expect(await holdMessage(k, { text: 'fix the build', sendId: 'send-0001' })).toEqual({ id: 'm1', position: 1, duplicate: true });
+    expect(await holdMessage(k, { text: 'and the tests', sendId: 'send-0002' })).toEqual({ id: 'm2', position: 2 });
+    expect(await holdMessage(k, { text: 'no id' })).toEqual({ id: 'm3', position: 3 });
+    expect(await holdMessage({ ...k, workstreamId: 'ws2' }, { text: 'fix the build', sendId: 'send-0001' })).toEqual({ id: 'm4', position: 1 });
+    expect((await heldFor('ws1')).map(m => m.text)).toEqual(['fix the build', 'and the tests', 'no id']);
+  });
+
+  it('a held send goes to delivery with its id, once', async () => {
+    await holdMessage(k, { text: 'fix the build', sendId: 'send-0001' });
+    const got: HeldMessage[] = [];
+    expect(await deliverHeld('ws1', async m => { got.push(m); return { kind: 'sent' }; })).toBe(1);
+    expect(await deliverHeld('ws1', async m => { got.push(m); return { kind: 'sent' }; })).toBe(0);
+    expect(got.map(m => [m.text, m.sendId])).toEqual([['fix the build', 'send-0001']]);
   });
 
   it('a chat holds at most HELD_MAX', async () => {
@@ -106,6 +145,15 @@ describe('held images', () => {
     const got: HeldMessage[] = [];
     await deliverHeld('ws1', async m => { got.push(m); return { kind: 'sent' }; });
     expect(got[0].images).toEqual([png]);
+  });
+
+  // Devin on #1976: a new session's first message with a PDF, held while its box provisions, keeps the PDF's name.
+  it("keep a PDF's name, and hand it to delivery", async () => {
+    const pdf = { mediaType: 'application/pdf', data: 'JVBERi0=', name: 'before.pdf' };
+    await holdMessage(k, { text: 'compare them', images: [pdf, png] });
+    const got: HeldMessage[] = [];
+    await deliverHeld('ws1', async m => { got.push(m); return { kind: 'sent' }; });
+    expect(got[0].images).toEqual([pdf, png]);
   });
 
   it('a chat holds at most HELD_IMAGES_MAX images waiting', async () => {

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Instance, User } from '@prisma/client';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
 vi.mock('../services/boxPower', () => ({ instanceStatus: vi.fn(async () => null) }));
 vi.mock('../services/agentRegistry', () => ({
   requestBrowserChromium: vi.fn(),

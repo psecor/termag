@@ -3,9 +3,14 @@
  * prices, pools and settings, this turns them into cost. Every number is an
  * estimate for relative comparison, not accounting.
  *
- * - Metered providers (Claude) cost tokens × a dated price. token_usage_days
- *   has no model column yet (phase 2), so a provider's rows are priced at the
- *   blend `modelMix` names, or at its `*` price row.
+ * - Metered tokens cost tokens × a dated price, per model when the token row
+ *   names one (token_usage_model_days; the scanner reads it off the logs), at
+ *   the blend `modelMix` names or the provider's `*` price row when it doesn't
+ *   (rows from before the split, vibe, poller estimates).
+ * - A token row is priced as its **pricing provider**: the inference backend
+ *   `fireworks` (whatever harness ran on it), else the harness provider (a
+ *   cloud session as `claude`). A cost pool covers the rows priced as one of
+ *   its providers; the rest are metered.
  * - Flat-priced spend is a cost pool: a vendor contract (annualUsd) or an
  *   internal inference box fleet (boxes × boxCostUsd). termag carries a share
  *   of it (proportional to its users over the pool's population, a measured
@@ -13,6 +18,10 @@
  *   covers are never also metered.
  * - Poller-estimated token rows are counted and priced on the side, never in
  *   the totals.
+ * - The report also splits every window by **inference backend** (`backends`):
+ *   the Claude harness's tokens by whether the Bedrock gateway, a direct
+ *   Claude login, Vertex, a custom base URL or Fireworks served them, pi's by
+ *   Self-hosted or Fireworks. Rows that name no backend read as `''`.
  */
 
 export const POOL_KINDS = ['contract', 'infra'] as const;
@@ -26,6 +35,22 @@ export type PoolAllocation = typeof POOL_ALLOCATIONS[number];
 export const PRICE_ALIAS: Record<string, string> = { 'claude-cloud': 'claude' };
 /** The model a price row applies to when the token row names none. */
 export const ANY_MODEL = '*';
+
+/**
+ * The provider a token row is priced and pooled as: Fireworks tokens are
+ * Fireworks whatever harness ran on them (Claude Code and pi both reach it
+ * through the gateway), everything else is its harness provider, aliased
+ * where a harness's tokens are another provider's models.
+ */
+export function pricingProvider(provider: string, backend: string): string {
+  if (backend === 'fireworks') return 'fireworks';
+  return PRICE_ALIAS[provider] ?? provider;
+}
+
+/** Bedrock ids a price row is unlikely to name ("us.anthropic.claude-opus-5-5"): the bare model behind them. */
+export function bareModel(model: string): string {
+  return model.replace(/^[a-z]{2,6}\.anthropic\./i, '');
+}
 
 export interface Price {
   provider: string;
@@ -70,6 +95,10 @@ export interface SpendConfig {
 
 export interface TokenDay {
   userId: string; provider: string; date: string; estimated: boolean;
+  /** The model the agent's log named, '' when it named none. */
+  model: string;
+  /** The inference backend that served it: fireworks | bedrock | anthropic | vertex | custom | selfhost | openai | ''; '' = not recorded. */
+  backend: string;
   input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number;
 }
 
@@ -178,8 +207,27 @@ export interface ProviderCost {
   /** Poller-estimated tokens and their cost at the same price, outside the totals. */
   estimatedTokens: number;
   estimatedCostUsd: number;
-  /** The blend or row the window's last day was priced at. */
+  /** The price that priced the provider's costliest share: the costliest model's row at its own costliest day, or the blend. */
   priceUsed: Omit<Price, 'provider' | 'effectiveFrom'> | null;
+}
+
+/**
+ * A window's tokens and cost per inference backend — the harnesses' split of
+ * who served them: the Claude harness's `bedrock` (the termag gateway), `anthropic`
+ * (a direct Claude login or key; the cloud runner too), `vertex`, `custom`, `fireworks`,
+ * pi's `pi` and `fireworks`, codex's `openai`. '' = the rows name no
+ * backend (agents from before the split, and other harnesses).
+ */
+export interface BackendCost {
+  backend: string;
+  users: number;
+  input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number; tokens: number;
+  costUsd: number;
+  usdPerMTokens: number | null;
+  usdPerMExcludingCacheReads: number | null;
+  cacheSavingsUsd: number | null;
+  estimatedTokens: number;
+  estimatedCostUsd: number;
 }
 
 export interface PersonCost {
@@ -209,6 +257,8 @@ export interface SpendReport {
   };
   distribution: { p50: number | null; p90: number | null; mean: number | null; max: number | null };
   providers: ProviderCost[];
+  /** The same spend split by inference backend (see BackendCost), costliest first. */
+  backends: BackendCost[];
   pools: PoolCost[];
   people: PersonCost[];
   /** Providers with real tokens and neither a price nor a pool. */
@@ -235,17 +285,25 @@ export function computeSpend(inp: SpendInputs): SpendReport {
   const poolOf = new Map<string, Pool>();
   for (const p of inp.pools) for (const prov of p.providers) if (!poolOf.has(prov)) poolOf.set(prov, p);
 
-  // Tokens per (user, provider), real and estimated; metered cost day by day (prices are dated).
-  type Acc = { input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number; tokens: number; cost: number; cacheReadCost: number; savings: number; estTokens: number; estCost: number; users: Set<string> };
-  const blank = (): Acc => ({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, tokens: 0, cost: 0, cacheReadCost: 0, savings: 0, estTokens: 0, estCost: 0, users: new Set() });
+  // Tokens per (user, pricing provider) and per inference backend, real and
+  // estimated; metered cost day by day (prices are dated) and model by model
+  // (a row names one; a model-less row takes the blend).
+  type Acc = { input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number; tokens: number; cost: number; cacheReadCost: number; savings: number; estTokens: number; estCost: number; users: Set<string>; /** Per model ('' = the model-less blend), per date: the USD priced, for priceUsed. */ modelCost: Map<string, Map<string, number>> };
+  const blank = (): Acc => ({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, tokens: 0, cost: 0, cacheReadCost: 0, savings: 0, estTokens: 0, estCost: 0, users: new Set(), modelCost: new Map() });
   const byProvider = new Map<string, Acc>();
+  const byBackend = new Map<string, Acc>();
   const userProv = new Map<string, Map<string, { tokens: number; cost: number }>>();
   const priceCache = new Map<string, Price | null>();
-  const priceFor = (provider: string, date: string) => {
-    const key = `${provider}\u0000${date}`;
+  const priceFor = (provider: string, backend: string, model: string, date: string) => {
+    const base = pricingProvider(provider, backend);
+    const key = `${base}\u0000${model}\u0000${date}`;
     if (!priceCache.has(key)) {
-      const base = PRICE_ALIAS[provider] ?? provider;
-      priceCache.set(key, blendedPrice(inp.prices, config.modelMix[base], base, date));
+      let p: Price | null = null;
+      if (model) {
+        p = priceOn(inp.prices, base, model, date) ?? priceOn(inp.prices, base, bareModel(model), date);
+      }
+      if (!p) p = blendedPrice(inp.prices, config.modelMix[base], base, date);
+      priceCache.set(key, p);
     }
     return priceCache.get(key)!;
   };
@@ -254,25 +312,40 @@ export function computeSpend(inp: SpendInputs): SpendReport {
   for (const t of inp.tokens) {
     const n = tokensOf(t);
     if (n <= 0) continue;
-    const a = byProvider.get(t.provider) ?? blank(); byProvider.set(t.provider, a);
-    const metered = !poolOf.has(t.provider);
-    const price = metered ? priceFor(t.provider, t.date) : null;
+    const base = pricingProvider(t.provider, t.backend);
+    const a = byProvider.get(base) ?? blank(); byProvider.set(base, a);
+    const b = byBackend.get(t.backend) ?? blank(); byBackend.set(t.backend, b);
+    const metered = !poolOf.has(base);
+    // A cloud run posts one model for the whole run — the response count's
+    // most frequent — so its model is a label, not a rate: price it model-less
+    // (the blend) until the payload splits a run's totals per model.
+    const pricingModel = t.provider === 'claude-cloud' ? '' : t.model;
+    const price = metered ? priceFor(t.provider, t.backend, pricingModel, t.date) : null;
     if (t.estimated) {
       a.estTokens += n;
-      if (price) a.estCost += costOf(t, price);
+      b.estTokens += n;
+      if (price) { const c = costOf(t, price); a.estCost += c; b.estCost += c; }
       continue;
     }
-    a.input += t.input; a.output += t.output; a.cacheRead += t.cacheRead; a.cacheCreate += t.cacheCreate; a.reasoning += t.reasoning; a.tokens += n;
-    a.users.add(t.userId);
+    const add = (x: Acc) => { x.input += t.input; x.output += t.output; x.cacheRead += t.cacheRead; x.cacheCreate += t.cacheCreate; x.reasoning += t.reasoning; x.tokens += n; x.users.add(t.userId); };
+    add(a); add(b);
     let cost = 0;
     if (price) {
       cost = costOf(t, price);
       a.cacheReadCost += t.cacheRead * price.cacheRead / M;
       a.savings += t.cacheRead * (price.input - price.cacheRead) / M;
-    } else if (metered) unpriced.add(t.provider);
-    a.cost += cost;
+      b.cacheReadCost += t.cacheRead * price.cacheRead / M;
+      b.savings += t.cacheRead * (price.input - price.cacheRead) / M;
+    } else if (metered) unpriced.add(base);
+    a.cost += cost; b.cost += cost;
+    if (price && cost > 0) {
+      // Rows arrive per user, so a day's cost sums before a day is compared with another.
+      let byDate = a.modelCost.get(pricingModel);
+      if (!byDate) a.modelCost.set(pricingModel, (byDate = new Map()));
+      byDate.set(t.date, (byDate.get(t.date) ?? 0) + cost);
+    }
     const up = userProv.get(t.userId) ?? new Map(); userProv.set(t.userId, up);
-    const cell = up.get(t.provider) ?? { tokens: 0, cost: 0 }; up.set(t.provider, cell);
+    const cell = up.get(base) ?? { tokens: 0, cost: 0 }; up.set(base, cell);
     cell.tokens += n; cell.cost += cost;
   }
 
@@ -366,8 +439,18 @@ export function computeSpend(inp: SpendInputs): SpendReport {
       pricing = 'pool';
       const pc = pools.find(x => x.id === pool.id)!;
       costUsd = pc.tokens > 0 ? pc.costUsd * a.tokens / pc.tokens : 0;
-    } else if (a.cost === 0 && (unpriced.has(provider) || (a.tokens === 0 && !priceFor(provider, until)))) pricing = 'unpriced';
-    const last = pricing === 'metered' ? priceFor(provider, until) : null;
+    } else if (a.cost === 0 && (unpriced.has(provider) || (a.tokens === 0 && !priceFor(provider, '', '', until)))) pricing = 'unpriced';
+    // What priced the provider: the costliest model's row (its days' costs
+    // summed across users), at the date that priced its own costliest day —
+    // a later effective rate must not report itself for usage it never
+    // priced. The model-less blend otherwise, as before.
+    let dominant: { model: string; date: string; usd: number } | null = null;
+    for (const [model, byDate] of a.modelCost) {
+      let sum = 0, bestDate = '', bestUsd = -1;
+      for (const [date, usd] of byDate) { sum += usd; if (usd > bestUsd) { bestUsd = usd; bestDate = date; } }
+      if (!dominant || sum > dominant.usd) dominant = { model, date: bestDate, usd: sum };
+    }
+    const last = pricing === 'metered' && dominant ? priceFor(provider, '', dominant.model, dominant.date) : null;
     const noCache = a.tokens - a.cacheRead;
     return {
       provider, pricing, pool: pool?.name ?? null, users: a.users.size,
@@ -378,6 +461,19 @@ export function computeSpend(inp: SpendInputs): SpendReport {
       cacheSavingsUsd: pricing === 'metered' ? round2(a.savings) : null,
       estimatedTokens: a.estTokens, estimatedCostUsd: round2(a.estCost),
       priceUsed: last ? { model: last.model, input: last.input, output: last.output, cacheRead: last.cacheRead, cacheWrite: last.cacheWrite } : null,
+    };
+  }).sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
+
+  const backends: BackendCost[] = [...byBackend.entries()].map(([backend, a]) => {
+    const noCache = a.tokens - a.cacheRead;
+    return {
+      backend, users: a.users.size,
+      input: a.input, output: a.output, cacheRead: a.cacheRead, cacheCreate: a.cacheCreate, reasoning: a.reasoning, tokens: a.tokens,
+      costUsd: round2(a.cost),
+      usdPerMTokens: a.tokens > 0 ? a.cost / (a.tokens / M) : null,
+      usdPerMExcludingCacheReads: noCache > 0 ? (a.cost - a.cacheReadCost) / (noCache / M) : null,
+      cacheSavingsUsd: round2(a.savings),
+      estimatedTokens: a.estTokens, estimatedCostUsd: round2(a.estCost),
     };
   }).sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
 
@@ -406,16 +502,17 @@ export function computeSpend(inp: SpendInputs): SpendReport {
       mean: costs.length ? round2(costs.reduce((s, x) => s + x, 0) / costs.length) : null,
       max: costs.length ? costs[costs.length - 1] : null,
     },
-    providers, pools, people,
+    providers, backends, pools, people,
     unpriced: [...unpriced].sort(),
   };
 }
 
-export interface SpendWeek { week: string; days: number; metered: Record<string, number>; pools: Record<string, number>; totalUsd: number }
+export interface SpendWeek { week: string; days: number; metered: Record<string, number>; pools: Record<string, number>; backends: Record<string, { tokens: number; usdPerM: number | null }>; totalUsd: number }
 
 /**
- * Weekly cost (Monday UTC weeks) over `days`: metered by provider and each
- * pool's termag share. Box counts are the configured ones (or 1): peak
+ * Weekly cost (Monday UTC weeks) over `days`: metered by provider, each
+ * pool's termag share, and the per-backend tokens and metered cost the $/M
+ * trend reads. Box counts are the configured ones (or 1): peak
  * concurrency is a per-window measurement.
  */
 export function spendTrend(inp: Omit<SpendInputs, 'activeOnly' | 'agentMs' | 'peakConcurrent'>): SpendWeek[] {
@@ -437,6 +534,11 @@ export function spendTrend(inp: Omit<SpendInputs, 'activeOnly' | 'agentMs' | 'pe
     for (const p of r.providers) if (p.pricing === 'metered' && p.costUsd > 0) metered[p.provider] = p.costUsd;
     const pools: Record<string, number> = {};
     for (const p of r.pools) pools[p.name] = p.costUsd;
-    return { week, days: wdays.length, metered, pools, totalUsd: r.totals.totalUsd };
+    // The rate comes from the week's own unrounded cost (usdPerMTokens), not
+    // the report's 2-decimal costUsd, which would turn a low-spend week's
+    // $/M into 0 or a distorted rate.
+    const backends: Record<string, { tokens: number; usdPerM: number | null }> = {};
+    for (const b of r.backends) if (b.tokens > 0) backends[b.backend] = { tokens: b.tokens, usdPerM: b.usdPerMTokens };
+    return { week, days: wdays.length, metered, pools, backends, totalUsd: r.totals.totalUsd };
   });
 }

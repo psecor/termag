@@ -10,16 +10,18 @@ import { askCwd } from '../services/agentMessages';
 import { renameSessionFor } from '../services/chatRunner';
 import { archivedSessionRow, chatSessionRows, type ChatSessionRow, type ChatSourceProject } from '../services/chatSessionRows';
 import { VIEW_MAX_ENTRIES } from '../services/chatTranscriptStore';
-import { desktopLiveChatEnabled } from '../services/desktopAppFlag';
+import { desktopLiveChatEnabled, desktopThreadSessionsEnabled } from '../services/desktopAppFlag';
+import { checkoutNameOf } from '../services/checkoutOf';
 import { projectDirUnder, resolveProjectRoot } from '../services/projectPaths';
 import { getAllStatuses } from '../services/status';
-import { chatHistoryFor, chatInterruptFor, chatOwnerRefusal, chatSendFor, claimChatFor } from './chat';
+import { chatApprovalFor, chatHistoryBeforeFor, chatHistoryFor, cliChatIdentity, chatInterruptFor, chatSendFor, claimChatFor } from './chat';
 import { desktopChatAsksFor } from './chatAsks';
 import { archiveChatFor, archivedChatsFor, reopenChatFor } from './chats';
 import type { CliChatRow, CliChats } from './cliChats';
 import { fullUser } from './cliLifecyclePrisma';
 import { listProjectsFor } from './projects';
 import { parentsFor } from './spawns';
+import { threadChatFor } from './threadChats';
 
 const bodyOf = (body: unknown): Record<string, unknown> =>
   body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
@@ -37,7 +39,7 @@ async function enrich(userId: string, unixUsername: string, rows: ChatSessionRow
   const { archivedAt, spawned } = extra;
   const ownBoxIds = [...new Set(rows.flatMap(r => (!r.shared && r.boxId ? [r.boxId] : [])))];
   const wsIds = rows.flatMap(r => (r.workstreamId ? [r.workstreamId] : []));
-  const [boxes, transcripts] = await Promise.all([
+  const [boxes, transcripts, continued] = await Promise.all([
     ownBoxIds.length === 0 ? [] : prisma.instance.findMany({
       where: { id: { in: ownBoxIds }, userId },
       select: { id: true, name: true, status: true, hostHome: true },
@@ -47,7 +49,12 @@ async function enrich(userId: string, unixUsername: string, rows: ChatSessionRow
       select: { workstreamId: true, sessionId: true, createdAt: true },
       orderBy: { updatedAt: 'asc' },
     }),
+    // A Restart's continuation runs in the checkout of the session it continues, not a worktree of its own.
+    wsIds.length === 0 ? [] : prisma.workstream.findMany({ where: { id: { in: wsIds }, handoffFromWorkstreamId: { not: null } }, select: { id: true } }),
   ]);
+  const continuedIds = new Set(continued.map(c => c.id));
+  const checkoutOf = new Map(await Promise.all(rows.filter(r => r.workstreamId && continuedIds.has(r.workstreamId))
+    .map(async r => [r.workstreamId!, await checkoutNameOf(r.projectId, r.checkout.workstream)] as const)));
   const boxById = new Map(boxes.map(b => [b.id, b]));
   // The newest current one wins should a chat have two.
   const sessionOf = new Map(transcripts.map(t => [t.workstreamId, t.sessionId]));
@@ -59,7 +66,7 @@ async function enrich(userId: string, unixUsername: string, rows: ChatSessionRow
       ...r,
       archived: archivedAt !== undefined,
       archivedAt: archivedAt?.get(r.projectId) ?? null,
-      directory: root ? askCwd(projectDirUnder(root, r.projectName, checkout.workstream), checkout.repo) : null,
+      directory: root ? askCwd(projectDirUnder(root, r.projectName, (r.workstreamId && checkoutOf.get(r.workstreamId)) || checkout.workstream), checkout.repo) : null,
       // The stored transcript's current session follows every turn; the workstream's, the box's last word on a hand-over.
       sessionId: (r.workstreamId && sessionOf.get(r.workstreamId)) || r.sessionId,
       // When its session began as termag stored it (its first turn's end), else the workstream's start.
@@ -94,6 +101,24 @@ async function archivedRows(user: Express.User): Promise<CliChatRow[]> {
   });
   const at = new Map(chats.map(c => [c.id, typeof c.archivedAt === 'string' ? c.archivedAt : c.archivedAt.toISOString()]));
   return enrich(user.id, user.unixUsername, rows, { archivedAt: at });
+}
+
+export async function describeCliChatGrant(grant: import('../services/cliChatGrants').ChatGrant) {
+  const [chat, box] = await Promise.all([
+    cliChatIdentity(grant.userId, grant.projectId, grant.workstream),
+    prisma.instance.findFirst({ where: { id: grant.boxId, userId: grant.userId }, select: { name: true } }),
+  ]);
+  return chat && box ? { ...chat, box: box.name } : null;
+}
+
+export async function readCliChatTranscript(user: import('../services/cliStore').CliUser, projectId: string, workstream: string,
+    page: { before?: string; cursor?: string }, workstreamId?: string) {
+  const query = { ...page, workstream };
+  if (page.before !== undefined) return chatHistoryBeforeFor(user.id, projectId, query, { workstreamId });
+  const viewer = await fullUser(user);
+  const result = await chatHistoryFor(viewer.id, projectId, query, viewer, undefined, { workstreamId });
+  if (result.status !== 200) return result;
+  return { status: 200, body: { ...(result.body as object), entriesMax: VIEW_MAX_ENTRIES } };
 }
 
 export function createPrismaCliChats(): CliChats {
@@ -134,12 +159,17 @@ export function createPrismaCliChats(): CliChats {
     },
     async history(user, projectId, workstream) {
       const viewer = await fullUser(user);
-      const out = await chatHistoryFor(viewer.id, projectId, { workstream } as Request['query']);
+      const out = await chatHistoryFor(viewer.id, projectId, { workstream } as Request['query'], viewer);
       // The box and the store both keep the newest entries only (agent/chat-runner.js HISTORY_MAX_ENTRIES).
       if (out.status !== 200) return out;
       return { status: 200, body: { ...(out.body as object), entriesMax: VIEW_MAX_ENTRIES } };
     },
     claim: (user, projectId, body) => claimChatFor(user.id, projectId, body),
+    thread: (user, projectId, body) => threadChatFor(user.id, projectId, body),
+    async threadSessionsEnabled(user) {
+      const owner = await prisma.user.findUnique({ where: { id: user.id } });
+      return !!owner && await desktopThreadSessionsEnabled(owner);
+    },
     async asks(user, query) {
       const viewer = await fullUser(user);
       return desktopChatAsksFor(viewer.id, query, viewer);
@@ -148,19 +178,28 @@ export function createPrismaCliChats(): CliChats {
       const owner = await prisma.user.findUnique({ where: { id: user.id } });
       return !!owner && await desktopLiveChatEnabled(owner);
     },
+    // Web's own send and stop, with web's own rule of who may (routes/chat.ts chatTarget,
+    // services/sessionAccess.ts projectSessionAccess): the chat's owner, or a person it is
+    // shared with; anyone else gets web's 404. No second check here.
     async send(user, projectId, body) {
-      const fields = bodyOf(body);
-      const refusal = await chatOwnerRefusal(user.id, projectId, fields.workstream);
-      if (refusal) return refusal;
-      // The full user, so the turn's flags (live input, images, titles) are the owner's, as on web.
+      // `mode` decides the delivery, so a client's own `delivery` is never passed on beside it.
+      const { mode, delivery: _delivery, ...sent } = bodyOf(body);
+      if (mode !== undefined && mode !== 'steer' && mode !== 'queue') {
+        return { status: 400, body: { error: 'mode must be steer or queue', code: 'bad_mode' } };
+      }
+      // The full user, so the turn's flags (live input, images, titles) are the sender's, as on web.
       const viewer = await fullUser(user);
-      return chatSendFor(viewer.id, projectId, fields, viewer);
+      // Steer or queue, as the desktop says; without a mode (an older desktop),
+      // as the sender's chat-steer setting says. A queued message waits for its own turn, by the
+      // engine's own way (chat.ts ChatSendOpts.queue).
+      const queue = (mode ?? viewer.chatSendMode) === 'queue';
+      return queue ? chatSendFor(viewer.id, projectId, sent, viewer, { queue: true }) : chatSendFor(viewer.id, projectId, sent, viewer);
     },
-    async interrupt(user, projectId, body) {
-      const fields = bodyOf(body);
-      const refusal = await chatOwnerRefusal(user.id, projectId, fields.workstream);
-      if (refusal) return refusal;
-      return chatInterruptFor(user.id, projectId, fields);
+    interrupt: (user, projectId, body) => chatInterruptFor(user.id, projectId, bodyOf(body)),
+    // The full user: review-chat-approvals-enabled is read for them, as on web.
+    async approval(user, projectId, body) {
+      const viewer = await fullUser(user);
+      return chatApprovalFor(viewer.id, projectId, bodyOf(body), viewer);
     },
   };
 }

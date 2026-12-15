@@ -14,6 +14,7 @@
  */
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { verifiesWithAny } from './secrets';
 import { McpConnectorError } from './mcpConnectors';
 import type { OAuthHttp } from './mcpOAuthHttp';
 import { redirectRefusedError } from './mcpOAuthRedirectHelp';
@@ -468,12 +469,15 @@ export function stateNonce(state: unknown): string | null {
   return m ? m[1] : null;
 }
 
-export function verifyState(secret: string, state: string, userId: string, connectorId: string): boolean {
+/** Whether `state` was signed by `secret`, or by any of a rotation's secrets. */
+export function verifyState(secret: string | readonly string[], state: string, userId: string, connectorId: string): boolean {
   const nonce = stateNonce(state);
   if (!nonce) return false;
-  const want = Buffer.from(stateMac(secret, nonce, userId, connectorId));
   const got = Buffer.from(state.slice(nonce.length + 1));
-  return want.length === got.length && timingSafeEqual(want, got);
+  return verifiesWithAny(secret, s => {
+    const want = Buffer.from(stateMac(s, nonce, userId, connectorId));
+    return want.length === got.length && timingSafeEqual(want, got);
+  });
 }
 
 /**
@@ -510,7 +514,9 @@ async function tokenRequest(d: DiscoveredOAuth, client: OAuthClient, params: Rec
     throw new McpConnectorError(`the token endpoint refused: ${why.slice(0, 200)}`);
   }
   if (!isObj(body) || typeof body.access_token !== 'string' || !body.access_token) throw new McpConnectorError('the token endpoint returned no access_token');
-  // It goes upstream as a header value.
+  // It goes upstream as a header value, carried in the check's allow first:
+  // deploy/nginx/termag-checks.conf's proxy_buffer_size must hold this cap
+  // and the allow's other headers, or every request is an empty 503.
   if (!/^[\x21-\x7e]{1,8192}$/.test(body.access_token)) throw new McpConnectorError('the token endpoint returned an access token termag cannot send as a header');
   if (typeof body.token_type === 'string' && !tokenTypes.includes(body.token_type.toLowerCase())) {
     throw new McpConnectorError(`the token endpoint returned a ${body.token_type.slice(0, 20)} token, not a bearer token`);
@@ -532,8 +538,41 @@ export function refreshTokens(d: DiscoveredOAuth, client: OAuthClient, refreshTo
   return tokenRequest(d, client, { grant_type: 'refresh_token', refresh_token: refreshToken }, http, now);
 }
 
-/** RFC 7009, best effort: false when there is no endpoint or it refused. */
-export async function revokeToken(d: DiscoveredOAuth, client: OAuthClient, tokens: OAuthTokens, http: OAuthHttp): Promise<boolean> {
+const SLACK_ISSUER = 'https://mcp.slack.com';
+const SLACK_AUTH_REVOKE = 'https://slack.com/api/auth.revoke';
+
+/**
+ * Slack's Web API auth.revoke (Slack has no RFC 7009 endpoint): revokes the
+ * token it is called with, sent as a bearer token. Best effort, so a caller
+ * that unlinks or offboards a user never waits on it: false, with the reason
+ * logged, when Slack refused or could not be reached.
+ */
+export async function revokeSlackToken(token: string, http: OAuthHttp): Promise<boolean> {
+  try {
+    const res = await http(SLACK_AUTH_REVOKE, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+    const body = json(res.text);
+    if (res.status === 200 && isObj(body) && body.ok === true && body.revoked === true) return true;
+    const why = isObj(body) && typeof body.error === 'string' ? body.error : `HTTP ${res.status}`;
+    console.warn(`[MCP] Slack auth.revoke refused: ${why.slice(0, 100)}`);
+  } catch (err) {
+    console.warn(`[MCP] Slack auth.revoke failed: ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
+  }
+  return false;
+}
+
+/**
+ * Revokes a token upstream, best effort: false when it could not be. RFC 7009,
+ * or auth.revoke for Slack, which is made only when `slackRevoke` is true (the
+ * mcp-slack-revoke-enabled flag, read by the caller).
+ */
+export async function revokeToken(d: DiscoveredOAuth, client: OAuthClient, tokens: OAuthTokens, http: OAuthHttp, opts: { slackRevoke?: boolean } = {}): Promise<boolean> {
+  if (d.issuer === SLACK_ISSUER) {
+    if (opts.slackRevoke !== true) return false;
+    // Both tokens: a rotating refresh token can mint a new access token after the access token is revoked.
+    const revoked = [await revokeSlackToken(tokens.accessToken, http)];
+    if (tokens.refreshToken) revoked.push(await revokeSlackToken(tokens.refreshToken, http));
+    return revoked.every(Boolean);
+  }
   if (!d.revocationEndpoint) return false;
   const [token, hint] = tokens.refreshToken ? [tokens.refreshToken, 'refresh_token'] : [tokens.accessToken, 'access_token'];
   const form = new URLSearchParams({ token, token_type_hint: hint });
@@ -633,19 +672,31 @@ export async function freshAccessToken(deps: FreshTokenDeps): Promise<string> {
 }
 
 /**
- * Unlink: revoke (best effort) and delete the credential row under the lock,
- * so a refresh in flight either finishes first, and its rotated tokens are the
- * ones revoked, or finds the row gone and writes nothing.
+ * Unlink: read and delete the credential row under the lock, so a refresh in
+ * flight either finishes first, and its rotated tokens are the ones revoked,
+ * or finds the row gone and writes nothing. The revoke (best effort) runs
+ * after the lock is released.
  */
 export async function forgetOAuth(deps: {
   withLock: OAuthWithLock;
   revoke: (client: OAuthClient, tokens: OAuthTokens) => Promise<unknown>;
 }): Promise<void> {
-  await deps.withLock(async io => {
-    const cur = await io.read();
-    if (cur?.client && cur.tokens) await deps.revoke(cur.client, cur.tokens);
+  // The row is read and removed under the lock, so the tokens are the latest
+  // (a refresh in flight finished first) and none can be refreshed after. The
+  // revoke is a network call that may be slow, so it runs once the lock is
+  // released: a slow upstream cannot expire the transaction and undo the unlink.
+  const cur = await deps.withLock(async io => {
+    const found = await io.read();
     await io.remove();
+    return found;
   });
+  if (cur?.client && cur.tokens) {
+    try {
+      await deps.revoke(cur.client, cur.tokens);
+    } catch (err) {
+      console.warn(`[MCP] revoking at the server failed: ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
+    }
+  }
 }
 
 /**

@@ -7,7 +7,8 @@
  * automation run's start, end and wake (noteAutomationRunActivity) and by
  * a Claude cloud session starting or ending on the box. Never by a
  * reconnect, the 60-day refresh or a box update: those are the system, not
- * someone using the box. Only a ready box's clock moves: a parked box's
+ * someone using the box; nor by a box token's send-keys, which is an agent
+ * typing (routes/sessions.ts sendKeysFor). Only a ready box's clock moves: a parked box's
  * must still read as untouched. Writes are throttled per box in memory, so
  * a burst of keystrokes costs one UPDATE a minute.
  */

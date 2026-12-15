@@ -17,7 +17,7 @@ export const prismaCliCredentials: CliCredentials = {
         claudeGatewayEnabled: true,
         credentials: { select: { provider: true, label: true, updatedAt: true } },
         // What the box gate's flag is evaluated on (an FlagUser).
-        googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true,
+        googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true,
       },
     });
     const github = user.credentials.find(c => c.provider === 'github') ?? null;

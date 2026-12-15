@@ -176,6 +176,29 @@ beforeEach(() => {
 });
 
 describe('quarantineBox', () => {
+  it('takes a token a suspension revoked out of the suspension\'s restore, so lifting the suspension leaves the quarantined box cut off', async () => {
+    seedBox();
+    const at = new Date('2026-12-03T00:00:00Z');
+    db.tokens.push({ id: 't3', instanceId: 'box-1', revokedAt: at, revokedBySuspension: true });
+    db.tokens.push({ id: 't4', instanceId: 'other', revokedAt: at, revokedBySuspension: true });
+    await quarantineBox('box-1', admin, 'scanner: LiteLLM 1.107.0', fakeAws().clients);
+    expect(db.tokens.find(t => t.id === 't3')).toMatchObject({ revokedAt: at, revokedBySuspension: false });
+    expect(db.tokens.find(t => t.id === 't4')!.revokedBySuspension).toBe(true);
+  });
+
+  it('takes the box\'s tokens out of the suspension\'s restore before it revokes them, so a lift between the two cannot bring one back', async () => {
+    seedBox();
+    const calls: string[] = [];
+    const real = prismaFake.agentToken.updateMany;
+    const spy = vi.spyOn(prismaFake.agentToken, 'updateMany').mockImplementation(((args: any) => {
+      calls.push('revokedBySuspension' in args.data ? 'release' : 'revoke');
+      return real(args);
+    }) as any);
+    await quarantineBox('box-1', admin, 'scanner: LiteLLM 1.107.0', fakeAws().clients);
+    spy.mockRestore();
+    expect(calls.slice(0, 2)).toEqual(['release', 'revoke']);
+  });
+
   it('cuts a running box off, stops it and then snapshots every volume, in that order', async () => {
     seedBox();
     const aws = fakeAws();

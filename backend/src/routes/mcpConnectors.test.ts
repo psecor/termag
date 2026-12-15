@@ -25,6 +25,7 @@ let labelsFlag: unknown = null;
 const NOT_LOADED = Symbol('not loaded');
 const TEST_HOSTS = ['https://mcp.example.test', 'https://mcp.example.test:18444'];
 let allowlistFlag: unknown = TEST_HOSTS;
+let toolPolicyFlag: unknown = {};
 let storeConfigured = true;
 let storedSecrets: Record<string, string> = {};
 
@@ -76,10 +77,11 @@ vi.mock('../services/mcpOAuthHttp', async (importOriginal) => ({
 vi.mock('../services/featureFlags', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/featureFlags')>()),
   jsonVariation: async (key: string, _user: unknown, fallback: unknown) => (
-    key === 'mcp-default-connectors' ? defaultsFlag : key === 'mcp-oauth-scope-labels' ? labelsFlag : fallback),
-  isLdEnabled: () => true,
+    key === 'mcp-default-connectors' ? defaultsFlag : key === 'mcp-oauth-scope-labels' ? labelsFlag : key === 'mcp-tool-policy' ? toolPolicyFlag : fallback),
+  flagSourceEnabled: () => true,
   jsonVariationOrUnknown: async (key: string, _user: unknown, fallback: unknown) => (
-    key !== 'mcp-upstream-allowlist' ? { value: fallback } : allowlistFlag === NOT_LOADED ? null : { value: allowlistFlag }),
+    key === 'mcp-tool-policy' ? (toolPolicyFlag === NOT_LOADED ? null : { value: toolPolicyFlag })
+      : key !== 'mcp-upstream-allowlist' ? { value: fallback } : allowlistFlag === NOT_LOADED ? null : { value: allowlistFlag }),
 }));
 
 const writeConnectorSecrets = vi.fn(async () => {});
@@ -187,6 +189,7 @@ beforeEach(() => {
   defaultsFlag = [ACME_ENTRY];
   labelsFlag = null;
   allowlistFlag = TEST_HOSTS;
+  toolPolicyFlag = {};
   storeConfigured = true;
   storedSecrets = {};
   lockStored = { client: CLIENT };
@@ -280,6 +283,31 @@ describe('mcp connectors routes', () => {
     expect((await call('PATCH', '/c2', 'u1', { name: 'figma', secrets: { token: 'new' } })).status).toBe(409);
     expect(writeConnectorSecrets.mock.calls).toEqual([['u1', 'c2', { token: 'new' }], ['u1', 'c2', { token: 'old' }]]);
     expect(deliverToUserBoxes).not.toHaveBeenCalled();
+  });
+
+  it('refuses, before writing anything, static headers the broker would refuse as too long on every request', async () => {
+    const big = 'x'.repeat(6500);
+    const four = { type: 'static', headers: Object.fromEntries(['a', 'b', 'c', 'd'].map(h => [`x-${h}`, `{{secret.${h}}}`])) };
+    const tooLong = 'the headers are longer than 24576 characters in all once their secrets are filled in';
+    const post = await call('POST', '/', 'u1', { ...NEW, auth: four, secrets: { a: big, b: big, c: big, d: big } });
+    expect(post).toEqual({ status: 400, body: { error: tooLong } });
+    expect(rows.some(r => r.name === 'notion')).toBe(false);
+    // A draft without its secrets yet still saves.
+    expect((await call('POST', '/', 'u1', { ...NEW, auth: four, secrets: { a: big } })).status).toBe(201);
+    // A PATCH is checked against the merged secrets and the effective templates.
+    storedSecrets = { a: big, b: big, c: big };
+    const patch = await call('PATCH', '/c2', 'u1', { auth: four, secrets: { d: big } });
+    expect(patch).toEqual({ status: 400, body: { error: tooLong } });
+    expect(writeConnectorSecrets).not.toHaveBeenCalledWith('u1', 'c2', expect.anything());
+    // Three of them fit.
+    expect((await call('PATCH', '/c2', 'u1', { auth: four })).status).toBe(200);
+    // Settings' credential rotation sends only secrets: checked against the stored templates.
+    rows.find(r => r.id === 'c2')!.headerTemplates = four.headers;
+    const rotate = await call('PATCH', '/c2', 'u1', { secrets: { d: big } });
+    expect(rotate).toEqual({ status: 400, body: { error: tooLong } });
+    expect(writeConnectorSecrets).not.toHaveBeenCalledWith('u1', 'c2', expect.anything());
+    expect((await call('PATCH', '/c2', 'u1', { secrets: { c: 'short' } })).status).toBe(200);
+    expect(writeConnectorSecrets).toHaveBeenLastCalledWith('u1', 'c2', { a: big, b: big, c: 'short' });
   });
 
   it('answers 503 for secrets when the credential store is not configured, and writes nothing', async () => {
@@ -481,6 +509,37 @@ describe('the catalog of MCP servers (the mcp-default-connectors flag)', () => {
   });
 });
 
+describe("termag's tool policy (the mcp-tool-policy flag)", () => {
+  const scope = async (id: string) => (await call('GET', '/', 'u1')).body.connectors.find((c: { id: string }) => c.id === id).toolPolicy;
+  const URL = 'https://mcp.example.test/mcp';
+
+  it('says nothing while the flag serves no entry for the connector', async () => {
+    expect(await scope('c1')).toBeNull();
+    toolPolicyFlag = { 'https://other.example.com/mcp': { deny: ['x'] } };
+    expect(await scope('c1')).toBeNull();
+  });
+
+  it('says "limited" when some tools pass', async () => {
+    toolPolicyFlag = { [URL]: { deny: ['send_message'] } };
+    expect(await scope('c1')).toBe('limited');
+  });
+
+  it('says "blocked" when no tool passes: an empty allow, a deny of *, or an entry that did not parse', async () => {
+    for (const entry of [{ allow: [] }, { deny: ['*'] }, { allow: 'get-*' }]) {
+      toolPolicyFlag = { [URL]: entry };
+      expect(await scope('c1')).toBe('blocked');
+    }
+  });
+
+  it('says "blocked" when the flag was never loaded, its value is not an object, or a key is not an https URL', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const flag of [NOT_LOADED, 'x', { 'not a url': { deny: ['x'] } }]) {
+      toolPolicyFlag = flag;
+      expect(await scope('c1')).toBe('blocked');
+    }
+  });
+});
+
 describe('the allowlist of MCP server URLs (the mcp-upstream-allowlist flag)', () => {
   const ACME = 'https://mcp.example.test:18444/acme';
   const REFUSED = { error: "This MCP server isn't on termag's allowlist", code: 'mcp_upstream_not_allowed' };
@@ -677,12 +736,14 @@ describe('choosing the scopes a sign-in asks for', () => {
   });
 
   it("keeps offline and offline_access off the checklist and asks for offline_access on every sign-in (New Relic's scopes)", async () => {
-    rows.find(r => r.id === 'c4')!.oauthMetadata = { ...META, scopes: ['observability:read', 'offline', 'offline_access'] };
+    // An issuer with no allowlist (Slack's META issuer has one: ALLOWED_SCOPES).
+    const NEW_RELIC = { ...META, issuer: 'https://oauth2.service.newrelic.com' };
+    rows.find(r => r.id === 'c4')!.oauthMetadata = { ...NEW_RELIC, scopes: ['observability:read', 'offline', 'offline_access'] };
     const c4 = (await call('GET', '/', 'u1')).body.connectors.find((c: { id: string }) => c.id === 'c4');
     expect(c4.oauth.scopeChoice).toBeNull();
     expect(scopeOf((await call('POST', '/c4/oauth/start', 'u1')).body.authorizeUrl)).toBe('observability:read offline_access');
 
-    rows.find(r => r.id === 'c4')!.oauthMetadata = { ...META, scopes: ['read', 'write', 'offline'] };
+    rows.find(r => r.id === 'c4')!.oauthMetadata = { ...NEW_RELIC, scopes: ['read', 'write', 'offline'] };
     const options = (await call('GET', '/', 'u1')).body.connectors.find((c: { id: string }) => c.id === 'c4').oauth.scopeChoice.options;
     expect(options.map((o: { name: string }) => o.name)).toEqual(['read', 'write']);
     expect(scopeOf((await call('POST', '/c4/oauth/start', 'u1', { scopes: ['write'] })).body.authorizeUrl)).toBe('write offline');

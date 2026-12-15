@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { renamePollerSession } from '../services/tmuxPoller';
 
 const project = {
   id: 'p1', name: 'old', kind: 'standard', instanceId: 'i1', userId: 'u1',
@@ -16,6 +17,7 @@ const sendForProject = vi.fn();
 let capabilities: string[] = [];
 const ensureAgentSessionsAndLaunch = vi.fn(async () => {});
 
+vi.mock('../services/tmuxPoller', () => ({ renamePollerSession: vi.fn() }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn(), requireAuthOrAgentToken: vi.fn() }));
 vi.mock('../slack/channels', () => ({ createProjectChannel: vi.fn() }));
@@ -42,6 +44,7 @@ vi.mock('../services/agentRuntime', () => ({
   resolveAgentProvider: (p: string) => p,
   stopAgentSessions: vi.fn(),
   stopTerminalSlots: vi.fn(),
+  CODEX_SESSION_STOP_TIMEOUT_MS: 15_000,
 }));
 
 const { renameOwnedProject } = await import('./projects');
@@ -61,7 +64,9 @@ describe('renameOwnedProject on a box with a Codex agent', () => {
     });
     const result = await renameOwnedProject(user, 'p1', 'new');
     expect(result).toMatchObject({ status: 409, body: { code: 'agent_outdated' } });
-    expect(sendForProject).toHaveBeenCalledWith(expect.anything(), 'codex-session-stop', { sessionName: 'alice-old-agent' });
+    // A bridge stop can take 7 s on the box, and project-rename stops any left first: past the 10 s default (Bugbot on #2465).
+    expect(sendForProject).toHaveBeenCalledWith(expect.anything(), 'codex-session-stop', { sessionName: 'alice-old-agent' }, 15_000);
+    expect(sendForProject.mock.calls.find(c => c[1] === 'project-rename')![3]).toBe(30_000);
     expect(ensureAgentSessionsAndLaunch).toHaveBeenCalledWith(expect.objectContaining({ projectName: 'old', provider: 'codex' }));
     expect(prisma.project.update).not.toHaveBeenCalled();
   });
@@ -74,10 +79,19 @@ describe('renameOwnedProject on a box with a Codex agent', () => {
     expect(ensureAgentSessionsAndLaunch).toHaveBeenCalledWith(expect.objectContaining({ projectName: 'new', provider: 'codex' }));
   });
 
+  it('restarts it on the thread it had: a resume, which the box serves from its record of the pane', async () => {
+    sendForProject.mockResolvedValue({});
+    await renameOwnedProject(user, 'p1', 'new');
+    expect(ensureAgentSessionsAndLaunch).toHaveBeenCalledWith(expect.objectContaining({ projectName: 'new', provider: 'codex', resume: true }));
+    expect(ensureAgentSessionsAndLaunch).not.toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: expect.anything() }));
+  });
+
   it('moves a live session with its status and meta, as a workstream rename does', async () => {
     sendForProject.mockResolvedValue({});
     await renameOwnedProject(user, 'p1', 'new');
     expect(moveStatus).toHaveBeenCalledWith('alice-old-agent', 'alice-new-agent', 'i1');
+    // A box rename moves the box's pane, not the orchestrator's one the tmux poller reads, so its estimate stays (Devin and Bugbot on #2578).
+    expect(renamePollerSession).not.toHaveBeenCalled();
     expect(setStatus).not.toHaveBeenCalled();
   });
 

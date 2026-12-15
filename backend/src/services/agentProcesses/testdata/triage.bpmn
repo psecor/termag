@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A hand-written process for Q5's tests and demo: log, an agent triage step that ends with fix or skip,
+     and an outside check whose result decides the done state. Needs roles/triager.md in the process's folder. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_triage" targetNamespace="https://termag/processes/triage">
+  <bpmn:process id="triage" name="Triage" isExecutable="true">
+    <bpmn:documentation>Triage each report: fix it or skip it. A fix is done only when the outside check passes.</bpmn:documentation>
+    <bpmn:startEvent id="start" name="Report in" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="log" />
+    <bpmn:serviceTask id="log" name="Log the report" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="report received" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="log" targetRef="triage_step" />
+    <bpmn:serviceTask id="triage_step" name="Agent: triager" operaton:type="external" operaton:topic="agent.triager">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="fix,skip" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="triage_step" targetRef="gw_triage" />
+    <bpmn:exclusiveGateway id="gw_triage" name="outcome?" />
+    <bpmn:sequenceFlow id="f_fix" sourceRef="gw_triage" targetRef="verify">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'fix'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_skip" sourceRef="gw_triage" targetRef="end_skipped">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'skip'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:serviceTask id="verify" name="Check: fixed?" operaton:type="external" operaton:topic="check.always">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outsideCheck" value="true" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_check" sourceRef="verify" targetRef="gw_check" />
+    <bpmn:exclusiveGateway id="gw_check" name="fixed?" default="f_unfixed" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_check" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'passed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_unfixed" sourceRef="gw_check" targetRef="end_unfixed" />
+    <bpmn:endEvent id="end_done" name="Fixed" />
+    <bpmn:endEvent id="end_unfixed" name="Not fixed" />
+    <bpmn:endEvent id="end_skipped" name="Skipped" />
+  </bpmn:process>
+</bpmn:definitions>

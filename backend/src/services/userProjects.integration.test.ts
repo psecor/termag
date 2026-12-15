@@ -283,6 +283,25 @@ describe.skipIf(!adminUrl)('the project record against Postgres', () => {
     expect(await up.addUserProjectRepo('nobody', project, { url: 'https://github.com/o/x' })).toMatchObject({ ok: false, status: 404 });
   });
 
+  it('removes a repository from a project: new checkouts leave it out, a create on the old set still finds it', async () => {
+    await user('rae');
+    const first = await checkout('rae', { repos: [TERMAG, DESKTOP] });
+    const project = (await up.attachCheckout('rae', first.id))!;
+    expect(await up.removeUserProjectRepo('rae', project, 'Example-Org/Termag-Desktop')).toEqual({ ok: true });
+    const shrunk = await prisma.userProject.findUniqueOrThrow({ where: { id: project }, include: { repos: true } });
+    expect(shrunk.repoSetKey).toBe('example-org/termag');
+    expect(shrunk.formerRepoSetKeys).toEqual(['example-org/termag,example-org/termag-desktop']);
+    expect(shrunk.repos.map(r => r.repoKey)).toEqual(['example-org/termag']);
+    // The checkout it had keeps both, and another on the old set still lands in the project.
+    const old = await checkout('rae', { repos: [TERMAG, DESKTOP] });
+    expect(await up.attachCheckout('rae', old.id)).toBe(project);
+    expect(await up.removeUserProjectRepo('rae', project, 'example-org/termag-desktop')).toMatchObject({ ok: false, status: 404, code: 'user_project_repo_not_found' });
+    expect(await up.removeUserProjectRepo('nobody', project, 'example-org/termag')).toMatchObject({ ok: false, status: 404, code: 'user_project_not_found' });
+    // The last one may go: the project then has none.
+    expect(await up.removeUserProjectRepo('rae', project, 'example-org/termag')).toEqual({ ok: true });
+    expect((await prisma.userProject.findUniqueOrThrow({ where: { id: project } })).repoSetKey).toBe('');
+  });
+
   it('keeps a session in the project it named when a repository was added to it meanwhile, not an older one on the old set', async () => {
     await user('ned');
     const plan = (name: string) => { const p = up.planNewUserProject({ name, repos: [{ url: TERMAG }] }); if (!p.ok) throw new Error(p.error); return p.project; };

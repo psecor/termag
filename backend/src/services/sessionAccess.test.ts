@@ -2,18 +2,32 @@ import { describe, it, expect, vi } from 'vitest';
 
 // Alice owns myproj (workstreams main and feature) and myproj-secret; Bob has
 // a share on myproj only. Their names overlap the way the bypass needs.
+// Alice also owns an automation and two of its managed run checkouts (kind
+// automation-checkout): one placed on the automation's own box, one on another
+// box of hers (Cursor Security on #2432).
 const projects = [
-  { id: 'p-myproj', name: 'myproj', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', workstreams: ['main', 'feature', 'ask-thread0001'] },
-  { id: 'p-secret', name: 'myproj-secret', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', workstreams: ['main'] },
-  { id: 'p-old', name: 'old', userId: 'u-alice', instanceId: 'box-a', archived: true, setupStatus: 'ready', workstreams: ['main'] },
+  { id: 'p-myproj', name: 'myproj', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', kind: 'normal', automationHomeProjectId: null, workstreams: ['main', 'feature', 'ask-thread0001'] },
+  { id: 'p-secret', name: 'myproj-secret', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', kind: 'normal', automationHomeProjectId: null, workstreams: ['main'] },
+  { id: 'p-old', name: 'old', userId: 'u-alice', instanceId: 'box-a', archived: true, setupStatus: 'ready', kind: 'normal', automationHomeProjectId: null, workstreams: ['main'] },
+  { id: 'p-auto', name: 'auto', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', kind: 'automation', automationHomeProjectId: null, workstreams: ['main'] },
+  { id: 'p-run-a', name: 'run-a', userId: 'u-alice', instanceId: 'box-a', archived: false, setupStatus: 'ready', kind: 'automation-checkout', automationHomeProjectId: 'p-auto', workstreams: ['main'] },
+  { id: 'p-run-b', name: 'run-b', userId: 'u-alice', instanceId: 'box-b', archived: false, setupStatus: 'ready', kind: 'automation-checkout', automationHomeProjectId: 'p-auto', workstreams: ['main'] },
 ];
-const shares = [{ projectId: 'p-myproj', userId: 'u-bob' }, { projectId: 'p-old', userId: 'u-bob' }];
+const shares = [
+  { projectId: 'p-myproj', userId: 'u-bob' }, { projectId: 'p-old', userId: 'u-bob' }, { projectId: 'p-auto', userId: 'u-bob' },
+];
 vi.mock('../db', () => ({
   prisma: {
     project: {
       findUnique: vi.fn(async ({ where }: { where: { id: string } }) => {
         const p = projects.find(x => x.id === where.id);
         return p ? { ...p, user: { id: p.userId, unixUsername: 'alice' }, workstreams: p.workstreams.map(name => ({ name, askThread: name.startsWith('ask-') ? { id: name.slice(4) } : null })) } : null;
+      }),
+      // The home project a run checkout names (services/sessionAccess.ts projectSessionAccess).
+      findFirst: vi.fn(async ({ where }: { where: { id: string; archived?: boolean; userId?: string; kind?: string } }) => {
+        const p = projects.find(x => x.id === where.id);
+        if (!p || (where.archived === false && p.archived) || (where.userId && p.userId !== where.userId) || (where.kind && p.kind !== where.kind)) return null;
+        return { id: p.id, instanceId: p.instanceId };
       }),
     },
     projectShare: {
@@ -25,6 +39,54 @@ vi.mock('../db', () => ({
 
 const { askChatPaneRefusal, legalSessions, isSessionRole, isOnCallerHost, parseReviewSlot, projectSessionAccess, terminalSessionAccess, SESSION_ROLES } = await import('./sessionAccess');
 const { MAX_REVIEW_SLOTS, MAX_TERMINAL_SLOTS } = await import('./tmux');
+const { prisma } = await import('../db');
+
+describe('projectSessionAccess with an already-read project (routes/chat.ts chatRowsFor)', () => {
+  // ACCESS_PROJECT_SELECT's shape, as chatRowsFor reads it.
+  const loaded = {
+    id: 'p-myproj', archived: false, userId: 'u-alice', name: 'myproj', instanceId: 'box-a', setupStatus: 'ready',
+    user: { unixUsername: 'alice' },
+    workstreams: [{ name: 'main', askThread: null }, { name: 'ask-thread0001', askThread: { id: 'thread0001' } }],
+  };
+
+  it('answers from the row it was given, without reading the project again', async () => {
+    vi.mocked(prisma.project.findUnique).mockClear();
+    const forPane = await projectSessionAccess('u-alice', 'p-myproj', loaded);
+    expect(forPane('agent', 'main')).toMatchObject({ isOwner: true, session: 'alice-myproj-agent' });
+    expect(forPane('agent', 'ask-thread0001').askChat).toBe(true);
+    expect(vi.mocked(prisma.project.findUnique)).not.toHaveBeenCalled();
+  });
+
+  it('refuses a project the caller read as missing, with no read of its own', async () => {
+    vi.mocked(prisma.project.findUnique).mockClear();
+    await expect(projectSessionAccess('u-alice', 'p-missing', null)).rejects.toMatchObject({ status: 404 });
+    expect(vi.mocked(prisma.project.findUnique)).not.toHaveBeenCalled();
+  });
+
+  it('keeps the owner-or-share check: a stranger with the row is refused', async () => {
+    await expect(projectSessionAccess('u-carol', 'p-myproj', loaded)).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+// Cursor Security on #2432: a managed run checkout (kind automation-checkout) hangs off its automation's home
+// project, whose sharee may reach it only where it runs on the home project's own box. Placement can put a run
+// on any other box the owner has, whose ctrl and agent panes are ordinary shells running as that owner.
+describe("a managed run checkout and its home project's share", () => {
+  it("lets the home project's sharee reach a checkout on the home project's own box", async () => {
+    const forPane = await projectSessionAccess('u-bob', 'p-run-a');
+    expect(forPane('agent', 'main')).toMatchObject({ isOwner: false, host: { userId: 'u-alice', instanceId: 'box-a' } });
+  });
+
+  it("refuses the sharee a checkout placed on another of the owner's boxes", async () => {
+    await expect(projectSessionAccess('u-bob', 'p-run-b')).rejects.toMatchObject({ status: 404, message: 'Project not found' });
+    expect(await terminalSessionAccess('u-bob', 'p-run-b', 'alice-run-b-ctrl')).toEqual({ refusal: 'session forbidden' });
+  });
+
+  it('still lets the owner reach either checkout', async () => {
+    expect((await projectSessionAccess('u-alice', 'p-run-a'))('agent', 'main').isOwner).toBe(true);
+    expect((await projectSessionAccess('u-alice', 'p-run-b'))('agent', 'main').isOwner).toBe(true);
+  });
+});
 
 describe('legalSessions', () => {
   it('builds every role for main, collapsing the workstream segment', () => {
@@ -80,7 +142,7 @@ describe('isOnCallerHost', () => {
   });
 });
 
-describe('review slots (docs/parallel-reviews.md)', () => {
+describe('review slots', () => {
   it('attaches every review slot of a workstream, and no slot past the last', async () => {
     expect(await terminalSessionAccess('u-bob', 'p-myproj', 'alice-myproj-review-3')).toMatchObject({ role: 'review', slot: 3, session: 'alice-myproj-review-3' });
     expect(await terminalSessionAccess('u-bob', 'p-myproj', 'alice-myproj-review')).toMatchObject({ role: 'review', slot: 1 });

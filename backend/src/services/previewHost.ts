@@ -104,6 +104,7 @@ export interface PreviewHostDeps {
   cacheMs?: number;
   recheckMs?: number;
   poolIdleMs?: number;
+  poolMaxSockets?: number;
 }
 
 /** A session the check let through, and what serving it needs. */
@@ -141,7 +142,7 @@ export function createPreviewHost(deps: PreviewHostDeps): PreviewHost {
   const now = deps.now ?? (() => new Date());
   const cacheMs = deps.cacheMs ?? SESSION_CACHE_MS;
   const recheckMs = deps.recheckMs ?? SESSION_CACHE_MS;
-  const relay = new PreviewRelay({ tunnels: deps.tunnels, wss: deps.wss, heartbeat: deps.heartbeat, idleMs: deps.poolIdleMs, now: () => now().getTime() });
+  const relay = new PreviewRelay({ tunnels: deps.tunnels, wss: deps.wss, heartbeat: deps.heartbeat, idleMs: deps.poolIdleMs, maxSockets: deps.poolMaxSockets, now: () => now().getTime() });
   const cache = new Map<string, Cached>();
   const buckets = new Map<string, Bucket>();
   const pruner = setInterval(() => {

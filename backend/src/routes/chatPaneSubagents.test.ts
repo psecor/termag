@@ -19,7 +19,6 @@ function deps(over: Partial<Deps> = {}): Deps & { sent: Array<{ type: string; pa
   const sent: Array<{ type: string; payload: unknown }> = [];
   return {
     sent,
-    enabled: async () => true,
     find: async () => ({ host: HOST, session: SESSION }),
     connected: () => true,
     capabilities: () => [PANE_SUBAGENTS_CAPABILITY],
@@ -34,12 +33,6 @@ describe('GET …/chat/pane-subagents', () => {
     const r = await paneSubagentsHandlers(d).list('u1', 'p1', { workstream: 'main' }, USER);
     expect(d.sent).toEqual([{ type: 'pane-subagents', payload: { session: SESSION } }]);
     expect(r).toEqual({ status: 200, body: { available: true, running: true, session: { sessionId: SID, startedAt: 1793897081612 }, subagents: [SUB], alongside: [] } });
-  });
-
-  it('is 404 with the flag off, and asks nothing', async () => {
-    const d = deps({ enabled: async () => false });
-    expect(await paneSubagentsHandlers(d).list('u1', 'p1', {}, USER)).toEqual({ status: 404, body: { error: 'Not found', code: 'pane-subagents-off' } });
-    expect(d.sent).toEqual([]);
   });
 
   it('passes on a refusal to find the project or workstream', async () => {
@@ -81,7 +74,6 @@ describe('GET …/chat/pane-subagents/:agentId', () => {
 
   it('answers as the chat\'s subagent route does, in words the agent tab has', async () => {
     const read = (over: Partial<Deps>, id = 'ac9afc6661520867b') => paneSubagentsHandlers(deps(over)).read('u1', 'p1', id, {}, USER);
-    expect((await read({ enabled: async () => false })).status).toBe(404);
     expect((await read({}, '../etc')).status).toBe(400);
     expect((await read({ connected: () => false })).body).toMatchObject({ code: 'box-away' });
     expect((await read({ capabilities: () => [] })).body).toMatchObject({ code: 'runner-update' });
@@ -102,7 +94,6 @@ describe('GET …/chat/pane-sessions/:sessionId', () => {
 
   it('refuses what isn\'t a session id, and answers as the subagent read does otherwise', async () => {
     const read = (over: Partial<Deps>, id = SIDE) => paneSubagentsHandlers(deps(over)).session('u1', 'p1', id, {}, USER);
-    expect((await read({ enabled: async () => false })).status).toBe(404);
     expect((await read({}, '../../etc/passwd')).status).toBe(400);
     expect((await read({ connected: () => false })).body).toMatchObject({ code: 'box-away' });
     expect((await read({ capabilities: () => [] })).body).toMatchObject({ code: 'runner-update' });

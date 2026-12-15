@@ -25,6 +25,10 @@ const prisma = vi.hoisted(() => ({
   workflow: { update: vi.fn() },
   workstream: { findUnique: vi.fn(async () => ({ name: 'main' })) },
   chatResume: { findFirst: vi.fn(async () => null) },
+  // No chat members (services/chatMemberAccess.ts): one refused here isn't let in as one.
+  chatMember: { findMany: vi.fn(async () => []) },
+  // The other held messages a parked box's waker is looked for in (heldWakerFor): none unless a test says.
+  chatHeldMessage: { findMany: vi.fn(async () => []) },
   user: { findUnique: vi.fn(async () => ({ id: 'owner', googleEmail: 'o@example.com', displayName: 'O', unixUsername: 'owner', defaultAgentProvider: null })) },
 }));
 vi.mock('../db', () => ({ prisma }));
@@ -48,7 +52,7 @@ vi.mock('../services/sessionAccess', () => ({
 }));
 // Only `termag ask --model`'s flag is read here, and a test turns it on.
 const ld = vi.hoisted(() => ({ on: new Set<string>() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
 vi.mock('../services/automations/chatGate', () => ({ runChatRefusalFor: vi.fn(async () => null), RUN_CHAT_REFUSAL_TEXT: {} }));
 vi.mock('../services/tmux', () => ({
   projectDirFor: vi.fn(() => '/home/owner/termag/projects/proj'),
@@ -98,10 +102,11 @@ vi.mock('./instances', () => ({ powerOwnedBox: vi.fn(async (u: { id: string }, i
   return { status: 202, body: { ok: true, status: 'starting' } };
 }) }));
 
-import { chatHeldImageFor, chatHeldTakeFor, chatHistoryFor, chatReclaimFor, chatSendFor, deliverHeldMessage } from './chat';
+import { chatHeldImageFor, chatHeldTakeFor, chatHistoryFor, chatReclaimFor, chatSendDelivery, chatSendFor, deliverHeldMessage } from './chat';
 import { sendForProject } from '../services/agentRegistry';
 import { CHAT_FILE_ATTACHMENTS_FLAG } from '../services/chatFiles';
 import { NEW_BOX_NOTICE } from '../services/chatNewBox';
+import { projectSessionAccess, SessionAccessError } from '../services/sessionAccess';
 
 const viewer = { id: 'owner', googleEmail: 'o@example.com', displayName: 'O', unixUsername: 'owner', defaultAgentProvider: 'claude' } as never;
 const sent = (type: string) => vi.mocked(sendForProject).mock.calls.filter(c => c[1] === type).map(c => c[2] as Record<string, unknown>);
@@ -207,6 +212,9 @@ describe('box notices on chat-send', () => {
     expect(h.noticed).toEqual([], 'the history does not use up the notice');
   });
 
+  // How many project reads one history costs is counted in chat.oneRead.test.ts,
+  // which runs the real projectSessionAccess: here it is mocked, and a mock
+  // cannot show the read it would have made.
   it('a restore that has not finished opens the stored copy, not the new box\'s empty chat', async () => {
     h.resume = { id: 'r1', projectId: 'p1', workstreamId: 'ws1', sessionId: SESSION, toInstanceId: 'box-new', restoredAt: null, gitState: null };
     restoreFails.on = true;
@@ -217,7 +225,7 @@ describe('box notices on chat-send', () => {
   });
 });
 
-describe('sending is the decision (docs/chat-resume.md)', () => {
+describe('sending is the decision', () => {
   const terminated = { box: { id: 'box-old', status: 'terminated', kind: 'ec2' }, connected: false, setupReady: true };
 
   it('a send to a terminated box\'s chat starts the new box and holds the message, never sending it to an empty session', async () => {
@@ -227,6 +235,57 @@ describe('sending is the decision (docs/chat-resume.md)', () => {
     expect(r).toMatchObject({ status: 202, body: { queued: true, held: true, phase: 'starting-box' } });
     expect(h.continues).toHaveLength(1);
     expect(h.held.map(m => m.text)).toEqual(['pick up where we left off']);
+    expect(sent('chat-send')).toEqual([]);
+  });
+
+  it('a space orchestrator\'s chat is refused before it moves or its box starts (review 4498955128)', async () => {
+    h.connected = false;
+    h.facts = terminated;
+    const base = await prisma.project.findUnique();
+    prisma.project.findUnique.mockResolvedValue({ ...base, kind: 'space-orchestrator' });
+    const r = await chatSendFor('owner', 'p1', { workstream: 'main', text: 'hi' }, viewer);
+    expect(r).toMatchObject({ status: 409, body: { code: 'space-orchestrator' } });
+    expect(h.continues).toEqual([]);
+    expect(h.starts).toEqual([]);
+    expect(h.held).toEqual([]);
+  });
+
+  it("a web-UI send into an orchestrator's slack-* chat is refused, the runner's own included: it would run with no profile over a mixed session", async () => {
+    const base = await prisma.project.findUnique();
+    prisma.project.findUnique.mockResolvedValue({ ...base, kind: 'space-orchestrator' });
+    for (const workstream of ['slack-0000000000001', 'main']) {
+      const r = await chatSendFor('owner', 'p1', { workstream, text: 'run it open' }, viewer);
+      expect(r).toMatchObject({ status: 409, body: { code: 'space-orchestrator', error: expect.stringMatching(/Slack/) } });
+    }
+    expect(sent('chat-send')).toEqual([]);
+    expect(h.held).toEqual([]);
+  });
+
+  it('one who can\'t read an orchestrator\'s chat gets the access refusal, never its kind (review 4499133211)', async () => {
+    h.connected = false;
+    h.facts = terminated;
+    const base = await prisma.project.findUnique();
+    prisma.project.findUnique.mockResolvedValue({ ...base, userId: 'owner', kind: 'space-orchestrator' });
+    const real = vi.mocked(projectSessionAccess).getMockImplementation();
+    // As projectSessionAccess refuses one who can't read the project: 404, as for one that doesn't exist.
+    vi.mocked(projectSessionAccess).mockImplementation(async () => { throw Object.assign(new SessionAccessError('Project not found'), { status: 404 }); });
+    try {
+      const r = await chatSendFor('stranger', 'p1', { workstream: 'main', text: 'hi' }, viewer);
+      expect(r).toEqual({ status: 404, body: { error: 'Project not found' } });
+      expect(h.continues).toEqual([]);
+    } finally {
+      vi.mocked(projectSessionAccess).mockImplementation(real!);
+    }
+  });
+
+  // review: the send itself refuses to continue an update onto a new box, whatever its caller read.
+  it('a send with noContinue (a session follow\'s update) never continues a chat onto a new box', async () => {
+    h.connected = false;
+    h.facts = terminated;
+    const r = await chatSendFor('owner', 'p1', { workstream: 'main', text: '[termag] Update on termag#1: a conflict.' }, viewer, { noLive: true, noContinue: true });
+    expect(r).toMatchObject({ status: 409, body: { code: 'box-gone' } });
+    expect(h.continues).toHaveLength(0);
+    expect(h.held).toEqual([]);
     expect(sent('chat-send')).toEqual([]);
   });
 
@@ -257,6 +316,22 @@ describe('sending is the decision (docs/chat-resume.md)', () => {
     expect(await chatSendFor('owner', 'p1', { workstream: 'main', text: 'are you there?' }, viewer)).toMatchObject({ status: 202, body: { held: true, phase: 'starting' } });
     expect(h.starts).toEqual(['box-old']);
     expect(h.continues).toEqual([]);
+  });
+
+  // review, #2035: a Codex chat can't run an update (unattended, below Full access), so it never wakes the box for one.
+  it('a session follow\'s update to a Codex chat on a stopped box is refused and starts nothing', async () => {
+    h.connected = false;
+    h.facts = { box: { id: 'box-old', status: 'stopped', kind: 'ec2' }, connected: false };
+    prisma.project.findUnique.mockResolvedValue({
+      name: 'proj', userId: 'owner', instanceId: 'box-old', setupStatus: 'ready', repoUrl: null, chatTrustedAt: null, chatOrchestrator: false,
+      instance: { hostHome: '/home/owner', userId: 'owner' },
+      workflows: [{ id: 'wf1', provider: 'codex-chat', backend: null, model: null, workstream: { id: 'ws1', name: 'main', askThread: null } }],
+    });
+    const r = await chatSendFor('owner', 'p1', { workstream: 'main', text: '[termag] Update on termag#1: a conflict.' }, viewer, { noLive: true, noContinue: true, agentWritten: true });
+    expect(r).toMatchObject({ status: 409, body: { code: 'follow-codex' } });
+    expect(h.starts).toEqual([]);
+    expect(h.held).toEqual([]);
+    expect(sent('chat-send')).toEqual([]);
   });
 
   it('someone else\'s send is refused with who can continue it, and starts nothing', async () => {
@@ -334,6 +409,82 @@ describe('sending is the decision (docs/chat-resume.md)', () => {
     expect((await chatHistoryFor('owner', 'p1', { workstream: 'main' })).body).not.toHaveProperty('stored');
   });
 
+  // a delivery tried again (its claim went stale after the box took it) is the same send to the box, never a second turn.
+  it('a held message goes to the box with its sender\'s send id, else its own row id', async () => {
+    const m = { id: 'cmheld0000000000000000001', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', text: 'fix the build', model: null, backend: null, effort: null, error: null };
+    expect(await deliverHeldMessage({ ...m, sendId: 'send-0001' })).toEqual({ kind: 'sent' });
+    expect(await deliverHeldMessage(m)).toEqual({ kind: 'sent' });
+    expect(sent('chat-send').map(p => p.sendId)).toEqual(['send-0001', 'cmheld0000000000000000001']);
+  });
+
+  // a session follow's update held for a parked box still queues after a running turn once the box is up.
+  it('a held termag note never goes into a running turn; a person\'s held message may', async () => {
+    const m = { id: 'cmheld0000000000000000002', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', model: null, backend: null, effort: null, error: null };
+    const { instanceAgentTransport } = await import('../services/agentRegistry');
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: [...ALL_CAPS, 'chat-live-v1'], helloReceived: true } as never);
+    expect(await deliverHeldMessage({ ...m, text: '[termag] Update on termag#2030: a conflict.' })).toEqual({ kind: 'sent' });
+    expect(await deliverHeldMessage({ ...m, text: 'fix the build' })).toEqual({ kind: 'sent' });
+    expect(sent('chat-send').map(p => p.liveInput ?? false)).toEqual([false, true]);
+    vi.mocked(instanceAgentTransport).mockImplementation(() => ({ capabilities: ALL_CAPS, helloReceived: true }) as never);
+  });
+
+  // Devin, #2808: a Queue send held for a parked box (a comments batch to another session) keeps its Queue, so held
+  // delivery never puts it into a turn an earlier held message started.
+  it('a Queue send held for a stopped box is held as Queue and delivered as Queue; a plain one as before', async () => {
+    const { holdMessage } = await import('../services/chatHeld');
+    vi.mocked(holdMessage).mockClear();
+    h.connected = false;
+    h.facts = { box: { id: 'box-old', status: 'stopped', kind: 'ec2' }, connected: false };
+    expect(await chatSendFor('owner', 'p1', { workstream: 'main', text: 'the comments', delivery: 'queue' }, viewer)).toMatchObject({ status: 202, body: { held: true } });
+    expect(await chatSendFor('owner', 'p1', { workstream: 'main', text: 'are you there?' }, viewer)).toMatchObject({ status: 202, body: { held: true } });
+    expect(vi.mocked(holdMessage).mock.calls.map(c => (c[1] as { queue?: boolean }).queue)).toEqual([true, false]);
+    h.facts = null; h.connected = true;
+    const m = { id: 'cmheld0000000000000000003', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', model: null, backend: null, effort: null, error: null };
+    const { instanceAgentTransport } = await import('../services/agentRegistry');
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: [...ALL_CAPS, 'chat-live-v1', 'chat-queue-only-v1'], helloReceived: true } as never);
+    expect(await deliverHeldMessage({ ...m, text: 'the comments', queue: true })).toEqual({ kind: 'sent' });
+    expect(await deliverHeldMessage({ ...m, text: 'fix the build' })).toEqual({ kind: 'sent' });
+    expect(sent('chat-send').map(p => p.queueOnly ?? false)).toEqual([true, false]);
+    vi.mocked(instanceAgentTransport).mockImplementation(() => ({ capabilities: ALL_CAPS, helloReceived: true }) as never);
+  });
+
+  // a message to a live automation run (automations-rework-enabled) is held until the run's end is written.
+  it('a send chatGate says to hold is held on the orchestrator, and nothing goes to the box', async () => {
+    const { runChatRefusalFor } = await import('../services/automations/chatGate');
+    const { holdMessage } = await import('../services/chatHeld');
+    vi.mocked(runChatRefusalFor).mockResolvedValueOnce('hold' as never);
+    const r = await chatSendFor('owner', 'p1', { workstream: 'main', text: 'also check the flaky test' }, viewer);
+    expect(r).toMatchObject({ status: 202, body: { queued: true, held: true } });
+    expect(holdMessage).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', senderId: 'owner' }), expect.objectContaining({ text: 'also check the flaky test' }), expect.anything());
+    expect(sent('chat-send')).toEqual([]);
+    expect(vi.mocked(runChatRefusalFor).mock.calls[0][3]).toMatchObject({ ldUser: viewer });
+  });
+
+  it("a held message for a live run waits, before anything else is asked; while its end is written, the send's own check says not yet", async () => {
+    const { runChatRefusalFor } = await import('../services/automations/chatGate');
+    const m = { id: 'cmheld0000000000000000003', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', text: 'also check the flaky test', model: null, backend: null, effort: null, error: null };
+    // The rollout was decided when it was held: delivery reads no flag (the sweep has no surface to read it for).
+    const before = sent('chat-send').length;
+    vi.mocked(runChatRefusalFor).mockResolvedValueOnce('run_live');
+    expect(await deliverHeldMessage(m)).toEqual({ kind: 'not-ready' });
+    expect(vi.mocked(runChatRefusalFor).mock.calls[0]).toHaveLength(3);
+    vi.mocked(runChatRefusalFor).mockResolvedValueOnce(null).mockResolvedValueOnce('hold' as never);
+    expect(await deliverHeldMessage(m)).toEqual({ kind: 'not-ready' });
+    expect(sent('chat-send')).toHaveLength(before);
+    expect(await deliverHeldMessage(m)).toEqual({ kind: 'sent' });
+    expect(sent('chat-send')).toHaveLength(before + 1);
+  });
+
+  it("a message held for an automation's run goes in as any held message does, so the person may steer its turn (Devin, #2296)", async () => {
+    const { instanceAgentTransport } = await import('../services/agentRegistry');
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: [...ALL_CAPS, 'chat-live-v1'], helloReceived: true } as never);
+    prisma.workstream.findUnique.mockResolvedValueOnce({ name: 'run-20261124-0900' } as never);
+    const m = { id: 'cmheld0000000000000000005', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', text: 'write up the results', model: null, backend: null, effort: null, error: null };
+    expect(await deliverHeldMessage(m)).toEqual({ kind: 'sent' });
+    expect(sent('chat-send').map(p => p.liveInput ?? false)).toEqual([true]);
+    vi.mocked(instanceAgentTransport).mockImplementation(() => ({ capabilities: ALL_CAPS, helloReceived: true }) as never);
+  });
+
   it('a held message waits while its new box\'s credentials are unmarked in the database, even if this process runs no delivery', async () => {
     prisma.chatResume.findFirst.mockResolvedValueOnce({ id: 'r1' } as never);
     const m = { id: 'm1', projectId: 'p1', workstreamId: 'ws1', senderId: 'owner', text: 'pick up where we left off', model: null, backend: null, effort: null, error: null };
@@ -381,6 +532,30 @@ describe('images in a stored chat whose box is down', () => {
     expect(r.body).toMatchObject({ stored: true, imageInput: true });
   });
 
+  it('offers them to a Codex chat too, on the newest runner, and says a GPT pick takes them', async () => {
+    prisma.project.findUnique.mockResolvedValueOnce({
+      name: 'proj', userId: 'owner', instanceId: 'box-new', setupStatus: 'ready', repoUrl: null, chatTrustedAt: null, chatOrchestrator: false,
+      instance: { hostHome: '/home/owner', userId: 'owner' },
+      workflows: [{ id: 'wf1', provider: 'codex-chat', backend: null, model: 'gpt-5.5', workstream: { id: 'ws1', name: 'main', askThread: null } }],
+    } as never);
+    h.connected = false;
+    h.facts = stopped;
+    const r = await chatHistoryFor('owner', 'p1', { workstream: 'main' });
+    expect(r.body).toMatchObject({ stored: true, engine: 'codex', imageInput: true, codexImageInput: true });
+  });
+
+  it('an engine that takes none at all still says so', async () => {
+    prisma.project.findUnique.mockResolvedValueOnce({
+      name: 'proj', userId: 'owner', instanceId: 'box-new', setupStatus: 'ready', repoUrl: null, chatTrustedAt: null, chatOrchestrator: false,
+      instance: { hostHome: '/home/owner', userId: 'owner' },
+      workflows: [{ id: 'wf1', provider: 'cursor-chat', backend: null, model: null, workstream: { id: 'ws1', name: 'main', askThread: null } }],
+    } as never);
+    h.connected = false;
+    h.facts = stopped;
+    const r = await chatHistoryFor('owner', 'p1', { workstream: 'main' });
+    expect(r.body).toMatchObject({ stored: true, imageInput: false });
+  });
+
 });
 
 // #971, the person's call: a message sent with images while a stored chat's box is down is held on
@@ -398,6 +573,23 @@ describe('a stored chat\'s held sends, chat-resume off', () => {
     expect(r).toMatchObject({ status: 202, body: { held: true, phase: 'starting' } });
     expect(h.starts).toEqual(['box-old']);
     expect(h.held).toMatchObject([{ text: 'look', imageTypes: ['image/png'], boxStarted: true }]);
+    expect(sent('chat-send')).toEqual([]);
+  });
+
+  it('a GLM send with images is refused before the box starts or the message is held', async () => {
+    h.connected = false;
+    h.facts = parked;
+    // The chat is on Self-hosted; a browser send carries no backend, so the stored one decides.
+    prisma.project.findUnique.mockResolvedValue({
+      name: 'proj', userId: 'owner', instanceId: 'box-old', setupStatus: 'ready', repoUrl: null, chatTrustedAt: null, chatOrchestrator: false,
+      instance: { hostHome: '/home/owner', userId: 'owner' },
+      workflows: [{ id: 'wf1', provider: 'pi-chat', backend: 'selfhost', model: 'glm-5.3-flash', workstream: { id: 'ws1', name: 'main', askThread: null } }],
+    });
+    const r = await chatSendFor('owner', 'p1', { workstream: 'main', text: 'look', images: [{ mediaType: 'image/png', data: PNG }] }, viewer, { selfhostAuthorized: true });
+    expect(r).toMatchObject({ status: 409, body: { code: 'images-unsupported' } });
+    // Nothing moved: the stopped box was not started, and the message is not waiting to fail at delivery.
+    expect(h.starts).toEqual([]);
+    expect(h.held).toEqual([]);
     expect(sent('chat-send')).toEqual([]);
   });
 
@@ -593,3 +785,101 @@ describe('a share\'s send to an ask thread while its box is down', () => {
   });
 });
 
+// Bugbot on #2271 ("Sharees still get an enabled composer"): a sharee's send in a Self-hosted chat is refused
+// (turnTarget), so the history must say why wherever it is read, or their composer stays enabled until the 403.
+describe('a sharee in a Self-hosted chat', () => {
+  const refusal = { code: 'selfhost-unavailable', reason: 'Self-hosted runs in personal chats on your managed Termag box.' };
+  const selfhostRow = (base: Record<string, unknown>) => ({
+    ...base,
+    workflows: [{ id: 'wf1', provider: 'claude-chat', backend: 'selfhost', model: 'glm-5.3-flash', workstream: { id: 'ws1', name: 'main', askThread: null } }],
+  });
+
+  it('the live history says why, instead of leaving their composer enabled', async () => {
+    prisma.project.findUnique.mockResolvedValueOnce(selfhostRow(await prisma.project.findUnique()) as never);
+    const real = vi.mocked(projectSessionAccess).getMockImplementation();
+    vi.mocked(projectSessionAccess).mockImplementation(async () => () => ({
+      host: { userId: 'owner', instanceId: 'box-new' }, isOwner: false, session: 'owner_proj_agent',
+      project: { ownerUsername: 'owner' },
+    }));
+    try {
+      const r = await chatHistoryFor('sharee', 'p1', { workstream: 'main' }, viewer);
+      expect(r).toMatchObject({ status: 200, body: { backend: 'selfhost', continuation: { sendRefusal: refusal } } });
+    } finally {
+      vi.mocked(projectSessionAccess).mockImplementation(real!);
+    }
+  });
+
+  it('a stored read says it too, on another workstream where nothing else about the chat applies', async () => {
+    h.connected = false;
+    h.facts = { ...quiet, isOwner: false, selfhost: true, excluded: true, box: { id: 'box-old', status: 'terminated', kind: 'ec2' }, connected: false };
+    const r = await chatHistoryFor('sharee', 'p1', { workstream: 'main' }, viewer);
+    expect(r).toMatchObject({ status: 200, body: { stored: true, continuation: { sendRefusal: refusal } } });
+  });
+
+  // Bugbot on #2271 ("Waiting history omits sharee refusal"): a chat that isn't up yet, with no stored copy to read,
+  // answers with withWaiting. There is nothing held and the box never comes up, so only the refusal is left to say:
+  // without it the sharee's composer stays enabled until their send is refused (turnTarget).
+  it('a waiting read says it too, even when the refusal is the only thing to report', async () => {
+    h.connected = false;
+    h.facts = { ...quiet, isOwner: false, selfhost: true, box: { id: 'box-old', status: 'failed', kind: 'ec2' }, connected: false };
+    prisma.project.findUnique.mockResolvedValue(selfhostRow({ ...(await prisma.project.findUnique()), setupStatus: 'pending' }) as never);
+    const r = await chatHistoryFor('sharee', 'p1', { workstream: 'main' }, viewer);
+    expect(r).toMatchObject({ status: 409, body: { code: 'setup', continuation: { sendRefusal: refusal } } });
+    expect((r.body as { continuation: Record<string, unknown> }).continuation).not.toHaveProperty('takesSends');
+  });
+
+  // Bugbot on #2271 ("Continuation still queues refused Self-hosted sends"): continuationBody set takesSends for a
+  // continue/start-box/hold without the entitlement check withWaiting applies, so a stored Self-hosted chat whose box
+  // is down told the composer the queue would be kept, and holdIfContinuing then dropped it on the 403.
+  it('a stored read takes no queue when the viewer has no Self-hosted entitlement', async () => {
+    vi.stubEnv('SELFHOST_UPSTREAM_URL', 'http://gpu.internal:8080');
+    vi.stubEnv('SELFHOST_ROLE_ARN', 'arn:aws:iam::123456789012:role/test-selfhost');
+    vi.stubEnv('ALLOWED_USERS', 'o@example.com:owner');
+    try {
+      // A stored copy's box is gone (sendPlanFor says continue) and the viewer is not entitled (ld.on is empty), so
+      // the send holdIfContinuing would refuse must not be queued.
+      h.connected = false;
+      h.facts = { ...quiet, selfhost: true, box: { id: 'box-old', status: 'terminated', kind: 'ec2' }, connected: false, setupReady: true };
+      const r = await chatHistoryFor('owner', 'p1', { workstream: 'main' }, viewer);
+      expect(r).toMatchObject({ status: 200, body: { stored: true, continuation: { sendRefusal: { code: 'selfhost-off' } } } });
+      expect((r.body as { continuation: Record<string, unknown> }).continuation).not.toHaveProperty('takesSends');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+
+describe('Queue: a message that waits for its own turn', () => {
+  it("on Claude goes to the box without live input, so the box holds it as the next turn", async () => {
+    const { instanceAgentTransport } = await import('../services/agentRegistry');
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: [...ALL_CAPS, 'chat-live-v1'], helloReceived: true } as never);
+    await chatSendFor('owner', 'p1', { workstream: 'main', text: 'now' }, viewer);
+    await chatSendFor('owner', 'p1', { workstream: 'main', text: 'after this turn' }, viewer, { queue: true });
+    expect(sent('chat-send').map(p => [p.text, p.liveInput ?? false, p.queueOnly ?? false])).toEqual([
+      ['now', true, false],
+      ['after this turn', false, false],
+    ]);
+    vi.mocked(instanceAgentTransport).mockImplementation(() => ({ capabilities: ALL_CAPS, helloReceived: true }) as never);
+  });
+
+  it("on Codex is queueOnly and keeps live input, so the turn it starts still takes a steer; Claude's runner has no queueOnly", () => {
+    expect(chatSendDelivery('codex', {}, { queue: true })).toEqual({ liveInput: true, queueOnly: true });
+    expect(chatSendDelivery('claude', {}, { queue: true })).toEqual({ liveInput: false, queueOnly: false });
+    expect(chatSendDelivery(null, {}, { queue: true })).toEqual({ liveInput: false, queueOnly: false });
+    // Web's own Queue (delivery) and a notice's noLive are as they were.
+    expect(chatSendDelivery('codex', { delivery: 'queue' }, {})).toEqual({ liveInput: true, queueOnly: true });
+    expect(chatSendDelivery('claude', {}, { noLive: true })).toEqual({ liveInput: false, queueOnly: false });
+    expect(chatSendDelivery('claude', {}, {})).toEqual({ liveInput: true, queueOnly: false });
+  });
+
+  it('on Claude with chat-queue-only-v1 is queueOnly with live input too, so a notice\'s turn takes the person\'s steer', () => {
+    const caps = ['chat-live-v1', 'chat-queue-only-v1'];
+    expect(chatSendDelivery('claude', {}, { noLive: true }, caps)).toEqual({ liveInput: true, queueOnly: true });
+    expect(chatSendDelivery('claude', {}, { queue: true }, caps)).toEqual({ liveInput: true, queueOnly: true });
+    expect(chatSendDelivery('claude', { delivery: 'queue' }, {}, caps)).toEqual({ liveInput: true, queueOnly: true });
+    expect(chatSendDelivery('claude', {}, {}, caps)).toEqual({ liveInput: true, queueOnly: false });
+    // Without it, the web's Queue on Claude no longer goes with live input: an older runner drops queueOnly and would steer it in.
+    expect(chatSendDelivery('claude', { delivery: 'queue' }, {}, ['chat-live-v1'])).toEqual({ liveInput: false, queueOnly: false });
+  });
+});

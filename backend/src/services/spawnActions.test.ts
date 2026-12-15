@@ -4,6 +4,7 @@ const prisma = vi.hoisted(() => ({
   project: { findFirst: vi.fn() },
   projectRepo: { findMany: vi.fn(async () => [] as { name: string }[]) },
   agentSpawn: { updateMany: vi.fn(async () => ({ count: 1 })), update: vi.fn(async () => ({})), findUnique: vi.fn(async () => ({ parkedAt: new Date(), retiredAt: null })) },
+  workstream: { count: vi.fn(async () => 0) },
 }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('./agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn() }));
@@ -50,6 +51,13 @@ describe('parkSpawn', () => {
     expect(vi.mocked(recordSpawnEvent).mock.calls[0][0]).toMatchObject({ kind: 'parked', reason: 'sweep' });
     // The stopped pane reads not_running, so the sweep's live-pane guard lets it retire later.
     expect(vi.mocked(setStatus).mock.calls[0]).toEqual(['me-proj-add-tests-agent', 'not_running', { milestone: null }, undefined, 'box1']);
+  });
+
+  it('finds its child by the id it recorded, else by name', async () => {
+    await parkSpawn(spawn({ childWorkstreamId: 'ws1' }), 'sweep');
+    expect(prisma.project.findFirst.mock.calls[0][0].include.workstreams.where).toEqual({ id: 'ws1' });
+    await parkSpawn(spawn(), 'sweep');
+    expect(prisma.project.findFirst.mock.calls[1][0].include.workstreams.where).toEqual({ name: 'add-tests' });
   });
 
   it('stamps parkedAt before stopping the pane, and takes the stamp back when the stop fails', async () => {
@@ -154,7 +162,7 @@ describe('checkoutCheck and retireSpawn', () => {
 
   it('removes a workstream child without forcing, and archives a project child', async () => {
     expect(await retireSpawn(spawn(), 'owner', { ok: true, why: 'pushed' })).toEqual({ ok: true });
-    expect(vi.mocked(removeWorkstreamFor).mock.calls[0]).toEqual([expect.objectContaining({ id: 'u1' }), 'p1', 'ws1', { force: false }]);
+    expect(vi.mocked(removeWorkstreamFor).mock.calls[0]).toEqual([expect.objectContaining({ id: 'u1' }), 'p1', 'ws1', { force: false, leaveSpawns: true }]);
     expect(prisma.agentSpawn.update.mock.calls.at(-1)![0].data).toMatchObject({ retiredAt: expect.any(Date), keptReason: null });
     prisma.project.findFirst.mockResolvedValue({
       id: 'p2', name: 'docs', instanceId: 'box1', user: { id: 'u1', unixUsername: 'me', defaultAgentProvider: 'claude' },
@@ -171,6 +179,17 @@ describe('checkoutCheck and retireSpawn', () => {
     prisma.agentSpawn.findUnique.mockResolvedValueOnce({ parkedAt: null, retiredAt: null });
     expect(await retireSpawn(spawn({ parkedAt: new Date() }), 'sweep', { ok: true, why: 'nothing_beyond_base' })).toMatchObject({ ok: false, status: 409, error: 'it was launched again' });
     expect(removeWorkstreamFor).not.toHaveBeenCalled();
+  });
+
+  it('a sweep backs off from a spawn kept as a session while its checkout was read, and an owner retire does not ask', async () => {
+    prisma.workstream.count.mockResolvedValueOnce(1);
+    expect(await retireSpawn(spawn({ parkedAt: new Date() }), 'sweep', { ok: true, why: 'nothing_beyond_base' })).toMatchObject({ ok: false, status: 409, error: 'it was kept as a session' });
+    expect(prisma.workstream.count.mock.calls[0][0]).toEqual({ where: { id: 'ws1', keptAsSessionAt: { not: null } } });
+    expect(removeWorkstreamFor).not.toHaveBeenCalled();
+    expect(prisma.agentSpawn.update).not.toHaveBeenCalled();
+    vi.clearAllMocks();
+    expect(await retireSpawn(spawn(), 'owner', { ok: true, why: 'pushed' })).toEqual({ ok: true });
+    expect(prisma.workstream.count).not.toHaveBeenCalled();
   });
 
   it('keeps the spawn when the remove itself fails (git refused)', async () => {

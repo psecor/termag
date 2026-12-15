@@ -237,9 +237,8 @@ export interface WaitingPayloadInput {
   /** The owner's sessions currently waiting, this one included. */
   waitingCount: number;
   /**
-   * Open the session's chat (`/chat/p/<id>`), not its phone conversation
-   * (`/m/p/<id>`): chat-phone-home-enabled for the recipient, and a session
-   * the chat can show (waitingOpensChat).
+   * Open the session's chat (`/p/<id>`), not its phone conversation
+   * (`/m/p/<id>`): a session the chat can show (waitingOpensChat).
    */
   chat?: boolean;
 }
@@ -278,7 +277,7 @@ export function waitingBody(message: string | null | undefined, reason: WaitingP
 }
 
 export function buildWaitingPayload(input: WaitingPayloadInput): DeclarativePushPayload {
-  const path = `${input.chat ? '/chat' : '/m'}/p/${encodeURIComponent(input.projectId)}`;
+  const path = `${input.chat ? '' : '/m'}/p/${encodeURIComponent(input.projectId)}`;
   const query = input.workstream && input.workstream !== 'main' ? `?ws=${encodeURIComponent(input.workstream)}` : '';
   return {
     web_push: 8030,
@@ -323,7 +322,7 @@ export function plainPreview(text: string): string {
 }
 
 export function buildChatTurnPayload(input: ChatTurnPayloadInput): DeclarativePushPayload {
-  const path = `/chat/p/${encodeURIComponent(input.projectId)}`;
+  const path = `/p/${encodeURIComponent(input.projectId)}`;
   const query = input.workstream && input.workstream !== 'main' ? `?ws=${encodeURIComponent(input.workstream)}` : '';
   const tag = chatTurnTag(input.projectId, input.workstream);
   const text = plainPreview(input.message ?? '');
@@ -341,15 +340,15 @@ export function buildChatTurnPayload(input: ChatTurnPayloadInput): DeclarativePu
   };
 }
 
-/** "Notifications are on": opens the phone client, or the chat under chat-phone-home-enabled (`chat`). */
-export function buildTestPayload(baseUrl: string, chat = false): DeclarativePushPayload {
+/** "Notifications are on": opens the chat. */
+export function buildTestPayload(baseUrl: string): DeclarativePushPayload {
   return {
     web_push: 8030,
     mutable: true,
     notification: {
       title: 'termag',
       body: 'Notifications are on for this device',
-      navigate: `${baseUrl}${chat ? '/chat' : '/m'}`,
+      navigate: `${baseUrl}/`,
       tag: 'termag-test',
       data: { key: 'termag-test' },
     },

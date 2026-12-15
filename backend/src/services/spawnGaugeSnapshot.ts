@@ -12,7 +12,7 @@ import type { GaugeSnapshot } from './spawnMetrics';
 const HOUR_MS = 60 * 60 * 1000;
 const BOX_FRESH_MS = 30 * 60 * 1000;
 
-const USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 export async function buildGaugeSnapshot(now: number = Date.now()): Promise<GaugeSnapshot> {
   const [live, lastHour, boxRows] = await Promise.all([

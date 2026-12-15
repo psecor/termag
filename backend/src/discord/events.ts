@@ -8,6 +8,7 @@ import { Client, ChatInputCommandInteraction, Message, type ClientEvents } from 
 import { tracedDiscordListener } from '../services/tracing/botSpans';
 import { prisma } from '../db';
 import { resolveDiscordUser } from './userMapping';
+import { isUserSuspended } from '../services/userSuspended';
 import { formatPaneForDiscord } from './formatting';
 import { sessionName, projectDir, listSessions as tmuxListSessions } from '../services/tmux';
 import { hasSession, sendKeys, capturePaneForSlack } from '../slack/tmuxAgent';
@@ -139,6 +140,12 @@ export function registerDiscordEvents(client: Client): void {
 
     if (!termagUser) {
       await interaction.reply({ content: 'Your Discord account is not linked to a termag user. Set `DISCORD_USER_MAP` or link in the database.', ephemeral: true });
+      return;
+    }
+
+    // Read from the database: the mapping caches the user row, from before a suspension.
+    if (await isUserSuspended(termagUser.id)) {
+      await interaction.reply({ content: 'Your termag access is suspended.', ephemeral: true });
       return;
     }
 

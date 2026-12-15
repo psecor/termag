@@ -28,7 +28,7 @@ vi.mock('../services/sessionAccess', () => {
   };
 });
 const ld = vi.hoisted(() => ({ on: new Set<string>() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
 vi.mock('../services/tmux', () => ({
   projectDirFor: vi.fn(() => '/home/owner/termag/projects/proj'),
   sessionName: vi.fn(() => 'owner_proj_agent'),

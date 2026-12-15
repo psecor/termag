@@ -89,8 +89,7 @@ export const CLAUDE_RUNNER_ANTHROPIC_GIT_FLAG = 'claude-runner-anthropic-git-ena
  * Auto-user: behind this flag the
  * spawn route creates the termag user for a session owner the allowlist
  * admits but who never signed in, instead of answering the non-retryable 404.
- * Read only when claude-runner-auto-box-enabled is on for the same identity: a user
- * with no way to get a box would be queued forever with no signal.
+ * A user with no way to get a box would be queued forever with no signal.
  */
 export const CLAUDE_RUNNER_AUTO_USER_FLAG = 'claude-runner-auto-user-enabled';
 
@@ -421,6 +420,7 @@ export function serializeByKey<T>(key: string, fn: () => Promise<T>): Promise<T>
 /**
  * Boxless engineers.
  * Behind this feature flag the spawn route gets the owner a box instead
+ * The spawn route gets the owner a box instead
  * of only queueing: start a stopped one, else claim a warm-pool one, else
  * cold-provision one. The same goes for an owner whose every ready box is
  * full, up to CLAUDE_RUNNER_AUTO_BOX_MAX_FLAG's ceiling. A path that only gets
@@ -429,12 +429,12 @@ export function serializeByKey<T>(key: string, fn: () => Promise<T>): Promise<T>
  * burst of sessions sees the first one's box and waits instead of getting a
  * box each.
  */
-export const CLAUDE_RUNNER_AUTO_BOX_FLAG = 'claude-runner-auto-box-enabled';
 
 /**
  * The ceiling on auto-box for an owner whose every ready box is full:
- * with CLAUDE_RUNNER_AUTO_BOX_FLAG on,
- * a session that finds each of their ready boxes running MAX_RUNNERS_PER_BOX
+ * with CLAUDE_RUNNER_AUTO_BOX_FLAG on:
+ * a session that finds each of their
+ * ready boxes running MAX_RUNNERS_PER_BOX
  * sessions gets them one more box only while they have fewer ready boxes than
  * this. A number flag read for the owner; clampAutoBoxMaxBoxes bounds what it
  * serves.
@@ -445,9 +445,8 @@ export const AUTO_BOX_MAX_BOXES_LIMIT = 20;
 
 /**
  * A served ceiling as a box count: whole, 1..AUTO_BOX_MAX_BOXES_LIMIT, the
- * fallback when it is not a number at all. Never 0: whether a boxless owner
- * gets a first box is CLAUDE_RUNNER_AUTO_BOX_FLAG's to decide, and a typo
- * should not buy dozens.
+ * fallback when it is not a number at all. Never 0: a boxless owner always
+ * gets a first box, and a typo should not buy dozens.
  */
 export function clampAutoBoxMaxBoxes(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return AUTO_BOX_MAX_BOXES_FALLBACK;

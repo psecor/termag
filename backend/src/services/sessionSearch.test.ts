@@ -103,7 +103,7 @@ describe('searchSessions', () => {
     expect(perPane).toHaveBeenCalledWith('review', 'feat');
   });
 
-  it('captures each review pane by its own slot (docs/parallel-reviews.md)', async () => {
+  it('captures each review pane by its own slot', async () => {
     const rows = [row({ role: 'review' }), row({ role: 'review', session: 'u-p-review-3', slot: 3 })];
     const perPane = vi.fn((role: string, ws: string, slot?: number) => ({ host: { userId: 'u1', instanceId: null }, session: `x|${role}|${ws}|${slot ?? 1}` }));
     const capture = vi.fn(async () => '');

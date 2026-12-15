@@ -114,7 +114,7 @@ describe('chatPrLinkListener', () => {
       listen(result('toolu_1', URL));
       await flush();
       expect(ownerOf).toHaveBeenCalledWith('p1', 'i1');
-      expect(record).toHaveBeenCalledWith({ userId: 'u1', projectId: 'p1', workstream: 'main', pr: { repo: 'example-org/termag', number: 844 } });
+      expect(record).toHaveBeenCalledWith({ userId: 'u1', projectId: 'p1', workstream: 'main', pr: { repo: 'example-org/termag', number: 844 }, via: 'chat' });
     } finally { log.mockRestore(); }
   });
   it('records nothing when the project is not on the box any more, and logs a failed write', async () => {

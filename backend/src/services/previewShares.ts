@@ -28,6 +28,8 @@ export interface ShareRow extends GuestShare {
   prHeadBranch: string | null;
   /** 4d: the PR's checkout on the box when it isn't the workstream's own; seam 1 shows it instead. */
   checkoutDir: string | null;
+  /** A link share's stored token hash. Server-side only: it tells which secret made the token (linkTokenForShare), and never goes out in a response. */
+  linkTokenHash?: string | null;
 }
 
 /** Everything the guest path needs about a share, in one read. */
@@ -62,6 +64,8 @@ export interface ShareViewerView {
 
 export interface ShareView {
   id: string;
+  /** A link share's stored token hash; the owner's list strips it (routes/previewShares.ts listSharesFor). */
+  linkTokenHash?: string | null;
   /** user: one named grantee; link: anyone signed in who opens its link (phase 2). */
   audience: 'user' | 'link';
   workstream: string;
@@ -106,7 +110,7 @@ export interface LiveLinkShare {
 const shareSelect = {
   id: true, projectId: true, workstreamId: true, ownerId: true, audience: true, granteeId: true, originRecipe: true,
   expiresAt: true, revokedAt: true, endedAt: true, endedReason: true, lastOpenedAt: true, createdAt: true,
-  prRepo: true, prNumber: true, prCommentId: true, prHeadOid: true, prHeadBranch: true, checkoutDir: true,
+  prRepo: true, prNumber: true, prCommentId: true, prHeadOid: true, prHeadBranch: true, checkoutDir: true, linkTokenHash: true,
 } satisfies Prisma.PreviewShareSelect;
 
 export const prUrl = (repo: string, number: number) => `https://github.com/${repo}/pull/${number}`;
@@ -354,6 +358,7 @@ export const prismaPreviewShareStore: PreviewShareStore = {
       endedReason: r.endedReason,
       lastOpenedAt: r.lastOpenedAt?.toISOString() ?? null,
       createdAt: r.createdAt.toISOString(),
+      linkTokenHash: r.linkTokenHash,
       liveViewers: liveGuestCount(r.id),
       blockedOrigins: [...new Set(r.events.map(e => (e.detail as { origin?: unknown } | null)?.origin).filter((o): o is string => typeof o === 'string'))].slice(0, 8),
       lastRefusal: lastStackRefusal(refusalOf.get(r.id), { lastOpenedAt: r.lastOpenedAt, renewedAt: renewedAtOf.get(r.id) ?? null, checkout: !!r.checkoutDir }),

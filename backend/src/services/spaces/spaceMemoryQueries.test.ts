@@ -25,6 +25,8 @@ function matches(row: Row, where: Where): boolean {
         case 'startsWith': return String(value).startsWith(arg as string);
         case 'contains': return String(value).includes(arg as string);
         case 'in': return (arg as unknown[]).includes(value);
+        case 'notIn': return !(arg as unknown[]).includes(value);
+        case 'not': return value !== arg;
         case 'lt': return (value as Date) < (arg as Date);
         case 'gte': return (value as Date) >= (arg as Date);
         default: throw new Error(`no ${op}`);
@@ -70,5 +72,22 @@ describe('pruneEventsWhere (Bugbot, #769)', () => {
     expect(deleted(row('file', 'a.md', t(50)))).toBe(true);
     expect(deleted(row('none', null, t(50), 'space.rename'))).toBe(true);
     expect(deleted(row('fresh', 'a.md', t(1)))).toBe(false);
+  });
+  it('keeps decisions put provenance for good without retaining other decisions events', () => {
+    expect(deleted(row('decision', 'decisions/org/api/pr-1.md', t(1_000_000)))).toBe(false);
+    expect(deleted(row('signed', 'decisions/org/api/pr-1.md', t(50), 'file.put.signed'))).toBe(true);
+    expect(deleted(row('rm', 'decisions/org/api/pr-1.md', t(50), 'file.rm'))).toBe(true);
+    expect(deleted(row('none-put', null, t(50)))).toBe(true);
+  });
+  it('keeps file.put, file.put.signed and file.mv events for good in a space with Slack on, and sweeps its other events', () => {
+    const slackDeleted = (r: Row) => matches(r, pruneEventsWhere(before, ['s']));
+    expect(slackDeleted(row('put', 'a.md', t(1_000_000)))).toBe(false);
+    expect(slackDeleted(row('signed', 'a.md', t(1_000_000), 'file.put.signed'))).toBe(false);
+    expect(slackDeleted(row('mv', 'a.md -> b.md', t(1_000_000), 'file.mv'))).toBe(false);
+    expect(slackDeleted(row('get', 'a.md', t(50), 'file.get'))).toBe(true);
+    expect(slackDeleted(row('rm', 'a.md', t(50), 'file.rm'))).toBe(true);
+    expect(slackDeleted(row('member', null, t(50), 'member.add'))).toBe(true);
+    // Another space's writes go at the 90 days as before.
+    expect(matches({ ...row('other', 'a.md', t(50)), spaceId: 'other' }, pruneEventsWhere(before, ['s']))).toBe(true);
   });
 });

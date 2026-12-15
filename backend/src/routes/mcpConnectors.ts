@@ -10,18 +10,20 @@ import { termagUrlFromEnv } from '../services/claudeRunnerNotices';
 import { getCredentialStoreConfig } from '../services/credentialStore';
 import { deliverToUserBoxes } from '../services/credentialDelivery';
 import {
-  connectorSecretNames, consumeOAuthState, CONNECTOR_SELECT, createOAuthState, deleteConnector, findConnector, forgetConnectorOAuth,
+  connectorSecretNames, consumeOAuthState, CONNECTOR_SELECT, createOAuthState, deleteConnector, findConnector, forgetConnectorOAuth, revokeAtUpstream,
   apiBrokerEnabledForUser, catalogForUser, listConnectors, scopeLabelsForUser, readConnectorSecrets, readOAuth, setLinkStatus, updateConnectorDroppingOAuth, withOAuthLock, writeConnectorSecrets,
-  upstreamAllowlistForUser, upstreamAllowlistForUserId,
+  toolPolicyForUser, toolPolicyForUserId, upstreamAllowlistForUser, upstreamAllowlistForUserId,
 } from '../services/mcpConnectorStore';
+import { toolRulesFor, toolsScope, type ToolPolicy } from '../services/mcpToolPolicy';
 import {
-  applySecretsPatch, assertPatchFitsAuth, connectorNameTaken, connectorNaming, getMcpBrokerUrl, McpConnectorError, referencedSecrets, upstreamTestAllow,
+  applySecretsPatch, assertPatchFitsAuth, assertRenderedFits, connectorNameTaken, connectorNaming, getMcpBrokerUrl, McpConnectorError, referencedSecrets, upstreamTestAllow,
   validateHeaderTemplates, validateSecretsPatch, validateUpstream, type HeaderTemplates,
 } from '../services/mcpConnectors';
 import {
   authorizeUrl, callbackIssuerProblem, cimdClientId, clientIsStale, clientMetadataDocument, commitLink, discoverOAuth, exchangeCode, newStateNonce, OAuthGrantError, oauthRedirectUri,
-  pkcePair, preregisteredClientFor, registerClient, registeredRow, registrationPath, revokeToken, signState, stateNonce, verifyState, type DiscoveredOAuth,
+  pkcePair, preregisteredClientFor, registerClient, registeredRow, registrationPath, signState, stateNonce, verifyState, type DiscoveredOAuth,
 } from '../services/mcpOAuth';
+import { sessionSecret, sessionSecrets } from '../services/secrets';
 import { checkOAuthUrl, safeOAuthHttp } from '../services/mcpOAuthHttp';
 import { authorizeTeam } from '../services/mcpOAuthSlackTeam';
 import { getSlackApp } from '../slack/app';
@@ -31,7 +33,9 @@ import { connectorScopes, grantedScopesFrom, parseScopeLabels, scopeChoice, scop
 
 const STORE_OFF = 'The credential store is not configured on this orchestrator, so connector secrets cannot be saved.';
 const BASE_PATH = process.env.BASE_PATH ?? '';
-const stateSecret = () => process.env.SESSION_SECRET ?? 'dev-secret';
+/** The secret `state` is signed with, and the ones it is accepted under: SESSION_SECRET, plus a rotation's previous one. */
+const stateSecret = () => sessionSecret();
+const stateSecrets = () => sessionSecrets();
 
 type Row = NonNullable<Awaited<ReturnType<typeof findConnector>>>;
 
@@ -53,10 +57,12 @@ async function assertUpstreamAllowed(user: FlagUser, upstream: string): Promise<
  * A connector as Settings → MCP servers shows it; also the CLI API's read-only
  * list (routes/cliMcpConnectors.ts). `labels` is the user's scope label table
  * (scopeLabelsForUser); without it, the built-in Slack labels. `allowlist` is
- * the owner's mcp-upstream-allowlist; without it, it is read for the owner.
+ * the owner's mcp-upstream-allowlist and `toolPolicy` their mcp-tool-policy;
+ * without them, they are read for the owner.
  */
-export async function view(row: Row, broker: string | null, labels: ScopeLabels = parseScopeLabels(null), allowlist?: UpstreamAllowlist) {
+export async function view(row: Row, broker: string | null, labels: ScopeLabels = parseScopeLabels(null), allowlist?: UpstreamAllowlist, toolPolicy?: ToolPolicy) {
   const list = allowlist === undefined ? await upstreamAllowlistForUserId(row.userId) : allowlist;
+  const policy = toolPolicy === undefined ? await toolPolicyForUserId(row.userId) : toolPolicy;
   const base = {
     id: row.id,
     // The connector name: the mcpServers key and the mcp__<name>__ tool prefix.
@@ -73,6 +79,10 @@ export async function view(row: Row, broker: string | null, labels: ScopeLabels 
     // refuses every call and Settings shows this instead of Connect. API
     // connectors aren't checked.
     blocked: isApiConnector(row) ? null : upstreamRefusal(list, row.upstream),
+    // What the owner's mcp-tool-policy does to its tools (services/mcpToolPolicy.ts
+    // toolsScope): "limited" when the broker refuses some, "blocked" when it
+    // refuses every one, null when the policy leaves them be. Settings says so.
+    toolPolicy: isApiConnector(row) ? null : toolsScope(toolRulesFor(policy, row.upstream)),
     updatedAt: row.updatedAt,
   };
   if (row.authType === 'oauth') {
@@ -116,8 +126,8 @@ export async function view(row: Row, broker: string | null, labels: ScopeLabels 
 
 /** view() for the signed-in user's own connector, with their scope labels and allowlist. */
 async function viewFor(user: FlagUser, row: Row) {
-  const [labels, allowlist] = await Promise.all([scopeLabelsForUser(user), upstreamAllowlistForUser(user)]);
-  return view(row, getMcpBrokerUrl(), labels, allowlist);
+  const [labels, allowlist, policy] = await Promise.all([scopeLabelsForUser(user), upstreamAllowlistForUser(user), toolPolicyForUser(user)]);
+  return view(row, getMcpBrokerUrl(), labels, allowlist, policy);
 }
 
 function authType(raw: unknown): 'static' | 'oauth' {
@@ -128,6 +138,16 @@ function authType(raw: unknown): 'static' | 'oauth' {
 
 function staticAuth(raw: unknown): HeaderTemplates {
   return validateHeaderTemplates((raw as { headers?: unknown } | undefined)?.headers);
+}
+
+/** A stored row's templates, or null when it was written under rules it no longer meets (the broker refuses it anyway). */
+function storedTemplates(raw: unknown): HeaderTemplates | null {
+  try {
+    return validateHeaderTemplates(raw);
+  } catch (err) {
+    if (err instanceof McpConnectorError) return null;
+    throw err;
+  }
 }
 
 function termagUrlOrFail(): string {
@@ -272,11 +292,13 @@ export function mcpConnectorsRouter(): Router {
   router.get('/', asyncHandler(async (req, res) => {
     const broker = getMcpBrokerUrl();
     const rows = await listConnectors(req.user!.id);
-    const [labels, catalog, allowlist] = await Promise.all([scopeLabelsForUser(req.user!), fullCatalog(req.user!), upstreamAllowlistForUser(req.user!)]);
+    const [labels, catalog, allowlist, policy] = await Promise.all([
+      scopeLabelsForUser(req.user!), fullCatalog(req.user!), upstreamAllowlistForUser(req.user!), toolPolicyForUser(req.user!),
+    ]);
     res.json({
       available: broker !== null,
       storeAvailable: getCredentialStoreConfig() !== null,
-      connectors: await Promise.all(rows.map(r => view(r, broker, labels, allowlist))),
+      connectors: await Promise.all(rows.map(r => view(r, broker, labels, allowlist, policy))),
       // The orchestrator's servers this user hasn't connected yet and may
       // (catalogEntryAllowed), which Settings offers under "Available to connect".
       // Once the user has a connector for a server's URL, it is one of their
@@ -366,6 +388,7 @@ export function mcpConnectorsRouter(): Router {
       const headers = staticAuth(req.body?.auth);
       const patch = validateSecretsPatch(req.body?.secrets);
       const secrets = applySecretsPatch({}, patch);
+      assertRenderedFits(headers, secrets);
       if (Object.keys(secrets).length > 0 && !getCredentialStoreConfig()) {
         res.status(503).json({ error: STORE_OFF });
         return;
@@ -395,7 +418,7 @@ export function mcpConnectorsRouter(): Router {
     const userId = req.user!.id;
     const nonce = stateNonce(req.query.state);
     const row = nonce ? await consumeOAuthState(nonce) : null;
-    if (!row || row.userId !== userId || !verifyState(stateSecret(), String(req.query.state), userId, row.connectorId)) {
+    if (!row || row.userId !== userId || !verifyState(stateSecrets(), String(req.query.state), userId, row.connectorId)) {
       settingsRedirect(res, { error: 'That sign-in link is invalid or has expired; start it again from Settings' });
       return;
     }
@@ -428,7 +451,7 @@ export function mcpConnectorsRouter(): Router {
         return true;
       });
       if (!linked) {
-        await revokeToken(meta, client, tokens, safeOAuthHttp());
+        await revokeAtUpstream(userId, meta, client, tokens);
         back({ server, error: 'This server was unlinked or registered again while you signed in; start it again from Settings' });
         return;
       }
@@ -487,14 +510,21 @@ export function mcpConnectorsRouter(): Router {
       if (existing.authType === 'static') {
         if (req.body?.auth !== undefined) data.headerTemplates = staticAuth(req.body.auth);
         const patch = validateSecretsPatch(req.body?.secrets);
-        if (Object.keys(patch).length > 0) {
-          if (!getCredentialStoreConfig()) {
-            res.status(503).json({ error: STORE_OFF });
-            return;
-          }
+        if (Object.keys(patch).length > 0 && !getCredentialStoreConfig()) {
+          res.status(503).json({ error: STORE_OFF });
+          return;
+        }
+        if (req.body?.auth !== undefined || Object.keys(patch).length > 0) {
+          // Before anything is written: headers the broker would refuse as too
+          // long on every request are refused here.
           const before = await readConnectorSecrets(userId, existing.id);
-          await writeConnectorSecrets(userId, existing.id, applySecretsPatch(before, patch));
-          previousSecrets = before;
+          const merged = applySecretsPatch(before, patch);
+          const templates = data.headerTemplates ?? storedTemplates(existing.headerTemplates);
+          if (templates) assertRenderedFits(templates, merged);
+          if (Object.keys(patch).length > 0) {
+            await writeConnectorSecrets(userId, existing.id, merged);
+            previousSecrets = before;
+          }
         }
       }
       let row = existing;
@@ -502,7 +532,7 @@ export function mcpConnectorsRouter(): Router {
         const { row: moved, dropped } = await updateConnectorDroppingOAuth(userId, existing.id, data);
         row = moved;
         const oldMeta = existing.oauthMetadata as unknown as DiscoveredOAuth | null;
-        if (dropped?.client && dropped.tokens && oldMeta) await revokeToken(oldMeta, dropped.client, dropped.tokens, safeOAuthHttp());
+        if (dropped?.client && dropped.tokens && oldMeta) await revokeAtUpstream(userId, oldMeta, dropped.client, dropped.tokens);
       } else if (Object.keys(data).length > 0) {
         try {
           row = await prisma.mcpConnector.update({ where: { id: existing.id }, data, select: CONNECTOR_SELECT });
@@ -563,7 +593,7 @@ export function mcpConnectorsRouter(): Router {
     }
     // Checked before the callback uses up the pending sign-in, so a wrong
     // address can be followed by the right one.
-    if (!verifyState(stateSecret(), pasted.query.state, userId, connector.id)) {
+    if (!verifyState(stateSecrets(), pasted.query.state, userId, connector.id)) {
       back({ server, error: "That address is not from this server's sign-in. Copy the address from the tab where you signed in to it, or start again with Link" });
       return;
     }

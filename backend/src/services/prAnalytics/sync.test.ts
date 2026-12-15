@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { syncRepo, searchSync, pauseBelow, prCommitShas, SEARCH_CAP, type PrNode, type Page, type SearchNode, type SearchPage, type SyncState } from './sync';
+import { syncRepo, searchSync, pauseBelow, pauseBelowCurrent, prCommitShas, SEARCH_CAP, type PrNode, type Page, type SearchNode, type SearchPage, type SyncState } from './sync';
 
 const node = (n: number, updatedAt: string): PrNode => ({
   id: `pr${n}`, number: n, state: 'MERGED', isDraft: false, createdAt: updatedAt, updatedAt, mergedAt: updatedAt, closedAt: updatedAt,
@@ -169,6 +169,27 @@ describe('searchSync', () => {
     const r = await searchSync(10, { fetchPage: a => search.fetchPage(a), write: s.write, include, shouldPause: () => false });
     expect(r).toEqual({ pages: 1, written: 0, paused: false, complete: false, overCap: true, cursor: null });
     expect(s.seen).toEqual([]);
+  });
+});
+
+describe('pauseBelowCurrent', () => {
+  const now = Date.parse('2026-12-02T12:00:00Z');
+  const low = (resetAt: string) => ({ remaining: 10, limit: 5000, resetAt });
+  const high = { remaining: 4900, limit: 5000, resetAt: '2026-12-02T12:30:00Z' };
+
+  it("heeds an earlier request's low rate while its window is open", () => {
+    expect(pauseBelowCurrent(0.6, () => low('2026-12-02T12:10:00Z'), () => now)(null)).toBe(true);
+  });
+
+  it('reads after the reset, though the last rate seen was low', () => {
+    // A tick after a rate-limit pause: the module still holds the low numbers from before the reset.
+    expect(pauseBelowCurrent(0.6, () => low('2026-12-02T11:59:00Z'), () => now)(null)).toBe(false);
+    expect(pauseBelowCurrent(0.6, () => null, () => now)(null)).toBe(false);
+  });
+
+  it('goes by its own requests once it has made one', () => {
+    expect(pauseBelowCurrent(0.6, () => low('2026-12-02T12:10:00Z'), () => now)(high)).toBe(false);
+    expect(pauseBelowCurrent(0.6, () => null, () => now)(low('2026-12-02T12:10:00Z'))).toBe(true);
   });
 });
 

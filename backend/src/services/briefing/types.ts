@@ -138,6 +138,12 @@ export interface LedgerTotals {
   switches: number;
   waitingNow: number;
   prsNeedingAttention: number;
+  /**
+   * Unread parts whose rows can reach an attention lane (authored, review, branches: routes/prs.ts
+   * `incomplete`), when `prsNeedingAttention` is a floor rather than the whole count. Absent when
+   * none of those was unread; a missed merged search is not included (it costs no attention lane).
+   */
+  prsIncomplete?: string[];
   keptCheckouts: number;
   offlineBoxes: number;
 }

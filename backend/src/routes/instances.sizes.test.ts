@@ -11,7 +11,7 @@ import type { AddressInfo } from 'net';
 
 // box-default-size per user id, else off ("").
 const flag = vi.hoisted(() => ({ byUser: {} as Record<string, string> }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async (_key: string, _user: unknown, fallback: boolean) => fallback),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: boolean) => fallback),
   stringVariation: vi.fn(async (key: string, user: { id: string }, fallback: string) =>

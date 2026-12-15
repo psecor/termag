@@ -21,8 +21,7 @@ function makeDeps(over: Partial<PushRouteDeps> = {}) {
     remove: vi.fn<PushRouteStore['remove']>(async () => 1),
   };
   const send = vi.fn<PushRouteDeps['send']>(async () => ({ sent: 2, failed: 1, removed: 1 }));
-  const phoneChat = vi.fn<PushRouteDeps['phoneChat']>(async () => false);
-  return { store, send, phoneChat, vapid: () => VAPID, baseUrl: () => 'https://example.com/termag', ...over };
+  return { store, send, vapid: () => VAPID, baseUrl: () => 'https://example.com/termag', ...over };
 }
 
 describe('GET /config', () => {
@@ -101,25 +100,14 @@ describe('POST /test', () => {
   it("sends the test notification to the caller's devices and reports sent/failed", async () => {
     const d = makeDeps();
     expect(await sendTest(USER, d)).toEqual({ status: 200, body: { sent: 2, failed: 1 } });
-    expect(d.phoneChat).toHaveBeenCalledWith(USER);
     expect(d.send).toHaveBeenCalledWith('u1', {
       web_push: 8030,
       mutable: true,
       notification: {
-        title: 'termag', body: 'Notifications are on for this device', navigate: 'https://example.com/termag/m', tag: 'termag-test',
+        title: 'termag', body: 'Notifications are on for this device', navigate: 'https://example.com/termag/', tag: 'termag-test',
         data: { key: 'termag-test' },
       },
     });
-  });
-  it('opens the chat with chat-phone-home-enabled on for the caller', async () => {
-    const d = makeDeps({ phoneChat: vi.fn(async () => true) });
-    await sendTest(USER, d);
-    expect(d.send.mock.calls[0][1].notification.navigate).toBe('https://example.com/termag/chat');
-  });
-  it('opens the phone inbox when the flag cannot be read', async () => {
-    const d = makeDeps({ phoneChat: vi.fn(async () => { throw new Error('ld down'); }) });
-    expect((await sendTest(USER, d)).status).toBe(200);
-    expect(d.send.mock.calls[0][1].notification.navigate).toBe('https://example.com/termag/m');
   });
   it('is a 409 with push off', async () => {
     const d = makeDeps({ vapid: () => null });

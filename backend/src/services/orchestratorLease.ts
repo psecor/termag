@@ -10,15 +10,38 @@
  * was displaced and drains. A draining process takes the lease back once the
  * holder has been silent for `staleMs`, so blue resumes if green dies.
  *
+ * Each takeover is recorded as planned or unplanned (services/orchestratorTakeover.ts):
+ * a displaced holder marks the row `releasedBy` on the heartbeat that finds it
+ * displaced, and the new holder waits for that mark until the previous
+ * holder's heartbeat goes stale. No mark by then means the previous host
+ * vanished (died, or an ELB health-check replacement) rather than drained.
+ *
  * Opt-in because a second backend on the same database (the orchestrator's
  * read-only mirror) must never displace the real one.
  */
 import { hostname } from 'os';
 import { randomUUID } from 'crypto';
+import { recordTakeoverMetric, takeoverLogLine, type TakeoverRecord, type TakeoverVia } from './orchestratorTakeover';
 
 export const LEASE_ID = 'orchestrator';
 
 export type LeaseRole = 'serving' | 'draining';
+
+/** The lease row as it stands. */
+export interface LeaseHolder {
+  holderId: string;
+  label: string;
+  heartbeatAt: Date;
+  /** The holder displaced from this row that has seen it and drains; reset by every claim. */
+  releasedBy: string | null;
+}
+
+/** What a claim did: whether it holds the lease, and who it displaced if so. */
+export interface ClaimResult {
+  taken: boolean;
+  /** The holder the claim displaced, from the row it actually took. */
+  displaced: LeaseHolder | null;
+}
 
 /**
  * `claimedAt` on the row is the holder process's start time, whenever it
@@ -31,13 +54,22 @@ export interface LeaseStore {
   /** Extend it; false when another process holds it now. */
   heartbeat(holderId: string, now: Date): Promise<boolean>;
   /** Take it only if its holder last beat before `staleBefore` (or nobody holds it). */
-  reclaimIfStale(holderId: string, label: string, now: Date, staleBefore: Date, startedAt: Date): Promise<boolean>;
+  reclaimIfStale(holderId: string, label: string, now: Date, staleBefore: Date, startedAt: Date): Promise<ClaimResult>;
   /**
    * Take it only if its holder claimed it before `startedAt` (or nobody holds
    * it): the claim a process makes on start, retried after a failed one, so a
    * process that started later keeps it.
    */
-  claimIfOlder(holderId: string, label: string, now: Date, startedAt: Date): Promise<boolean>;
+  claimIfOlder(holderId: string, label: string, now: Date, startedAt: Date): Promise<ClaimResult>;
+  /** The row, or null when nobody holds it. */
+  current(): Promise<LeaseHolder | null>;
+  /**
+   * `holderId` was displaced and drains: mark the row's current holder's
+   * `releasedBy` with it, if that holder displaced `holderId` (a
+   * compare-and-set). True when the mark is there; false when a later claim
+   * has replaced the holder, so the mark is no longer evidence for anyone.
+   */
+  release(holderId: string): Promise<boolean>;
 }
 
 export interface LeaseConfig {
@@ -82,6 +114,17 @@ export interface LeaseOptions {
   onDrain: () => void;
   now?: () => Date;
   log?: (msg: string) => void;
+  /** The takeover metric; the default records it on the delta meter. */
+  recordTakeover?: (r: TakeoverRecord) => void;
+}
+
+/** A takeover from a holder that was alive when it happened, waiting for that holder's drain mark. */
+interface PendingTakeover {
+  previous: LeaseHolder;
+  via: TakeoverVia;
+  at: Date;
+  /** The previous holder's silence at the takeover. */
+  silenceMs: number;
 }
 
 export class OrchestratorLease {
@@ -91,6 +134,9 @@ export class OrchestratorLease {
   private startedAt = new Date(0);
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private pending: PendingTakeover | null = null;
+  /** A drain mark whose write failed, retried each tick while draining. */
+  private releasePending = false;
   private readonly now: () => Date;
   private readonly log: (msg: string) => void;
 
@@ -115,9 +161,11 @@ export class OrchestratorLease {
       // Not an unconditional write: a claim that lands late must not take
       // the lease from a process that started after this one and already
       // holds it.
-      held = await this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, this.startedAt, this.startedAt);
+      held = await this.takeOver('start', this.startedAt,
+        () => this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, this.startedAt, this.startedAt));
       this.claimed = held;
       this.log(held ? `claimed by ${this.opts.label}` : 'a newer orchestrator already holds the lease; draining');
+      this.recordIfExpired();
     } catch (err) {
       this.log(`claim failed, serving anyway: ${(err as Error).message}`);
     }
@@ -143,7 +191,7 @@ export class OrchestratorLease {
         // makes on start, which only a process that started later can refuse.
         const held = await (this.claimed
           ? this.opts.store.heartbeat(this.opts.holderId, now)
-          : this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, now, this.startedAt)
+          : this.takeOver('retry', now, () => this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, now, this.startedAt))
         ).catch((err: Error) => {
           this.log(`${this.claimed ? 'heartbeat' : 'claim'} failed: ${err.message}`);
           return null;
@@ -152,29 +200,116 @@ export class OrchestratorLease {
         if (held && !this.claimed) {
           this.claimed = true;
           this.log(`claimed by ${this.opts.label} after a failed first try`);
+          this.recordIfExpired();
         }
         if (!held) {
           this.log('displaced by a newer orchestrator; draining');
+          if (this.pending) {
+            this.log(`displaced before the takeover from "${this.pending.previous.label}" could be classified; not recorded`);
+            this.pending = null;
+          }
           this.become('draining');
+          // The mark that makes the new holder's takeover a planned one; a
+          // failed write is retried by the draining branch below.
+          this.releasePending = true;
+          await this.markReleased();
+          return;
         }
+        await this.settlePending(now);
       } else {
         // Draining, either displaced by a newer process or refused on start.
+        // A drain mark that failed earlier is retried here, so a database
+        // blip does not turn the handover into an unplanned takeover.
+        await this.markReleased();
         // Newest wins here too: take the lease from a holder that started
         // before this process (an older process that won a claim race), or
         // from one that has gone silent.
         const staleBefore = new Date(now.getTime() - this.opts.config.staleMs);
-        const taken = await this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, now, this.startedAt)
-          .then(ok => ok || this.opts.store.reclaimIfStale(this.opts.holderId, this.opts.label, now, staleBefore, this.startedAt))
-          .catch(() => false);
+        const taken = await this.takeOver('failover', now, async () => {
+          const claimed = await this.opts.store.claimIfOlder(this.opts.holderId, this.opts.label, now, this.startedAt);
+          return claimed.taken ? claimed : this.opts.store.reclaimIfStale(this.opts.holderId, this.opts.label, now, staleBefore, this.startedAt);
+        }).catch(() => false);
         if (taken) {
           this.claimed = true;
+          // Holding the lease again, the old displacement's mark is moot.
+          this.releasePending = false;
           this.log(`the holder went silent for ${this.opts.config.staleMs / 1000}s; ${this.opts.label} serves again`);
+          this.recordIfExpired();
           this.become('serving');
         }
       }
     } finally {
       this.ticking = false;
     }
+  }
+
+  /**
+   * Write a displaced holder's drain mark, retried on every tick while
+   * draining after a failed write. The store's compare-and-set only accepts
+   * the mark from the holder the current one displaced, so a mark this
+   * process can no longer make (a later claim moved the row on) is dropped.
+   */
+  private async markReleased(): Promise<void> {
+    if (!this.releasePending) return;
+    try {
+      await this.opts.store.release(this.opts.holderId);
+      this.releasePending = false;
+    } catch (err) {
+      this.log(`drain mark failed, will retry: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Run a claim, and when it takes the lease from another holder, note the
+   * takeover. It is recorded unplanned right after the claim's own log line
+   * if that holder's lease had already expired (recordIfExpired), else once
+   * its drain mark lands or its heartbeat goes stale (settlePending).
+   * The claim reports the holder it displaced, the same one `release` accepts
+   * the drain mark from: a snapshot read before the claim could name a holder
+   * an intervening claim had already replaced.
+   */
+  private async takeOver(via: TakeoverVia, now: Date, claim: () => Promise<ClaimResult>): Promise<boolean> {
+    const result = await claim();
+    const previous = result.displaced;
+    if (!result.taken || !previous || previous.holderId === this.opts.holderId) return result.taken;
+    this.pending = { previous, via, at: now, silenceMs: Math.max(0, now.getTime() - previous.heartbeatAt.getTime()) };
+    return true;
+  }
+
+  /** A pending takeover whose previous holder's lease had already expired: unplanned, nothing to wait for. */
+  private recordIfExpired(): boolean {
+    const p = this.pending;
+    if (!p || p.silenceMs < this.opts.config.staleMs) return false;
+    this.pending = null;
+    this.emitTakeover({ kind: 'unplanned', via: p.via, previous: p.previous, silenceMs: p.silenceMs });
+    return true;
+  }
+
+  /** While serving: decide a pending takeover once the previous holder marks its drain, or its heartbeat goes stale without one. */
+  private async settlePending(now: Date): Promise<void> {
+    const p = this.pending;
+    if (!p || this.recordIfExpired()) return;
+    const row = await this.opts.store.current().catch(() => undefined);
+    if (row === undefined) return;
+    const { silenceMs } = p;
+    if (row?.holderId === this.opts.holderId && row.releasedBy === p.previous.holderId) {
+      this.pending = null;
+      this.emitTakeover({ kind: 'planned', via: p.via, previous: p.previous, silenceMs, decidedAfterMs: now.getTime() - p.at.getTime() });
+    } else if (now.getTime() - p.previous.heartbeatAt.getTime() >= this.opts.config.staleMs) {
+      this.pending = null;
+      this.emitTakeover({ kind: 'unplanned', via: p.via, previous: p.previous, silenceMs, decidedAfterMs: now.getTime() - p.at.getTime() });
+    }
+  }
+
+  private emitTakeover(t: { kind: TakeoverRecord['kind']; via: TakeoverVia; previous: LeaseHolder; silenceMs: number; decidedAfterMs?: number }): void {
+    const record: TakeoverRecord = {
+      kind: t.kind, via: t.via, label: this.opts.label,
+      previousHolderId: t.previous.holderId, previousLabel: t.previous.label,
+      silenceMs: t.silenceMs, expiredMs: Math.max(0, t.silenceMs - this.opts.config.staleMs),
+      ...(t.decidedAfterMs === undefined ? {} : { decidedAfterMs: t.decidedAfterMs }),
+    };
+    try { this.log(takeoverLogLine(record)); } catch { /* nothing to do */ }
+    (this.opts.recordTakeover ?? recordTakeoverMetric)(record);
   }
 
   private become(role: LeaseRole): void {

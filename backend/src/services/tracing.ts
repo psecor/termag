@@ -35,6 +35,8 @@ import { DeferredTraceExporter } from './tracing/exporter';
 import { PgPoolContextInstrumentation } from './tracing/pgPoolContext';
 import { CredentialedParentPropagator } from './tracing/propagator';
 import { KillSwitchSampler } from './tracing/sampler';
+import { githubResponseHook } from './tracing/githubSpans';
+import { ExpectedAwsErrorProcessor } from './tracing/awsSpans';
 import { ErrorDescriptionProcessor, ScrubbingExporter } from './tracing/scrub';
 import { initTracingState, markTracingRegistered, tracingEnvFromEnv, tracingSource } from './tracing/state';
 
@@ -90,7 +92,10 @@ export function initTracing(env: NodeJS.ProcessEnv = process.env): boolean {
       resource: otelResource(env),
       sampler: new KillSwitchSampler(),
       spanProcessors: [
-        new ErrorDescriptionProcessor(),
+        // TERMAG_TRACING_ERROR_TEXT=off: exception messages are the type and code alone.
+        new ErrorDescriptionProcessor({ text: env.TERMAG_TRACING_ERROR_TEXT !== 'off' }),
+        // After ErrorDescriptionProcessor, so its wrappers wrap that one's (tracing/awsSpans.ts).
+        new ExpectedAwsErrorProcessor(),
         new TraceBufferProcessor({
           basePath,
           next: new BatchSpanProcessor(exporter, {
@@ -124,7 +129,12 @@ export function initTracing(env: NodeJS.ProcessEnv = process.env): boolean {
         // With connect spans off, pg's instrumentation leaves a queued connect
         // callback in the releaser's context; this binds it to the caller's.
         new PgPoolContextInstrumentation(),
-        new UndiciInstrumentation({ requireParentforSpans: true, ignoreRequestHook: (req) => req.origin.includes(IMDS_HOST) }),
+        new UndiciInstrumentation({
+          requireParentforSpans: true,
+          ignoreRequestHook: (req) => req.origin.includes(IMDS_HOST),
+          // GitHub's rate-limit headers on its spans (tracing/githubSpans.ts).
+          responseHook: githubResponseHook,
+        }),
         new AwsInstrumentation({ suppressInternalInstrumentation: true }),
       ],
     });

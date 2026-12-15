@@ -36,7 +36,7 @@ vi.mock('@aws-sdk/client-ec2', () => {
   };
 });
 vi.mock('./boxProvisioner', () => ({ getBoxConfig: () => ({ region: 'us-east-2' }), awsClientConfig: () => ({ region: 'us-east-2' }) }));
-vi.mock('./featureFlags', () => ({ boolVariation: async () => false }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: async () => false }));
 // A finished grow records the new size on the box (Instance.diskGiB).
 const instanceUpdates: Array<{ where: any; data: any }> = [];
 vi.mock('../db', () => ({ prisma: { instance: { update: async (a: any) => { instanceUpdates.push(a); return {}; } } } }));
@@ -49,6 +49,9 @@ vi.mock('./boxEvents', () => ({
   advanceBoxEvent: async (id: string, phase: string) => Object.assign(boxEvents.find(e => e.id === id)!, { phase }),
   finishBoxEvent: async (id: string, o: any) => Object.assign(boxEvents.find(e => e.id === id)!, { phase: o.phase, error: o.error ?? null, finishedAt: new Date(), detail: { ...boxEvents.find(e => e.id === id)!.detail, ...o.detail } }),
 }));
+
+const productEvents: Array<{ name: string; ctx: any; detail: any }> = [];
+vi.mock('./productEvents', () => ({ recordProductEvent: (name: string, ctx: unknown, detail: unknown) => { productEvents.push({ name, ctx, detail }); } }));
 
 const agent = {
   capabilities: ['disk-grow-v1'] as string[] | null,
@@ -66,7 +69,7 @@ vi.mock('./agentRegistry', () => ({
 
 const {
   cooldownRefusal, describeRootVolume, diskView, growErrorMessage, growRefusal, growRunning, lastGrow, OWNER_MAX_GB, parseGrowBody, parseOwnerGrowBody,
-  reserveGrow, resetGrowsForTests, startGrow, waitForGrow,
+  diskGrowState, reserveGrow, resetGrowsForTests, startGrow, waitForGrow,
 } = await import('./boxDisk');
 
 const box = { id: 'inst_1', kind: 'ec2', status: 'ready', ec2InstanceId: 'i-0abc', region: null };
@@ -82,6 +85,7 @@ beforeEach(() => {
   Object.assign(agent, { capabilities: ['disk-grow-v1'], replies: [{ ok: true, partition: 'grown', beforeGb: 148, afterGb: 297 }], calls: 0 });
   resetGrowsForTests();
   instanceUpdates.length = 0;
+  productEvents.length = 0;
 });
 
 describe('growRefusal', () => {
@@ -191,18 +195,71 @@ describe('startGrow', () => {
     await startGrow(box, volume, 304, 'admin1', fast);
     expect(await settled('inst_1')).toMatchObject({ state: 'failed', detail: expect.stringMatching(/modification failed/) });
     expect(agent.calls).toBe(0);
+    expect(productEvents).toEqual([{ name: 'box.disk.grow', ctx: expect.anything(), detail: expect.objectContaining({ outcome: 'failed', failedAt: 'modifying', fsAttempts: 0, noSpaceAttempts: 0 }) }]);
   });
 
-  it('records the agent’s error', async () => {
+  it('records the agent’s error, at once when it is not about space', async () => {
     agent.replies = [{ ok: false, error: 'growpart: FAILED' }];
     await startGrow(box, volume, 304, 'admin1', fast);
     expect(await settled('inst_1')).toMatchObject({ state: 'failed', detail: 'growpart: FAILED' });
+    expect(agent.calls).toBe(1);
+  });
+
+  it('tries a full root again within the settle, and finishes once a later try grows it', async () => {
+    agent.replies = [
+      { ok: false, noSpace: true, error: "growpart: mkdir: cannot create directory '/tmp/growpart.68050': No space left on device", freed: 'disk-cache trim: finished after 12s: box: bound 20G: …' },
+      { ok: true, partition: 'grown', beforeGb: 148, afterGb: 297 },
+    ];
+    await startGrow(box, volume, 304, 'admin1', fast, 'u1', 'owner');
+    expect(await settled('inst_1')).toMatchObject({ state: 'done', detail: 'file system 148 → 297 GB (partition grown)' });
+    expect(agent.calls).toBe(2);
+    // The rescue shows in observability: done, after one try that found the root full.
+    expect(productEvents).toEqual([{ name: 'box.disk.grow', ctx: { user: 'u1', box: 'inst_1' }, detail: expect.objectContaining({
+      outcome: 'done', failedAt: null, fromGb: 152, toGb: 304, actor: 'owner', fsAttempts: 2, noSpaceAttempts: 1,
+    }) }]);
+  });
+
+  it('a root still full after every try fails with what to do, and what the box said', async () => {
+    agent.replies = [{ ok: false, noSpace: true, error: 'resize2fs: No space left on device While trying to add group #1200' }];
+    await startGrow(box, volume, 304, 'admin1', fast);
+    expect(await settled('inst_1')).toMatchObject({
+      state: 'failed',
+      detail: "the volume is larger, but the box's disk is full, so its file system could not grow into it yet; free a little space on the box (a few MB is enough: `sudo journalctl --vacuum-size=100M` there), then ask again for the same size (`termag box resize <box> --disk 304`) (resize2fs: No space left on device While trying to add group #1200)",
+    });
+    expect(agent.calls).toBe(3);
+    expect(productEvents).toEqual([{ name: 'box.disk.grow', ctx: { user: null, box: 'inst_1' }, detail: expect.objectContaining({
+      outcome: 'failed', failedAt: 'filesystem', actor: 'admin', fsAttempts: 3, noSpaceAttempts: 3,
+    }) }]);
+  });
+
+  it("a full root's failure names the box in the command that finishes it", async () => {
+    agent.replies = [{ ok: false, error: "growpart: mkdir: cannot create directory '/tmp/growpart.68050': No space left on device" }];
+    await startGrow({ ...box, name: 'webapp' }, volume, 304, 'owner1', fast);
+    expect((await settled('inst_1'))?.detail).toContain('`termag box resize webapp --disk 304`');
+  });
+
+  it("reads an older agent's growpart text as a full root too, though it says no noSpace", async () => {
+    agent.replies = [{ ok: false, error: "growpart: mkdir: cannot create directory '/tmp/growpart.68050': No space left on device" }];
+    await startGrow(box, volume, 304, 'admin1', fast);
+    expect(await settled('inst_1')).toMatchObject({ state: 'failed', detail: expect.stringMatching(/^the volume is larger, but the box's disk is full.*\(growpart: mkdir/) });
+    expect(agent.calls).toBe(3);
   });
 
   it('records an agent that went away before the file system step', async () => {
     agent.capabilities = null;
     await startGrow(box, volume, 304, 'admin1', fast);
     expect(await settled('inst_1')).toMatchObject({ state: 'failed', detail: expect.stringMatching(/went away/) });
+    // No ask was sent, so no file-system try is counted.
+    expect(productEvents).toEqual([{ name: 'box.disk.grow', ctx: expect.anything(), detail: expect.objectContaining({ outcome: 'failed', failedAt: 'filesystem', fsAttempts: 0 }) }]);
+  });
+
+  it('counts a full root the agent rescued itself (its own trim, then an ok second try) as a no-space try', async () => {
+    agent.replies = [{ ok: true, partition: 'grown', beforeGb: 148, afterGb: 297, freed: 'disk-cache trim: finished after 12s: box: bound 20G: …' }];
+    await startGrow(box, volume, 304, 'admin1', fast, 'u1', 'owner');
+    expect(await settled('inst_1')).toMatchObject({ state: 'done' });
+    expect(productEvents).toEqual([{ name: 'box.disk.grow', ctx: { user: 'u1', box: 'inst_1' }, detail: expect.objectContaining({
+      outcome: 'done', fsAttempts: 1, noSpaceAttempts: 1,
+    }) }]);
   });
 
   it('throws EC2’s refusal, keeps no in-memory grow, and closes its box_events row failed with the error', async () => {
@@ -258,6 +315,36 @@ describe('owner grows', () => {
     await new Promise(r => setTimeout(r, 5));
     expect(boxEvents[0]).toMatchObject({ kind: 'disk-grow', actorId: 'u-ada', actorRole: 'owner', from: '152 GB', to: '200 GB', phase: 'done' });
     expect(instanceUpdates).toContainEqual({ where: { id: 'inst_1' }, data: { diskGiB: 200 } });
+  });
+
+  it('keeps the new size when the file system step then fails', async () => {
+    instanceUpdates.length = 0;
+    // The agent can't run growpart on a full root: the step fails.
+    agent.replies = [{ ok: false, error: 'no space left on device' } as any];
+    await startGrow({ ...box, name: 'olive' }, volume, 300, 'blake', fast, 'u-blake', 'owner');
+    expect(await settled('inst_1')).toMatchObject({ state: 'failed', detail: 'no space left on device' });
+    await new Promise(r => setTimeout(r, 5));
+    // Recorded when EC2 accepted it, and never put back or cleared by the failure.
+    expect(instanceUpdates).toEqual([{ where: { id: 'inst_1' }, data: { diskGiB: 300 } }]);
+  });
+
+  it('puts the old size back when EBS reports the modification failed', async () => {
+    instanceUpdates.length = 0;
+    ec2.states = ['failed'];
+    await startGrow({ ...box, name: 'olive' }, volume, 300, 'blake', fast, 'u-blake', 'owner');
+    expect(await settled('inst_1')).toMatchObject({ state: 'failed' });
+    await new Promise(r => setTimeout(r, 5));
+    expect(instanceUpdates).toEqual([{ where: { id: 'inst_1' }, data: { diskGiB: 300 } }, { where: { id: 'inst_1' }, data: { diskGiB: 152 } }]);
+  });
+
+  it('diskGrowState: running while a grow runs; unfinished when the volume grew and the file system step failed; else null', () => {
+    const row = (over: Record<string, unknown>) => ({ phase: 'failed', startedAt: new Date(now - 60_000), finishedAt: new Date(now - 30_000), error: 'no space left', detail: { toGb: 300 }, ...over });
+    expect(diskGrowState(null, 300, now)).toBeNull();
+    expect(diskGrowState(row({ phase: 'filesystem', finishedAt: null, error: null }), 300, now)).toEqual({ state: 'running', toGb: 300, error: null });
+    expect(diskGrowState(row({}), 300, now)).toEqual({ state: 'unfinished', toGb: 300, error: 'no space left' });
+    // Failed before the volume changed, so the record is not at the grow's size: nothing is unfinished.
+    expect(diskGrowState(row({}), 152, now)).toBeNull();
+    expect(diskGrowState(row({ phase: 'done', error: null }), 300, now)).toBeNull();
   });
 
   it('waitForGrow resolves once the box’s grow has finished, and at once when none runs', async () => {

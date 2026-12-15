@@ -605,11 +605,14 @@ export interface PrHead {
   sameRepo: boolean;
   /** The PR's head commit: the box checks that origin's pull/<n>/head is this one. */
   headOid: string;
+  /** The PR's title and its author's login, for a review session's title (services/reviewSessionTitle.ts). */
+  title?: string | null;
+  author?: string | null;
 }
 
 const PR_HEAD = `query PrHead($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefName headRefOid isCrossRepository
+    state headRefName headRefOid isCrossRepository title author { login }
   } }
 }`;
 
@@ -617,7 +620,64 @@ export async function fetchPrHead(token: string, ref: PrRef, fetchImpl: Fetch = 
   const data = await graphqlRead(token, PR_HEAD, { owner: ref.owner, name: ref.name, number: ref.number }, fetchImpl);
   const pr = data.repository?.pullRequest;
   if (!pr || typeof pr.headRefName !== 'string' || typeof pr.headRefOid !== 'string') throw new GithubApiError('GitHub has no such pull request', 404);
-  return { state: pr.state, branch: pr.headRefName, sameRepo: pr.isCrossRepository !== true, headOid: pr.headRefOid };
+  return {
+    state: pr.state, branch: pr.headRefName, sameRepo: pr.isCrossRepository !== true, headOid: pr.headRefOid,
+    title: typeof pr.title === 'string' ? pr.title : null, author: typeof pr.author?.login === 'string' ? pr.author.login : null,
+  };
+}
+
+// ── Whether a review chat may run with no prompts ─
+
+/** Why a review chat can't run with no prompts: a fork's PR, an author without write access, or GitHub couldn't say. */
+export type ReviewBypassRefusal = 'fork' | 'no-write' | 'unknown';
+export type ReviewBypassCheck = { ok: true; author: string; headRef: string; repo: string } | { ok: false; reason: ReviewBypassRefusal; error: string };
+
+const REVIEW_BYPASS_FACTS = `query ReviewBypass($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    isCrossRepository headRefName author { login } headRepository { nameWithOwner } baseRepository { nameWithOwner }
+  } }
+}`;
+/** The repository roles that can write: what a PR's author needs for its review chat to run with no prompts. */
+const WRITE_ROLES = new Set(['admin', 'maintain', 'write']);
+
+/**
+ * the rule: a review chat runs with no prompts only on a PR whose author has write access to the
+ * repository, and never on one from a fork. Asked of GitHub as the person: the PR's head repository against its
+ * base (any difference, or none named, is a fork), then the author's own permission on the base repository
+ * (GET /repos/{owner}/{repo}/collaborators/{user}/permission: admin, maintain or write). Anything GitHub can't answer
+ * is a refusal: the chat asks instead.
+ */
+export async function checkReviewBypass(token: string, ref: PrRef, fetchImpl: Fetch = fetch): Promise<ReviewBypassCheck> {
+  let pr: Raw | undefined;
+  try {
+    pr = (await graphqlRead(token, REVIEW_BYPASS_FACTS, { owner: ref.owner, name: ref.name, number: ref.number }, fetchImpl)).repository?.pullRequest;
+  } catch {
+    return { ok: false, reason: 'unknown', error: "GitHub couldn't say who wrote the pull request, so the chat asks before running things." };
+  }
+  const head = typeof pr?.headRepository?.nameWithOwner === 'string' ? pr.headRepository.nameWithOwner.toLowerCase() : null;
+  const base = typeof pr?.baseRepository?.nameWithOwner === 'string' ? pr.baseRepository.nameWithOwner.toLowerCase() : null;
+  if (!pr || pr.isCrossRepository !== false || !head || !base || head !== base) {
+    return { ok: false, reason: 'fork', error: "The pull request is from a fork, so the chat always asks before running things." };
+  }
+  const author = typeof pr.author?.login === 'string' && /^[A-Za-z0-9-]{1,39}(\[bot\])?$/.test(pr.author.login) ? pr.author.login : null;
+  if (!author) return { ok: false, reason: 'unknown', error: "GitHub couldn't say who wrote the pull request, so the chat asks before running things." };
+  let perm: { permission?: unknown; role_name?: unknown } | null = null;
+  try {
+    perm = await restRead(token, `${API}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.name)}/collaborators/${encodeURIComponent(author)}/permission`, fetchImpl) as { permission?: unknown; role_name?: unknown };
+  } catch {
+    return { ok: false, reason: 'unknown', error: `GitHub couldn't say whether ${author} can write to ${ref.owner}/${ref.name}, so the chat asks before running things.` };
+  }
+  // `permission` alone: the effective base role (admin, maintain and write report as themselves there). `role_name` is
+  // the assigned role's name, and an org's custom role may be named anything, `write` included (review, #1925).
+  const role = typeof perm?.permission === 'string' ? perm.permission.toLowerCase() : null;
+  if (!role || !WRITE_ROLES.has(role)) {
+    return { ok: false, reason: 'no-write', error: `${author} can't write to ${ref.owner}/${ref.name}, so the chat always asks before running things on their pull request.` };
+  }
+  // The PR's branch, which the box's checkout must be on for the turn to run with no prompts (agent settleTurnMode).
+  const headRef = typeof pr.headRefName === 'string' && pr.headRefName ? pr.headRefName : null;
+  if (!headRef) return { ok: false, reason: 'unknown', error: "GitHub couldn't say which branch the pull request is on, so the chat asks before running things." };
+  // With its base repository, which the box's checkout must be a clone of too (agent onPullRequestBranch).
+  return { ok: true, author, headRef, repo: base };
 }
 
 // ── What decides an automatic preview share (services/previewShareLinks.ts, 4c) ─

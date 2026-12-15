@@ -33,7 +33,7 @@ vi.mock('../db', () => ({
 vi.mock('../middleware/auth', () => ({
   requireAuth: vi.fn((req: Request, _res: Response, next: NextFunction) => { req.user = caller as never; next(); }),
 }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
 vi.mock('../services/statusAudience', () => ({ notifyShareChange: vi.fn() }));
 
 interface RouteLayer { route?: { path: string; methods: Record<string, boolean>; stack: { handle: RequestHandler }[] } }

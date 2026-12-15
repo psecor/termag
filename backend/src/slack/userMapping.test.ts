@@ -6,7 +6,7 @@ const prisma = vi.hoisted(() => ({
 }));
 vi.mock('../db', () => ({ prisma }));
 
-import { clearUserCache, isKnownMiss, resolveTermagUser } from './userMapping';
+import { clearUserCache, isKnownMiss, lookupTermagUser, resolveTermagUser } from './userMapping';
 
 const alice = { id: 'u1', googleEmail: 'alice@example.com', slackUserId: 'U1' };
 const usersInfo = vi.fn();
@@ -28,7 +28,15 @@ describe('resolveTermagUser', () => {
     expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { slackUserId: 'U1' } });
     vi.clearAllMocks();
     expect(await resolveTermagUser('U1', client)).toBe(alice);
-    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).not.toHaveBeenCalledWith({ where: { slackUserId: 'U1' } });
+  });
+
+  it('resolves nobody for a suspended user, even from the cache', async () => {
+    prisma.user.findMany.mockResolvedValue([alice]);
+    expect(await resolveTermagUser('U1', client)).toBe(alice);
+    prisma.user.findUnique.mockResolvedValue({ suspendedAt: new Date() });
+    expect(await resolveTermagUser('U1', client)).toBeNull();
+    expect(await lookupTermagUser('U1', client)).toBe(alice);
   });
 
   it('matches a Slack email that differs from the termag one only in casing', async () => {

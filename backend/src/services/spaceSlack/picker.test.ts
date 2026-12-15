@@ -11,7 +11,7 @@ const ME = 'UME00001';
 
 interface Chan { id: string; name: string; private?: boolean; members: string[]; pageSize?: number; failing?: boolean }
 
-function setup(chans: Chan[], opts: { slackId?: string | null } = {}) {
+function setup(chans: Chan[], opts: { slackId?: string | null; sessionIds?: string[] } = {}) {
   let who: string | null | undefined;
   let clock = 1_000_000;
   const calls: string[] = [];
@@ -41,6 +41,7 @@ function setup(chans: Chan[], opts: { slackId?: string | null } = {}) {
     },
     admin: { async channelsByIds() { return []; } },
     async visibleSpaceName() { return null; },
+    ...(opts.sessionIds ? { sessionChannelIds: async (ids: string[]) => new Set(ids.filter(id => opts.sessionIds!.includes(id))) } : {}),
     now: () => clock,
   };
   const cache = newPickerCache();
@@ -199,5 +200,11 @@ describe('the picker\'s membership checks', () => {
     expect(Object.keys(r)).toEqual(['general']);
     expect(r.general.disabled).toBe('actor_not_in_slack');
     expect(t.calls).toEqual([]);
+  });
+
+  it('a session channel the database holds is disabled whatever its name, like a legacy #proj- one (tech spec §18.11)', async () => {
+    const t = setup([{ id: 'C1', name: 'trm-me-termag', members: [ME] }, { id: 'C2', name: 'proj-me-old', members: [ME] }, { id: 'C3', name: 'pay', members: [ME] }], { sessionIds: ['C1'] });
+    const r = await t.pick();
+    expect([r['trm-me-termag'].disabled, r['proj-me-old'].disabled, r.pay.disabled]).toEqual(['channel_workstream', 'channel_workstream', undefined]);
   });
 });

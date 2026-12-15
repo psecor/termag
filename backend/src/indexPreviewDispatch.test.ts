@@ -25,7 +25,7 @@ describe('index.ts: the preview dispatch comes first', () => {
     const dispatch = at('app.use(previewHost.dispatch);');
     const firstUse = code.indexOf('app.use(');
     expect(firstUse).toBe(dispatch);
-    for (const later of ['app.use(BASE_PATH || \'/\', surfaceMiddleware);', 'app.use(cors(', 'app.use(express.json());', 'app.use(BASE_PATH || \'/\', sessionMiddleware);', 'app.use(BASE_PATH || \'/\', albSessionBridge);']) {
+    for (const later of ['app.use(BASE_PATH || \'/\', surfaceMiddleware);', 'app.use(cors(', 'const globalJson = express.json();', 'app.use(BASE_PATH || \'/\', sessionMiddleware);', 'app.use(BASE_PATH || \'/\', albSessionBridge);']) {
       expect(dispatch, later).toBeLessThan(at(later));
     }
   });

@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { requireAuth, requireRelayToken } from '../middleware/auth';
 import { ChromeWindow } from '../types/index';
+import { asyncHandler } from '../middleware/errors';
 
 
 export function browserRouter(): Router {
@@ -111,11 +112,11 @@ export function browserRouter(): Router {
     }
   };
 
-  router.post('/sync', requireRelayToken, sync);
-  router.get('/snapshot', requireAuth, getSnapshot);
-  router.get('/projects/:projectId/tabs', requireAuth, getTabs);
-  router.post('/projects/:projectId/tabs', requireAuth, saveTabs);
-  router.delete('/projects/:projectId/tabs/:tabId', requireAuth, deleteTab);
+  router.post('/sync', requireRelayToken, asyncHandler(sync));
+  router.get('/snapshot', requireAuth, asyncHandler(getSnapshot));
+  router.get('/projects/:projectId/tabs', requireAuth, asyncHandler(getTabs));
+  router.post('/projects/:projectId/tabs', requireAuth, asyncHandler(saveTabs));
+  router.delete('/projects/:projectId/tabs/:tabId', requireAuth, asyncHandler(deleteTab));
 
   return router;
 }

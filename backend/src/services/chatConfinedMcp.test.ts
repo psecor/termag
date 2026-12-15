@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CATALOG_READ_TOOLS, CHAT_CONFINED_MCP_CAPABILITY, alertsLeaveOwner, automationStaysWithOwner, brokerMcpFor, readToolRules, type AutomationOutputs, type BrokerMcpDeps, type BrokerMcpTarget, type SpaceReaders } from './chatConfinedMcp';
+import { CATALOG_READ_TOOLS, CHAT_CODEX_MCP_CAPABILITY, CHAT_CONFINED_MCP_CAPABILITY, alertsLeaveOwner, automationStaysWithOwner, brokerMcpFor, readToolRules, type AutomationOutputs, type BrokerMcpDeps, type BrokerMcpTarget, type SpaceReaders } from './chatConfinedMcp';
 import { chatResumeClaimPayload, chatSendRpcPayload } from './chatRunner';
 
 const BROKER = 'https://mcp-broker.example.test';
@@ -71,7 +71,7 @@ function deps(over: Partial<BrokerMcpDeps> = {}): BrokerMcpDeps {
 }
 
 const target = (over: Partial<BrokerMcpTarget> = {}): BrokerMcpTarget => ({
-  projectId: 'p1', workstreamId: 'ws1', isOwner: true, ownerId: 'u1', instanceId: 'i1', agentCapabilities: [CHAT_CONFINED_MCP_CAPABILITY], ask: null, engine: 'claude', ...over,
+  projectId: 'p1', workstreamId: 'ws1', isOwner: true, ownerId: 'u1', instanceId: 'i1', agentCapabilities: [CHAT_CONFINED_MCP_CAPABILITY, CHAT_CODEX_MCP_CAPABILITY], ask: null, engine: 'claude', ...over,
 });
 
 describe('brokerMcpFor', () => {
@@ -87,8 +87,20 @@ describe('brokerMcpFor', () => {
     expect(d.connectors).toHaveBeenCalledWith('u1');
   });
 
-  it('anyone else\'s turn on the owner\'s box (a sharee\'s): none, on either engine, without reading the connectors', async () => {
-    for (const engine of ['claude', 'pi'] as const) {
+  it('grants the broker to a full-access Codex owner without the confined-tier flag or Claude read rules', async () => {
+    const codex = target({ engine: 'codex' });
+    const d = deps({ flagOn: async () => false });
+    expect(await brokerMcpFor(codex, d)).toEqual({ connectors: 'owner', broker: BROKER, allow: [], deny: [] });
+    expect(d.catalog).not.toHaveBeenCalled();
+    expect(await brokerMcpFor({ ...codex, agentCapabilities: [CHAT_CONFINED_MCP_CAPABILITY] }, d)).toBeNull();
+    expect(await brokerMcpFor(codex, deps({ automation: async () => outputs({ notifySlack: true }) }))).toBeNull();
+    expect(await brokerMcpFor(codex, deps({ broker: () => null }))).toBeNull();
+    expect(await brokerMcpFor({ ...codex, ask: { threadId: 't' } }, d)).toBeNull();
+    expect(await brokerMcpFor({ ...codex, isOwner: false }, d)).toEqual({ connectors: 'none', broker: BROKER });
+  });
+
+  it('anyone else\'s turn on the owner\'s box gets no connectors, without reading them', async () => {
+    for (const engine of ['claude', 'codex', 'pi'] as const) {
       const d = deps();
       expect(await brokerMcpFor(target({ isOwner: false, engine }), d)).toEqual({ connectors: 'none', broker: BROKER });
       expect(d.connectors).not.toHaveBeenCalled();
@@ -197,6 +209,16 @@ describe('automationStaysWithOwner', () => {
 
 describe('brokerMcpFor: an automation\'s turns', () => {
   const OWNER_FIELD = { connectors: 'owner', broker: BROKER, allow: CATALOG_READ_TOOLS.slack.allow.map(t => `mcp__slack__${t}`), deny: [] };
+
+  it('keeps an interactive Codex chat on an automation project\'s main on its connectors', async () => {
+    // The flag and the exact-read rules belong to a RUN (automationRun); an interactive
+    // Full-access chat on the project's main is not one, even though deps.automation
+    // finds the project's automation record for it (Devin Review and Cursor Bugbot, #2698).
+    const d = deps({ automation: async () => outputs({ spaceNames: [] }), flagOn: async () => false });
+    expect(await brokerMcpFor(target({ engine: 'codex' }), d)).toEqual({ connectors: 'owner', broker: BROKER, allow: [], deny: [] });
+    // It is still the owner's own turn, and a shared automation still gets nothing.
+    expect(await brokerMcpFor(target({ engine: 'codex' }), deps({ automation: async () => outputs({ notifySlack: true }) }))).toBeNull();
+  });
 
   it('when all the run produces stays with the owner: their connectors, as for any other turn of theirs', async () => {
     const d = deps({ automation: vi.fn(async () => outputs()), spaceReaders: vi.fn(async () => readers()) });

@@ -14,12 +14,16 @@ import { applyAskBoxPolicy, openRunnerSessionsWhere } from '../services/boxLifec
 import { countLiveCloudSessions } from '../services/claudeRunnerSpawn';
 import { isBoxProvisioningConfigured } from '../services/boxProvisioner';
 import { powerStateError } from '../services/boxPowerPolicy';
+import { requestOwnerBoxUpdate } from '../services/boxUpdate';
 import type { CliUser } from '../services/cliStore';
 import { prismaCliStore } from '../services/cliStorePrisma';
 import { resolveChatSpaceChoice } from '../services/chatSpace';
 import { createCliWorkstream } from '../services/cliWorkstreams';
 import { T3_CAPABILITY } from '../services/desktopAppFlag';
 import { repoFromOrigin } from '../services/prBranches';
+import { repoKey } from '../services/projectTemplates';
+import { userProjectsEnabled } from '../services/userProjects';
+import { memberOf } from '../services/projectAccess';
 import { projectDirFor } from '../services/tmux';
 import { cliErrorResult, type CliLifecycle } from './cliLifecycle';
 import {
@@ -29,12 +33,45 @@ import {
 import { archiveOwnedProject, createProjectFor, renameOwnedProject, retryCloneFor } from './projects';
 import type { RouteResult } from './routeResult';
 import { ASK_MODEL_OFF_REASON, askModelChoiceOn } from '../services/askModelFlag';
+import { EFFORT_OFF_REASON, effortChoiceOn } from '../services/effortChoice';
+import { FIREWORKS_UNAVAILABLE_CODE, isFireworksAskModel, resolveFireworksAskModel } from '../services/askModel';
+import { fireworksOfferedTo } from '../services/fireworksFlag';
+import { CODEX_CHAT_PROVIDER_ID } from '../services/codexChatModel';
+import { offeredCodexBedrockFor } from '../services/codexModelFlag';
 import { createWorkstreamFor, removeWorkstreamFor } from './workstreams';
 
 export async function fullUser(user: CliUser): Promise<Express.User> {
   const row = await prisma.user.findUnique({ where: { id: user.id } });
   if (!row) throw new Error('User not found');
   return row;
+}
+
+/**
+ * `project create --model fireworks[:<id>]`: the creator's Fireworks model as its full id, from the list the web's
+ * New project form offers them (fireworksOfferedTo, which createProjectFor checks again), or why it can't be.
+ */
+async function projectFireworksModel(
+  user: Express.User, asked: 'fireworks' | `fireworks:${string}`, box: string, modelOff: boolean,
+): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+  const back = 'or leave --model out to start on Claude';
+  if (modelOff) return { ok: false, error: `choosing the model is not on for you on ${box} yet (flag ask-model-choice-enabled); ${back}` };
+  const offered = await fireworksOfferedTo(user);
+  if (!offered) return { ok: false, error: `Fireworks models are not on for you (fireworks-models lists none, or this orchestrator has no Fireworks gateway); ${back}` };
+  const found = resolveFireworksAskModel(asked, offered, box);
+  return found.ok ? { ok: true, id: found.id } : { ok: false, error: found.error };
+}
+
+/**
+ * `project create --model codex:<id>`: one of the GPT models this orchestrator offers Codex's chat
+ * (CODEX_BEDROCK_MODELS), or why not. chat-codex-enabled is createProjectFor's check (403 codex-off).
+ */
+async function projectCodexModel(id: string, box: string, modelOff: boolean, user: Express.User): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+  const back = 'or leave --model out to start on Claude';
+  if (modelOff) return { ok: false, error: `choosing the model is not on for you on ${box} yet (flag ask-model-choice-enabled); ${back}` };
+  const offered = await offeredCodexBedrockFor(user);
+  if (!offered) return { ok: false, error: `this orchestrator offers Codex no GPT model for you; ${back}` };
+  if (!offered.models.some(m => m.id === id)) return { ok: false, error: `${id} is not one of the GPT models Codex is offered with: ${offered.models.map(m => `codex:${m.id}`).join(', ')}` };
+  return { ok: true, id };
 }
 
 async function boxView(userId: string, id: string) {
@@ -118,6 +155,15 @@ function idOf(body: unknown, key?: string): string {
   return obj.id;
 }
 
+/** The default branch a termag project keeps for each of its repositories, by owner/name; none for one the person isn't a member of. */
+async function projectBranches(userId: string, userProjectId: string): Promise<Map<string, string>> {
+  const repos = await prisma.userProjectRepo.findMany({
+    where: { userProjectId, userProject: memberOf(userId) },
+    select: { repoKey: true, defaultBranch: true },
+  });
+  return new Map(repos.flatMap(r => (r.defaultBranch ? [[r.repoKey.toLowerCase(), r.defaultBranch] as const] : [])));
+}
+
 export const prismaCliLifecycle: CliLifecycle = {
   async createBox(user, input, parentInstanceId, createdFor) {
     // Without provisioning, the cookie route hands back a raw token for a
@@ -160,6 +206,7 @@ export const prismaCliLifecycle: CliLifecycle = {
     return box ? box.parentInstanceId : undefined;
   },
 
+  projectBox,
   async liveCloudSessions(user, boxId) {
     const box = await prisma.instance.findFirst({ where: { id: boxId, userId: user.id }, select: { id: true } });
     if (!box) return 0;
@@ -220,6 +267,23 @@ export const prismaCliLifecycle: CliLifecycle = {
     return { status: 202, body: { box: await boxView(user.id, boxId) } };
   },
 
+  async updateBox(user, boxId) {
+    // Another user's box answers 404 like a missing one, the power routes' rule.
+    const instance = await prisma.instance.findUnique({ where: { id: boxId } });
+    if (!instance || instance.userId !== user.id) return { status: 404, body: { error: 'Box not found', code: 'not_found' } };
+    const result = await requestOwnerBoxUpdate(await fullUser(user), instance);
+    // `outdated` is the one refusal the caller cannot act on from the CLI (the
+    // box's agent predates the RPC that would update it), so it gets 501
+    // box_outdated like the t3 routes; a failed RPC is 502 like theirs.
+    const status = result.status === 'outdated' ? 501 : result.status === 'failed' ? 502 : 200;
+    const body: Record<string, unknown> = { ...result };
+    if (status !== 200) {
+      body.code = result.status === 'outdated' ? 'box_outdated' : 'failed';
+      body.error = result.detail; // the message the CLI prints (api.ts reads `error`)
+    }
+    return { status, body };
+  },
+
   async setBoxLifecycle(user, boxId, settings) {
     const result = await setOwnedBoxLifecycle(await fullUser(user), boxId, settings);
     if (result.status !== 200) return cliErrorResult(result);
@@ -275,21 +339,51 @@ export const prismaCliLifecycle: CliLifecycle = {
     return { status: 202, body: { box: await boxView(user.id, boxId), grow: (result.body as { grow: unknown }).grow } };
   },
 
-  async createProject(user, { boxId, name, agent, repoUrl, repoUrls, environment, environmentRepos, createdFor, chatSpace, model: asked }) {
-    // `--model` with ask-model-choice-enabled off for the creator and box: not applied, and the answer says why.
-    const box = asked ? await prisma.instance.findUnique({ where: { id: boxId }, select: { id: true, name: true, kind: true } }) : null;
-    const modelOff = !!asked && !await askModelChoiceOn(await fullUser(user), box);
-    const model = modelOff ? undefined : asked;
+  async createProject(user, { boxId, name, agent, repoUrl, repoUrls, environment, environmentRepos, createdFor, chatSpace, userProjectId, model: asked, effort: askedEffort }) {
+    // `--model` with ask-model-choice-enabled off for the creator and box: a tier is not applied, and the answer says why.
+    // The creator's own box only, as createProjectFor looks it up: a refusal here never names another person's box,
+    // and one that is not theirs gets createProjectFor's own answer, as without --model.
+    const box = asked || askedEffort ? await prisma.instance.findFirst({ where: { id: boxId, userId: user.id }, select: { id: true, name: true, kind: true } }) : null;
+    // `--effort` (services/effortChoice.ts), behind effort-choice-enabled for the creator and box: off, not kept and said
+    // so; on, createProjectFor refuses one the model takes none of. `default` is none. No box of theirs: left out.
+    const effortWanted = askedEffort && askedEffort !== 'default' ? askedEffort : null;
+    const creator = await fullUser(user);
+    const effortOff = !!effortWanted && !!box && !await effortChoiceOn(creator, box);
+    const effort = effortWanted && box && !effortOff ? { effort: effortWanted } : {};
+    const modelOff = !!asked && !await askModelChoiceOn(creator, box);
+    // A Fireworks model is never dropped for Claude: off, or not one of the creator's, is a refusal with the reason.
+    const picked = box && asked && isFireworksAskModel(asked) ? await projectFireworksModel(creator, asked, box.name, modelOff) : null;
+    if (picked && !picked.ok) return { status: 409, body: { error: picked.error, code: FIREWORKS_UNAVAILABLE_CODE } };
+    // A Codex model puts main on Codex's chat; never ignored either, as dropping it would start the chat on Claude.
+    const codex = box && asked?.startsWith('codex:') ? await projectCodexModel(asked.slice('codex:'.length), box.name, modelOff, creator) : null;
+    if (codex && !codex.ok) return { status: 409, body: { error: codex.error, code: 'codex_unavailable' } };
+    // No box of theirs: no model at all, so createProjectFor answers its ownership refusal, as without --model.
+    const choice = picked?.ok ? { backend: 'fireworks', model: picked.id }
+      : codex?.ok ? { provider: CODEX_CHAT_PROVIDER_ID, model: codex.id }
+      : modelOff || !asked || !box ? {} : { model: asked };
     // Several repositories: a multi-repo project (routes/projects.ts createWorkspaceProject), each checkout named by its repository.
     // An environment: its repositories, which createProjectFor reads from it.
     // Held to the checkouts the caller read and was shown (environmentRepos; services/environments.ts withEnvironmentRepos).
+    // A checkout of a termag project starts on the branches the project keeps, as web's New session sends them
+    // (frontend/src/chat/projectPick.ts projectCreateRepos); one it keeps none for, on the repository's own.
+    // Only where createProjectFor reads the project at all (user-projects-enabled), and only from `from`: an
+    // environment's checkouts start on the branches it confirmed.
+    const branches = userProjectId && !environment && await userProjectsEnabled(creator)
+      ? await projectBranches(user.id, userProjectId) : new Map<string, string>();
+    const branchOf = (url: string) => {
+      const branch = branches.get(repoKey(url) ?? '');
+      return branch ? { defaultBranch: branch } : {};
+    };
     const source = environment ? { environment, environmentRepos }
-      : repoUrls?.length ? { repos: repoUrls.map(url => ({ url })) } : { repoUrl };
-    const result = await createProjectFor(await fullUser(user), {
+      : repoUrls?.length ? { repos: repoUrls.map(url => ({ url, ...branchOf(url) })) }
+      : { repoUrl, ...(repoUrl ? branchOf(repoUrl) : {}) };
+    const result = await createProjectFor(creator, {
       // `model`: the tier its main workstream starts on (routes/cliLifecycle.ts parseProjectModel).
-      name, instanceId: boxId, initialAgent: { enabled: true, provider: agent, ...(model ? { model } : {}) }, ...source,
+      name, instanceId: boxId, initialAgent: { enabled: true, provider: agent, ...choice, ...effort }, ...source,
       // Fixed on its main workstream from the insert, as the web form's is (services/chatSpace.ts).
       ...(chatSpace !== undefined ? { chatSpace } : {}),
+      // Checked there: the person's own, live, and holding exactly these repositories.
+      ...(userProjectId ? { userProjectId } : {}),
     });
     if (result.status !== 201 && result.status !== 200) return cliErrorResult(result);
     const restored = (result.body as { restored?: boolean }).restored === true;
@@ -297,9 +391,17 @@ export const prismaCliLifecycle: CliLifecycle = {
     const repos = ((result.body as { repos?: Array<{ name: string; url: string }> }).repos ?? []).map(r => ({ name: r.name, url: r.url }));
     // The model its main workstream really starts on: an un-archived project keeps its agent row, model and all, as it
     // keeps its directory against `from`, so the CLI can say the requested one was not applied (null: the default).
-    const mainModel = asked
-      ? (await prisma.workflow.findFirst({ where: { projectId: idOf(result.body), type: 'agent', workstream: { name: 'main' } }, select: { model: true } }))?.model ?? null
+    // A Fireworks row as `fireworks:<full id>`, as --model names it (an ask's AgentMessage.model does the same).
+    const mainRow = asked || askedEffort
+      ? await prisma.workflow.findFirst({ where: { projectId: idOf(result.body), type: 'agent', workstream: { name: 'main' } }, select: { provider: true, backend: true, model: true, effort: true } })
       : null;
+    // The flag's default (no model stored) is `fireworks`, and a Codex chat is `codex:<id>`, as --model names them.
+    const codexModel = mainRow?.provider === CODEX_CHAT_PROVIDER_ID
+      ? mainRow.model ?? (await offeredCodexBedrockFor(creator))?.defaultModel
+      : null;
+    const mainModel = mainRow?.backend === 'fireworks' ? (mainRow.model ? `fireworks:${mainRow.model}` : 'fireworks')
+      : mainRow?.provider === CODEX_CHAT_PROVIDER_ID ? (codexModel ? `codex:${codexModel}` : null)
+      : mainRow?.model ?? null;
     // An un-archived project keeps its old directory; only a fresh one is cloned.
     return {
       status: result.status,
@@ -311,6 +413,9 @@ export const prismaCliLifecycle: CliLifecycle = {
         ...(asked ? { model: mainModel } : {}),
         // A restore keeps its own model whatever the flag says, so the reason is the restore, not the flag (`model` says which).
         ...(modelOff && !restored ? { modelIgnored: ASK_MODEL_OFF_REASON } : {}),
+        // The effort main's row keeps (null: the model's default), and why an asked one is not it.
+        ...(askedEffort ? { effort: mainRow?.effort ?? null } : {}),
+        ...(effortOff && !restored ? { effortIgnored: EFFORT_OFF_REASON } : {}),
         // An environment's definition warnings (routes/projects.ts), for the CLI to print.
         ...(((result.body as { warnings?: string[] }).warnings ?? []).length ? { warnings: (result.body as { warnings: string[] }).warnings } : {}),
       },
@@ -323,8 +428,8 @@ export const prismaCliLifecycle: CliLifecycle = {
     return { status: 200, body: { project: await projectView(user.id, projectId) } };
   },
 
-  async archiveProject(user, projectId) {
-    const result = await archiveOwnedProject(await fullUser(user), projectId);
+  async archiveProject(user, projectId, boxScope) {
+    const result = await archiveOwnedProject(await fullUser(user), projectId, { boxScope });
     if (result.status !== 200) return cliErrorResult(result);
     return { status: 200, body: { ok: true } };
   },

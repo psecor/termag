@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: an event-based gateway leads to a service task.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       Event based gateway can only be connected to elements of type intermediateCatchEvent -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_event_gateway_to_task" targetNamespace="https://termag/processes/deploy_fail_event_gateway_to_task">
+  <bpmn:process id="deploy_fail_event_gateway_to_task" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" />
+    <bpmn:sequenceFlow id="f2" sourceRef="race" targetRef="merge" />
+    <bpmn:sequenceFlow id="f3" sourceRef="race" targetRef="late" />
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.merge"></bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="late" name="4h"><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f4" sourceRef="merge" targetRef="end" />
+    <bpmn:sequenceFlow id="f5" sourceRef="late" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

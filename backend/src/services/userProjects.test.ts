@@ -7,10 +7,11 @@ import {
   createRepoUrls,
   findUserProjectForRepoSet,
   groupCheckouts,
-  grownRepoSetKeys,
+  grownRepoSetKeys, shrunkRepoSetKeys,
   planAddedUserProjectRepo,
   planNewUserProject,
   planUserProjects,
+  findProjectForCheckout,
   projectNameKey,
   qualifiesForUserProject,
   repoDisplayName,
@@ -249,6 +250,17 @@ describe('the backfill plan', () => {
     const [entry] = planUserProjects([repoCheckout('a', 'https://github.com/o/r')], [named('arch', 'r', 'o/r', { archivedAt: T(1) })]);
     expect([entry.existing, entry.name]).toEqual([null, 'r 2']);
   });
+
+  it("joins the person's personal project for the set before an older team project, and a team project when it's the only one", () => {
+    const team = { ...named('team', 'r', 'o/r', { createdAt: T(0) }), team: true };
+    const mine = named('mine', 'Mine', 'o/r', { createdAt: T(5) });
+    expect(planUserProjects([repoCheckout('a', 'https://github.com/o/r')], [team, mine])[0].existing).toEqual({ id: 'mine', name: 'Mine' });
+    expect(planUserProjects([repoCheckout('a', 'https://github.com/o/r')], [team])[0].existing).toEqual({ id: 'team', name: 'r' });
+    // A team project's own name isn't the person's (theirs is on their member row), so it doesn't push a new one to " 2".
+    expect(planUserProjects([repoCheckout('a', 'https://github.com/o/s')], [team, named('x', 's', 'o/x')])[0].name).toBe('s 2');
+    expect(planUserProjects([repoCheckout('a', 'https://github.com/o/r2')], [{ ...named('t2', 'r2', 'o/t'), team: true }])[0].name).toBe('r2');
+    expect(findProjectForCheckout([team, mine], 'o/r')?.id).toBe('mine');
+  });
 });
 
 describe('a create that names a project', () => {
@@ -363,6 +375,20 @@ describe('planAddedUserProjectRepo (POST /api/user-projects/:id/repos)', () => {
     expect(planAddedUserProjectRepo([], { url: 'https://github.com/a/b', defaultBranch: 'a..b' })).toMatchObject({ ok: false, status: 400 });
     expect(planAddedUserProjectRepo([termag], { url: 'https://github.com/octo/termag' }))
       .toEqual({ ok: false, status: 400, code: 'user_project_invalid', error: 'octo/termag and example-org/termag would both be checked out as termag' });
+  });
+});
+
+describe('shrunkRepoSetKeys', () => {
+  it('takes the repository out of the set and keeps the old set among the former ones', () => {
+    expect(shrunkRepoSetKeys({ repoSetKey: 'example-org/desktop,example-org/termag', formerRepoSetKeys: [] }, 'example-org/desktop'))
+      .toEqual({ repoSetKey: 'example-org/termag', formerRepoSetKeys: ['example-org/desktop,example-org/termag'] });
+  });
+
+  it('may leave no repository; never keeps the empty set, a set twice, or the new set as a former one', () => {
+    expect(shrunkRepoSetKeys({ repoSetKey: 'a/b', formerRepoSetKeys: [] }, 'a/b')).toEqual({ repoSetKey: '', formerRepoSetKeys: ['a/b'] });
+    expect(shrunkRepoSetKeys({ repoSetKey: 'a/b,a/c', formerRepoSetKeys: ['a/b,a/c'] }, 'a/c')).toEqual({ repoSetKey: 'a/b', formerRepoSetKeys: ['a/b,a/c'] });
+    // Added then removed: back on its first set, which isn't a former one any more.
+    expect(shrunkRepoSetKeys({ repoSetKey: 'a/b,a/c', formerRepoSetKeys: ['a/b'] }, 'a/c')).toEqual({ repoSetKey: 'a/b', formerRepoSetKeys: ['a/b,a/c'] });
   });
 });
 

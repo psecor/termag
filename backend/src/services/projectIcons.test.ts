@@ -10,7 +10,6 @@ const png = (w = 32, h = 32) => {
   b.writeUInt32BE(h, 20);
   return b;
 };
-const svg = (body: string, attrs = '') => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"${attrs}>${body}</svg>`);
 
 describe('sniffIcon', () => {
   it('reads the type from the bytes', () => {
@@ -21,8 +20,7 @@ describe('sniffIcon', () => {
     expect(sniffIcon(Buffer.from('RIFF\0\0\0\0WEBPVP8 '))).toBe('image/webp');
   });
 
-  it('is null for anything else, whatever it is called, an SVG included (a later step)', () => {
-    expect(sniffIcon(svg('<path d="M0 0h16v16H0z"/>'))).toBeNull();
+  it('is null for anything else, whatever it is called (an SVG: projectIconSvg.test.ts)', () => {
     expect(sniffIcon(Buffer.from([0, 0, 1, 0, 0, 0]))).toBeNull(); // an ICO with no images
     expect(sniffIcon(Buffer.from('%PDF-1.7'))).toBeNull();
     expect(sniffIcon(Buffer.alloc(0))).toBeNull();
@@ -43,15 +41,27 @@ describe('checkIcon', () => {
     expect(got.ok && got.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('refuses one too big, empty, not an image, or an SVG', () => {
+  it('refuses one too big, empty, or not an image', () => {
     expect(checkIcon(Buffer.concat([png(), Buffer.alloc(ICON_MAX_BYTES)]))).toEqual({ ok: false, error: 'Keep the image to 32 KB' });
     expect(checkIcon(Buffer.alloc(0)).ok).toBe(false);
     expect(checkIcon(Buffer.from('hello')).ok).toBe(false);
-    expect(checkIcon(svg('<path d="M0 0h16v16H0z"/>'))).toEqual({ ok: false, error: 'That is not a PNG, ICO, GIF, JPEG or WebP image' });
+    expect(checkIcon(Buffer.from('<html></html>'))).toEqual({ ok: false, error: 'That is not a PNG, ICO, GIF, JPEG, WebP or SVG image' });
   });
 });
 
 describe('the choice', () => {
+  it('accepts one emoji grapheme and round trips its choice', () => {
+    for (const emoji of ['©', '©️', '®️', '™️', '🚀', '👩‍💻', '🇺🇸', '1️⃣', '❤️', '🏴‍☠️']) {
+      const plan = planIconChoice({ choice: 'emoji', emoji });
+      expect(plan).toEqual({ ok: true, iconChoice: 'emoji', iconId: null, iconEmoji: emoji });
+      if (plan.ok) expect(iconChoiceOf(plan)).toEqual({ choice: 'emoji', emoji, imageId: null });
+    }
+  });
+  it('rejects empty, non-emoji, multiple graphemes and overlong strings', () => {
+    for (const emoji of ['', null, 7, 'hello', '7', '🇺', '🏽', '🚀🚀', ' 🚀', '🚀' + '\u0301'.repeat(64)]) {
+      expect(planIconChoice({ choice: 'emoji', emoji }).ok).toBe(false);
+    }
+  });
   it('reads null, letter and image, and an image that is gone as automatic', () => {
     expect(iconChoiceOf({ iconChoice: null, iconId: null })).toEqual({ choice: 'auto', imageId: null });
     expect(iconChoiceOf({ iconChoice: 'letter', iconId: null })).toEqual({ choice: 'letter', imageId: null });

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Q13's tests and demo: a tier-3 question for the project's editors and owners, with a deadline
+     (the start variable `deadline`, e.g. PT2M) that takes the default "hold". -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_question" targetNamespace="https://termag/processes/question">
+  <bpmn:process id="release" name="Release" isExecutable="true">
+    <bpmn:documentation>Ask the project whether to ship the release. No answer by the deadline holds it.</bpmn:documentation>
+    <bpmn:startEvent id="start" name="Release ready" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="ask_ship" />
+    <bpmn:userTask id="ask_ship" name="Ship this release?" operaton:candidateGroups="editor">
+      <bpmn:documentation>The release candidate passed its checks. Shipping makes it live for everyone.</bpmn:documentation>
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="termag.tier" value="3" />
+        </operaton:properties>
+        <operaton:formData>
+          <operaton:formField id="answer" label="Answer" type="enum">
+            <operaton:value id="ship" name="Ship it" />
+            <operaton:value id="hold" name="Hold it" />
+          </operaton:formField>
+        </operaton:formData>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="deadline" name="Deadline" attachedToRef="ask_ship">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>${deadline}</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_to" sourceRef="deadline" targetRef="default_hold" />
+    <bpmn:intermediateThrowEvent id="default_hold" name="Default: hold">
+      <bpmn:extensionElements><operaton:inputOutput>
+        <operaton:outputParameter name="answer">hold</operaton:outputParameter>
+      </operaton:inputOutput></bpmn:extensionElements>
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default" sourceRef="default_hold" targetRef="end_defaulted" />
+    <bpmn:endEvent id="end_defaulted" name="Held (no answer)" />
+    <bpmn:sequenceFlow id="f2" sourceRef="ask_ship" targetRef="gw" />
+    <bpmn:exclusiveGateway id="gw" name="answer?" />
+    <bpmn:sequenceFlow id="f_ship" sourceRef="gw" targetRef="end_shipped">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'ship'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_hold" sourceRef="gw" targetRef="end_held">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'hold'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:endEvent id="end_shipped" name="Shipped" />
+    <bpmn:endEvent id="end_held" name="Held" />
+  </bpmn:process>
+</bpmn:definitions>

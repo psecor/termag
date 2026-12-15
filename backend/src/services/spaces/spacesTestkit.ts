@@ -277,8 +277,13 @@ export class MemorySpaceStore implements SpaceStore {
     this.eventRows.push({ ...e, id: this.id('ev'), at: new Date() });
   }
 
-  async lastWrite(spaceId: string, path: string) {
-    return this.eventRows.filter(r => r.spaceId === spaceId && r.path === path && (r.action === 'file.put' || r.action === 'file.put.signed')).at(-1) ?? null;
+  async lastWrite(spaceId: string, path: string, opts?: { landedOnly?: boolean }) {
+    return this.eventRows.filter(r => r.spaceId === spaceId && r.path === path
+      && (r.action === 'file.put' || (!opts?.landedOnly && r.action === 'file.put.signed'))).at(-1) ?? null;
+  }
+
+  async eventsOfAction(spaceId: string, action: string) {
+    return this.eventRows.filter(r => r.spaceId === spaceId && r.action === action).map(r => ({ path: r.path ?? null, note: r.note ?? null }));
   }
 
   async lastPutAt(spaceId: string, path: string) {
@@ -410,7 +415,8 @@ export class MemorySpaceObjects implements SpaceObjects {
       const rest = key.slice(prefix.length);
       const slash = rest.indexOf('/');
       if (o.delimiter !== false && slash >= 0) prefixes.add(prefix + rest.slice(0, slash + 1));
-      else files.push({ key, size: this.files.get(key)!.size, modifiedAt: null, etag: `"${key}"` });
+      // The current version's ETag, as S3 lists it (files/copy-to copies exactly the version it listed).
+      else files.push({ key, size: this.files.get(key)!.size, modifiedAt: null, etag: this.etagOf(key) });
     }
     return { prefixes: [...prefixes], files, nextCursor: null };
   }
@@ -444,6 +450,21 @@ export class MemorySpaceObjects implements SpaceObjects {
     const signed: Record<string, string> = condition?.ifMatch ? { 'if-match': condition.ifMatch } : condition?.ifNoneMatch ? { 'if-none-match': condition.ifNoneMatch } : {};
     return { ...this.url('put', key), method: 'PUT', headers: { 'content-type': contentType, ...signed, ...(proof ? { 'x-amz-meta-termag-upload': proof } : {}) } };
   }
+
+  /** Bodies stay in `bodies`, so `read` gives them back; refuses (412) as S3 does when enforceConditions. */
+  async putObject(key: string, body: Buffer, contentType: string, condition: PutCondition | null = null) {
+    this.beforePutObject?.(key);
+    if (condition && this.enforceConditions) {
+      const now = this.etagOf(key);
+      if (condition.ifNoneMatch ? now !== null : now !== condition.ifMatch) throw preconditionFailed();
+    }
+    this.put(key, body.length, contentType);
+    this.bodies.set(key, Buffer.from(body));
+    return { etag: this.etagOf(key), versionId: `v${this.versions.get(key)!.length}` };
+  }
+
+  /** Runs just before putObject checks its condition: a test's way to land a write after the orchestrator's own check. */
+  beforePutObject: ((key: string) => void) | null = null;
 
   async createMultipart(key: string, contentType: string) {
     const id = `up-${++this.uploadSeq}`;
@@ -485,7 +506,13 @@ export class MemorySpaceObjects implements SpaceObjects {
     this.beforeCopyWrite?.(to);
     if (opts.destNew && this.files.has(to)) throw preconditionFailed();
     this.put(to, f.size, f.contentType);
+    const made = this.etagOf(to);
+    this.afterCopyWrite?.(to);
+    return { etag: made };
   }
+
+  /** Runs just after a copy writes its destination: a test's way to land a write before anything reads it back. */
+  afterCopyWrite: ((to: string) => void) | null = null;
 
   async deleteIfMatch(key: string, etag: string): Promise<'deleted' | 'changed' | 'failed'> {
     this.beforeConditionalDelete?.(key);

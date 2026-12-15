@@ -7,10 +7,12 @@
 import { Router } from 'express';
 import { asyncHandler } from '../../middleware/errors';
 import { requireAdminSession } from '../../middleware/admin';
-import { parseRange } from '../../services/admin/range';
+import { calendarDay, MAX_RANGE_DAYS, parseChartTimeZone, parseRange } from '../../services/admin/range';
+import { addDaysToKey } from '../../services/timeZone';
 import { parseConfig, parsePools, parsePrices } from '../../services/admin/spend/config';
 import { boxCostReport } from '../../services/boxCost/report';
 import { getSpendConfig, saveSpendConfig, spendReport, spendTrendReport, TREND_MAX_WEEKS } from '../../services/admin/spend/queries';
+import { reconcileSpend } from '../../services/admin/spend/reconcile';
 
 export function spendRouter(): Router {
   const router = Router();
@@ -29,9 +31,28 @@ export function spendRouter(): Router {
     res.json(await spendTrendReport(weeks));
   }));
 
+  // The ledger against its cross-checks (T13), read-only:
+  // tokens between sources, dollars only through the one adapter. `insights=1` also asks
+  // Observability, which can take a minute, so it is opt-in.
+  router.get('/spend/reconcile', asyncHandler(async (req, res) => {
+    const now = new Date();
+    const q = req.query;
+    const days = q.days === undefined || q.days === '' ? 7 : typeof q.days === 'string' && /^\d+$/.test(q.days) ? Number(q.days) : NaN;
+    if (!(days >= 1 && days <= MAX_RANGE_DAYS)) { res.status(400).json({ error: `days must be 1 to ${MAX_RANGE_DAYS}` }); return; }
+    const insights = q.insights === '1' || q.insights === 'true';
+    res.json(await reconcileSpend(now, days, { insights }));
+  }));
+
   // What the AWS boxes cost, from the box meter's hours.
   router.get('/spend/boxes', asyncHandler(async (req, res) => {
-    const range = parseRange(req.query as Record<string, unknown>);
+    const now = new Date();
+    const q = req.query;
+    const days = typeof q.days === 'string' && /^\d+$/.test(q.days) ? Number(q.days) : NaN;
+    if (q.days !== undefined && !(days >= 1 && days <= MAX_RANGE_DAYS)) {
+      res.status(400).json({ error: `days must be 1 to ${MAX_RANGE_DAYS}` }); return;
+    }
+    const to = calendarDay(now, parseChartTimeZone(q.tz));
+    const range = parseRange(q.days === undefined ? q : { from: addDaysToKey(to, 1 - days), to, tz: q.tz }, now);
     if ('error' in range) { res.status(400).json({ error: range.error }); return; }
     res.json(await boxCostReport(range));
   }));

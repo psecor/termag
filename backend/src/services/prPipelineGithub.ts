@@ -9,12 +9,15 @@
  *     the ORGS below; then the individual checks of the open PRs that are not
  *     green, in small batches;
  *   - REST `compare/{base}...{head}` to tell whether a merge commit is in a
- *     running commit. Answers are cached for the life of the process: two
- *     commit SHAs always compare the same way.
+ *     running commit, and `commits/{short}` to resolve a short SHA. Answers
+ *     are cached, and kept across restarts (githubCommitFacts.ts): two commit
+ *     SHAs always compare the same way.
  */
 
 import { repoOrgs } from './githubRepos';
 import { GithubApiError } from './githubCredential';
+import { FACT_TTL_DAYS, type CommitFact, type CommitFactStore } from './githubCommitFacts';
+import { GithubPausedError, GithubRateLimitError, LimitAbortedError, gateFor, rateLimitPause } from './githubGate';
 import type { CheckState, MergedPr, OpenPr } from './prPipeline';
 
 type Fetch = typeof fetch;
@@ -69,9 +72,11 @@ const SEARCHES = {
   search(query: $q, type: ISSUE, first: $first, after: $after) { ${PAGED} nodes { ...Open } }
 }`,
   review: `query Review($q: String!, $first: Int!, $after: String) {
+  viewer { login }
   search(query: $q, type: ISSUE, first: $first, after: $after) { ${PAGED} nodes { ...Open ...Requested } }
 }`,
   merged: `query Merged($q: String!, $first: Int!, $after: String) {
+  viewer { login }
   search(query: $q, type: ISSUE, first: $first, after: $after) { ${PAGED} nodes { ...Merged } }
 }`,
 };
@@ -143,7 +148,16 @@ export interface PrSearchResult {
   truncated: { search: 'authored' | 'review' | 'merged'; total: number; shown: number }[];
   /** Open, not-green PRs whose individual checks GitHub could not list (their rollup is still known). */
   checksMissing: number;
+  /**
+   * Searches GitHub did not answer (a connect timeout, a 504), or answered only
+   * in part (a later page failed): their PRs may be missing from the lists, and
+   * the response says so (routes/prs.ts notes and `incomplete`). Absent or empty,
+   * every search answered in full.
+   */
+  failed?: SearchName[];
 }
+
+export type SearchName = 'authored' | 'review' | 'merged';
 
 /**
  * GitHub could not finish the query, as opposed to refusing it: a 502/503
@@ -160,21 +174,63 @@ export class GithubRetryableError extends GithubApiError {}
  */
 export class GithubTimeoutError extends GithubRetryableError {}
 
+/**
+ * GitHub was never reached, or stopped answering mid-body: fetch itself
+ * rejected (undici's bare `TypeError: fetch failed`, whose `cause` says why,
+ * e.g. `ConnectTimeoutError UND_ERR_CONNECT_TIMEOUT`). Not retried with a
+ * smaller page, which would not connect any sooner. `timedOut` for a timeout,
+ * answered as one (504, routes/prs.ts githubFailure); otherwise a 502.
+ */
+export class GithubUnreachableError extends GithubApiError {
+  constructor(readonly reason: string, readonly timedOut: boolean, options?: { cause?: unknown }) {
+    super(`GitHub did not answer: ${reason}`, timedOut ? 504 : 502);
+    if (options && 'cause' in options) (this as { cause?: unknown }).cause = options.cause;
+  }
+}
+
+const TIMEOUT_CODE = /TIMEOUT/i;
+
+/** Why fetch rejected, in words for a log: the error's code and message, and its cause's (undici puts the reason there). */
+export function fetchFailureReason(err: unknown): { reason: string; timedOut: boolean } {
+  const parts: string[] = [];
+  let timedOut = false;
+  for (let e: unknown = err, depth = 0; e && depth < 3; e = (e as { cause?: unknown }).cause, depth++) {
+    if (typeof e !== 'object') { parts.push(String(e)); break; }
+    const { name, code, message } = e as { name?: unknown; code?: unknown; message?: unknown };
+    const bits = [typeof name === 'string' ? name : 'Error', typeof code === 'string' ? code : '', typeof message === 'string' ? message : '']
+      .filter(Boolean);
+    parts.push(bits.join(' '));
+    if ((typeof code === 'string' && TIMEOUT_CODE.test(code)) || name === 'TimeoutError' || name === 'AbortError') timedOut = true;
+  }
+  return { reason: parts.join(' <- ') || 'unknown error', timedOut };
+}
+
+function unreachable(err: unknown): GithubApiError {
+  if (err instanceof GithubApiError) return err;
+  const { reason, timedOut } = fetchFailureReason(err);
+  return new GithubUnreachableError(reason, timedOut, { cause: err });
+}
+
 const RETRY_STATUS = new Set([502, 503]);
 const TIMEOUT_MESSAGE = /timed? ?out|timeout|took too long/i;
 const RETRY_MESSAGE = /something went wrong while executing/i;
 
 async function graphql(token: string, query: string, variables: Record<string, unknown>, fetchImpl: Fetch): Promise<Raw> {
+  // A network failure rejects with a bare TypeError, which the route used to
+  // let through as a 500 (2026-12-02, a connect timeout to api.github.com):
+  // here it becomes a GithubApiError, with the reason in its message.
   const res = await fetchImpl(`${API}/graphql`, {
     method: 'POST',
     headers: { ...headers(token), 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, variables }),
-  });
+  }).catch((err: unknown) => { throw unreachable(err); });
   if (!res.ok) {
     const Err = res.status === 504 ? GithubTimeoutError : RETRY_STATUS.has(res.status) ? GithubRetryableError : GithubApiError;
     throw new Err(`GitHub search failed (HTTP ${res.status})`, res.status);
   }
-  const body = await res.json() as { data?: Raw; errors?: { message?: string }[] };
+  const body = await (res.json() as Promise<{ data?: Raw; errors?: { message?: string }[] } | null>)
+    .catch((err: unknown) => { throw err instanceof SyntaxError ? new GithubRetryableError('GitHub search failed: an unreadable answer', 502) : unreachable(err); });
+  if (!body || typeof body !== 'object') throw new GithubRetryableError('GitHub search failed: an empty answer', 502);
   const why = body.errors?.map(e => e.message).filter(Boolean).join('; ') || '';
   // A timeout or GitHub's catch-all error is thrown even when `data` came
   // with it: the field that ran out of time comes back null, and keeping
@@ -192,11 +248,13 @@ async function graphql(token: string, query: string, variables: Record<string, u
  * One search, paged: PAGE at a time up to `max`, a timed-out page
  * retried at half the size down to MIN_PAGE. Answers the shape one big page
  * had (`{ issueCount, nodes }`, plus `viewer` for the authored search), so
- * parseSearch is unchanged.
+ * parseSearch is unchanged. `partial` when a later page failed after earlier
+ * ones answered: the PRs already read are kept rather than dropped
+ * (2026-12-02), and settledSearches names the search as incomplete.
  */
 async function searchPaged(
   token: string, k: keyof typeof SEARCHES, q: string, fetchImpl: Fetch, max = MAX_PER_SEARCH,
-): Promise<{ viewer?: Raw; search: { issueCount?: number; nodes: Raw[] } }> {
+): Promise<{ viewer?: Raw; search: { issueCount?: number; nodes: Raw[] }; partial?: boolean }> {
   const query = [SEARCHES[k], ...USES[k].map(f => FRAGMENTS[f])].join('\n');
   const nodes: Raw[] = [];
   let viewer: Raw | undefined;
@@ -213,11 +271,22 @@ async function searchPaged(
         size = Math.max(MIN_PAGE, Math.floor(size / 2));
         continue;
       }
+      // Pages already read are worth more than nothing: GitHub not answering a later one
+      // (a timeout at the smallest size, a 5xx, a dropped connection becomes a 502/504)
+      // answers what was gathered, marked partial. A refusal (401, 403, 404, 422) still
+      // fails the search itself: a retry with what came back would hide it.
+      if (nodes.length > 0 && err instanceof GithubApiError && err.status >= 500) {
+        return { viewer, search: { issueCount, nodes }, partial: true };
+      }
       throw err;
     }
     viewer ??= data.viewer;
-    // No `search` at all is not "no PRs": an empty list would read as one.
-    if (!data.search) throw new GithubApiError(`GitHub search failed: no ${k} results`, 502);
+    // No `search` at all is not "no PRs": an empty list would read as one. On a later
+    // page, keep the pages before it, as for a failed request.
+    if (!data.search) {
+      if (nodes.length > 0) return { viewer, search: { issueCount, nodes }, partial: true };
+      throw new GithubApiError(`GitHub search failed: no ${k} results`, 502);
+    }
     const page = data.search;
     if (typeof page.issueCount === 'number') issueCount ??= page.issueCount;
     nodes.push(...((page.nodes ?? []) as Raw[]));
@@ -276,15 +345,55 @@ export async function searchPrs(token: string, now: Date, fetchImpl: Fetch = fet
     const found = await searchPaged(token, k, query, fetchImpl);
     return { ...found, missing: await fillChecks(token, found.search.nodes, fetchImpl) };
   };
-  const [authored, review, merged] = await Promise.all([
+  const settled = await Promise.allSettled([
     withChecks('authored', q.authored),
     withChecks('review', q.review),
-    searchPaged(token, 'merged', q.merged, fetchImpl, SEARCH_LIMIT),
+    searchPaged(token, 'merged', q.merged, fetchImpl, SEARCH_LIMIT).then(found => ({ ...found, missing: 0 })),
   ]);
-  const checksMissing = authored.missing + review.missing;
+  return settledSearches(settled);
+}
+
+type OneSearch = { viewer?: Raw; search: { issueCount?: number; nodes: Raw[] }; missing: number; partial?: boolean };
+const SEARCH_ORDER: SearchName[] = ['authored', 'review', 'merged'];
+
+/**
+ * The three searches as one result, with the ones GitHub did not answer
+ * (or answered only in part) named in `failed`: one timed-out page no longer
+ * fails the whole list (2026-12-02). A partially read search keeps its rows.
+ * Rejects when no search answered at all, when GitHub rejected the token (401:
+ * every search would, and Settings must say so), or on anything that is not
+ * GitHub's failure (a bug, which should be loud).
+ */
+export function settledSearches(settled: PromiseSettledResult<OneSearch>[]): PrSearchResult {
+  const failed: SearchName[] = [];
+  const got: Partial<Record<SearchName, OneSearch>> = {};
+  let firstError: unknown = null;
+  let unanswered = 0;
+  settled.forEach((s, i) => {
+    const name = SEARCH_ORDER[i];
+    if (s.status === 'fulfilled') {
+      got[name] = s.value;
+      if (s.value.partial) {
+        console.warn(`[PRS] the ${name} search stopped partway: showing ${s.value.search.nodes.length} of ${s.value.search.issueCount ?? '?'}`);
+        failed.push(name);
+      }
+      return;
+    }
+    const err = s.reason;
+    if (!(err instanceof GithubApiError) || err.status === 401) throw err;
+    console.warn(`[PRS] the ${name} search failed: ${err.message} (HTTP ${err.status})`);
+    firstError ??= err;
+    unanswered++;
+    failed.push(name);
+  });
+  // Only when every search failed outright: a partial answer is still an answer.
+  if (unanswered === SEARCH_ORDER.length) throw firstError;
+  const viewer = got.authored?.viewer ?? got.review?.viewer ?? got.merged?.viewer;
+  const empty = { nodes: [] };
   return {
-    ...parseSearch({ viewer: authored.viewer, authored: authored.search, review: review.search, merged: merged.search }),
-    checksMissing,
+    ...parseSearch({ viewer, authored: got.authored?.search ?? empty, review: got.review?.search ?? empty, merged: got.merged?.search ?? empty }),
+    checksMissing: (got.authored?.missing ?? 0) + (got.review?.missing ?? 0),
+    ...(failed.length ? { failed } : {}),
   };
 }
 
@@ -609,17 +718,35 @@ const MAX_HEADS = 50;
 export const headKey = (repo: string, branch: string) => `${repo.toLowerCase()}:${branch}`;
 
 /**
+ * The (repo, branch) heads one mergedHeads request verifies: ones GitHub can name, at
+ * most MAX_HEADS. The rest are not checked, so a caller that could not read the merged
+ * search must not claim a branch has no merged PR (mergedHeads below asks these).
+ */
+export function mergedHeadsChecked(heads: { repo: string; branch: string }[]): { repo: string; branch: string }[] {
+  return heads.filter(h => /^[\w.-]+\/[\w.-]+$/.test(h.repo)).slice(0, MAX_HEADS);
+}
+
+/** What one merged-head lookup answered: `merged` heads, and every head whose alias came back with a usable PR list. */
+export interface MergedHeadsResult {
+  merged: Set<string>;
+  checked: Set<string>;
+}
+
+/**
  * Which of these (repo, branch) pairs already had a PR by the viewer merged
  * from them, at any time. A squash merge leaves the branch "ahead of base" for good, so
  * without this every finished workstream older than the merged search's
  * window would come back as "Needs a PR". One GraphQL request, the names as
  * variables; null when GitHub could not answer, so callers can keep the rows.
+ * `checked` holds only the aliases that came back with a PR list (`repository` or
+ * `pullRequests` null is not an answer that the head had no merge), so a caller that
+ * could not read the merged search does not treat an unanswered head as unmerged.
  */
 export async function mergedHeads(
   token: string, viewer: string, heads: { repo: string; branch: string }[], fetchImpl: Fetch = fetch,
-): Promise<Set<string> | null> {
-  const list = heads.filter(h => /^[\w.-]+\/[\w.-]+$/.test(h.repo)).slice(0, MAX_HEADS);
-  if (list.length === 0) return new Set();
+): Promise<MergedHeadsResult | null> {
+  const list = mergedHeadsChecked(heads);
+  if (list.length === 0) return { merged: new Set(), checked: new Set() };
   const decls: string[] = [];
   const fields: string[] = [];
   const variables: Record<string, string> = {};
@@ -639,14 +766,20 @@ export async function mergedHeads(
     if (!res.ok) return null;
     const body = await res.json() as { data?: Raw };
     if (!body.data) return null;
-    const out = new Set<string>();
+    const merged = new Set<string>();
+    const checked = new Set<string>();
     list.forEach((h, i) => {
+      const nodes = body.data![`h${i}`]?.pullRequests?.nodes;
+      // A null alias (a repository the token cannot see, a partial error) is not "no merge".
+      if (!Array.isArray(nodes)) return;
+      const key = headKey(h.repo, h.branch);
+      checked.add(key);
       // Only the viewer's own merges: a colleague's `feat-x` merged last year
       // says nothing about my live `feat-x`.
-      const authors = ((body.data![`h${i}`]?.pullRequests?.nodes ?? []) as Raw[]).map(n => str(n?.author?.login)?.toLowerCase());
-      if (authors.includes(viewer.toLowerCase())) out.add(headKey(h.repo, h.branch));
+      const authors = (nodes as Raw[]).map(n => str(n?.author?.login)?.toLowerCase());
+      if (authors.includes(viewer.toLowerCase())) merged.add(key);
     });
-    return out;
+    return { merged, checked };
   } catch {
     return null;
   }
@@ -657,36 +790,155 @@ export async function mergedHeads(
 const SHA = /^[0-9a-f]{7,40}$/i;
 const contained = new Map<string, boolean>();
 
+// ── Kept across restarts ─────────────────────────────────────────────────────
+//
+// Every definite containment and resolve answer is also written to a
+// CommitFactStore (github_commit_facts in production, wired in index.ts), and
+// the first lookup after a start loads them all back, so a deploy does not make
+// the next PR load ask GitHub again. Without a store (tests, scripts) both
+// caches live for the process only, as before.
+
+let factStore: CommitFactStore | null = null;
+let factsLoaded: Promise<void> | null = null;
+let unsaved: CommitFact[] = [];
+let flushTimer: NodeJS.Timeout | null = null;
+const FLUSH_MS = 2_000;
+
+/** Keep the caches in `store` from now on (null: in memory only). */
+export function useCommitFactStore(store: CommitFactStore | null): void {
+  factStore = store;
+  factsLoaded = null;
+}
+
+/** Loads the stored facts into the caches, once per process (and after a reset). */
+function factsReady(): Promise<void> {
+  const store = factStore;
+  if (!store) return Promise.resolve();
+  factsLoaded ??= (async () => {
+    const since = new Date(Date.now() - FACT_TTL_DAYS * 86_400_000);
+    try {
+      await store.prune(since);
+      for (const { key, value } of await store.load(since)) {
+        if (key.startsWith('contains:')) {
+          const k = key.slice('contains:'.length);
+          if ((value === '1' || value === '0') && !contained.has(k)) contained.set(k, value === '1');
+        }
+      }
+    } catch (err) {
+      // No stored facts this time: the caches start empty, as they did before.
+      console.warn('[PRS] could not load the stored commit facts:', err instanceof Error ? err.message : String(err));
+    }
+  })();
+  return factsLoaded;
+}
+
+function remember(key: string, value: string): void {
+  if (!factStore) return;
+  unsaved.push({ key, value });
+  if (!flushTimer) {
+    flushTimer = setTimeout(() => { flushTimer = null; void flushCommitFacts(); }, FLUSH_MS);
+    flushTimer.unref?.();
+  }
+}
+
+/** Writes the facts not yet stored. A failed write is dropped: the fact is asked again after a restart. */
+export async function flushCommitFacts(): Promise<void> {
+  const store = factStore;
+  const batch = unsaved;
+  unsaved = [];
+  if (!store || batch.length === 0) return;
+  try {
+    await store.save(batch);
+  } catch (err) {
+    console.warn('[PRS] could not store commit facts:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
+ * A 403 or 429 as an error: GithubRateLimitError when it is a rate limit (the
+ * token's gate pauses), otherwise a GithubApiError for a 403 (no access, SSO).
+ * Null for any other status, which the caller answers as unknown.
+ */
+async function refusal(res: Response): Promise<GithubApiError | null> {
+  if (res.status !== 403 && res.status !== 429) return null;
+  const body = await res.text().catch(() => '');
+  const pauseMs = rateLimitPause(res.status, res.headers, body);
+  if (pauseMs !== null) return new GithubRateLimitError(res.status, pauseMs);
+  return new GithubApiError(`GitHub refused (${res.status})`, res.status);
+}
+
+/**
+ * One GitHub request through the token's gate (githubGate.ts): paced, and
+ * refused while the token is paused. Only a request goes through it, never a
+ * cache hit. A 403 or 429 rejects (see refusal), and a rate limit pauses the
+ * token; a network error is null. `signal` drops the request while it is still
+ * queued (LimitAbortedError).
+ */
+async function gatedFetch(token: string, fetchImpl: Fetch, url: string, init: RequestInit, signal?: AbortSignal): Promise<Response | null> {
+  try {
+    return await gateFor(token).run(async () => {
+      const res = await fetchImpl(url, init);
+      const refused = await refusal(res);
+      if (refused) throw refused;
+      return res;
+    }, signal);
+  } catch (err) {
+    if (err instanceof GithubApiError || err instanceof GithubPausedError || err instanceof LimitAbortedError) throw err;
+    return null;
+  }
+}
+
 /**
  * Is `commit` an ancestor of (or equal to) `running`, in `repo`? null when
- * GitHub cannot say: a SHA it does not have (a fork's commit, a local
- * hot-patch), or an error. Only definite answers are cached.
+ * GitHub cannot place it: a SHA it does not have (a fork's commit, a
+ * local hot-patch), a 404 or 422. 'unanswered' when GitHub did not answer: a
+ * network error, a 5xx, a body it could not read. Only definite answers are
+ * cached. The request (never a cache hit) goes through the token's gate;
+ * rejects on a 403 or a 429 (see refusal), and with GithubPausedError while
+ * the token is paused.
  */
-export async function commitContains(
-  token: string, repo: string, running: string, commit: string, fetchImpl: Fetch = fetch,
-): Promise<boolean | null> {
+export async function compareCommits(
+  token: string, repo: string, running: string, commit: string, fetchImpl: Fetch = fetch, signal?: AbortSignal,
+): Promise<boolean | null | 'unanswered'> {
   if (!SHA.test(running) || !SHA.test(commit)) return null;
   if (running === commit) return true;
+  await factsReady();
   const key = `${repo}:${running}...${commit}`;
   const hit = contained.get(key);
   if (hit !== undefined) return hit;
+  // per_page=1 keeps the answer small: only `status` is read.
+  const res = await gatedFetch(token, fetchImpl, `${API}/repos/${repo}/compare/${running}...${commit}?per_page=1`, { headers: headers(token) }, signal);
+  if (!res) return 'unanswered';
+  if (res.status === 404 || res.status === 422) return null;
+  if (!res.ok) return 'unanswered';
   try {
-    // per_page=1 keeps the answer small: only `status` is read.
-    const res = await fetchImpl(`${API}/repos/${repo}/compare/${running}...${commit}?per_page=1`, { headers: headers(token) });
-    if (!res.ok) return null;
     const body = await res.json() as { status?: unknown };
     // Relative to `running`, `commit` is behind (an ancestor) or identical when it is in it.
     const answer = body.status === 'behind' || body.status === 'identical' ? true
       : body.status === 'ahead' || body.status === 'diverged' ? false
       : null;
-    if (answer !== null) contained.set(key, answer);
+    if (answer !== null) {
+      contained.set(key, answer);
+      remember(`contains:${key}`, answer ? '1' : '0');
+    }
     return answer;
   } catch {
-    return null;
+    return 'unanswered';
   }
 }
 
-/** Test seam. */
+/** compareCommits, with no answer as null too: GitHub cannot say, whichever the reason. */
+export async function commitContains(
+  token: string, repo: string, running: string, commit: string, fetchImpl: Fetch = fetch, signal?: AbortSignal,
+): Promise<boolean | null> {
+  const v = await compareCommits(token, repo, running, commit, fetchImpl, signal);
+  return v === 'unanswered' ? null : v;
+}
+
+/** Test seam: forget the caches, as a restart does (a store set with useCommitFactStore stays, and is read again). */
 export function _resetContainmentCache(): void {
   contained.clear();
+  factsLoaded = null;
+  unsaved = [];
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
 }

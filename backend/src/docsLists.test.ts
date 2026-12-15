@@ -54,6 +54,23 @@ describe('gotchas', () => {
   });
 });
 
+// Codex puts at most project_doc_max_bytes of AGENTS.md (32 KiB by default) into a chat
+// turn and drops the rest with no warning, so everything past the budget never reaches a
+// Codex chat working on termag. Claude Code reads the whole file, so the two would see
+// different rules. The file stays an index: detail goes in docs/agents/.
+const CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024;
+
+describe('AGENTS.md size', () => {
+  it("fits Codex's 32 KiB project-doc budget", () => {
+    const bytes = Buffer.byteLength(read('AGENTS.md'), 'utf8');
+    expect(
+      bytes,
+      `AGENTS.md is ${bytes} bytes; Codex reads only its first ${CODEX_PROJECT_DOC_MAX_BYTES}. ` +
+        'Move detail into the matching docs/agents/ file and link it from AGENTS.md',
+    ).toBeLessThanOrEqual(CODEX_PROJECT_DOC_MAX_BYTES);
+  });
+});
+
 describe('migration list in docs/agents/data-and-schema.md', () => {
   const block = read('docs/agents/data-and-schema.md').match(/^Migrations \(a selection\)[^\n]*\n((?:- .*\n)+)/m)?.[1] ?? '';
   const names = [...block.matchAll(/^- `\d+_([^`]+)`/gm)].map((m) => m[1].toLowerCase());

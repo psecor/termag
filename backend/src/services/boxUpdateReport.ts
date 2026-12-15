@@ -8,6 +8,7 @@
  * the box kept the answer in its own journal.
  */
 import { prisma } from '../db';
+import { DISK_FULL_PCT, updateFailedAtFetch } from './boxDiskFull';
 
 export const BOX_UPDATE_OUTCOMES = ['updated', 'deferred', 'failed', 'skipped', 'current'] as const;
 export type BoxUpdateOutcome = typeof BOX_UPDATE_OUTCOMES[number];
@@ -26,6 +27,21 @@ export interface BoxUpdateReport {
   to: string | null;
   /** When the box finished, by its clock, trusted ten minutes either way. */
   at: Date;
+  /**
+   * Step 0b, the low-disk path, when the run found the disk low (null otherwise, and from a box
+   * whose script predates it): `trimmed` (the Bazel trim was enough), `reclaimed` (journald and
+   * Docker's caches too, deploy/termag-disk-reclaim), `still-low` or `still-low:<why>`.
+   */
+  disk: DiskReport | null;
+}
+
+export interface DiskReport {
+  step: string;
+  /** Free MiB in the home before step 0b and after it; null when df could not say. */
+  freeBeforeMiB: number | null;
+  freeAfterMiB: number | null;
+  /** The file system's use after step 0b, 0-100. */
+  usedPctAfter: number | null;
 }
 
 // `pulled:3`, `refused:branch`, `deferred:runner`, `inactive:failed`: a word, an optional `:detail`.
@@ -53,28 +69,91 @@ export function parseBoxUpdateReport(body: unknown, now: Date = new Date()): Box
     if (Number.isNaN(t)) return { error: 'at must be an ISO-8601 timestamp' };
     if (Math.abs(t - now.getTime()) <= CLOCK_TRUST_MS) at = new Date(t);
   }
-  return { outcome: b.outcome as BoxUpdateOutcome, pull: pull as string, reconcile: reconcile as string, deps: deps as string, agent: agent as string, hooks, from, to, at };
+  const disk = b.disk === undefined || b.disk === null ? null : step('disk');
+  if (disk !== null && typeof disk !== 'string') return disk;
+  // The numbers are best effort: a malformed one is dropped, never a reason to refuse the report.
+  const whole = (k: string, max: number): number | null => {
+    const v = b[k];
+    return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= max ? v : null;
+  };
+  return {
+    outcome: b.outcome as BoxUpdateOutcome, pull: pull as string, reconcile: reconcile as string, deps: deps as string, agent: agent as string, hooks, from, to, at,
+    disk: disk === null ? null : {
+      step: disk,
+      freeBeforeMiB: whole('diskFreeBeforeMiB', 64 * 1024 * 1024),
+      freeAfterMiB: whole('diskFreeAfterMiB', 64 * 1024 * 1024),
+      usedPctAfter: whole('diskUsedPct', 100),
+    },
+  };
 }
 
-/** "pull=pulled:3 reconcile=clean deps=installed agent=restarted hooks=updated": the detail the Fleet table shows on hover. */
-export function reportDetail(r: Pick<BoxUpdateReport, 'pull' | 'reconcile' | 'deps' | 'agent'> & { hooks?: string | null }): string {
-  return `pull=${r.pull} reconcile=${r.reconcile} deps=${r.deps} agent=${r.agent}${r.hooks ? ` hooks=${r.hooks}` : ''}`;
+/** "pull=pulled:3 reconcile=clean deps=installed agent=restarted hooks=updated disk=reclaimed": the detail the Fleet table shows on hover. */
+export function reportDetail(r: Pick<BoxUpdateReport, 'pull' | 'reconcile' | 'deps' | 'agent'> & { hooks?: string | null; disk?: DiskReport | null }): string {
+  return `pull=${r.pull} reconcile=${r.reconcile} deps=${r.deps} agent=${r.agent}${r.hooks ? ` hooks=${r.hooks}` : ''}${r.disk ? ` disk=${r.disk.step}` : ''}`;
 }
 
-export interface RecordedReport { boxName: string; owner: string | null }
+/**
+ * `box.disk.low`'s detail: what step 0b did and what it freed. `step` is the word before any
+ * `:why`, `why` the rest, so a query groups on a short enum. Metadata only, like every event.
+ */
+export function diskLowDetail(r: Pick<BoxUpdateReport, 'outcome' | 'pull' | 'disk'>): Record<string, string | number | boolean | null> | null {
+  if (!r.disk) return null;
+  const [step, why] = r.disk.step.split(':', 2);
+  const { freeBeforeMiB: before, freeAfterMiB: after } = r.disk;
+  return {
+    step,
+    why: why ?? null,
+    stillLow: step === 'still-low',
+    freeBeforeMiB: before,
+    freeAfterMiB: after,
+    freedMiB: before !== null && after !== null ? Math.max(0, after - before) : null,
+    usedPctAfter: r.disk.usedPctAfter,
+    // Whether the pull still failed: on a full root git can't write its objects.
+    pull: r.pull,
+    outcome: r.outcome,
+  };
+}
+
+export interface RecordedReport {
+  boxName: string;
+  owner: string | null;
+  /** The box's last host sample of its home's disk (agent/host-sample.js); null before one. */
+  diskUsedPct: number | null;
+  ownerId: string | null;
+}
+
+/**
+ * What the report's journal line adds about the disk: a fetch that failed on a
+ * box whose disk is full is the disk-full state an older box can't leave by
+ * itself (boxDiskFull.ts), so it says so, which a log search can find. The
+ * report carries only step tokens, never the box's text, so the disk reading
+ * is the orchestrator's own (the host sample).
+ */
+export function reportDiskNote(r: Pick<BoxUpdateReport, 'outcome' | 'pull' | 'reconcile' | 'deps' | 'agent'> & { hooks?: string | null }, diskUsedPct: number | null): string {
+  if (diskUsedPct === null) return '';
+  const full = diskUsedPct >= DISK_FULL_PCT && updateFailedAtFetch(r.outcome, reportDetail(r));
+  return ` diskUsed=${diskUsedPct}%${full ? ' disk-full: the fetch failed on a full disk; the owner frees space by hand' : ''}`;
+}
 
 /** Writes the report on the box row. Null when the box is unknown. */
 export async function recordBoxUpdateReport(instanceId: string, r: BoxUpdateReport): Promise<RecordedReport | null> {
-  const box = await prisma.instance.findUnique({ where: { id: instanceId }, select: { name: true, user: { select: { unixUsername: true } } } });
+  const box = await prisma.instance.findUnique({ where: { id: instanceId }, select: { name: true, diskUsedPct: true, user: { select: { id: true, unixUsername: true } } } });
   if (!box) return null;
   await prisma.instance.update({
     where: { id: instanceId },
     // The report ends the lifecycle sweep's hold on a pushed update. Cleared
     // here, on the orchestrator's receipt, rather than compared against
     // lastUpdateAt, which is the box's own clock (Devin on #617).
-    data: { lastUpdateAt: r.at, lastUpdateOutcome: r.outcome, lastUpdateDetail: reportDetail(r), lastUpdateCommit: r.to ?? r.from, updatePushedAt: null },
+    // A deferred run (a live cloud session held the agent restart back) keeps
+    // the owner's ask open (boxUpdatePolicy.ts ownerUpdateOpensPolicy), so the
+    // owner's next ask, or the sweep once the target moves, runs it again;
+    // every other outcome ends the ask.
+    data: {
+      lastUpdateAt: r.at, lastUpdateOutcome: r.outcome, lastUpdateDetail: reportDetail(r), lastUpdateCommit: r.to ?? r.from, updatePushedAt: null,
+      ownerUpdateRequestedAt: r.outcome === 'deferred' ? undefined : null,
+    },
   });
-  return { boxName: box.name, owner: box.user?.unixUsername ?? null };
+  return { boxName: box.name, owner: box.user?.unixUsername ?? null, diskUsedPct: box.diskUsedPct ?? null, ownerId: box.user?.id ?? null };
 }
 
 /** The last report as the admin reads it. */

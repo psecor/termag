@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const HOUR = 60 * 60 * 1000;
 const NOW = new Date('2026-10-09T12:00:00Z').getTime();
@@ -6,7 +6,7 @@ const NOW = new Date('2026-10-09T12:00:00Z').getTime();
 const rows = new Map<string, Record<string, any>>();
 const runnerSessions: Array<{ instanceId: string; endedAt: Date | null; startedAt?: Date }> = [];
 /** Automations by the box their project lives on (the terminate pass asks for the enabled ones). */
-const automations: Array<{ id: string; name: string; instanceId: string; enabled: boolean; pausedReason?: string | null }> = [];
+const automations: Array<{ id: string; name: string; instanceId: string; enabled: boolean; pausedReason?: string | null; kind?: string; liveRuns?: number }> = [];
 /** The group pause writes, and whether the next one fails. */
 const pauseWrites: Array<{ ids: string[]; reason: string }> = [];
 const pauseFail = { next: false, owner: false };
@@ -23,7 +23,7 @@ const matches = (row: Record<string, any>, where: Record<string, any>): boolean 
 vi.mock('../db', () => ({
   prisma: {
     instance: {
-      findMany: async ({ where }: any) => [...rows.values()].filter(r => matches(r, where)).map(r => ({ ...r, user: { id: r.userId, unixUsername: 'zane' } })),
+      findMany: async ({ where }: any) => [...rows.values()].filter(r => matches(r, where)).map(r => ({ ...r, user: { id: r.userId, unixUsername: 'zane', suspendedAt: r.ownerSuspendedAt ?? null } })),
       updateMany: async ({ where, data }: any) => {
         let count = 0;
         for (const row of rows.values()) if (matches(row, where)) { Object.assign(row, data); count++; }
@@ -35,8 +35,10 @@ vi.mock('../db', () => ({
     user: { findUnique: async ({ where }: any) => { if (pauseFail.owner) throw new Error('db down'); return { id: where.id, slackUserId: 'U1', googleEmail: 'z@example.com' }; } },
     automation: {
       findMany: async ({ where }: any) => automations
-        .filter(a => a.enabled === where.enabled && a.instanceId === where.project.instanceId)
-        .map(a => ({ id: a.id, pausedReason: a.pausedReason ?? null, updatedAt: null, project: { name: a.name } })),
+        .filter(a => a.enabled === where.enabled && a.instanceId === where.OR[0].runBox)
+        // A process's hidden automation counts only with a live run (boxLifecycle.ts enabledAutomationsOn).
+        .filter(a => !where.AND || (a.kind ?? 'agent') !== where.AND[0].OR[0].kind.not || (a.liveRuns ?? 0) > 0)
+        .map(a => ({ id: a.id, kind: a.kind ?? 'agent', pausedReason: a.pausedReason ?? null, updatedAt: null, project: { name: a.name } })),
       updateMany: async ({ where, data }: any) => {
         if (pauseFail.next) { pauseFail.next = false; throw new Error('db down'); }
         pauseWrites.push({ ids: where.id.in, reason: data.pausedReason });
@@ -56,7 +58,7 @@ vi.mock('../db', () => ({
 }));
 
 const flag = { on: true, hours: undefined as unknown, warnMinutes: undefined as unknown, asked: [] as string[] };
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   boolVariation: async (key: string, _user: unknown, fallback: boolean, box: { id: string }) => {
     flag.asked.push(`${key}:${box.id}`);
     return flag.on ?? fallback;
@@ -111,6 +113,14 @@ vi.mock('./boxPower', () => {
   };
 });
 
+// The pre-stop token-usage scan (services/boxStopScan.ts): none unless a test turns it on.
+const usageScan = vi.hoisted(() => ({ on: false, scanned: [] as string[], during: null as null | ((id: string) => void) }));
+vi.mock('./boxStopScan', () => ({
+  preStopScan: (box: { id: string }) => (usageScan.on
+    ? Promise.resolve().then(() => { usageScan.scanned.push(box.id); usageScan.during?.(box.id); return 'scanned'; })
+    : null),
+}));
+
 const notices: Array<{ kind: string; box: string; message: any }> = [];
 vi.mock('./boxIdleNotices', () => ({
   automationsSkippedWhileParked: async () => 0,
@@ -154,7 +164,7 @@ vi.mock('./agentRegistry', () => ({
 }));
 
 const { applyAskBoxPolicy, lifecycleViewFor, pauseAutomationsForTerminate, recentAutoTerminations, registerBoxBusyCheck, runLifecycleSweep, setBoxLifecycle, setLiveTunnels } = await import('./boxLifecycle');
-const { AgentTunnels } = await import('./agentTunnels');
+const { AgentTunnels, BUSY_TUNNEL_KINDS } = await import('./agentTunnels');
 const { setWorkspaceChangeCallback } = await import('./workspaceEvents');
 
 const terminated: string[] = [];
@@ -210,7 +220,7 @@ describe('runLifecycleSweep', () => {
     expect(power.calls).toEqual([['a', 'stop', {
       expectLastActivityAt: new Date(NOW - 2 * HOUR), expectIdleHibernateHours: 1,
       andSet: { lifecycleNote: expect.stringMatching(/^Stopped automatically after 1 h idle/), autoParkedAt: new Date(NOW), parkedAt: null },
-      sleepBy: 'idle',
+      sleepBy: 'idle', stopScanDone: true,
     }]]);
     expect(rows.get('a')!.lifecycleNote).toMatch(/Stopped automatically after 1 h idle/);
   });
@@ -328,6 +338,20 @@ describe('runLifecycleSweep', () => {
     }
   });
 
+  it("keeps up a box with a git transfer this process carries through the orchestrator, as for a forward", async () => {
+    const MIN = 60 * 1000;
+    seed('pulling', { openTunnels: 0, hostSampledAt: new Date(Date.now() - 4 * MIN) });
+    const tunnels = new AgentTunnels({ send: () => new Promise(() => {}) });
+    void tunnels.openSocket('pulling', 'u1', { kind: 'git', service: 'receive-pack', dir: '/home/u1/g', protocol: null }).catch(() => {});
+    setLiveTunnels(ids => tunnels.boxesWithTunnels(ids, BUSY_TUNNEL_KINDS));
+    try {
+      const [r] = await runLifecycleSweep(NOW);
+      expect(r.decision).toEqual({ hibernate: false, reason: 'busy', check: 'tunnels' });
+    } finally {
+      setLiveTunnels(() => new Set());
+    }
+  });
+
   it('keeps up a box with a tunnel this process carries that its last sample predates', async () => {
     const MIN = 60 * 1000;
     seed('forwarding', { openTunnels: 0, hostSampledAt: new Date(Date.now() - 4 * MIN) });
@@ -413,7 +437,7 @@ describe('the default idle window', () => {
     expect(power.calls).toEqual([['unset', 'stop', {
       expectLastActivityAt: new Date(last), expectIdleHibernateHours: null,
       andSet: { lifecycleNote: expect.stringMatching(/^Stopped automatically after 2 h idle/), autoParkedAt: new Date(last + 2 * HOUR), parkedAt: null },
-      sleepBy: 'idle',
+      sleepBy: 'idle', stopScanDone: true,
     }]]);
     expect(rows.get('unset')).toMatchObject({ lifecycleNote: expect.stringMatching(/^Stopped automatically after 2 h idle/), autoParkedAt: new Date(last + 2 * HOUR) });
     expect(agent.asked).toEqual(['unsaved-work:unset']);
@@ -655,6 +679,34 @@ describe('activity during the unsaved-work scan', () => {
   });
 });
 
+describe('the token-usage scan before an idle park (Devin on #2590)', () => {
+  beforeEach(() => { Object.assign(usageScan, { on: true, scanned: [], during: null }); });
+  afterEach(() => { usageScan.on = false; });
+
+  it('scans before the last recheck, and tells requestPower not to scan again', async () => {
+    seed('a');
+    await runLifecycleSweep(NOW);
+    expect(usageScan.scanned).toEqual(['a']);
+    expect(power.calls).toEqual([['a', 'stop', expect.objectContaining({ stopScanDone: true, sleepBy: 'idle' })]]);
+  });
+
+  it('keeps the box up when someone types, an agent starts working or a runner session starts during it', async () => {
+    seed('typed');
+    seed('working');
+    seed('runner');
+    usageScan.during = id => {
+      if (id === 'typed') rows.get('typed')!.lastActivityAt = new Date(NOW);
+      if (id === 'working') statuses.set('k', { status: 'working', instanceId: 'working' });
+      if (id === 'runner') runnerSessions.push({ instanceId: 'runner', endedAt: null });
+    };
+    const out = Object.fromEntries((await runLifecycleSweep(NOW)).map(r => [r.box, r]));
+    expect(out.typed).toEqual({ box: 'typed', decision: { hibernate: false, reason: 'not-idle' } });
+    expect(out.working).toEqual({ box: 'working', decision: { hibernate: false, reason: 'working' } });
+    expect(out.runner).toEqual({ box: 'runner', decision: { hibernate: false, reason: 'busy', check: 'claude-runner' } });
+    expect(power.calls).toEqual([]);
+  });
+});
+
 describe('automatic terminate', () => {
   it('terminates a clean box parked past its limit and leaves a note', async () => {
     seedParked('a');
@@ -663,6 +715,15 @@ describe('automatic terminate', () => {
     expect(terminated).toEqual(['a']);
     expect(rows.get('a')!.autoTerminatedAt.getTime()).toBe(NOW);
     expect(rows.get('a')!.lifecycleNote).toBe('Terminated automatically after 1 day parked.');
+  });
+
+  it('leaves a parked box alone while its owner is suspended, and terminates it once the suspension is lifted', async () => {
+    seedParked('a', { ownerSuspendedAt: new Date(NOW - HOUR) });
+    expect(await runLifecycleSweep(NOW, terminator)).toEqual([]);
+    expect(terminated).toEqual([]);
+    expect(rows.get('a')!.autoTerminatedAt).toBe(null);
+    rows.get('a')!.ownerSuspendedAt = null;
+    expect((await runLifecycleSweep(NOW, terminator))[0]).toMatchObject({ box: 'a', outcome: 'terminated' });
   });
 
   it('keeps a box that hosts an enabled automation, and terminates it once that is disabled (babysit-1027)', async () => {
@@ -677,6 +738,20 @@ describe('automatic terminate', () => {
 
     automations[0].enabled = false;
     expect((await runLifecycleSweep(NOW, terminator))[0]).toMatchObject({ outcome: 'terminated' });
+  });
+
+  it("terminates a parked box whose only automation is a process's with no live step, and keeps one with a step queued or running", async () => {
+    seedParked('a');
+    automations.push({ id: 'proc1', name: 'ap-build', instanceId: 'a', enabled: true, kind: 'process', liveRuns: 1 });
+    expect(await runLifecycleSweep(NOW, terminator)).toEqual([{ box: 'a', decision: { terminate: false, reason: 'hosts-automation' } }]);
+    automations[0].liveRuns = 0;
+    expect((await runLifecycleSweep(NOW, terminator))[0]).toMatchObject({ outcome: 'terminated' });
+  });
+
+  it("a terminate doesn't pause a process's hidden automation: its next step moves to the creator's current box", async () => {
+    automations.push({ id: 'auto1', name: 'pr-babysitter', instanceId: 'a', enabled: true }, { id: 'proc1', name: 'ap-build', instanceId: 'a', enabled: true, kind: 'process', liveRuns: 1 });
+    expect(await pauseAutomationsForTerminate({ id: 'a', name: 'box-a', userId: 'u1' }, 'lifecycle')).toEqual(['pr-babysitter']);
+    expect(pauseWrites).toEqual([{ ids: ['auto1'], reason: 'box_gone' }]);
   });
 
   it('a terminate pauses all of a box\'s automations, with their notices, in one transaction, then DMs the owner the summary', async () => {

@@ -9,6 +9,7 @@ import { prisma } from '../../db';
 import { asyncHandler } from '../../middleware/errors';
 import { requireAdminSession } from '../../middleware/admin';
 import { readGithubAccess } from '../../services/credentialStore';
+import { parseChartTimeZone } from '../../services/admin/range';
 import { parseGroup } from '../../services/prAnalytics/groups';
 import { parseTeam, parseTeamMember, SEED_START, type ParsedMember } from '../../services/prAnalytics/teams';
 import { exportProblem, syncTeams } from '../../services/prAnalytics/teamSync';
@@ -61,7 +62,7 @@ export function prsRouter(): Router {
     const c = common(req, res); if (!c) return;
     const weeks = intParam(req.query.weeks, 26, 1, 78);
     if (weeks === null) { res.status(400).json({ error: 'weeks must be 1 to 78' }); return; }
-    const out = await prTrend(c.group, c.view, c.basis, weeks);
+    const out = await prTrend(c.group, c.view, c.basis, weeks, new Date(), undefined, parseChartTimeZone(req.query.tz));
     if (!out) { res.status(404).json({ error: 'No such group' }); return; }
     res.json(out);
   }));
@@ -93,7 +94,7 @@ export function prsRouter(): Router {
     const group = groupOf(req, res); if (!group) return;
     const weeks = intParam(req.query.weeks, REVIEW_TREND_MAX_WEEKS, 1, REVIEW_TREND_MAX_WEEKS);
     if (weeks === null) { res.status(400).json({ error: `weeks must be 1 to ${REVIEW_TREND_MAX_WEEKS}` }); return; }
-    const out = await prReviewTrend(group, weeks);
+    const out = await prReviewTrend(group, weeks, new Date(), parseChartTimeZone(req.query.tz));
     if (!out) { res.status(404).json({ error: 'No such group' }); return; }
     res.json(out);
   }));
@@ -140,7 +141,7 @@ export function prsRouter(): Router {
     const weeks = intParam(req.query.weeks, 26, 1, 78);
     if (weeks === null) { res.status(400).json({ error: 'weeks must be 1 to 78' }); return; }
     const t = await teamCommon(req, res); if (!t) return;
-    const out = await prTrend(t.group, t.view, t.basis, weeks, new Date(), t.team);
+    const out = await prTrend(t.group, t.view, t.basis, weeks, new Date(), t.team, parseChartTimeZone(req.query.tz));
     if (!out) { res.status(404).json({ error: 'No such group' }); return; }
     res.json({ ...out, team: t.team.key });
   }));
@@ -173,7 +174,7 @@ export function prsRouter(): Router {
     const weeks = intParam(req.query.weeks, REVIEW_TREND_MAX_WEEKS, 1, REVIEW_TREND_MAX_WEEKS);
     if (weeks === null) { res.status(400).json({ error: `weeks must be 1 to ${REVIEW_TREND_MAX_WEEKS}` }); return; }
     const t = await teamCommon(req, res); if (!t) return;
-    const out = await prTeamReviewTrend(t.group, t.team, weeks);
+    const out = await prTeamReviewTrend(t.group, t.team, weeks, new Date(), parseChartTimeZone(req.query.tz));
     if (!out) { res.status(404).json({ error: 'No such group' }); return; }
     res.json(out);
   }));

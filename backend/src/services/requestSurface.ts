@@ -10,7 +10,9 @@ import type { NextFunction, Request, Response } from 'express';
 import { clientFromHeaders, type ClientKind } from './software/versions';
 import { setServerSpanAttributes } from './tracing/requestSpan';
 
-export type Surface = ClientKind | 'slack';
+// The Go CLI is the CLI here: a flag targeting `surface: cli` means either build.
+export type Surface = Exclude<ClientKind, 'cli-go'> | 'slack';
+const surfaceOf = (kind: ClientKind): Surface => (kind === 'cli-go' ? 'cli' : kind);
 
 const store = new AsyncLocalStorage<Surface>();
 
@@ -40,8 +42,8 @@ export function surfaceMiddleware(req: Request, _res: Response, next: NextFuncti
   const client = clientFromHeaders(typeof header === 'string' ? header : undefined, req.headers['user-agent']);
   // The same value on the request's server span, where a trace query joins it
   // to the flag evaluations under it.
-  if (client) setServerSpanAttributes(req, { 'termag.surface': client.kind });
-  if (client) store.run(client.kind, () => next());
+  if (client) setServerSpanAttributes(req, { 'termag.surface': surfaceOf(client.kind) });
+  if (client) store.run(surfaceOf(client.kind), () => next());
   else store.exit(() => next());
 }
 

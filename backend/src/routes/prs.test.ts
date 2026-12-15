@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import express from 'express';
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
@@ -17,9 +17,12 @@ vi.mock('../middleware/auth', () => ({
   requireAuthOrAgentToken: (req: { user?: unknown }, _res: unknown, next: () => void) => { req.user = { id: 'u1' }; next(); },
 }));
 
-const { prsRouter, prWorkstreamProvider, prWorkstreamCopy, prWorkstreamFor, loadPipeline, termagDeploys, pipelineNotes, limit, withJustOpened, _resetPipelineMemos, LimitAbortedError } = await import('./prs');
+const { prsRouter, prWorkstreamProvider, prWorkstreamCopy, prWorkstreamFor, prWorkstreamOwnBranch, loadPipeline, termagDeploys, pipelineNotes, withJustOpened, _resetPipelineMemos, _resetReleaseLookups, _releaseBackgroundCount, mergedReleases } = await import('./prs');
+const { GithubLoadTally, GithubRateLimitError, _resetGithubGates, gateFor } = await import('../services/githubGate');
+const { _resetContainmentCache, commitContains, compareCommits, flushCommitFacts, resolveCommit, useCommitFactStore } = await import('../services/prPipelineGithub');
+const { memoryCommitFacts } = await import('../services/githubCommitFacts');
 const { GithubApiError } = await import('../services/githubCredential');
-const { GithubRetryableError, GithubTimeoutError } = await import('../services/prPipelineGithub');
+const { GithubRetryableError, GithubTimeoutError, searchPrs } = await import('../services/prPipelineGithub');
 const { deferredUntil } = await import('../services/prDeferrals');
 type Deps = Parameters<typeof loadPipeline>[2] & object;
 type Merged = Parameters<typeof termagDeploys>[1][number];
@@ -42,7 +45,7 @@ function deps(over: Partial<Deps> = {}): Deps {
     branches: vi.fn(async () => ({ branches: [], workstreams: [], offline: 0, outdatedAgent: 0, failed: 0 })),
     version: vi.fn(async () => ({ sha: PROD, source: 'git' as const })),
     contains: vi.fn(async () => true),
-    mergedHeads: vi.fn(async () => new Set<string>()),
+    mergedHeads: vi.fn(async () => ({ merged: new Set<string>(), checked: new Set<string>() })),
     boxCommits: () => [],
     orchestratorImage: vi.fn(async () => null),
     bakeRuns: vi.fn(async () => []),
@@ -146,7 +149,8 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
 });
 afterAll(() => { server.close(); });
-beforeEach(() => { _resetPipelineMemos(); current = { deps: deps(), token: TOKEN_A, actions: actions(), deferrals: store(), links: linkStore(), createWorkstream: vi.fn(async (_u, _p, input) => ({ status: 201, body: { id: 'w9', name: input.name, branch: input.branch } })) }; });
+// Unpaced: these tests are about the pipeline, not the token's pace (githubGate.test.ts).
+beforeEach(() => { _resetPipelineMemos(); _resetGithubGates(Infinity); current = { deps: deps(), token: TOKEN_A, actions: actions(), deferrals: store(), links: linkStore(), createWorkstream: vi.fn(async (_u, _p, input) => ({ status: 201, body: { id: 'w9', name: input.name, branch: input.branch } })) }; });
 
 const get = (path: string, user = 'u1') => fetch(`${base}${path}`, { headers: user ? { 'x-test-user': user } : {} });
 
@@ -197,6 +201,147 @@ describe('GET /api/prs', () => {
     expect(warn.mock.calls.map(c => String(c[0])).join('\n')).not.toContain(TOKEN_A);
     warn.mockRestore();
   });
+  // 2026-12-02 22:40–23:07 UTC: connections to api.github.com timed out, fetch rejected with a bare
+  // `TypeError: fetch failed`, and one search's failure answered the whole list with a 500.
+  describe('when GitHub stops answering one of its searches', () => {
+    const connectTimeout = () => new TypeError('fetch failed', {
+      cause: Object.assign(new Error('Connect Timeout Error (attempted address: api.github.com:443, timeout: 10000ms)'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+    });
+    /** The real searches over a fake GitHub that never connects for the operations in `down`. */
+    const github = (down: string[]) => (async (_url: string, init?: RequestInit) => {
+      const op = /query (\w+)/.exec(JSON.parse(String(init?.body)).query)![1];
+      if (down.includes(op)) throw connectTimeout();
+      const pr = (n: number) => ({
+        number: n, title: `PR ${n}`, url: `https://github.com/example-org/termag/pull/${n}`, isDraft: false, updatedAt: '2026-10-09T01:00:00Z',
+        headRefName: `b${n}`, baseRefName: 'main', author: { login: op === 'Review' ? 'alice' : 'me' }, repository: { nameWithOwner: 'example-org/termag' },
+        reviewRequests: { nodes: [] }, commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+      });
+      const nodes = op === 'Authored' ? [pr(1)] : op === 'Review' ? [pr(2)] : [];
+      return new Response(JSON.stringify({ data: { viewer: { login: 'me' }, search: { issueCount: nodes.length, nodes, pageInfo: { hasNextPage: false } } } }));
+    }) as unknown as typeof fetch;
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+    afterEach(() => { warn.mockRestore(); });
+
+    it('answers the searches that did answer, and says which part is missing', async () => {
+      current.deps = deps({ search: (token, now) => searchPrs(token, now, github(['Review'])) });
+      const res = await get('/prs');
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.incomplete).toEqual(['review']);
+      expect(body.notes).toContain('GitHub did not answer for the pull requests that ask for your review: they may be missing from this list until the next read.');
+      const rows = body.lanes.flatMap((l: { rows: { number: number }[] }) => l.rows).map((r: { number: number }) => r.number);
+      expect(rows).toContain(1);
+      expect(rows).not.toContain(2);
+      // Logged with the reason, not just the class name, and never the token.
+      const logged = warn.mock.calls.map(c => String(c[0])).join('\n');
+      expect(logged).toContain('UND_ERR_CONNECT_TIMEOUT');
+      expect(logged).not.toContain(TOKEN_A);
+    });
+    it('is a 504 that says GitHub did not answer, not a 500, when no search answers', async () => {
+      current.deps = deps({ search: (token, now) => searchPrs(token, now, github(['Authored', 'Review', 'Merged'])) });
+      const res = await get('/prs');
+      expect(res.status).toBe(504);
+      expect((await res.json()).error).toBe('GitHub did not answer in time. Try again in a minute.');
+    });
+    it("still answers when the boxes' branches cannot be read", async () => {
+      current.deps = deps({ branches: vi.fn(async () => { throw new TypeError("Cannot read properties of undefined (reading 'findMany')"); }) });
+      const res = await get('/prs');
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.incomplete).toEqual(['branches']);
+      expect(body.notes.join(' ')).toContain("branches could not be read");
+      expect(warn.mock.calls.map(c => String(c[0])).join('\n')).toContain("reading 'findMany'");
+    });
+    it('answers incomplete: [] when everything was read', async () => {
+      expect((await (await get('/prs')).json()).incomplete).toEqual([]);
+    });
+    it('does not offer Needs a PR for a pushed branch while the authored search is unread', async () => {
+      current.deps = deps({
+        search: (token, now) => searchPrs(token, now, github(['Authored'])),
+        branches: vi.fn(async () => ({
+          branches: [{
+            repo: 'example-org/termag', branch: 'feat-x', baseBranch: 'main', aheadOfBase: 2, pushed: true, dirty: false, lastCommitAt: null,
+            workstream: { projectId: 'p1', projectName: 'termag', workstream: 'feat-x' },
+          }],
+          workstreams: [], offline: 0, outdatedAgent: 0, failed: 0,
+        })),
+      });
+      const body = await (await get('/prs')).json();
+      expect(body.incomplete).toEqual(['authored']);
+      // The branch's PR may be one GitHub did not list: it is not filed as needing one.
+      const branchLanes = body.lanes.flatMap((l: { rows: { kind: string; lane: string }[] }) => l.rows.filter(r => r.kind === 'branch').map(r => r.lane));
+      expect(branchLanes).not.toContain('needs_pr');
+    });
+    it('keeps an unchecked pushed branch out of Needs a PR when the merged search is unread', async () => {
+      const branches = vi.fn(async () => ({
+        branches: [{
+          repo: 'example-org/termag', branch: 'shipped', baseBranch: 'main', aheadOfBase: 2, pushed: true, dirty: false, lastCommitAt: null,
+          workstream: { projectId: 'p1', projectName: 'termag', workstream: 'shipped' },
+        }],
+        workstreams: [], offline: 0, outdatedAgent: 0, failed: 0,
+      }));
+      const branchLanes = (body: { lanes: { rows: { kind: string; lane: string }[] }[] }) =>
+        body.lanes.flatMap(l => l.rows.filter(r => r.kind === 'branch').map(r => r.lane));
+      // The merged-head lookup could not answer: the branch's PR may already have merged, so
+      // Needs a PR would offer to open it again. The list says the attention count may be short.
+      current.deps = deps({
+        search: (token, now) => searchPrs(token, now, github(['Merged'])),
+        branches,
+        mergedHeads: vi.fn(async () => null),
+      });
+      const unread = await (await get('/prs')).json();
+      expect(unread.incomplete).toEqual(['merged', 'merged_heads']);
+      expect(branchLanes(unread)).not.toContain('needs_pr');
+      expect(unread.notes.join(' ')).toContain('is not shown in Needs a PR');
+      // Answered for the head without a merged PR: Needs a PR is true, and only the merges are missing.
+      current.deps = deps({
+        search: (token, now) => searchPrs(token, now, github(['Merged'])),
+        branches,
+        mergedHeads: vi.fn(async () => ({ merged: new Set<string>(), checked: new Set(['example-org/termag:shipped']) })),
+      });
+      const checked = await (await get('/prs?refresh=1')).json();
+      expect(checked.incomplete).toEqual(['merged']);
+      expect(branchLanes(checked)).toContain('needs_pr');
+    });
+    it('does not call a branch the answered search covers a coverage gap', async () => {
+      // The authored search answered with a PR for this head, so assignLanes drops the branch
+      // row before Needs a PR: nothing is withheld, and the attention count stays exact.
+      current.deps = deps({
+        search: (token, now) => searchPrs(token, now, github(['Merged'])),
+        branches: vi.fn(async () => ({
+          branches: [{
+            repo: 'example-org/termag', branch: 'b1', baseBranch: 'main', aheadOfBase: 2, pushed: true, dirty: false, lastCommitAt: null,
+            workstream: { projectId: 'p1', projectName: 'termag', workstream: 'b1' },
+          }],
+          workstreams: [], offline: 0, outdatedAgent: 0, failed: 0,
+        })),
+        mergedHeads: vi.fn(async () => null),
+      });
+      const body = await (await get('/prs')).json();
+      expect(body.incomplete).toEqual(['merged']);
+      expect(body.notes.join(' ')).not.toContain('is not shown in Needs a PR');
+    });
+    it('does not treat a same-named branch in another repository as covered', async () => {
+      // The answered authored PR is example-org/termag#b1; this pushed branch is b1 in another
+      // repo, which assignLanes does not cover by it: the merged-head gap still counts.
+      current.deps = deps({
+        search: (token, now) => searchPrs(token, now, github(['Merged'])),
+        branches: vi.fn(async () => ({
+          branches: [{
+            repo: 'example-org/webapp', branch: 'b1', baseBranch: 'main', aheadOfBase: 2, pushed: true, dirty: false, lastCommitAt: null,
+            workstream: { projectId: 'p2', projectName: 'webapp', workstream: 'b1' },
+          }],
+          workstreams: [], offline: 0, outdatedAgent: 0, failed: 0,
+        })),
+        mergedHeads: vi.fn(async () => null),
+      });
+      const body = await (await get('/prs')).json();
+      expect(body.incomplete).toEqual(['merged', 'merged_heads']);
+      expect(body.notes.join(' ')).toContain('is not shown in Needs a PR');
+    });
+  });
+
   it('memoizes per user, and a replaced token starts over', async () => {
     await get('/prs'); await get('/prs');
     expect(current.deps.search).toHaveBeenCalledTimes(1);
@@ -206,6 +351,32 @@ describe('GET /api/prs', () => {
     expect(vi.mocked(current.deps.search).mock.calls[1][0]).toBe(TOKEN_B);
     await get('/prs', 'u2');
     expect(current.deps.search).toHaveBeenCalledTimes(3);
+  });
+
+  it('?refresh=1 reads GitHub again after a partial answer, where an ordinary poll serves the memo', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let reads = 0;
+      current.deps = deps({
+        search: vi.fn(async () => {
+          reads++;
+          // The review search did not answer on the first read; GitHub is back on the second.
+          return reads === 1
+            ? { viewer: 'me', authored: [], reviewRequested: [], merged: [], truncated: [], checksMissing: 0, failed: ['review' as const] }
+            : { viewer: 'me', authored: [], reviewRequested: [], merged: [], truncated: [], checksMissing: 0 };
+        }),
+      });
+      expect((await (await get('/prs')).json()).incomplete).toEqual(['review']);
+      // A poll keeps the memo's partial answer: no new GitHub read within its window.
+      expect((await (await get('/prs')).json()).incomplete).toEqual(['review']);
+      expect(current.deps.search).toHaveBeenCalledTimes(1);
+      // "Try again" asks again and waits for the fresh read, which is complete.
+      const body = await (await get('/prs?refresh=1')).json();
+      expect(current.deps.search).toHaveBeenCalledTimes(2);
+      expect(body.incomplete).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -370,7 +541,7 @@ describe('loadPipeline', () => {
     };
     const d = deps({
       branches: vi.fn(async () => ({ branches: [branch, { ...branch, branch: 'main' }], workstreams: [], offline: 0, outdatedAgent: 0, failed: 0 })),
-      mergedHeads: vi.fn(async () => new Set(['example-org/termag:feat'])),
+      mergedHeads: vi.fn(async () => ({ merged: new Set(['example-org/termag:feat']), checked: new Set(['example-org/termag:feat']) })),
     });
     const got = await loadPipeline('u1', TOKEN_A, d);
     expect(d.mergedHeads).toHaveBeenCalledWith(TOKEN_A, 'me', [{ repo: 'example-org/termag', branch: 'feat' }]);
@@ -456,15 +627,22 @@ describe('termagDeploys', () => {
     const contains = vi.fn(async (_t: string, _r: string, running: string) => running === PROD);
     const d = { contains, boxCommits: () => ['c3'.repeat(20), null] };
     const got = await termagDeploys(TOKEN_A, [
-      mergedPr({ number: 1 }),
-      mergedPr({ number: 2, files: ['agent/agent.js'] }),
-      mergedPr({ number: 3, files: ['backend/x.ts'], filesTruncated: true }),
+      mergedPr({ number: 1, mergeCommit: 'e1'.repeat(20) }),
+      mergedPr({ number: 2, mergeCommit: 'e2'.repeat(20), files: ['agent/agent.js'] }),
+      mergedPr({ number: 3, mergeCommit: 'e3'.repeat(20), files: ['backend/x.ts'], filesTruncated: true }),
     ], { sha: PROD, source: 'git' }, d, 'u1');
     expect(got.get('example-org/termag#1')).toEqual({ state: 'deployed', boxes: 0, boxesUnknown: 0 });
     expect(got.get('example-org/termag#2')).toEqual({ state: 'orchestrator_only', boxesBehind: 1, boxesUnknown: 1, boxes: 2 });
     expect(got.get('example-org/termag#3')?.state).toBe('orchestrator_only');
     // 3 prod compares + one per box with a commit for #2 and #3.
     expect(contains).toHaveBeenCalledTimes(5);
+  });
+  it('compares a pair once, however many boxes run the same commit', async () => {
+    const contains = vi.fn(async () => false);
+    const boxes = Array.from({ length: 5 }, () => 'c3'.repeat(20));
+    await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' },
+      { contains: vi.fn(async (_t: string, _r: string, running: string) => (running === PROD ? true : contains())), boxCommits: () => boxes }, 'u1');
+    expect(contains).toHaveBeenCalledTimes(1);
   });
   it('checks only the viewer\'s own boxes', async () => {
     const boxCommits = vi.fn((userId: string) => (userId === 'u1' ? ['c3'.repeat(20)] : []));
@@ -492,6 +670,72 @@ describe('termagDeploys', () => {
     expect(got.get('example-org/termag#7')).toEqual({ state: 'not_deployed', baked: true });
     expect(got.get('example-org/termag#8')).toEqual({ state: 'not_deployed', baked: false });
   });
+  it('answers by its budget: a compare still queued then is unknown, and runs on', async () => {
+    let answer!: (v: boolean) => void;
+    const contains = vi.fn(() => new Promise<boolean | null>(r => { answer = r; }));
+    const started = Date.now();
+    const got = await termagDeploys(TOKEN_A, [mergedPr()], { sha: PROD, source: 'git' }, { contains, boxCommits: () => [] }, 'u1', null, undefined, 20);
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(got.get('example-org/termag#7')?.state).toBe('unknown');
+    answer(true);
+  });
+  it('counts a compare refused past its budget in the load\'s one warning', async () => {
+    let refuse!: () => void;
+    const contains = vi.fn(() => new Promise<boolean | null>((_r, reject) => { refuse = () => reject(new GithubRateLimitError(403, 1_000)); }));
+    const tally = new GithubLoadTally();
+    await termagDeploys(TOKEN_A, [mergedPr()], { sha: PROD, source: 'git' }, { contains, boxCommits: () => [] }, 'u1', null, tally, 20);
+    const lines: string[] = [];
+    const done = tally.finish(l => lines.push(l));
+    await new Promise(r => setTimeout(r, 5));
+    expect(lines).toEqual([]);
+    refuse();
+    await done;
+    expect(lines).toEqual(['[PRS] GitHub release-status lookups: 1 rate-limited (403), token paused']);
+  });
+  it('is unknown, never deployed, when a box compare has no answer by the budget', async () => {
+    const BOX = 'c3'.repeat(20);
+    let answer!: (v: boolean) => void;
+    const contains = vi.fn((_t: string, _r: string, running: string) =>
+      running === PROD ? Promise.resolve(true) : new Promise<boolean | null>(r => { answer = r; }));
+    const got = await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' },
+      { contains, boxCommits: () => [BOX, null] }, 'u1', null, undefined, 20);
+    expect(got.get('example-org/termag#7')).toEqual({ state: 'unknown', reason: 'cannot tell yet whether every box runs it' });
+    answer(true);
+    // Answered (and cached by commitContains in production), the next load says deployed; the box with no commit stays unverifiable.
+    const again = await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' },
+      { contains: vi.fn(async () => true), boxCommits: () => [BOX, null] }, 'u1', null, undefined, 20);
+    expect(again.get('example-org/termag#7')).toEqual({ state: 'deployed', boxes: 2, boxesUnknown: 1 });
+  });
+  it('is unknown when a box compare is refused', async () => {
+    const contains = vi.fn(async (_t: string, _r: string, running: string) => {
+      if (running === PROD) return true;
+      throw new GithubApiError('GitHub refused (403)', 403);
+    });
+    const got = await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' },
+      { contains, boxCommits: () => ['c3'.repeat(20)] }, 'u1');
+    expect(got.get('example-org/termag#7')?.state).toBe('unknown');
+  });
+  it('a box compare GitHub cannot place (null) stays unverifiable, and does not hold the merge back', async () => {
+    const contains = vi.fn(async (_t: string, _r: string, running: string) => (running === PROD ? true : null));
+    const got = await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' },
+      { contains, boxCommits: () => ['c3'.repeat(20)] }, 'u1');
+    expect(got.get('example-org/termag#7')).toEqual({ state: 'deployed', boxes: 1, boxesUnknown: 1 });
+  });
+  it('with the real compare: a box compare GitHub fails (503, network) is unknown, one it cannot place (404) is unverifiable', async () => {
+    const BOX = 'c3'.repeat(20);
+    const run = async (box: () => Promise<Response>) => {
+      _resetContainmentCache();
+      const fetchImpl = vi.fn(async (url: string) => (url.includes(`/compare/${PROD}...`) ? Response.json({ status: 'behind' }) : box()));
+      const got = await termagDeploys(TOKEN_A, [mergedPr({ files: ['agent/agent.js'] })], { sha: PROD, source: 'git' }, {
+        contains: (t, repo, running, commit, signal) => compareCommits(t, repo, running, commit, fetchImpl as unknown as typeof fetch, signal),
+        boxCommits: () => [BOX],
+      }, 'u1');
+      return got.get('example-org/termag#7');
+    };
+    expect(await run(async () => new Response('', { status: 503 }))).toMatchObject({ state: 'unknown' });
+    expect(await run(async () => { throw new TypeError('fetch failed'); })).toMatchObject({ state: 'unknown' });
+    expect(await run(async () => Response.json({ message: 'Not Found' }, { status: 404 }))).toEqual({ state: 'deployed', boxes: 1, boxesUnknown: 1 });
+  });
   it('ignores other repositories and merges into other bases', async () => {
     const contains = vi.fn(async () => true);
     const got = await termagDeploys(TOKEN_A, [mergedPr({ repo: 'example-org/webapp' }), mergedPr({ baseRefName: 'stacked' })], { sha: PROD, source: 'git' }, { contains, boxCommits: () => [] }, 'u1');
@@ -518,22 +762,6 @@ describe('pipelineNotes', () => {
       '3 workstreams could not be read (a timeout, or a missing worktree): not shown in In progress / Needs a PR.',
       'The orchestrator cannot tell which commit it runs, so termag merges stay in "Merged, not deployed".',
     ]);
-  });
-});
-
-describe('limit', () => {
-  it('runs at most n at once and still runs them all', async () => {
-    const gate = limit(2);
-    let active = 0; let peak = 0;
-    const task = () => gate(async () => { active++; peak = Math.max(peak, active); await new Promise(r => setTimeout(r, 5)); active--; return 1; });
-    const got = await Promise.all(Array.from({ length: 7 }, task));
-    expect(got).toEqual([1, 1, 1, 1, 1, 1, 1]);
-    expect(peak).toBe(2);
-  });
-  it('a rejection frees its slot', async () => {
-    const gate = limit(1);
-    await expect(gate(async () => { throw new Error('x'); })).rejects.toThrow('x');
-    expect(await gate(async () => 2)).toBe(2);
   });
 });
 
@@ -685,35 +913,82 @@ describe('prWorkstreamProvider (simple-ui-review-chat-enabled)', () => {
       expect(await prWorkstreamProvider({ provider }, on)).toMatchObject({ status: 400 });
     }
   });
-  it("takes Cursor's chat only on a box whose agent can run it, and reads the box only then", async () => {
-    const caps = vi.fn(async () => ['chat-runner-v1', 'chat-cursor-v1']);
-    expect(await prWorkstreamProvider({ provider: 'cursor-chat' }, on, caps)).toEqual({ provider: 'cursor-chat' });
-    expect(await prWorkstreamProvider({ provider: 'cursor-chat' }, on, async () => ['chat-runner-v1']))
-      .toMatchObject({ status: 409, body: { code: 'engine-missing', error: expect.stringContaining('Cursor') } });
-    expect(await prWorkstreamProvider({ provider: 'cursor-chat' }, off, caps)).toMatchObject({ status: 403 });
-    // An agent not connected yet (a box just woken) says nothing: the create goes on, and the first send says why.
-    expect(await prWorkstreamProvider({ provider: 'cursor-chat' }, on, async () => null)).toEqual({ provider: 'cursor-chat' });
-    caps.mockClear();
-    await prWorkstreamProvider({ provider: 'claude-chat' }, on, caps);
-    expect(caps).not.toHaveBeenCalled();
+  it("takes Cursor's and Devin's chats with the flag on, whatever the box's agent runs, and refuses them off", async () => {
+    // Never refused for an older agent, or one not connected (a box asleep or waking): the review is the chat, and
+    // its first send says what the box needs until its agent runs the engine (chatEngineRefusal).
+    for (const provider of ['cursor-chat', 'devin-chat']) {
+      expect(await prWorkstreamProvider({ provider }, on)).toEqual({ provider });
+      expect(await prWorkstreamProvider({ provider }, off)).toMatchObject({ status: 403, body: { code: 'review-chat-off' } });
+    }
   });
-  it("takes Devin's chat only on a box whose agent can run it (chat-devin-v1): an older agent's is engine-missing", async () => {
-    const caps = async () => ['chat-runner-v1', 'chat-cursor-v1', 'chat-devin-v1'];
-    expect(await prWorkstreamProvider({ provider: 'devin-chat' }, on, caps)).toEqual({ provider: 'devin-chat' });
-    expect(await prWorkstreamProvider({ provider: 'devin-chat' }, on, async () => ['chat-runner-v1', 'chat-cursor-v1']))
-      .toMatchObject({ status: 409, body: { code: 'engine-missing', error: expect.stringContaining('Devin') } });
-    expect(await prWorkstreamProvider({ provider: 'devin-chat' }, off, caps)).toMatchObject({ status: 403, body: { code: 'review-chat-off' } });
-    expect(await prWorkstreamProvider({ provider: 'devin-chat' }, on, async () => null)).toEqual({ provider: 'devin-chat' });
+});
+
+    // Like commitContains, the request waits in the token's gate with the load's signal.
+    const compare = vi.fn(() => new Promise<boolean | null>(r => setTimeout(() => r(null), 15)));
+    const slow = {
+      contains: (t: string, _r: string, _running: string, _commit: string, signal?: AbortSignal) => gateFor(t).run(compare, signal),
+      resolveCommit: vi.fn(async (_t: string, _r: string, s: string) => s.padEnd(40, '0')),
+    };
+    const atStop = compare.mock.calls.length;
+    expect(compare.mock.calls.length).toBe(atStop);
+        // A cache hit answers at once; only a request waits in the token's gate.
+        contains: vi.fn(async (t: string, _repo: string, running: string, commit: string, signal?: AbortSignal) =>
+          cache.get(`${running}...${commit}`) ?? gateFor(t).run(() => slow(running, commit), signal)),
+describe('prWorkstreamOwnBranch (review-chat-own-branch-enabled)', () => {
+  it('is for a review chat that copies no session, with the flag on, and reads the flag only then', async () => {
+    const on = vi.fn(async () => true);
+    expect(await prWorkstreamOwnBranch({}, 'claude-chat', {}, on)).toEqual({ reviewBranch: true });
+    expect(await prWorkstreamOwnBranch({ copyKeepsLink: true }, 'claude-chat', {}, on)).toEqual({ reviewBranch: true, ownBranchKeepsLink: true });
+    expect(await prWorkstreamOwnBranch({ copyKeepsLink: true }, 'cursor-chat', {}, async () => false)).toEqual({});
+    on.mockClear();
+    expect(await prWorkstreamOwnBranch({ copyKeepsLink: true }, undefined, {}, on)).toEqual({});
+    expect(await prWorkstreamOwnBranch({ copyKeepsLink: true }, 'claude-chat', { copyFrom: 'jo/feature' }, on)).toEqual({});
+    expect(on).not.toHaveBeenCalled();
+  });
+  it("asks the box for a branch named for the chat where the PR's branch is already there, and nothing more without it", async () => {
+    const createWorkstream = vi.fn(async (_u: unknown, _p: string, input: { name: string }) => ({ status: 201, body: { id: 'w9', name: input.name, branch: 'x' } }));
+    const links = { record: vi.fn(async () => true) } as unknown as Parameters<typeof prWorkstreamFor>[7];
+    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'sammy/s3', sameRepo: true, headOid: 'a'.repeat(40) }));
+    const call = (options: Parameters<typeof prWorkstreamFor>[3]) => prWorkstreamFor({ id: 'u1' } as Express.User,
+      { owner: 'example-org', repo: 'termag', number: '13' }, { projectId: 'p1', name: 'termag-pr13-s3' }, options, async () => 'tok', head, createWorkstream as never, links, async () => true);
+    await call({ provider: 'claude-chat', reviewBranch: true });
+    // The chat's own name, as a copy's branch is, so a later copy's `<name>-review` (ReviewMenu) never meets it (Devin).
+    expect(createWorkstream).toHaveBeenLastCalledWith(expect.anything(), 'p1', {
+      name: 'termag-pr13-s3', branch: 'sammy/s3', firstPrompt: null, provider: 'claude-chat',
+      pr: { repo: 'example-org/termag', number: 13, sameRepo: true, headOid: 'a'.repeat(40), reviewBranch: 'termag-pr13-s3' },
+    });
+    await call({ provider: 'claude-chat' });
+    expect(createWorkstream).toHaveBeenLastCalledWith(expect.anything(), 'p1', expect.objectContaining({
+      branch: 'sammy/s3', pr: { repo: 'example-org/termag', number: 13, sameRepo: true, headOid: 'a'.repeat(40) },
+    }));
+  });
+  it("a review of your own PR on a branch the box made leaves the PR's link where it is; on the PR's own checkout it links as before (Devin)", async () => {
+    let made = 'termag-pr13-s3';
+    const createWorkstream = vi.fn(async (_u: unknown, _p: string, input: { name: string }) => ({ status: 201, body: { id: 'w9', name: input.name, branch: made } }));
+    const links = { record: vi.fn(async () => true) } as unknown as Parameters<typeof prWorkstreamFor>[7];
+    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'sammy/s3', sameRepo: true, headOid: 'a'.repeat(40) }));
+    const call = (options: Parameters<typeof prWorkstreamFor>[3]) => prWorkstreamFor({ id: 'u1' } as Express.User,
+      { owner: 'example-org', repo: 'termag', number: '13' }, { projectId: 'p1', name: 'termag-pr13-s3' }, options, async () => 'tok', head, createWorkstream as never, links, async () => true);
+    const linkKind = () => (links.record as ReturnType<typeof vi.fn>).mock.lastCall?.[3];
+    await call({ provider: 'claude-chat', reviewBranch: true, ownBranchKeepsLink: true });
+    expect(linkKind()).toBe('created');
+    // Someone else's PR (no copyKeepsLink): the review takes the link, as a copy of theirs does.
+    await call({ provider: 'claude-chat', reviewBranch: true });
+    expect(linkKind()).toBe('manual');
+    // The PR's branch wasn't on the box, so the review is on the PR's own branch: it takes the link, as before.
+    made = 'sammy/s3';
+    await call({ provider: 'claude-chat', reviewBranch: true, ownBranchKeepsLink: true });
+    expect(linkKind()).toBe('manual');
   });
 });
 
 describe('prWorkstreamCopy (a review chat beside a session on its own PR)', () => {
-  const branchOf = async (ws: string) => (ws === 'feature' ? 'jonny/feature' : null);
+  const branchOf = async (ws: string) => (ws === 'feature' ? 'jo/feature' : null);
   it('takes nothing from a body that names no copy', async () => {
     expect(await prWorkstreamCopy({ projectId: 'p1' }, 'claude-chat', branchOf)).toEqual({});
   });
   it("is the named session's branch, only for a review chat, and only a workstream there is", async () => {
-    expect(await prWorkstreamCopy({ copyOf: 'feature' }, 'cursor-chat', branchOf)).toEqual({ copyFrom: 'jonny/feature' });
+    expect(await prWorkstreamCopy({ copyOf: 'feature' }, 'cursor-chat', branchOf)).toEqual({ copyFrom: 'jo/feature' });
     expect(await prWorkstreamCopy({ copyOf: 'feature' }, undefined, branchOf)).toMatchObject({ status: 400 });
     expect(await prWorkstreamCopy({ copyOf: 'gone' }, 'claude-chat', branchOf)).toMatchObject({ status: 404 });
     for (const copyOf of ['../x', 'a b', 7, '']) expect(await prWorkstreamCopy({ copyOf }, 'claude-chat', branchOf)).toMatchObject({ status: 400 });
@@ -721,9 +996,9 @@ describe('prWorkstreamCopy (a review chat beside a session on its own PR)', () =
   it("checks the PR out on a branch of its own (fetched, read-only, tracking nothing), not a second checkout of the PR's branch, and still links the PR", async () => {
     const createWorkstream = vi.fn(async (_u: unknown, _p: string, input: { name: string }) => ({ status: 201, body: { id: 'w9', name: input.name, branch: input.name } }));
     const links = { record: vi.fn(async () => true) } as unknown as Parameters<typeof prWorkstreamFor>[7];
-    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'jonny/feature', sameRepo: true, headOid: 'a'.repeat(40) }));
+    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'jo/feature', sameRepo: true, headOid: 'a'.repeat(40) }));
     const res = await prWorkstreamFor({ id: 'u1' } as Express.User, { owner: 'example-org', repo: 'termag', number: '359' },
-      { projectId: 'p1', name: 'termag-pr359-feature-review', prompt: 'Review it.' }, { provider: 'claude-chat', copyFrom: 'jonny/feature' },
+      { projectId: 'p1', name: 'termag-pr359-feature-review', prompt: 'Review it.' }, { provider: 'claude-chat', copyFrom: 'jo/feature' },
       async () => 'tok', head, createWorkstream as never, links);
     expect(res.status).toBe(201);
     // The box's PR checkout (git-worktree-add-pr), which fetches pull/359/head first, so a head past the project's lands;
@@ -739,12 +1014,28 @@ describe('prWorkstreamCopy (a review chat beside a session on its own PR)', () =
   it("a copy of your own PR's session leaves the PR's link on that session: 'created', which never replaces one", async () => {
     const createWorkstream = vi.fn(async (_u: unknown, _p: string, input: { name: string }) => ({ status: 201, body: { id: 'w9', name: input.name, branch: input.name } }));
     const links = { record: vi.fn(async () => true) } as unknown as Parameters<typeof prWorkstreamFor>[7];
-    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'jonny/feature', sameRepo: true, headOid: 'a'.repeat(40) }));
+    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'jo/feature', sameRepo: true, headOid: 'a'.repeat(40) }));
     await prWorkstreamFor({ id: 'u1' } as Express.User, { owner: 'example-org', repo: 'termag', number: '359' },
-      { projectId: 'p1', name: 'termag-pr359-feature-review', prompt: 'Review it.' }, { provider: 'claude-chat', copyFrom: 'jonny/feature', keepLink: true },
+      { projectId: 'p1', name: 'termag-pr359-feature-review', prompt: 'Review it.' }, { provider: 'claude-chat', copyFrom: 'jo/feature', keepLink: true },
       async () => 'tok', head, createWorkstream as never, links);
     expect(links.record).toHaveBeenCalledWith('u1', { repo: 'example-org/termag', number: 359 }, { projectId: 'p1', workstream: 'termag-pr359-feature-review' }, 'created');
-    expect(await prWorkstreamCopy({ copyOf: 'feat', copyKeepsLink: true }, 'claude-chat', async () => 'jonny/feature')).toEqual({ copyFrom: 'jonny/feature', keepLink: true });
-    expect(await prWorkstreamCopy({ copyOf: 'feat' }, 'claude-chat', async () => 'jonny/feature')).toEqual({ copyFrom: 'jonny/feature' });
+    expect(await prWorkstreamCopy({ copyOf: 'feat', copyKeepsLink: true }, 'claude-chat', async () => 'jo/feature')).toEqual({ copyFrom: 'jo/feature', keepLink: true });
+    expect(await prWorkstreamCopy({ copyOf: 'feat' }, 'claude-chat', async () => 'jo/feature')).toEqual({ copyFrom: 'jo/feature' });
+  });
+
+  it("names the new session for its PR, as Claude's title, where GitHub gives the PR's title", async () => {
+    const createWorkstream = vi.fn(async (_u: unknown, _p: string, input: { name: string }) => ({ status: 201, body: { id: 'w9', name: input.name, branch: input.name } }));
+    const links = { record: vi.fn(async () => true) } as unknown as Parameters<typeof prWorkstreamFor>[7];
+    const seed = vi.fn(async () => true);
+    const head = vi.fn(async () => ({ state: 'OPEN' as const, branch: 'fix/bug-x', sameRepo: true, headOid: 'a'.repeat(40), title: 'Fix the archive', author: 'peter' }));
+    await prWorkstreamFor({ id: 'u1' } as Express.User, { owner: 'example-org', repo: 'termag', number: '1463' },
+      { projectId: 'p1', name: 'termag-pr1463-bug-x' }, { provider: 'claude-chat' }, async () => 'tok', head, createWorkstream as never, links, seed);
+    expect(seed).toHaveBeenCalledWith({ projectId: 'p1', workstream: 'termag-pr1463-bug-x' }, 'termag#1463 · Fix the archive');
+    // No title from GitHub: nothing is written, and the session keeps its name until Claude titles it.
+    seed.mockClear();
+    head.mockResolvedValueOnce({ state: 'OPEN', branch: 'fix/bug-x', sameRepo: true, headOid: 'a'.repeat(40), title: null, author: null } as never);
+    await prWorkstreamFor({ id: 'u1' } as Express.User, { owner: 'example-org', repo: 'termag', number: '1463' },
+      { projectId: 'p1', name: 'termag-pr1463-bug-y' }, { provider: 'claude-chat' }, async () => 'tok', head, createWorkstream as never, links, seed);
+    expect(seed).not.toHaveBeenCalled();
   });
 });

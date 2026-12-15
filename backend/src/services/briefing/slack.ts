@@ -30,7 +30,19 @@ export function slackEscape(s: string): string {
 export function sessionLink(base: string | null, projectId: string | null, workstream: string | null): string | null {
   if (!base || !projectId) return null;
   const ws = workstream && workstream !== 'main' ? `&ws=${encodeURIComponent(workstream)}` : '';
-  return `${base}/?project=${encodeURIComponent(projectId)}${ws}`;
+  return `${base}/labs?project=${encodeURIComponent(projectId)}${ws}`;
+}
+
+/**
+ * The session's own chat (`/p/<project>?ws=<workstream>`), the same shape the chat's links use
+ * (frontend chat/simpleChat.ts chatHref). Only for a session that has a chat (sessionHasChat there:
+ * a listed project and a live workstream, not MetaTerm, nor an automation's `main`); callers fall
+ * back to sessionLink, which opens Lab, for the rest.
+ */
+export function chatSessionLink(base: string | null, projectId: string | null, workstream: string | null): string | null {
+  if (!base || !projectId) return null;
+  const ws = workstream && workstream !== 'main' ? `?ws=${encodeURIComponent(workstream)}` : '';
+  return `${base}/p/${encodeURIComponent(projectId)}${ws}`;
 }
 
 export function webBase(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -44,7 +56,11 @@ export function numbersLine(t: LedgerTotals | null): string | null {
   if (!t) return null;
   const parts = [`You ${fmtSpan(t.humanMs)}`, `agents ${fmtSpan(t.agentMs)}`, `${t.sessionsTouched} session${t.sessionsTouched === 1 ? '' : 's'}`];
   if (t.waitingNow) parts.push(`${t.waitingNow} waiting`);
-  if (t.prsNeedingAttention) parts.push(`${t.prsNeedingAttention} PR${t.prsNeedingAttention === 1 ? '' : 's'} need you`);
+  // `prsIncomplete` (an attention lane's PR read was partial) makes the count a floor: "4+ PRs
+  // need you". With nothing counted, saying nothing would read as "none": say the list is unread.
+  const atLeast = !!t.prsIncomplete?.length;
+  if (t.prsNeedingAttention) parts.push(`${t.prsNeedingAttention}${atLeast ? '+' : ''} PR${!atLeast && t.prsNeedingAttention === 1 ? '' : 's'} need you`);
+  else if (atLeast) parts.push('some PRs not read');
   return parts.join(' · ');
 }
 

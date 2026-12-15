@@ -7,7 +7,7 @@ import type { CliSessionRecord, CliStore, CliUser } from '../services/cliStore';
 
 vi.mock('../db', () => ({ prisma: {} }));
 vi.mock('../middleware/auth', () => ({ requireAuth: () => {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 vi.mock('../services/briefing/slack', () => ({ slackIdFor: vi.fn() }));
 vi.mock('../services/boxPower', () => ({ instanceStatus: vi.fn(async () => 'ready') }));

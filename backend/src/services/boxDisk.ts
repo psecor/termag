@@ -22,7 +22,9 @@
  * resize --disk` (routes/instances.ts growOwnedBox): the same checks and row,
  * `actorRole: owner`, capped at the creation range's top (OWNER_MAX_GB, from
  * boxDiskSize.ts) and refused inside EBS's six hours (cooldownRefusal) before
- * EC2 is asked. A finished grow records the new size on `Instance.diskGiB`.
+ * EC2 is asked. The new size is recorded on `Instance.diskGiB` as soon as EC2
+ * accepts the modification (the volume has it whether or not the file system
+ * step then succeeds), and put back if EBS reports the modification failed.
  */
 
 import { ec2For } from './ec2Box';
@@ -38,6 +40,8 @@ import { prisma } from '../db';
 import { BOX_DISK_LIMITS } from './boxDiskSize';
 import { instanceAgentTransport, sendToInstanceAgent } from './agentRegistry';
 import { advanceBoxEvent, createBoxEvent, eventOpen, finishBoxEvent } from './boxEvents';
+import { FREE_SPACE_COMMAND } from './boxDiskFull';
+import { recordProductEvent } from './productEvents';
 
 export const DISK_GROW_CAPABILITY = 'disk-grow-v1';
 /** EBS's own ceiling for gp2/gp3. */
@@ -76,6 +80,12 @@ export interface GrowRecord {
 }
 
 const grows = new Map<string, GrowRecord>();
+/**
+ * What `box.disk.grow` needs and the API's GrowRecord doesn't show: who asked, and how many of the
+ * file-system tries found the root full (the disk-full rescue). Kept beside the record, not on it, so
+ * the record the routes answer with stays as it was.
+ */
+const growTelemetry = new WeakMap<GrowRecord, { actorId: string | null; actorRole: 'owner' | 'admin'; fsAttempts: number; noSpaceAttempts: number }>();
 /**
  * Boxes an owner's grow request holds before its grow is registered: from
  * just after the request's first checks, through reading the volume and
@@ -120,7 +130,7 @@ export function growRefusal(box: GrowBox, capabilities: string[] | null): string
   if (box.kind !== 'ec2' || !box.ec2InstanceId) return 'only an EC2 box termag runs has a volume to grow';
   if (box.status !== 'ready') return `the box is ${box.status}; start it first (its agent grows the file system)`;
   if (!capabilities) return 'the box agent is not connected';
-  if (!capabilities.includes(DISK_GROW_CAPABILITY)) return 'the box agent is too old to grow its file system; update the box first';
+  if (!capabilities.includes(DISK_GROW_CAPABILITY)) return 'the box agent is too old to grow its file system; update the box (`termag box update <box>`) first';
   const g = grows.get(box.id);
   if ((g && (g.state === 'modifying' || g.state === 'filesystem')) || reservations.has(box.id)) return 'a grow is already running on this box';
   return null;
@@ -237,6 +247,29 @@ function lastFromRow(row: GrowEventRow | null | undefined, nowMs: number): Pick<
   if (!row.finishedAt && row.phase !== 'done' && !eventOpen(row, nowMs)) {
     return { state: 'failed', toGb, detail: 'the last grow was cut off (the orchestrator restarted) before its file system step finished' };
   }
+  return null;
+}
+
+/** A grow the box's list should say is not finished: running, or its file system step failed (or was cut off). */
+export interface DiskGrowState {
+  state: 'running' | 'unfinished';
+  /** The size the volume was grown to. */
+  toGb: number;
+  /** Why the file system step stopped; null while running. */
+  error: string | null;
+}
+
+/**
+ * From the box's latest `disk-grow` row: null when its last grow finished (or it never had one), `running` while
+ * one is under way, `unfinished` when the volume grew but the file system step failed or was cut off. A failure that
+ * left the volume at another size than the box's record is no unfinished step, so it reads as null.
+ */
+export function diskGrowState(row: GrowEventRow | null | undefined, diskGiB: number | null, nowMs = Date.now()): DiskGrowState | null {
+  const toGb = (row?.detail as { toGb?: unknown } | null)?.toGb;
+  if (!row || typeof toGb !== 'number') return null;
+  if (eventOpen(row, nowMs) && row.phase !== 'done' && row.phase !== 'failed') return { state: 'running', toGb, error: null };
+  const failed = lastFromRow(row, nowMs);
+  if (failed && diskGiB === toGb) return { state: 'unfinished', toGb, error: failed.detail };
   return null;
 }
 
@@ -383,13 +416,18 @@ export async function startGrow(
     volumeId: volume.volumeId, fromGb: volume.sizeGb, toGb: sizeGb, by,
     startedAt: new Date().toISOString(), state: 'modifying', detail: null, finishedAt: null,
   };
+  growTelemetry.set(rec, { actorId, actorRole, fsAttempts: 0, noSpaceAttempts: 0 });
   rec.eventId = await bestEffort(box, async () => (await createBoxEvent({
     box: { id: box.id, name: box.name ?? box.id }, kind: 'disk-grow', actorId, actorRole,
     from: `${volume.sizeGb} GB`, to: `${sizeGb} GB`, phase: 'modifying',
     detail: { volumeId: volume.volumeId, fromGb: volume.sizeGb, toGb: sizeGb, by },
   })).id);
   try {
-    if (sizeGb > volume.sizeGb) await ec2For(box).send(new ModifyVolumeCommand({ VolumeId: volume.volumeId, Size: sizeGb }));
+    if (sizeGb > volume.sizeGb) {
+      await ec2For(box).send(new ModifyVolumeCommand({ VolumeId: volume.volumeId, Size: sizeGb }));
+      // The volume is this size now, so the box's record is too, even if the file system step below fails.
+      await bestEffort(box, () => prisma.instance.update({ where: { id: box.id }, data: { diskGiB: sizeGb } }));
+    }
   } catch (err) {
     // EC2's refusal is the outcome too (one modification per six hours, say).
     finish(box, rec, 'failed', `EC2 refused the modification: ${(err as Error).message}`);
@@ -402,12 +440,36 @@ export async function startGrow(
 }
 
 function finish(box: GrowBox, rec: GrowRecord, state: 'done' | 'failed', detail: string): void {
+  const phase = rec.state;
   Object.assign(rec, { state, detail, finishedAt: new Date().toISOString() });
   console.log(`[BOX-DISK] ${box.id} ${rec.volumeId} ${state}: ${detail}`);
+  recordGrowEvent(box, rec, phase);
   const id = rec.eventId;
   if (id) void bestEffort(box, () => finishBoxEvent(id, { phase: state, error: state === 'failed' ? detail : null, detail: { result: detail } }));
   // The box's recorded disk follows the volume, for the lists and the dialogs' "Now".
   if (state === 'done') void bestEffort(box, () => prisma.instance.update({ where: { id: box.id }, data: { diskGiB: rec.toGb } }));
+}
+
+/**
+ * `box.disk.grow`: one per grow that ends, done or failed, so a recurrence of full roots shows in
+ * the observability backend without reading box_events. `fsAttempts` counts the orchestrator's asks of the
+ * agent's RPC (an agent's own second try is inside one). `noSpaceAttempts` counts the asks that found the root full, including one the agent rescued itself (its own trim and second
+ * try, `freed` on an ok answer): above 0 and `done` is a rescue, above 0 and `failed` a box the
+ * rescue could not free. `failedAt` is the phase it stopped in: modifying (EC2 or EBS) or filesystem. Metadata only: no detail text.
+ */
+function recordGrowEvent(box: GrowBox, rec: GrowRecord, phase: GrowRecord['state']): void {
+  const t = growTelemetry.get(rec);
+  const durationSec = Math.max(0, Math.round((Date.parse(rec.finishedAt ?? '') - Date.parse(rec.startedAt)) / 1000));
+  recordProductEvent('box.disk.grow', { user: t?.actorId ?? null, box: box.id }, {
+    outcome: rec.state === 'done' ? 'done' : 'failed',
+    failedAt: rec.state === 'failed' ? phase : null,
+    fromGb: rec.fromGb,
+    toGb: rec.toGb,
+    actor: t?.actorRole ?? null,
+    fsAttempts: t?.fsAttempts ?? 0,
+    noSpaceAttempts: t?.noSpaceAttempts ?? 0,
+    durationSec: Number.isFinite(durationSec) ? durationSec : null,
+  });
 }
 
 /** A box_events write never fails a grow: logged, and the grow goes on. */
@@ -428,13 +490,37 @@ function fillsVolume(fsGb: number | null | undefined, volumeGb: number): boolean
   return fsGb != null && fsGb >= volumeGb * 0.95;
 }
 
-async function settleGrow(box: GrowBox, rec: GrowRecord, timing: SettleTiming): Promise<void> {
+/**
+ * Whether the agent's failed answer says the box's root ran out of space: agent/disk-grow.js says
+ * `noSpace`, an older agent only has growpart's text ("mkdir: cannot create directory
+ * '/tmp/growpart.NNNN': No space left on device", Blake's webapp on 2026-11-20).
+ */
+export function ranOutOfSpace(r: { noSpace?: boolean; error?: string }): boolean {
+  return r.noSpace === true || /No space left on device/.test(r.error ?? '');
+}
+/**
+ * A grow still out of space after its last try, with the commands that finish it: an older agent (before the disk-full fixes,
+ * 2026-11-20) can't free space itself and has no RPC that would, so its owner frees a little by hand (boxDiskFull.ts).
+ * Without the box's name (an admin's grow from an older caller) the commands name `<box>`.
+ */
+export function fullDiskDetail(name: string | undefined, toGb: number): string {
+  const box = name || '<box>';
+  return "the volume is larger, but the box's disk is full, so its file system could not grow into it yet; "
+    + `free a little space on the box (a few MB is enough: \`${FREE_SPACE_COMMAND}\` there), `
+    + `then ask again for the same size (\`termag box resize ${box} --disk ${toGb}\`)`;
+}
+
+async function settleGrow(box: GrowBox & { name?: string }, rec: GrowRecord, timing: SettleTiming): Promise<void> {
   const ec2 = ec2For(box);
   const deadline = Date.now() + timing.modifyTimeoutMs;
   for (;;) {
     const m = await latestModification(ec2, rec.volumeId);
     const settled = m ? modificationSettled(m.state) : 'ready';
-    if (settled === 'failed') return finish(box, rec, 'failed', 'EBS reported the modification failed');
+    if (settled === 'failed') {
+      // The volume kept its old size: the record goes back to it.
+      if (rec.toGb > rec.fromGb) await bestEffort(box, () => prisma.instance.update({ where: { id: box.id }, data: { diskGiB: rec.fromGb } }));
+      return finish(box, rec, 'failed', 'EBS reported the modification failed');
+    }
     if (settled === 'ready') break;
     if (Date.now() > deadline) return finish(box, rec, 'failed', `EBS still ${m!.state} after ${Math.round(timing.modifyTimeoutMs / 60_000)} min; ask again once it is optimizing`);
     await sleep(timing.pollMs);
@@ -444,20 +530,37 @@ async function settleGrow(box: GrowBox, rec: GrowRecord, timing: SettleTiming): 
   const eventId = rec.eventId;
   if (eventId) await bestEffort(box, () => advanceBoxEvent(eventId, 'filesystem'));
   let last = '';
+  let full = false;
   for (let attempt = 1; attempt <= timing.fsAttempts; attempt++) {
     if (!instanceAgentTransport(box.id)?.capabilities.includes(DISK_GROW_CAPABILITY)) {
       return finish(box, rec, 'failed', 'the volume is larger, but the box agent went away before it grew the file system; ask again to the same size');
     }
+    // Counted once the ask is sent: an agent gone before it is no try.
+    const t = growTelemetry.get(rec);
+    if (t) t.fsAttempts = attempt;
     const r = await sendToInstanceAgent(box.id, 'disk-grow', {}, FS_RPC_TIMEOUT_MS) as
-      { ok: boolean; error?: string; partition?: string; beforeGb?: number | null; afterGb?: number | null };
-    if (!r.ok) return finish(box, rec, 'failed', r.error ?? 'the agent reported a failure');
-    last = `file system ${r.beforeGb ?? '?'} → ${r.afterGb ?? '?'} GB (partition ${r.partition})`;
-    // The partition was already full and the file system didn't move: the kernel hasn't seen the new size
-    // yet. On a same-size retry it can also mean an earlier run already grew it; only the file system's
-    // size tells the two apart.
-    const moved = r.partition === 'grown' || (r.afterGb != null && r.beforeGb != null && r.afterGb > r.beforeGb);
-    if (moved || (rec.toGb === rec.fromGb && fillsVolume(r.afterGb, rec.toGb))) return finish(box, rec, 'done', last);
+      { ok: boolean; error?: string; noSpace?: boolean; freed?: string; partition?: string; beforeGb?: number | null; afterGb?: number | null };
+    // A full root is tried again like a kernel that hasn't seen the size yet: the box's disk-cache trim
+    // (which a current agent runs before its own second try, `freed`) or its owner may free some meanwhile.
+    full = !r.ok && ranOutOfSpace(r);
+    // A try that found the root full: the orchestrator's own (full), or one a current agent rescued itself,
+    // which ran its trim and succeeded on its second try (`freed` on an ok answer).
+    if (t && (full || (r.ok && r.freed))) t.noSpaceAttempts++;
+    if (!r.ok && !full) return finish(box, rec, 'failed', r.error ?? 'the agent reported a failure');
+    if (full) {
+      last = (r.error ?? 'No space left on device').slice(0, 300);
+      if (r.freed) console.log(`[BOX-DISK] ${box.id} ${rec.volumeId}: out of space (attempt ${attempt}); the box's trim said: ${String(r.freed).replace(/\s+/g, ' ').slice(0, 300)}`);
+    } else {
+      last = `file system ${r.beforeGb ?? '?'} → ${r.afterGb ?? '?'} GB (partition ${r.partition})`;
+      // The partition was already full and the file system didn't move: the kernel hasn't seen the new size
+      // yet. On a same-size retry it can also mean an earlier run already grew it; only the file system's
+      // size tells the two apart.
+      const moved = r.partition === 'grown' || (r.afterGb != null && r.beforeGb != null && r.afterGb > r.beforeGb);
+      if (moved || (rec.toGb === rec.fromGb && fillsVolume(r.afterGb, rec.toGb))) return finish(box, rec, 'done', last);
+    }
     if (attempt < timing.fsAttempts) await sleep(timing.fsRetryMs);
   }
-  finish(box, rec, 'failed', `${last}; the box did not see the new size yet, ask again to the same size in a few minutes`);
+  finish(box, rec, 'failed', full
+    ? `${fullDiskDetail(box.name, rec.toGb)} (${last})`
+    : `${last}; the box did not see the new size yet, ask again to the same size in a few minutes`);
 }

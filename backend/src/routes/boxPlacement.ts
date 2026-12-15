@@ -10,6 +10,7 @@
  */
 import { Router } from 'express';
 import { prisma } from '../db';
+import { memberOf } from '../services/projectAccess';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
 import { boolVariation } from '../services/featureFlags';
@@ -53,15 +54,16 @@ export function isProjectCheckout(
  * With `userProjectId`, under user-projects-enabled: a box has what the
  * session needs when it has a checkout of that project (isProjectCheckout),
  * and the reason names the project ("has termag"); `repos` is not read. A
- * project that isn't the caller's answers 404 user_project_not_found, an
+ * project the caller isn't a member of answers 404 user_project_not_found, an
  * archived one 409 user_project_archived.
  */
-export async function boxPlacementFor(user: Express.User, repos: string[], size: string | null, now = Date.now(), userProjectId: string | null = null): Promise<RouteResult> {
+export async function boxPlacementFor(user: Express.User, repos: string[], size: string | null, now = Date.now(), userProjectId: string | null = null, eligible: (id: string) => boolean = () => true): Promise<RouteResult> {
   if (!await boolVariation(BOX_PLACEMENT_FLAG, user, false)) return { status: 404, body: PLACEMENT_DISABLED };
   // With the record off, the id is ignored: placement by repositories, as before.
   const byProjectOn = !!userProjectId && await userProjectsEnabled(user);
+  // Any member's: candidates are still only the caller's own boxes (below).
   const project = byProjectOn
-    ? await prisma.userProject.findFirst({ where: { id: userProjectId!, userId: user.id }, select: { id: true, name: true, archivedAt: true, repos: { select: { url: true } } } })
+    ? await prisma.userProject.findFirst({ where: { AND: [{ id: userProjectId! }, memberOf(user.id)] }, select: { id: true, name: true, archivedAt: true, repos: { select: { url: true } } } })
     : null;
   if (byProjectOn && !project) return { status: 404, body: { error: 'No such project', code: 'user_project_not_found' } };
   // As the create refuses it (services/userProjects.ts requestedProjectRefusal): no box to recommend for a session that can't start.
@@ -80,9 +82,10 @@ export async function boxPlacementFor(user: Express.User, repos: string[], size:
       },
     }),
   ]);
-  const ids = rows.map(r => r.id);
+  const eligibleRows = rows.filter(r => eligible(r.id));
+  const ids = eligibleRows.map(r => r.id);
   const [samples, projects, poolFree] = await Promise.all([
-    readings(rows),
+    readings(eligibleRows),
     ids.length ? prisma.project.findMany({
       where: { userId: user.id, archived: false, kind: 'normal', instanceId: { in: ids } },
       select: {
@@ -97,7 +100,7 @@ export async function boxPlacementFor(user: Express.User, repos: string[], size:
         prisma.instance.count({ where: { userId: null, status: 'warm', size: s ?? null } })).then(n => n > 0)
       : Promise.resolve(false),
   ]);
-  const boxes: PlacementBoxInput[] = await Promise.all(rows.map(async (row, i) => {
+  const boxes: PlacementBoxInput[] = await Promise.all(eligibleRows.map(async (row, i) => {
     const mine = projects.filter(p => p.instanceId === row.id);
     // A checkout of the same repositories (or of the project), cloned (a pane clone ends at none): the newest one, as projects are sorted.
     const cloned = (p: typeof mine[number]) => p.setupStatus === 'ready' || p.setupStatus === 'none';

@@ -83,6 +83,210 @@ describe('HTTP over pooled tunnels', () => {
     expect(f.agent.opened).toHaveLength(2);
   }, 15_000);
 
+  /**
+   * An app whose answers carry no `Keep-Alive: timeout=`: one that sets `Connection` itself, as a dev
+   * server's proxy (http-proxy, which Vite, webpack-dev-server and rspack use) does when it copies the
+   * upstream's headers. Node then leaves the hint out, though the server still hangs up on an idle
+   * connection after its keepAliveTimeout. `/quiet` answers after `quietMs`; `seen` counts each path.
+   */
+  async function startHintlessApp(keepAliveTimeout: number, quietMs = 0): Promise<{ port: number; seen: Map<string, number> }> {
+    const seen = new Map<string, number>();
+    const app = http.createServer((req, res) => {
+      seen.set(req.url!, (seen.get(req.url!) ?? 0) + 1);
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        res.setHeader('connection', 'keep-alive');
+        if (req.url === '/quiet') setTimeout(() => res.end('late'), quietMs);
+        else if (req.url !== '/hold') res.end(`${req.method} ${body}`);
+      });
+    });
+    app.keepAliveTimeout = keepAliveTimeout;
+    return { port: await listen(app), seen };
+  }
+
+  const appHeaders = (port: number) => new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: '/', agent: false }, (res) => { res.resume(); resolve(res.headers); }).on('error', reject);
+  });
+  const sameOrigin = (cookie: string) => previewHeaders('my-app', { cookie, origin: ORIGIN, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' });
+
+  it('drops a kept-alive connection the app gave no Keep-Alive timeout for before Node\'s default one, so a request after a pause gets a fresh tunnel', async () => {
+    // Node's default keepAliveTimeout, the one a dev server keeps; its hint is the one that's missing.
+    const app = await startHintlessApp(5_000);
+    expect((await appHeaders(app.port))['keep-alive']).toBeUndefined();
+    const f = await setup(app.port, { closeDelayMs: 5_000 });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    expect((await request(f.port, '/api/hello', { headers: sameOrigin(cookie) })).status).toBe(200);
+    // Past the app's 5 s and Node's 1 s keepAliveTimeoutBuffer: the app has hung up.
+    await new Promise(r => setTimeout(r, 6_500));
+    const post = await request(f.port, '/api/hello', { method: 'POST', headers: sameOrigin(cookie), body: '{"name":"x"}' });
+    expect(post.status).toBe(200);
+    expect(post.body).toBe('POST {"name":"x"}');
+    expect(f.agent.opened).toHaveLength(2);
+  }, 20_000);
+
+  it('keeps a connection for the app\'s own longer Keep-Alive timeout, past the 4 s used when there is none', async () => {
+    const app = http.createServer((_req, res) => res.end('ok'));
+    app.keepAliveTimeout = 10_000;
+    const port = await listen(app);
+    const f = await setup(port);
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    await new Promise(r => setTimeout(r, 5_000));
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    expect(f.agent.opened).toHaveLength(1);
+  }, 20_000);
+
+  it('lets an answer on a kept-alive connection stay quiet past the 4 s a free one is kept', async () => {
+    const app = await startHintlessApp(30_000, 5_000);
+    const f = await setup(app.port);
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    const quiet = await request(f.port, '/quiet', { headers });
+    expect(quiet.status).toBe(200);
+    expect(quiet.body).toBe('late');
+    expect(f.agent.opened).toHaveLength(1);
+  }, 20_000);
+
+  it('sends a GET again on a fresh tunnel when the kept-alive one it was given turns out closed', async () => {
+    // Hangs up sooner than the pool drops a connection with no hint: only a retry saves the request.
+    const app = await startHintlessApp(500);
+    const f = await setup(app.port, { closeDelayMs: 5_000 });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    expect((await request(f.port, '/api/hello', { headers })).status).toBe(200);
+    // Past the app's 0.5 s and Node's 1 s buffer, well under the pool's 4 s.
+    await new Promise(r => setTimeout(r, 3_000));
+    const again = await request(f.port, '/api/hello', { headers });
+    expect(again.status).toBe(200);
+    expect(again.body).toBe('GET ');
+    expect(f.agent.opened).toHaveLength(2);
+    expect(app.seen.get('/api/hello')).toBe(2);
+  }, 20_000);
+
+  it('sends a GET only once more, on a fresh tunnel, when every free connection is one the app hung up on', async () => {
+    const app = await startHintlessApp(500);
+    // The first dead tunnel fails as soon as the relay sends on it; its siblings still look open.
+    const f = await setup(app.port, { closeDelayMs: 5_000, closeOnLateData: true });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    const warm = await Promise.all(['/a', '/b', '/c', '/d'].map(path => request(f.port, path, { headers })));
+    expect(warm.map(a => a.status)).toEqual([200, 200, 200, 200]);
+    const warmed = f.agent.opened.length;
+    expect(warmed).toBeGreaterThan(1);
+    await new Promise(r => setTimeout(r, 3_000));
+    const again = await request(f.port, '/again', { headers });
+    expect(again.status).toBe(200);
+    expect(app.seen.get('/again')).toBe(1);
+    expect(f.agent.opened).toHaveLength(warmed + 1);
+  }, 20_000);
+
+  it('sends a GET at most twice when the app hangs up on the request itself', async () => {
+    let booms = 0;
+    const app = http.createServer((req, res) => {
+      if (req.url === '/boom') { booms++; req.socket.destroy(); return; }
+      res.end('ok');
+    });
+    app.keepAliveTimeout = 30_000;
+    const port = await listen(app);
+    const f = await setup(port, { closeOnLateData: true });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    const warm = await Promise.all(['/a', '/b', '/c', '/d', '/e', '/f', '/g', '/h'].map(path => request(f.port, path, { headers })));
+    expect(warm.every(a => a.status === 200)).toBe(true);
+    const boom = await request(f.port, '/boom', { headers });
+    expect(boom.status).toBe(502);
+    expect(booms).toBe(2);
+  }, 20_000);
+
+  it('never sends a GET again once its session ended, even on a kept-alive connection', async () => {
+    const app = await startHintlessApp(30_000);
+    const f = await setup(app.port);
+    const { cookie, idHash } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    const held = request(f.port, '/hold', { headers }).catch(() => null);
+    await new Promise(r => setTimeout(r, 300));
+    expect(app.seen.get('/hold')).toBe(1);
+    f.host.relay.dropSession(idHash);
+    await held;
+    await new Promise(r => setTimeout(r, 300));
+    expect(app.seen.get('/hold')).toBe(1);
+    expect(f.agent.opened).toHaveLength(1);
+  }, 20_000);
+
+  it('settles every request queued behind a full pool when its session ends, and opens no tunnel for them', async () => {
+    const app = await startHintlessApp(30_000);
+    const f = await previewFixture(closers, { poolMaxSockets: 1 });
+    f.mem.addLink({ name: 'my-app', port: app.port });
+    const { cookie, idHash } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    const settled = (path: string) => request(f.port, path, { headers }).then(a => a.status, () => 'reset');
+    const held = settled('/hold');
+    await new Promise(r => setTimeout(r, 300));
+    const queued = [settled('/queued-a'), settled('/queued-b'), settled('/queued-c')];
+    await new Promise(r => setTimeout(r, 300));
+    expect(app.seen.get('/hold')).toBe(1);
+    f.host.relay.dropSession(idHash);
+    const outcomes = await Promise.race([
+      Promise.all([held, ...queued]),
+      new Promise<'hung'>(r => setTimeout(() => r('hung'), 3_000)),
+    ]);
+    expect(outcomes).not.toBe('hung');
+    for (const path of ['/queued-a', '/queued-b', '/queued-c']) expect(app.seen.get(path)).toBeUndefined();
+    expect(f.agent.opened).toHaveLength(1);
+  }, 20_000);
+
+  it('never sends a GET again on a pool its link moved away from', async () => {
+    let slow = 0;
+    const old = http.createServer((req, res) => {
+      if (req.url === '/slow-hangup') { slow++; setTimeout(() => req.socket.destroy(), 800); return; }
+      res.end('old');
+    });
+    old.keepAliveTimeout = 30_000;
+    const oldPort = await listen(old);
+    const next = await startHintlessApp(30_000);
+    const f = await setup(oldPort, { closeOnLateData: true });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const headers = previewHeaders('my-app', { cookie });
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    const inFlight = request(f.port, '/slow-hangup', { headers });
+    await new Promise(r => setTimeout(r, 200));
+    f.mem.links.get('link-my-app')!.link.port = next.port;
+    f.now.t += 31_000; // past the session check's 30 s recheck, which reads the link again
+    expect((await request(f.port, '/', { headers })).status).toBe(200);
+    expect((await inFlight).status).toBe(503);
+    expect(slow).toBe(1);
+    expect(next.seen.get('/slow-hangup')).toBeUndefined();
+  }, 20_000);
+
+  it('hands no request a tunnel that finished opening after its session ended', async () => {
+    const app = await startHintlessApp(30_000);
+    const f = await setup(app.port, { openDelayMs: 800 });
+    const { cookie, idHash } = await signIn(f, 'my-app', 'owner');
+    const pending = request(f.port, '/late', { headers: previewHeaders('my-app', { cookie }) }).catch(() => null);
+    await new Promise(r => setTimeout(r, 300));
+    f.host.relay.dropSession(idHash);
+    const answer = await pending;
+    await new Promise(r => setTimeout(r, 300));
+    expect(answer?.status).not.toBe(200);
+    expect(app.seen.get('/late')).toBeUndefined();
+  }, 20_000);
+
+  it('never sends a POST twice: one the kept-alive tunnel failed answers with a page', async () => {
+    const app = await startHintlessApp(500);
+    const f = await setup(app.port, { closeDelayMs: 5_000 });
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    expect((await request(f.port, '/api/hello', { headers: sameOrigin(cookie) })).status).toBe(200);
+    await new Promise(r => setTimeout(r, 3_000));
+    const post = await request(f.port, '/api/hello', { method: 'POST', headers: sameOrigin(cookie), body: '{}' });
+    expect(post.status).toBe(503);
+    expect(post.headers['retry-after']).toBe('5');
+    expect(app.seen.get('/api/hello')).toBe(1);
+  }, 20_000);
+
   it('dials the new port when a renew moves the link, rather than the pool\'s first target (Bugbot)', async () => {
     const first = await startHttpEcho(closers);
     const second = await startHttpEcho(closers);
@@ -100,6 +304,31 @@ describe('HTTP over pooled tunnels', () => {
     expect(f.agent.opened.map(o => o.port)).toEqual([first.port, second.port]);
     expect(second.connections()).toBe(1);
     expect(f.host.relay.stats().pools).toBe(1);
+  });
+
+  it('keeps the viewer\'s connection open after a finished answer closes the pool a target change retired (Bugbot)', async () => {
+    const old = http.createServer((req, res) => { setTimeout(() => res.end('old'), req.url === '/slow' ? 600 : 0); });
+    const oldPort = await listen(old);
+    const next = await startHttpEcho(closers);
+    const f = await setup(oldPort);
+    const { cookie } = await signIn(f, 'my-app', 'owner');
+    const keep = new http.Agent({ keepAlive: true, maxSockets: 2 });
+    closers.add(() => keep.destroy());
+    let slowSocketClosed = false;
+    const slow = new Promise<number>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port: f.port, path: '/slow', agent: keep, headers: previewHeaders('my-app', { cookie }) }, (res) => {
+        res.socket.once('close', () => { slowSocketClosed = true; });
+        res.resume();
+        res.on('end', () => resolve(res.statusCode!));
+      }).on('error', reject);
+    });
+    await new Promise(r => setTimeout(r, 200));
+    f.mem.links.get('link-my-app')!.link.port = next.port;
+    f.now.t += 31_000; // past the session check's 30 s recheck, which reads the link again
+    expect((await request(f.port, '/', { headers: previewHeaders('my-app', { cookie }) })).status).toBe(200);
+    expect(await slow).toBe(200);
+    await new Promise(r => setTimeout(r, 300));
+    expect(slowSocketClosed).toBe(false);
   });
 
   it('a revoke also ends a stream still open on the pool a target change retired (Devin)', async () => {

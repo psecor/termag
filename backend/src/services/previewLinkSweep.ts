@@ -22,6 +22,7 @@
 import { prisma } from '../db';
 import { endPreviewAudience, type AudienceEndReason } from './previewAudience';
 import { linkEnded, setLiveLinks } from './previewLinkTelemetry';
+import { failRoot, traceSweep } from './tracing/spans';
 
 export const PREVIEW_LINK_SWEEP_MS = 60_000;
 /** A revoked session's row is kept this long, for the owner's view of who was cut off. */
@@ -145,7 +146,8 @@ let timer: ReturnType<typeof setInterval> | null = null;
 
 export function startPreviewLinkSweep(intervalMs = PREVIEW_LINK_SWEEP_MS): void {
   if (timer) return;
-  const tick = () => { runPreviewLinkSweep(prismaPreviewLinkSweepStore, new Date()).catch(err => console.error('[PREVIEW-LINK] sweep failed:', err)); };
+  const tick = traceSweep('preview-links', () => runPreviewLinkSweep(prismaPreviewLinkSweepStore, new Date())
+    .catch(err => { failRoot(err); console.error('[PREVIEW-LINK] sweep failed:', err); }));
   timer = setInterval(tick, intervalMs);
   timer.unref();
 }

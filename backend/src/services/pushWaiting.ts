@@ -20,7 +20,6 @@ import {
   appBaseUrl, buildWaitingPayload, defaultSendDeps, isLiveSubscription, sendToUser, waitingOpensChat, type SendDeps,
 } from './webPush';
 import { loadSessionTitle } from './sessionTitle';
-import { boolVariation } from './featureFlags';
 
 /** The same session waiting again inside this window does not re-notify. */
 export const PUSH_WAITING_COOLDOWN_MS = 30_000;
@@ -112,13 +111,12 @@ export function pushOnWaitingTransition(t: WaitingTransition, deps?: SendDeps): 
       where: { id: owner.projectId },
       select: {
         name: true, kind: true,
-        user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } },
+        user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } },
       },
     });
     if (!project) return;
-    // Under chat-phone-home-enabled, for the owner: tapping it opens the session's chat when it has one.
-    const chat = waitingOpensChat(project.kind, owner.workstream)
-      && await boolVariation('chat-phone-home-enabled', project.user, false);
+    // Tapping it opens the session's chat when it has one.
+    const chat = waitingOpensChat(project.kind, owner.workstream);
     const payload = buildWaitingPayload({
       baseUrl: appBaseUrl(),
       projectId: owner.projectId,

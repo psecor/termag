@@ -269,6 +269,19 @@ describe('buildCloudReport', () => {
   ];
   const prior = [run({ orderId: 'p1', sessionId: 'cse_P', startedAt: t('2026-09-25T10:00:00Z'), endedAt: t('2026-09-25T12:00:00Z') })];
 
+  it('splits a run at local midnight and stops slot time at the request cutoff', () => {
+    const cutoff = t('2026-10-04T07:30:00Z');
+    const window = parseRange({ range: '7d', tz: 'America/Los_Angeles' }, cutoff);
+    if ('error' in window) throw new Error(window.error);
+    const r = buildCloudReport([
+      run({ startedAt: t('2026-10-04T06:00:00Z'), endedAt: t('2026-10-04T08:00:00Z') }),
+    ], [], [], window, 'day', cutoff);
+    expect(r.rows.slice(-2).map(({ key, runs, slotSeconds, ends }) => ({ key, runs, slotSeconds, ends }))).toEqual([
+      { key: '2026-10-03', runs: 1, slotSeconds: 3600, ends: { open: 1 } },
+      { key: '2026-10-04', runs: 0, slotSeconds: 1800, ends: {} },
+    ]);
+  });
+
   it('totals sessions, runs, slot time, ends, refusals by category and the two latencies', () => {
     const r = buildCloudReport(runs, events, prior, range, 'day', now);
     expect(r.totals).toMatchObject({ sessions: 3, runs: 4, slotSeconds: 3600 + 1800 + 600 + 3600, lost: 1 });

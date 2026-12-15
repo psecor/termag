@@ -481,7 +481,7 @@ describe('pause, resume, runner, disable', () => {
     // A link that passed its checks before the disable, and claims its channel just after the row is disabled.
     afterDisable = async () => {
       const ss = (await store.spaceSlack((await spaces.findSpace('payments'))!.id))!;
-      await store.claimChannel({ channelId: 'G0FAKELEAD', teamId: '', spaceSlackId: ss.id, name: 'leads', isPrivate: true, createdByTermag: false, linkedById: 'bob', linkedVia: 'web' });
+      await store.claimChannel({ channelId: 'G0FAKELEAD', teamId: '', spaceSlackId: ss.id, name: 'leads', isPrivate: true, createdByTermag: false, linkedById: 'bob', linkedVia: 'web' }, { maxActive: 5 });
     };
     expect((await call('DELETE', '/payments/slack', { as: 'alice' })).body).toEqual({ disabled: true, unlinked: 2, remaining: 0, unfrozen: 0, reenabled: false });
     expect([...store.channels.values()].filter(c => !c.unlinkedAt)).toEqual([]);

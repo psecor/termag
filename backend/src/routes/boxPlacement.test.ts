@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 
 const flags = vi.hoisted(() => ({ on: true, policy: 'reuse-first' as string, size: '', userProjects: true }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async (key: string, _u: unknown, fallback: boolean) => (
     key === 'box-placement-enabled' ? flags.on : key === 'user-projects-enabled' ? flags.userProjects : fallback)),
   stringVariation: vi.fn(async (key: string, _u: unknown, fallback: string) => (key === 'box-placement-policy' ? flags.policy : key === 'box-default-size' ? flags.size : fallback)),
@@ -37,8 +37,9 @@ vi.mock('../db', () => ({
     },
     project: { findMany: vi.fn(async () => db.projects) },
     userProject: {
-      findFirst: vi.fn(async ({ where }: { where: { id: string; userId: string } }) =>
-        db.userProjects.find(p => p.id === where.id && p.userId === where.userId) ?? null),
+      // routes/boxPlacement.ts reads `{ AND: [{ id }, memberOf(userId)] }`: this fake's projects have no member rows, so its creator's.
+      findFirst: vi.fn(async ({ where }: { where: { AND: [{ id: string }, { OR: [unknown, { userId: string }] }] } }) =>
+        db.userProjects.find(p => p.id === where.AND[0].id && p.userId === where.AND[1].OR[1].userId) ?? null),
     },
     hostSample: { findMany: vi.fn(async () => []) },
   },

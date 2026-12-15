@@ -24,10 +24,35 @@ export interface AgentHello {
 }
 
 const MAX_FIELD_LENGTH = 512;
-// A bound on agent-supplied input, not a budget: a capability past it reads
-// as missing, so it sits well above what a fully set-up box sends (35 in
-// October 2026). Raise it before the agent's list gets close.
-export const MAX_CAPABILITIES = 128;
+// The code fallback of the bound on agent-supplied capabilities: a
+// capability past it reads as missing. It has twice been outgrown silently —
+// 32 in October 2026, then 128 in November, when a fully set-up box sent
+// ~134 and the port-forward capabilities, last in the agent's list, were
+// cut — so the live bound is the number flag `agent-hello-max-capabilities`
+// (services/helloCapabilitiesLimit.ts) and the canary test is derived from
+// the agent's own list (agent/hello-capabilities.js), not hand-copied.
+export const MAX_CAPABILITIES = 512;
+// What the flag may serve. The canary keeps a fully set-up box's list at or
+// under the floor, so no served value can cut a current box's list; the
+// ceiling keeps the bound bounding a hostile hello.
+export const MAX_CAPABILITIES_FLOOR = 256;
+export const MAX_CAPABILITIES_CEILING = 4096;
+
+/** A served value as a hello bound: whole, within the floor and ceiling, MAX_CAPABILITIES when it is not a number. */
+export function clampMaxCapabilities(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return MAX_CAPABILITIES;
+  return Math.min(MAX_CAPABILITIES_CEILING, Math.max(MAX_CAPABILITIES_FLOOR, Math.floor(raw)));
+}
+
+/**
+ * A hello's capabilities that are well formed, in order, at most the ceiling:
+ * what the agent announced before any bound below the ceiling. The registry
+ * holds it so a raised bound can be reapplied to a connected agent.
+ */
+export function wellFormedCapabilities(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((c): c is string => typeof c === 'string' && /^[a-z0-9-]{1,64}$/.test(c)).slice(0, MAX_CAPABILITIES_CEILING);
+}
 
 /** Host pressure as the agent samples it (agent/host-sample.js); each field null when the agent could not read it. */
 export interface HostSample {
@@ -54,10 +79,16 @@ const count = (v: unknown): number | null => (typeof v === 'number' && Number.is
 const load = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 100_000 ? Math.round(v * 100) / 100 : null);
 
 /** The `host` object of a hello or a host-sample reply; null when absent or not an object. */
-/** `port` of `tunnels: { t3, port }`; null when it isn't a count. */
+/**
+ * The tunnels that hold a box awake, of `tunnels: { t3, port, grant, git }`: its port forwards and the
+ * sync's git transfers (an older agent sends no `git`); null when `port` isn't a count. Never `grant`:
+ * an attach grant's forwards don't hold the box up, only their load does.
+ */
 function portTunnelCount(v: unknown): number | null {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
-  return count((v as Record<string, unknown>).port);
+  const port = count((v as Record<string, unknown>).port);
+  if (port === null) return null;
+  return port + (count((v as Record<string, unknown>).git) ?? 0);
 }
 
 export function parseHostSample(value: unknown): HostSample | null {
@@ -70,7 +101,7 @@ export function parseHostSample(value: unknown): HostSample | null {
   };
 }
 
-export function parseAgentHello(msg: unknown): AgentHello | null {
+export function parseAgentHello(msg: unknown, maxCapabilities: number = MAX_CAPABILITIES): AgentHello | null {
   if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) return null;
   const fields = msg as Record<string, unknown>;
   if (fields.type !== 'hello') return null;
@@ -89,9 +120,7 @@ export function parseAgentHello(msg: unknown): AgentHello | null {
     agentCommit: commitString(fields.agentCommit),
     agentCommitAt: commitDate(fields.agentCommitAt),
     warm: fields.warm === true,
-    capabilities: Array.isArray(fields.capabilities)
-      ? fields.capabilities.filter((c): c is string => typeof c === 'string' && /^[a-z0-9-]{1,64}$/.test(c)).slice(0, MAX_CAPABILITIES)
-      : [],
+    capabilities: wellFormedCapabilities(fields.capabilities).slice(0, Math.max(0, maxCapabilities)),
     host: parseHostSample(fields.host),
   };
 }

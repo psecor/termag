@@ -42,32 +42,54 @@ import {
 import { isJwtShaped, type CliJwt } from '../services/cliJwt';
 import type { CliSessionRecord, CliStore, CliUser } from '../services/cliStore';
 import { closeCliSocketsForSession } from './cliWs';
+import { bindDirectRequest, directPeer, loadBindingBox, lookupFailedFor, peerCouldBeABox, viaBoxAlb, type BindingResult, type DirectRequest } from '../services/boxSourceBinding';
 import { shapeDevices } from '../services/cliViews';
 import { mountCliLifecycleRoutes, type CliLifecycle } from './cliLifecycle';
+import { mountCliModelRoutes, type CliModels } from './cliModels';
 import { mountCliAskRoutes, type CliAsk } from './cliAsk';
+import { mountCliLaunchRoutes, type CliLaunch } from './cliLaunch';
+import { mountCliSendRoutes, type CliSend } from './cliSend';
 import { mountCliSpeechRoutes, type CliSpeech } from './cliSpeech';
 import { mountCliPreviewLinkRoutes, type CliPreviewLinks } from './cliPreviewLinks';
 import { mountCliPreviewShareRoutes, type CliPreviewShares } from './cliPreviewShares';
 import { mountCliT3Routes, type CliT3 } from './cliT3';
 import { mountCliWorktimeRoutes, type CliWorktime } from './cliWorktime';
+import { mountCliSpendRoutes, type CliSpend } from './cliSpend';
+import { mountCliBoxPlacementRoutes, type CliBoxPlacement } from './cliBoxPlacement';
 import { mountCliSessionSearchRoutes, type CliSessionSearch } from './cliSessionSearch';
 import { mountCliAutomationRoutes, type CliAutomations } from './cliAutomations';
+import { SUSPENDED_MESSAGE } from '../services/ownerAccess';
 import { mountCliBugReportRoutes, type CliBugReports } from './cliBugReports';
 import { mountCliFeedbackRoutes, type CliFeedback } from './cliFeedback';
+import { mountCliAgentProcessRoutes } from './agentProcesses';
+import { mountCliAgentStepRoutes } from './cliAgentProcesses';
+import { mountCliAgentProcessRecordRoutes } from './agentProcessRecords';
+import type { RecordInputService } from '../services/agentProcesses/input';
+import type { AgentSteps } from '../services/agentProcesses/attempts';
+import type { AgentProcesses } from '../services/agentProcesses/processes';
+import type { NeedsYou } from '../services/agentProcesses/userTasks';
 import { mountCliMcpConnectorRoutes, type CliMcpConnectors } from './cliMcpConnectors';
 import { mountCliBriefingRoutes, type CliBriefings } from './cliBriefings';
 import { mountCliEnvironmentRoutes } from './cliEnvironments';
 import type { EnvironmentsDeps } from './environments';
 import { mountCliSessionSpaceRoutes, type CliSessionSpace } from './cliSessionSpace';
 import { mountCliGithubRepoRoutes, type CliGithubRepos } from './cliGithubRepos';
+import { mountCliGoLaptopRoutes, type CliGoLaptop } from './cliGoLaptop';
+import { mountCliChatRead, type CliChatRead } from './cliChatRead';
 import { mountCliChatRoutes, type CliChats } from './cliChats';
+import { mountCliUserProjectRoutes, type CliUserProjects } from './cliUserProjects';
+import { mountCliDesktopThreadRoutes, type CliDesktopThreads } from './cliDesktopThreads';
 import type { CliFeatures } from './cliFeatures';
+const NO_FEATURES: CliFeatures = {
+  automations: false, liveChat: false, threadSessions: false, macThreads: false, agentsPanel: false, contextBreakdown: false, userProjects: false, projectFiles: false,
+  usageSpend: false, sessionSpend: false,
+};
 
-const NO_FEATURES: CliFeatures = { automations: false, liveChat: false };
 import { mountCliDotfilesRoutes, type CliDotfiles } from './cliDotfiles';
+import { mountCliGithubAttachmentsRoutes, type CliGithubAttachments } from './cliGithubAttachments';
 import { parseCliUsage } from '../services/cliUsage';
 import { recordProductEvent } from '../services/productEvents';
-import { setServerSpanAttributes } from '../services/tracing/requestSpan';
+import { setServerSpanAttributes, userSpanAttributes } from '../services/tracing/requestSpan';
 
 export interface CliApiDeps {
   /** The TUI's routes (routes/cliTui.ts); unset in tests that don't need them. */
@@ -82,12 +104,20 @@ export interface CliApiDeps {
   lifecycle?: CliLifecycle;
   /** Agent-to-agent asks (routes/cliAsk.ts). */
   ask?: CliAsk;
+  /** `termag send`: a message into one of the caller's own chat sessions (routes/cliSend.ts). */
+  send?: CliSend;
+  /** `termag launch`: a new session of the caller's own, started from theirs (routes/cliLaunch.ts). */
+  launch?: CliLaunch;
   /** The desktop app's box bridge (routes/cliT3.ts); its relay is mounted separately, in index.ts. */
   t3?: CliT3;
   /** The desktop app's speech model for on-device dictation (routes/cliSpeech.ts). */
   speech?: CliSpeech;
   /** The desktop app's working time (routes/cliWorktime.ts). */
   worktime?: CliWorktime;
+  /** The desktop app's spend, GET /api/usage/spend's (routes/cliSpend.ts). */
+  spend?: CliSpend;
+  /** The desktop app's Runs on: Auto (routes/cliBoxPlacement.ts), over GET /api/boxes/placement's read. */
+  boxPlacement?: CliBoxPlacement;
   /** Pane text search for the desktop's "Search terminal output" (routes/cliSessionSearch.ts). */
   sessionSearch?: CliSessionSearch;
   /** The desktop app's preview shares (routes/cliPreviewShares.ts), over the browser routes' handlers. */
@@ -96,10 +126,20 @@ export interface CliApiDeps {
   previewLinks?: CliPreviewLinks;
   /** Automations (routes/cliAutomations.ts), over the web UI's own handlers. */
   automations?: CliAutomations;
+  /** `termag process` (routes/agentProcesses.ts): agent processes, the browser's routes' service. */
+  agentProcesses?: AgentProcesses;
+  /** `termag process needs-you|answer|delegate|forward` (routes/agentProcesses.ts, services/agentProcesses/userTasks.ts). */
+  needsYou?: NeedsYou;
+  /** An agent step's tools (routes/cliAgentProcesses.ts); null with no engine. */
+  agentSteps?: () => AgentSteps | null;
+  /** `termag process input` (routes/agentProcessRecords.ts): a record added by hand. */
+  agentProcessRecords?: RecordInputService;
   /** `termag bug report` (routes/cliBugReports.ts). */
   bugReports?: CliBugReports;
   /** `termag feedback` (routes/cliFeedback.ts). */
   feedback?: CliFeedback;
+  /** `termag models` (routes/cliModels.ts): the models a person may pick, as the web's pickers list them. */
+  models?: CliModels;
   /** The user's MCP broker connectors, read-only (routes/cliMcpConnectors.ts). */
   mcpConnectors?: CliMcpConnectors;
   /** The desktop app's briefing card (routes/cliBriefings.ts). */
@@ -108,14 +148,23 @@ export interface CliApiDeps {
   environments?: EnvironmentsDeps | true;
   /** A session's space, for the box's memory hooks (routes/cliSessionSpace.ts). */
   sessionSpace?: CliSessionSpace;
+  /** The prebuilt Go CLI for a laptop: the opt-in and the artifact's download link (routes/cliGoLaptop.ts). */
+  cliGoLaptop?: CliGoLaptop;
   /** The desktop app's repository picker (routes/cliGithubRepos.ts). */
   githubRepos?: CliGithubRepos;
   /** The desktop app's sidebar: termag web's sessions and their history (routes/cliChats.ts). */
   chats?: CliChats;
+  chatRead?: CliChatRead;
+  /** The desktop app's projects, Project files and My files (routes/cliUserProjects.ts). */
+  userProjects?: CliUserProjects;
+  /** A person's Macs copying their Mac-only desktop threads (routes/cliDesktopThreads.ts). */
+  desktopThreads?: CliDesktopThreads;
   /** What termag turns on for the person, in GET /whoami (routes/cliFeatures.ts). */
   features?: (user: CliUser) => Promise<CliFeatures>;
   /** The desktop app's Settings → Dotfiles (routes/cliDotfiles.ts). */
   dotfiles?: CliDotfiles;
+  /** `termag pr attach` (routes/cliGithubAttachments.ts): PR screenshots uploaded to GitHub as the user. */
+  githubAttachments?: CliGithubAttachments;
 }
 
 export type CliCredential =
@@ -124,7 +173,9 @@ export type CliCredential =
    * that box can read its token, so some routes treat it as narrower than a
    * laptop's (routes/cliPreviewLinks.ts).
    */
-  | { kind: 'device'; sessionId: string; deviceName: string; expiresAt: Date; maxExpiresAt: Date; issuedOnBoxId: string | null }
+  | { kind: 'device'; sessionId: string; deviceName: string; expiresAt: Date; maxExpiresAt: Date; issuedOnBoxId: string | null;
+    /** When the sign-in was made: before #1107 recorded `issuedOnBoxId`, a box's reads null too. */
+    issuedAt?: Date }
   /** `tokenId`: the box's agent token, for the admin audit log (routes/cliBugReports.ts). */
   | { kind: 'box'; boxId: string | null; tokenId?: string };
 
@@ -176,6 +227,7 @@ export async function authenticateCliBearer(deps: CliBearerDeps, raw: string): P
   if (session !== undefined) {
     const at = now();
     if (!session) return { error: 'Unknown token; run `termag login`' };
+    if (session.user.suspendedAt) return { error: SUSPENDED_MESSAGE };
     const validity = cliSessionValidity(session, at);
     if (!validity.valid) {
       return {
@@ -194,6 +246,7 @@ export async function authenticateCliBearer(deps: CliBearerDeps, raw: string): P
         credential: {
           kind: 'device', sessionId: session.id, deviceName: session.deviceName,
           expiresAt: after.expiresAt, maxExpiresAt: after.maxExpiresAt, issuedOnBoxId: session.issuedOnBoxId ?? null,
+          issuedAt: session.createdAt,
         },
       },
     };
@@ -206,16 +259,37 @@ export async function authenticateCliBearer(deps: CliBearerDeps, raw: string): P
   return { error: 'Invalid token; run `termag login`' };
 }
 
+/**
+ * A box credential works only from its own box, where the peer can say
+ * (services/boxSourceBinding.ts). Other credentials pass. Every route that
+ * authenticates a CLI bearer, HTTP or socket upgrade, applies it.
+ */
+export async function bindCliBox(req: DirectRequest, auth: CliAuth): Promise<BindingResult> {
+  const cred = auth.credential;
+  if (cred.kind !== 'box' || !cred.boxId || !(viaBoxAlb(req) || peerCouldBeABox(directPeer(req)))) return { ok: true };
+  let box: Awaited<ReturnType<typeof loadBindingBox>>;
+  try {
+    box = await loadBindingBox(cred.boxId);
+  } catch (err) {
+    return lookupFailedFor('CLI', cred.boxId, auth.user.id, err);
+  }
+  return bindDirectRequest('CLI', req, box, box?.user);
+}
+
 export function cliBearer(deps: CliBearerDeps): RequestHandler {
   return asyncHandler(async (req, res, next) => {
     const header = req.headers.authorization ?? '';
     const raw = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
     const result = await authenticateCliBearer(deps, raw);
     if ('error' in result) { authRequired(res, result.error); return; }
+    // A box credential works only from its own box, where the peer can say
+    // (services/boxSourceBinding.ts).
+    const bound = await bindCliBox(req, result.auth);
+    if (!bound.ok) { res.status(403).json({ error: bound.message, code: 'box_token_elsewhere' }); return; }
     res.locals.cliAuth = result.auth satisfies CliAuth;
     // Who, on the request's server span, as requireAuth and the session's
     // user put it there for the browser: the CLI, TUI and desktop app alike.
-    setServerSpanAttributes(req, { 'termag.user': result.auth.user.id });
+    setServerSpanAttributes(req, userSpanAttributes(result.auth.user));
     next();
   });
 }
@@ -249,6 +323,7 @@ export function cliApiRouter(deps: CliApiDeps): Router {
       const raw = typeof body.refresh_token === 'string' ? body.refresh_token : '';
       const session = raw.startsWith(CLI_TOKEN_PREFIX) ? await deps.store.findSessionByHash(sha256Hex(raw)) : null;
       const validity = session && cliSessionValidity(session, at);
+      if (session?.user.suspendedAt) { authRequired(res, SUSPENDED_MESSAGE); return; }
       if (!session || !validity?.valid) {
         authRequired(res, validity?.reason === 'revoked'
           ? 'This device was signed out; run `termag login`'
@@ -288,6 +363,12 @@ export function cliApiRouter(deps: CliApiDeps): Router {
     const session = await deps.store.createSession({
       userId: grant.userId, deviceName: grant.deviceName, tokenHash, tokenPrefix, now: at, issuedOnBoxId: box?.instanceId ?? null,
     });
+    if (session.user.suspendedAt) {
+      // Made before the user could be read, so end it at once; nothing is handed out.
+      await deps.store.revokeSession(session.id, at);
+      res.status(403).json({ error: SUSPENDED_MESSAGE, code: 'user_suspended' });
+      return;
+    }
     const validity = cliSessionValidity(session, at);
     const access = await (await deps.jwt).issue(session.userId, session.id, at.getTime());
     res.status(201).json({
@@ -377,22 +458,36 @@ export function cliApiRouter(deps: CliApiDeps): Router {
 
   if (deps.lifecycle) mountCliLifecycleRoutes(router, deps.lifecycle, bearer);
   if (deps.ask) mountCliAskRoutes(router, deps.ask, bearer);
+  if (deps.send) mountCliSendRoutes(router, deps.send, bearer);
+  if (deps.launch) mountCliLaunchRoutes(router, deps.launch, bearer);
   if (deps.t3) mountCliT3Routes(router, deps.t3, bearer);
   if (deps.speech) mountCliSpeechRoutes(router, deps.speech, bearer);
   if (deps.worktime) mountCliWorktimeRoutes(router, deps.worktime, bearer);
+  if (deps.spend) mountCliSpendRoutes(router, deps.spend, bearer, now);
+  if (deps.boxPlacement) mountCliBoxPlacementRoutes(router, deps.boxPlacement, bearer);
   if (deps.sessionSearch) mountCliSessionSearchRoutes(router, deps.sessionSearch, bearer);
   if (deps.previewShares) mountCliPreviewShareRoutes(router, deps.previewShares, bearer);
   if (deps.previewLinks) mountCliPreviewLinkRoutes(router, deps.previewLinks, bearer);
   if (deps.automations) mountCliAutomationRoutes(router, deps.automations, bearer);
   if (deps.bugReports) mountCliBugReportRoutes(router, deps.bugReports, bearer, now);
   if (deps.feedback) mountCliFeedbackRoutes(router, deps.feedback, bearer, now);
+  // The attempt routes first: `/agent-processes/:ref…` would otherwise take `attempts`.
+  if (deps.agentSteps) mountCliAgentStepRoutes(router, deps.agentSteps, bearer);
+  if (deps.agentProcessRecords) mountCliAgentProcessRecordRoutes(router, deps.agentProcessRecords, bearer);
+  if (deps.agentProcesses) mountCliAgentProcessRoutes(router, deps.agentProcesses, bearer, deps.needsYou);
   if (deps.mcpConnectors) mountCliMcpConnectorRoutes(router, deps.mcpConnectors, bearer);
+  if (deps.models) mountCliModelRoutes(router, deps.models, bearer);
   if (deps.sessionSpace) mountCliSessionSpaceRoutes(router, deps.sessionSpace, bearer);
   if (deps.githubRepos) mountCliGithubRepoRoutes(router, deps.githubRepos, bearer);
+  if (deps.cliGoLaptop) mountCliGoLaptopRoutes(router, deps.cliGoLaptop, bearer);
   if (deps.briefings) mountCliBriefingRoutes(router, deps.briefings, bearer);
   if (deps.environments) mountCliEnvironmentRoutes(router, deps.environments === true ? undefined : deps.environments, bearer);
+  if (deps.chatRead) mountCliChatRead(router, deps.chatRead, bearer);
   if (deps.chats) mountCliChatRoutes(router, deps.chats, bearer);
+  if (deps.userProjects) mountCliUserProjectRoutes(router, deps.userProjects, bearer);
+  if (deps.desktopThreads) mountCliDesktopThreadRoutes(router, deps.desktopThreads, bearer);
   if (deps.dotfiles) mountCliDotfilesRoutes(router, deps.dotfiles, bearer);
+  if (deps.githubAttachments) mountCliGithubAttachmentsRoutes(router, deps.githubAttachments, bearer);
 
   router.use((_req, res) => {
     res.status(404).json({ error: 'No such CLI endpoint; this termag CLI may be newer than the orchestrator', code: 'not_found' });

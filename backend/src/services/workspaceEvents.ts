@@ -4,12 +4,13 @@
  * CLI, an agent spawn, a sweep, another tab) shows up without a reload; or that
  * one of their sessions opened or changed a PR (`prs`, services/prLiveUpdates.ts),
  * or an agent asked for a preview link (`preview-links`, services/previewLinkRequests.ts),
- * or they pinned or unpinned a session in another tab (`pins`, routes/sessionPins.ts).
+ * or they pinned or unpinned a session in another tab (`pins`, routes/sessionPins.ts),
+ * or what agent processes wait on them for changed (`needs-you`, agentProcesses/needsYouFeed.ts).
  * index.ts wires the callback to push `{type: 'workspace', what}` to the
  * owner's status WebSocket clients; the browser refetches the list it names.
  * Only the fact of a change is pushed, never the row.
  */
-export type WorkspaceChange = 'projects' | 'boxes' | 'prs' | 'preview-links' | 'pins';
+export type WorkspaceChange = 'projects' | 'boxes' | 'prs' | 'preview-links' | 'pins' | 'needs-you';
 
 type ChangeCallback = (ownerId: string, what: WorkspaceChange) => void;
 let onChange: ChangeCallback | null = null;

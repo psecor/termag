@@ -12,6 +12,12 @@ export const PEOPLE_MAX_QUERY = 100;
 export const PEOPLE_MAX = 8;
 /** Rows each rank's query narrows to before peopleMatching decides; ILIKE's `_` and `%` can over-match. */
 const CANDIDATES = 50;
+/**
+ * The same with a `keep` (a chat invite's): so many better-ranked people `keep` drops can't crowd out one it keeps
+ * (Devin, Bugbot, #2839). termag has a few hundred accounts, so this is every match in practice; past it, the
+ * least recently seen of a rank are never read, a documented limit. `keep` reads stop once PEOPLE_MAX are kept.
+ */
+export const KEEP_CANDIDATES = 1000;
 
 export interface PersonRow {
   id: string;
@@ -19,7 +25,17 @@ export interface PersonRow {
   displayName: string;
   unixUsername: string;
   lastSeenAt: Date | null;
+  // The rest of a flag user context (services/featureFlags.ts), so a `keep` can read a flag for them.
+  defaultAgentProvider?: string;
+  earlyAccess?: string[];
+  earlyAccessOff?: string[];
 }
+
+/**
+ * Which of the people found may be offered, read one at a time, best first, until PEOPLE_MAX are kept: the chat
+ * Invite dialog's people multiplayer is on for. Without one, everyone found is.
+ */
+export type KeepPerson = (row: PersonRow) => Promise<boolean>;
 
 export interface Person {
   email: string;
@@ -43,6 +59,11 @@ function rankOf(row: PersonRow, q: string): number | null {
  * seen first (never seen last), then by email. `selfId` is left out.
  */
 export function peopleMatching(rows: PersonRow[], query: string, selfId: string): Person[] {
+  return rankedRows(rows, query, selfId).slice(0, PEOPLE_MAX).map(personOf);
+}
+
+/** peopleMatching's order, every match. */
+function rankedRows(rows: PersonRow[], query: string, selfId: string): PersonRow[] {
   const q = query.trim().toLowerCase();
   if (q.length < PEOPLE_MIN_QUERY) return [];
   return rows
@@ -52,8 +73,22 @@ export function peopleMatching(rows: PersonRow[], query: string, selfId: string)
     .sort((a, b) => a.rank - b.rank
       || (b.row.lastSeenAt?.getTime() ?? 0) - (a.row.lastSeenAt?.getTime() ?? 0)
       || a.row.googleEmail.localeCompare(b.row.googleEmail))
-    .slice(0, PEOPLE_MAX)
-    .map(({ row }) => ({ email: row.googleEmail, displayName: row.displayName }));
+    .map(({ row }) => row);
+}
+
+function personOf(row: PersonRow): Person {
+  return { email: row.googleEmail, displayName: row.displayName };
+}
+
+/** The first PEOPLE_MAX of `rows` that `keep` keeps, in order (all of them, up to PEOPLE_MAX, without one). */
+async function keptPeople(rows: PersonRow[], keep?: KeepPerson): Promise<Person[]> {
+  if (!keep) return rows.slice(0, PEOPLE_MAX).map(personOf);
+  const out: Person[] = [];
+  for (const row of rows) {
+    if (out.length >= PEOPLE_MAX) break;
+    if (await keep(row)) out.push(personOf(row));
+  }
+  return out;
 }
 
 type UserWhere = NonNullable<Parameters<typeof prisma.user.findMany>[0]>['where'];
@@ -61,7 +96,7 @@ export type FindPeople = (where: UserWhere, take: number) => Promise<PersonRow[]
 
 const findPeople: FindPeople = (where, take) => prisma.user.findMany({
   where,
-  select: { id: true, googleEmail: true, displayName: true, unixUsername: true, lastSeenAt: true },
+  select: { id: true, googleEmail: true, displayName: true, unixUsername: true, lastSeenAt: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
   orderBy: [{ lastSeenAt: { sort: 'desc', nulls: 'last' } }, { googleEmail: 'asc' }],
   take,
 });
@@ -75,13 +110,14 @@ const findPeople: FindPeople = (where, take) => prisma.user.findMany({
  * narrow candidates and peopleMatching decides (the same split as
  * findUserByEmail).
  */
-export async function searchPeople(query: string, selfId: string, find: FindPeople = findPeople): Promise<Person[]> {
+export async function searchPeople(query: string, selfId: string, find: FindPeople = findPeople, keep?: KeepPerson): Promise<Person[]> {
   const q = query.trim();
   if (q.length < PEOPLE_MIN_QUERY) return [];
   const notMe = { id: { not: selfId } };
+  const take = keep ? KEEP_CANDIDATES : CANDIDATES;
   const ranks = await Promise.all([
     find({ ...notMe, googleEmail: { equals: q, mode: 'insensitive' } }, PEOPLE_MAX),
-    find({ ...notMe, googleEmail: { startsWith: q, mode: 'insensitive' } }, CANDIDATES),
+    find({ ...notMe, googleEmail: { startsWith: q, mode: 'insensitive' } }, take),
     find({
       ...notMe,
       OR: [
@@ -89,9 +125,34 @@ export async function searchPeople(query: string, selfId: string, find: FindPeop
         { displayName: { contains: ` ${q}`, mode: 'insensitive' } },
         { unixUsername: { startsWith: q, mode: 'insensitive' } },
       ],
-    }, CANDIDATES),
+    }, take),
   ]);
   const byId = new Map<string, PersonRow>();
   for (const row of ranks.flat()) byId.set(row.id, row);
-  return peopleMatching([...byId.values()], q, selfId);
+  return keptPeople(rankedRows([...byId.values()], q, selfId), keep);
+}
+
+/** At most this many addresses in one knownPeople ask (the browser keeps 10 recent people). */
+export const KNOWN_PEOPLE_MAX = 20;
+
+/**
+ * Of the addresses the browser remembers (utils/recentPeople.ts), the termag accounts they name that `keep` keeps,
+ * in the order given, never the caller: so the Invite dialog offers a recent person only while they may be invited
+ *. Each address names its account as an invite does (routes/chatMembers.ts inviteeOf): the one stored
+ * exactly as given, else the only one matching without casing.
+ */
+export async function knownPeople(emails: string[], selfId: string, keep: KeepPerson, find: FindPeople = findPeople): Promise<Person[]> {
+  const list = emails.slice(0, KNOWN_PEOPLE_MAX);
+  if (!list.length) return [];
+  const rows = await find({ id: { not: selfId }, googleEmail: { in: list, mode: 'insensitive' } }, KNOWN_PEOPLE_MAX * 2);
+  const out: Person[] = [];
+  const seen = new Set<string>();
+  for (const email of list) {
+    const loose = rows.filter(r => r.googleEmail.toLowerCase() === email.toLowerCase());
+    const who = loose.find(r => r.googleEmail === email) ?? (loose.length === 1 ? loose[0] : null);
+    if (!who || who.id === selfId || seen.has(who.id)) continue;
+    seen.add(who.id);
+    if (await keep(who)) out.push(personOf(who));
+  }
+  return out;
 }

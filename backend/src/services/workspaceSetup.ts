@@ -36,6 +36,7 @@ import {
 import { templateForRepoUrl } from './projectTemplates';
 import * as tmux from './tmux';
 import { WORKSPACE_STATIC_ROOT_CAPABILITY, staticCheckoutRoot, staticLayoutDecision } from './staticLayout';
+import { isThreadChatWorkstreamName } from './threadChat';
 
 const CLONE_RPC_TIMEOUT_MS = 30_000;
 
@@ -289,10 +290,11 @@ async function joinRepo(projectId: string, repoName: string): Promise<string | n
   if (!row) return null;
   const host = { userId: row.userId, instanceId: row.instanceId };
   const root = workspaceRoot(row);
-  const workstreams = await prisma.workstream.findMany({
-    // An ask's chat has no tree of its own (services/askChat.ts).
-    where: { projectId, name: { not: 'main' }, askThread: null }, select: { name: true, branch: true }, orderBy: { createdAt: 'asc' },
-  });
+  const workstreams = (await prisma.workstream.findMany({
+    // An ask's chat has no tree of its own (services/askChat.ts), nor has a desktop thread's (services/threadChat.ts), nor
+    // a Restart's continuation.
+    where: { projectId, name: { not: 'main' }, askThread: null, handoffFromWorkstreamId: null }, select: { name: true, branch: true }, orderBy: { createdAt: 'asc' },
+  })).filter(ws => !isThreadChatWorkstreamName(ws.name));
   const failures: string[] = [];
   const present: Array<{ name: string; branch: string; repos: string[] }> = [];
   const names = row.repos.map(r => r.name);

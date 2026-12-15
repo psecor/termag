@@ -123,7 +123,7 @@ export function chatPrChangeListener(
 
 async function defaultEnabled(userId: string): Promise<boolean> {
   const user = await prisma.user.findUnique({
-    where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+    where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
   });
   return user ? boolVariation('pr-live-updates-enabled', user, false) : false;
 }

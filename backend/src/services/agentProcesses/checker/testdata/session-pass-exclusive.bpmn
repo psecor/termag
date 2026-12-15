@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Passes: an exclusive gateway picks one of two "dev" steps, so they never run together. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_exclusive" targetNamespace="https://termag/processes/session_exclusive">
+  <bpmn:process id="session_exclusive" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="choose" />
+    <bpmn:exclusiveGateway id="choose" default="f_small" />
+    <bpmn:sequenceFlow id="f2" sourceRef="choose" targetRef="fix_big">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${size == 'big'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_small" sourceRef="choose" targetRef="fix_small" />
+    <bpmn:serviceTask id="fix_big" name="Agent: fixer" operaton:type="external" operaton:topic="agent.fixer">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="fix_big" targetRef="merge" />
+    <bpmn:serviceTask id="fix_small" name="Agent: fixer" operaton:type="external" operaton:topic="agent.fixer">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f6" sourceRef="fix_small" targetRef="merge" />
+    <bpmn:exclusiveGateway id="merge" />
+    <bpmn:sequenceFlow id="f8" sourceRef="merge" targetRef="test" />
+    <bpmn:serviceTask id="test" name="Agent: tester" operaton:type="external" operaton:topic="agent.tester">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f9" sourceRef="test" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

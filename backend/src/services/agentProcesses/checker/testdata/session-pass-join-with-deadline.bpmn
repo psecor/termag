@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Passes: one parallel branch can leave through a deadline to an end event; test ("dev") still runs only after the join, never beside build ("dev"). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_join_deadline" targetNamespace="https://termag/processes/session_join_deadline">
+  <bpmn:message id="msg_ci" name="ci_result" />
+  <bpmn:process id="session_join_deadline" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="fork" />
+    <bpmn:parallelGateway id="fork" />
+    <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="build" />
+    <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="wait_ci" />
+    <bpmn:serviceTask id="build" name="Agent: builder" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="build" targetRef="join" />
+    <bpmn:receiveTask id="wait_ci" name="Wait: CI" messageRef="msg_ci" />
+    <bpmn:boundaryEvent id="ci_late" attachedToRef="wait_ci" cancelActivity="true"><bpmn:timerEventDefinition><bpmn:timeDuration>PT30M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f6" sourceRef="wait_ci" targetRef="join" />
+    <bpmn:sequenceFlow id="f7" sourceRef="ci_late" targetRef="end_failed" />
+    <bpmn:parallelGateway id="join" />
+    <bpmn:sequenceFlow id="f8" sourceRef="join" targetRef="test" />
+    <bpmn:serviceTask id="test" name="Agent: tester" operaton:type="external" operaton:topic="agent.tester">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f9" sourceRef="test" targetRef="end" />
+    <bpmn:endEvent id="end" />
+    <bpmn:endEvent id="end_failed" name="CI never reported" />
+  </bpmn:process>
+</bpmn:definitions>

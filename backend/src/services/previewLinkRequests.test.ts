@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
 const { cleanNote, slackQuote, slackText, NOTE_MAX } = await import('./previewLinkRequests');
 
 describe('the agent note', () => {

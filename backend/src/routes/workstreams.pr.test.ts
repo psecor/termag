@@ -22,10 +22,10 @@ const { prisma } = await import('../db');
 const registry = await import('../services/agentRegistry');
 const { createWorkstreamFor, isPrBranchName } = await import('./workstreams');
 
-const USER = { id: 'u1', unixUsername: 'psecor' } as Express.User;
+const USER = { id: 'u1', unixUsername: 'ada' } as Express.User;
 const PROJECT = {
   id: 'p1', userId: 'u1', name: 'termag', kind: 'normal', instanceId: 'box1', setupStatus: 'none',
-  user: { unixUsername: 'psecor' }, instance: { hostHome: '/home/psecor', status: 'ready' },
+  user: { unixUsername: 'ada' }, instance: { hostHome: '/home/ada', status: 'ready' },
 };
 const send = vi.mocked(registry.sendForProject);
 const findUnique = vi.mocked(prisma.workstream.findUnique);
@@ -71,6 +71,13 @@ describe('createWorkstreamFor with a pull request', () => {
     expect((got.body as { error: string }).error).toMatch(/ask threads/);
     expect(create).not.toHaveBeenCalled();
   });
+  it('refuses an adopted name reserved for desktop threads, which would mean main\'s checkout', async () => {
+    send.mockResolvedValue({ ok: true, path: '/x', adopted: 'thread-0123456789abcdef' });
+    const got = await createWorkstreamFor(USER, 'p1', input);
+    expect(got.status).toBe(409);
+    expect((got.body as { error: string }).error).toMatch(/desktop threads/);
+    expect(create).not.toHaveBeenCalled();
+  });
   it('asks for an agent update instead of calling an agent that lacks the RPC', async () => {
     vi.mocked(registry.projectAgentCapabilities).mockReturnValue([]);
     const got = await createWorkstreamFor(USER, 'p1', input);
@@ -91,8 +98,47 @@ describe('createWorkstreamFor with a pull request', () => {
     const remove = send.mock.calls.find(c => c[1] === 'git-worktree-remove');
     expect(remove?.[2]).toMatchObject({ worktreeName: 'termag-pr-defer', branch: undefined });
   });
+  it("asks a review chat's agent for a branch of its own, and records the one it made", async () => {
+    vi.mocked(registry.projectAgentCapabilities).mockReturnValue(['worktree-pr-v1', 'worktree-pr-review-branch-v1']);
+    const review = { ...input, pr: { ...input.pr, reviewBranch: 'termag-pr-defer' } };
+    send.mockResolvedValue({ ok: true, path: '/x', branch: 'termag-pr-defer-2' });
+    expect((await createWorkstreamFor(USER, 'p1', review)).status).toBe(201);
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'git-worktree-add-pr',
+      expect.objectContaining({ branch: 'feat/pr-defer', reviewBranch: 'termag-pr-defer' }), 600_000);
+    expect(create).toHaveBeenCalledWith({ data: { projectId: 'p1', name: 'termag-pr-defer', branch: 'termag-pr-defer-2' } });
+    // A row that can't be written: the box's own branch goes with its worktree (Bugbot), so a retry has its name back.
+    create.mockRejectedValueOnce(new Error('race'));
+    await expect(createWorkstreamFor(USER, 'p1', review)).rejects.toThrow('race');
+    expect(send.mock.calls.find(c => c[1] === 'git-worktree-remove')?.[2]).toMatchObject({ worktreeName: 'termag-pr-defer', branch: 'termag-pr-defer-2', force: true });
+    // One a retry found there (existing) is never removed: another start of the same review may have its row (Devin, Bugbot).
+    send.mockReset();
+    send.mockResolvedValue({ ok: true, path: '/x', branch: 'termag-pr-defer', existing: true });
+    create.mockRejectedValueOnce(new Error('race'));
+    await expect(createWorkstreamFor(USER, 'p1', review)).rejects.toThrow('race');
+    expect(send.mock.calls.some(c => c[1] === 'git-worktree-remove')).toBe(false);
+    expect(create).toHaveBeenLastCalledWith({ data: { projectId: 'p1', name: 'termag-pr-defer', branch: 'termag-pr-defer' } });
+    // The PR's branch wasn't on the box: checked out as before, and the row says so.
+    send.mockResolvedValue({ ok: true, path: '/x', localBranch: false, upstream: true });
+    expect((await createWorkstreamFor(USER, 'p1', review)).status).toBe(201);
+    expect(create).toHaveBeenLastCalledWith({ data: { projectId: 'p1', name: 'termag-pr-defer', branch: 'feat/pr-defer' } });
+    // A branch it wasn't asked for is no answer: nothing is recorded.
+    create.mockClear();
+    for (const branch of ['feat/pr-defer', 'termag-pr-deferred', 'termag-pr-defer-x', 'other', 7]) {
+      send.mockResolvedValue({ ok: true, path: '/x', branch });
+      expect(await createWorkstreamFor(USER, 'p1', review)).toMatchObject({ status: 500, body: { error: expect.stringContaining('not asked for') } });
+    }
+    expect(create).not.toHaveBeenCalled();
+  });
+  it('never sends reviewBranch to an agent that cannot take it, nor takes a branch it did not ask for', async () => {
+    send.mockResolvedValue({ ok: true, path: '/x' });
+    await createWorkstreamFor(USER, 'p1', { ...input, pr: { ...input.pr, reviewBranch: 'termag-pr-defer' } });
+    expect(send.mock.calls[0]?.[2]).not.toHaveProperty('reviewBranch');
+    expect(create).toHaveBeenCalledWith({ data: { projectId: 'p1', name: 'termag-pr-defer', branch: 'feat/pr-defer' } });
+    send.mockResolvedValue({ ok: true, path: '/x', branch: 'termag-pr-defer' });
+    expect((await createWorkstreamFor(USER, 'p1', input)).status).toBe(500);
+  });
   it('reports a failed checkout', async () => {
-    send.mockRejectedValue(new Error('feat/pr-defer is already checked out at /home/psecor/termag/projects/termag'));
+    send.mockRejectedValue(new Error('feat/pr-defer is already checked out at /home/ada/termag/projects/termag'));
     const got = await createWorkstreamFor(USER, 'p1', input);
     expect(got).toMatchObject({ status: 500, body: { error: expect.stringContaining('already checked out') } });
   });
@@ -115,7 +161,7 @@ describe('the project\'s repository', () => {
     origin('git@github.com:Example-Org/Termag.git');
     const got = await createWorkstreamFor(USER, 'p1', input);
     expect(got.status).toBe(201);
-    expect(send).toHaveBeenCalledWith(expect.anything(), 'git-branch-state', { cwd: '/home/psecor/termag/projects/termag' }, 10_000);
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'git-branch-state', { cwd: '/home/ada/termag/projects/termag' }, 10_000);
   });
   it('leaves it to the fetch when the box cannot say', async () => {
     origin(null);
@@ -128,13 +174,13 @@ describe('the project\'s repository', () => {
   });
 });
 
-describe('a multi-repo project (docs/multi-repo-projects.md)', () => {
+describe('a multi-repo project', () => {
   const SHOP = { ...PROJECT, name: 'shop', layout: 'workspace', setupStatus: 'ready' };
   const REPOS = [
     { name: 'shop-web', url: 'https://github.com/acme/shop-web.git', position: 0, setupStatus: 'ready' },
     { name: 'shop-api', url: 'https://github.com/acme/shop-api.git', position: 1, setupStatus: 'ready' },
   ];
-  const ROOT = '/home/psecor/termag/projects/shop';
+  const ROOT = '/home/ada/termag/projects/shop';
   const apiPr = { ...input, name: 'shop-api-pr7', branch: 'feat/x', pr: { repo: 'acme/shop-api', number: 7, sameRepo: true, headOid: 'c'.repeat(40) } };
   beforeEach(() => {
     vi.mocked(prisma.project.findFirst).mockResolvedValue(SHOP as never);

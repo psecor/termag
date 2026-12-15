@@ -89,6 +89,14 @@ export interface SpaceObjects {
    * so a client can't drop it and write anyway.
    */
   presignPut(key: string, size: number, contentType: string, condition?: PutCondition | null, proof?: string | null): Promise<PresignedPut>;
+  /**
+   * Writes `body` from the orchestrator itself (systemWriter.ts), as one
+   * PutObject with the KMS key. `condition` is sent as If-Match or
+   * If-None-Match, and S3 answers 412 PreconditionFailed when the current
+   * version no longer satisfies it, writing nothing. Answers the new
+   * version's ETag and id, as S3 gave them.
+   */
+  putObject(key: string, body: Buffer, contentType: string, condition?: PutCondition | null): Promise<{ etag: string | null; versionId: string | null }>;
   /** The `termag-upload` metadata a version carries (presignPut's `proof`), or null. */
   uploadProofOf(key: string, versionId: string): Promise<string | null>;
   createMultipart(key: string, contentType: string): Promise<string>;
@@ -101,7 +109,8 @@ export interface SpaceObjects {
    * `sourceIfMatch`: S3 refuses (412) when the source is no longer that version (CopySourceIfMatch).
    * `destNew`: it refuses (412) when the destination exists (If-None-Match: *), checked as it writes.
    */
-  copy(fromKey: string, toKey: string, opts?: { sourceIfMatch?: string | null; destNew?: boolean }): Promise<void>;
+  /** The ETag of the version the copy made (CopyObjectResult), when the storage says it; never a later read's. */
+  copy(fromKey: string, toKey: string, opts?: { sourceIfMatch?: string | null; destNew?: boolean }): Promise<{ etag: string | null } | void>;
   /** The key's versions, newest first, delete markers included (spaceVersions.ts landedCheck). */
   versionsOf(key: string, max?: number): Promise<ObjectVersionInfo[]>;
   /**
@@ -435,6 +444,15 @@ export function s3SpaceObjects(resources: SpaceResources, opts: { s3?: S3Client 
       return { method: 'PUT', url, headers, expiresAt: expiresAt(PUT_TTL_S) };
     },
 
+    async putObject(key, body, contentType, condition = null) {
+      const out = await s3.send(new PutObjectCommand({
+        Bucket, Key: key, Body: body, ContentLength: body.length, ContentType: contentType, ...sse,
+        ...(condition?.ifMatch ? { IfMatch: condition.ifMatch } : {}),
+        ...(condition?.ifNoneMatch ? { IfNoneMatch: condition.ifNoneMatch } : {}),
+      }));
+      return { etag: out.ETag ?? null, versionId: out.VersionId ?? null };
+    },
+
     async createMultipart(key, contentType) {
       const out = await s3.send(new CreateMultipartUploadCommand({ Bucket, Key: key, ContentType: contentType, ...sse }));
       if (!out.UploadId) throw new Error('CreateMultipartUpload returned no upload id');
@@ -467,13 +485,14 @@ export function s3SpaceObjects(resources: SpaceResources, opts: { s3?: S3Client 
     },
 
     async copy(fromKey, toKey, opts = {}) {
-      await s3.send(new CopyObjectCommand({
+      const out = await s3.send(new CopyObjectCommand({
         Bucket, Key: toKey,
         CopySource: copySource(Bucket, fromKey),
         ...(opts.sourceIfMatch ? { CopySourceIfMatch: opts.sourceIfMatch } : {}),
         ...(opts.destNew ? { IfNoneMatch: '*' } : {}),
         ...sse,
       }));
+      return { etag: out.CopyObjectResult?.ETag ?? null };
     },
 
     async deleteIfMatch(key, etag) {

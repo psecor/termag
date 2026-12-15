@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { User } from '@prisma/client';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 vi.mock('../services/briefing/slack', () => ({ slackIdFor: vi.fn() }));
 vi.mock('../services/boxPower', () => ({ instanceStatus: vi.fn(async () => 'ready') }));
@@ -133,7 +133,8 @@ function fakeStore(initial: ShareRow[] = []) {
       store.opened.push(input);
       rows.push(share);
       keys.set(input.linkKey, share.id);
-      hashes.set(input.hashFor(share.id), share.id);
+      share.linkTokenHash = input.hashFor(share.id);
+      hashes.set(share.linkTokenHash, share.id);
       return { share, existing: false, ended };
     }),
     extend: vi.fn(async (projectId: string, id: string, expiresAt: Date) => {
@@ -223,6 +224,19 @@ describe('making a PR link share', () => {
     const first = await createLinkShareFor(d, asUser(owner), 'p1', ask);
     const again = await createLinkShareFor(d, asUser(owner), 'p1', ask);
     expect(again).toMatchObject({ status: 200, body: { id: (first.body as any).id, link: (first.body as any).link, existing: true, comment: { state: 'kept' } } });
+    expect(github.postComment).toHaveBeenCalledTimes(1);
+  });
+
+  it('sharing again a PR whose link was made with a key that has left both stages refuses, and posts no link', async () => {
+    const github = fakeGithub();
+    const store = fakeStore();
+    const first = await createLinkShareFor(deps({}, store, github), asUser(owner), 'p1', ask);
+    expect(first.status).toBe(201);
+    const rotated = deps({ linkSecret: () => 'newest', linkSecrets: () => ['newest', 'newer'] }, store, github);
+    const again = await createLinkShareFor(rotated, asUser(owner), 'p1', ask);
+    expect(again.status).toBe(409);
+    expect((again.body as any).code).toBe('link-key-retired');
+    expect(JSON.stringify(github.posted)).not.toContain('undefined');
     expect(github.postComment).toHaveBeenCalledTimes(1);
   });
 
@@ -640,9 +654,9 @@ describe('a link share\'s viewers', () => {
 });
 
 describe('the share link for a link share', () => {
-  async function get(store: ReturnType<typeof fakeStore>, path: string, userId: string | null, collaborator = false) {
+  async function get(store: ReturnType<typeof fakeStore>, path: string, userId: string | null, collaborator = false, linkSecrets?: () => string[]) {
     const a = express();
-    a.use('/termag/p', previewLinkRouter('/termag', { store, isCollaborator: vi.fn(async () => collaborator), userId: () => userId, signIn: vi.fn(async () => '/termag/auth/login') }));
+    a.use('/termag/p', previewLinkRouter('/termag', { store, isCollaborator: vi.fn(async () => collaborator), userId: () => userId, linkSecrets, signIn: vi.fn(async () => '/termag/auth/login') }));
     const server = await new Promise<ReturnType<typeof a.listen>>(resolve => { const s = a.listen(0, '127.0.0.1', () => resolve(s)); });
     try {
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, { redirect: 'manual' });
@@ -658,8 +672,17 @@ describe('the share link for a link share', () => {
     expect(await get(store, `/termag/p/${token}?at=/flags`, viewer.id)).toEqual({ status: 302, location: '/termag/preview/clink00000000001?at=%2Fflags' });
     expect(store.viewers.get(`clink00000000001:${viewer.id}`)).toEqual({ revokedAt: null });
     const mine = await get(store, `/termag/p/${token}`, owner.id);
-    expect(mine.location).toMatch(/^\/termag\/\?project=p1&ws=feature-x&browser=open&browserShare=clink00000000001/);
+    expect(mine.location).toMatch(/^\/termag\/labs\?project=p1&ws=feature-x&browser=open&browserShare=clink00000000001/);
     expect(store.viewers.has(`clink00000000001:${owner.id}`)).toBe(false);
+  });
+
+  it('a token made with a key that has left both stages opens nothing, though its hash is stored', async () => {
+    const store = fakeStore([linkRow()]);
+    const token = linkTokenFor('retired-key', 'clink00000000001');
+    store.hashes.set(linkTokenHash(token), 'clink00000000001');
+    expect((await get(store, `/termag/p/${token}`, viewer.id, false, () => ['new-key', 'previous-key'])).status).toBe(404);
+    expect((await get(store, `/termag/p/${token}`, viewer.id, false, () => ['new-key', 'retired-key'])).status).toBe(302);
+    expect(store.viewers.size).toBe(1);
   });
 
   it('a wrong token is the uniform not-shared, and the share id alone makes nobody a viewer', async () => {

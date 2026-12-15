@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Why card's agent-reason test and demo definition, with no BPMNDI: a review whose outcome a gateway routes on
+     (approve to merge, reject to rework). The e2e stack runs no agent turn, so the review is an op.set-vars step that
+     sets the outcome an agent's `termag process result approve` would; agent-process-pages.mjs writes the attempt
+     row that result keeps (its reason and its session) beside it. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_reviewed" targetNamespace="https://termag/processes/reviewed">
+  <bpmn:process id="reviewed" name="Reviewed change" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Change ready" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review" />
+    <bpmn:serviceTask id="review" name="Review the change" operaton:type="external" operaton:topic="op.set-vars">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="vars" value="{&quot;outcome&quot;:&quot;approve&quot;}" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="gw_review" />
+    <bpmn:exclusiveGateway id="gw_review" name="Approved?" />
+    <bpmn:sequenceFlow id="approve" name="merge" sourceRef="gw_review" targetRef="merge">
+      <bpmn:documentation>The reviewer approved it.</bpmn:documentation>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'approve'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="reject" name="rework" sourceRef="gw_review" targetRef="rework">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'reject'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="merging" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:serviceTask id="rework" name="Rework" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="sent back" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="merge" targetRef="join" />
+    <bpmn:sequenceFlow id="f4" sourceRef="rework" targetRef="join" />
+    <bpmn:exclusiveGateway id="join" />
+    <bpmn:sequenceFlow id="f5" sourceRef="join" targetRef="end" />
+    <bpmn:endEvent id="end" name="Done" />
+  </bpmn:process>
+</bpmn:definitions>

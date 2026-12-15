@@ -59,7 +59,7 @@ export function boxRenameRpcError(message: string): RouteResult {
   if (/^Unknown command/.test(message)) {
     return {
       status: 409,
-      body: { error: "This box's termag agent predates project rename; update the box and try again", code: 'agent_outdated' },
+      body: { error: "This box's termag agent predates project rename; update the box (`termag box update <box>`) and try again", code: 'agent_outdated' },
     };
   }
   return { status: 502, body: { error: `The box could not rename the project: ${message}` } };

@@ -41,7 +41,7 @@ vi.mock('./boxProvisioner', () => ({
   getBoxConfig: () => (provisioning.configured ? { region: 'us-east-1' } : null),
   awsClientConfig: () => ({ region: 'us-east-1' }),
 }));
-vi.mock('./featureFlags', () => ({ stringVariation: vi.fn(), stringVariationForContext: vi.fn() }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), stringVariation: vi.fn(), stringVariationForContext: vi.fn() }));
 
 const {
   createRequirementsResolver, describeRequirements, orderCandidates, parseRequirements, parseRequirementsLabel,

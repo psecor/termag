@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { ADD_KEY_MESSAGE, ALLOW_TTL_MS, decideFireworksRequest, REJECTED_KEY_MESSAGE, type FireworksAuthzDeps } from './fireworksAuthz';
 import type { OwnerKeyState } from './fireworksKey';
-import type { AuthzBox } from './gatewayAuthz';
+import { OWNER_SUSPENDED_MESSAGE, type AuthzBox } from './gatewayAuthz';
 
 const KIMI = 'accounts/fireworks/models/kimi-k3';
 // Not on any fireworks-models list: the check no longer reads one.
@@ -73,6 +73,7 @@ describe('decideFireworksRequest', () => {
 
   it('refuses any path but the two inference calls and auth-check, before reading the token', async () => {
     for (const path of ['/fireworks/inference/v1/models', '/fireworks/inference/v1/messages/count_tokens', '/fireworks/inference/v1/batches',
+      '/fireworks/inference/v1/responses', '/fireworks/inference/v1/responses/resp_1', '/fireworks/inference/v1/responses/compact',
       '/fireworks/v1/accounts/fireworks/models', '/fireworks/inference/v1/chat/completions/../../v1/batches', '/fireworks/inference/v1/Messages']) {
       expect(await decide({ authorization: `Bearer ${BOX_TOKEN}`, path })).toMatchObject({ allow: false, status: 404 });
     }
@@ -176,5 +177,12 @@ describe("decideFireworksRequest with the owner's own key", () => {
 
   it('lets a failure reading the key reach the route as an error (a 503), not the shared key', async () => {
     await expect(decide(undefined, keyDeps({ ownerKey: async () => { throw new Error('KMS is unavailable'); } }))).rejects.toThrow(/KMS/);
+  });
+});
+
+describe('decideFireworksRequest, owner suspended', () => {
+  it('refuses with the reason', async () => {
+    box = { userId: 'owner1', instanceId: 'inst1', managed: false, ownerRefusal: OWNER_SUSPENDED_MESSAGE };
+    expect(await decide()).toMatchObject({ allow: false, status: 403, message: OWNER_SUSPENDED_MESSAGE });
   });
 });

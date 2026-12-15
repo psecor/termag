@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
-import { FLAG_REGISTRY, FlagKey, isFlagKey } from './flags';
+import { FLAG_REGISTRY, FlagKey, isFlagKey, isOptInFlag, OPT_IN_FLAGS, optInSpec } from './flags';
 
 // The registry against the code that reads it. Server reads are typed (FlagKey),
 // so these checks cover what the compiler cannot: the browser's keys, which
@@ -20,13 +20,12 @@ function sources(dir: string): string[] {
 
 const frontendFlags = readFileSync(join(repo, 'frontend/src/flags.ts'), 'utf8');
 const flagsBlock = frontendFlags.match(/export const FLAGS = \{([\s\S]*?)\} as const;/)?.[1] ?? '';
-// FLAGS name -> flag key, e.g. hyperspaceBackground -> hyperspace-background-enabled.
+// FLAGS name -> flag key, e.g. environmentSelection -> environment-selection-enabled.
 const browserKeys = new Map([...flagsBlock.matchAll(/^\s*(\w+): '([^']+)',/gm)].map((m) => [m[1], m[2]]));
 
-const backendText = sources(join(repo, 'backend/src'))
+const backendFiles = sources(join(repo, 'backend/src'))
   .filter((f) => !f.endsWith(join('src', 'flags.ts')))
-  .map((f) => readFileSync(f, 'utf8'))
-  .join('\n');
+  .map((f) => readFileSync(f, 'utf8'));
 const frontendFiles = sources(join(repo, 'frontend/src')).map((f) => ({ f, text: readFileSync(f, 'utf8') }));
 
 // The first key listed after one it sorts before, or null when the list is in order.
@@ -68,11 +67,14 @@ describe('flag registry', () => {
 
   it('has a server entry exactly for the flags the backend reads', () => {
     for (const key of keys) {
+      // Only a file naming the key, or a constant holding it, can read it; scanning just those keeps this well inside the test timeout as the registry grows.
+      const named = backendFiles.filter((t) => t.includes(key)).join('\n');
       // A read is a variation call on the key or on a constant holding it;
       // the constant's declaration alone is not one.
-      const names = [...backendText.matchAll(new RegExp(`const (\\w+)\\s*=\\s*['"\`]${key}['"\`]`, 'g'))].map((m) => m[1]);
+      const names = [...named.matchAll(new RegExp(`const (\\w+)\\s*=\\s*['"\`]${key}['"\`]`, 'g'))].map((m) => m[1]);
+      const text = backendFiles.filter((t) => t.includes(key) || names.some((n) => t.includes(n))).join('\n');
       const arg = [`['"\`]${key}['"\`]`, ...names.map((n) => `${n}\\b`)].join('|');
-      const read = new RegExp(`(?:boolVariation|boolVariationForContext|boolVariationOrUnknown|stringVariation|numberVariation|numberVariationForContext|jsonVariation|jsonVariationForContext|jsonVariationOrUnknown)\\(\\s*(?:${arg})`).test(backendText);
+      const read = new RegExp(`(?:boolVariation|boolVariationForContext|boolVariationOrUnknown|stringVariation|stringVariationForContext|numberVariation|numberVariationForContext|jsonVariation|jsonVariationForContext|jsonVariationOrUnknown)\\(\\s*(?:${arg})`).test(text);
       const listed = FLAG_REGISTRY[key].server.length > 0;
       expect(read, `${key}: server is ${JSON.stringify(FLAG_REGISTRY[key].server)}, but backend/src ${read ? 'reads' : 'never reads'} it`).toBe(listed);
     }
@@ -105,10 +107,94 @@ describe('flag registry', () => {
     for (const key of keys) {
       const spec = FLAG_REGISTRY[key];
       // A json flag falls back to its reader's code defaults (null), or to [] for a list that must fail closed (mcp-upstream-allowlist).
-      if (spec.kind === 'json') expect([null, '[]'], `${key}: a json flag falls back to null or []`).toContain(spec.fallback === null ? null : JSON.stringify(spec.fallback));
+      if (spec.kind === 'json') expect([null, '[]', '{}'], `${key}: a json flag falls back to null, [] or {}`).toContain(spec.fallback === null ? null : JSON.stringify(spec.fallback));
       else expect(typeof spec.fallback, key).toBe(spec.kind);
       expect(spec.addedIn, key).toMatch(/^#\d+$/);
       if ('docs' in spec) expect(existsSync(join(repo, spec.docs)), `${key}: ${spec.docs}`).toBe(true);
+    }
+  });
+});
+
+// Try early: each flag people may switch on for themselves
+// against its What's new entries, which the tab shows it by.
+describe('Try early opt-ins', () => {
+  const entriesDir = join(repo, 'frontend/src/whatsNew/entries');
+  // Each entry's `flag` line, by entry id.
+  const entryFlags = new Map(readdirSync(entriesDir).filter((f) => f.endsWith('.md')).map((f) => {
+    const line = readFileSync(join(entriesDir, f), 'utf8').match(/^flag:(.*)$/m)?.[1] ?? '';
+    return [f.replace(/\.md$/, ''), line.split(',').map((k) => k.trim()).filter(Boolean)] as const;
+  }));
+
+  it('marks some flags, and lists them in registry order', () => {
+    expect(OPT_IN_FLAGS.length).toBeGreaterThan(0);
+    expect(OPT_IN_FLAGS).toEqual(keys.filter((k) => 'optIn' in FLAG_REGISTRY[k]));
+    for (const key of OPT_IN_FLAGS) expect(isOptInFlag(key), key).toBe(true);
+    expect(isOptInFlag('whats-new-enabled')).toBe(false);
+  });
+
+  it('marks only on/off flags the browser reads, off by default, that are released or kept as a kill switch', () => {
+    for (const key of OPT_IN_FLAGS) {
+      const spec = FLAG_REGISTRY[key];
+      expect(spec.kind, key).toBe('boolean');
+      expect(spec.fallback, `${key}: an opt-in flag falls back off`).toBe(false);
+      // The row shows by its What's new entry, which only a browser flag can gate.
+      expect(spec.client, `${key}: an opt-in flag is read by the browser`).toBe(true);
+      expect(['release', 'kill-switch'], key).toContain(spec.lifecycle);
+    }
+  });
+
+  it('gives each a short title and line with no flag keys in them', () => {
+    for (const key of OPT_IN_FLAGS) {
+      const { title, line } = optInSpec(key);
+      expect(title.length, `${key}: title`).toBeGreaterThan(0);
+      expect(title.length, `${key}: keep the title to 40 characters`).toBeLessThanOrEqual(40);
+      expect(title.endsWith('.'), `${key}: the title ends with a full stop`).toBe(false);
+      expect(line.length, `${key}: keep the line to 140 characters`).toBeLessThanOrEqual(140);
+      expect(line.endsWith('.'), `${key}: the line is a sentence`).toBe(true);
+      expect(/\b[a-z0-9]+(?:-[a-z0-9]+)+-enabled\b/.test(`${title} ${line}`), `${key}: no flag keys in the copy`).toBe(false);
+    }
+  });
+
+  it('points each at a What\'s new entry that names it', () => {
+    for (const key of OPT_IN_FLAGS) {
+      const { entry } = optInSpec(key);
+      const flags = entryFlags.get(entry);
+      expect(flags, `${key}: frontend/src/whatsNew/entries/${entry}.md does not exist`).toBeDefined();
+      expect(flags, `${key}: ${entry}.md's flag line must name it`).toContain(key);
+    }
+  });
+
+  // `requires` is what switching it on switches on too, so it must be what its
+  // entries say it needs: each entry naming the flag names its requires, and
+  // the primary entry names no other opt-in flag.
+  it('requires exactly the opt-in flags its entries name', () => {
+    for (const key of OPT_IN_FLAGS) {
+      const { entry, requires = [] } = optInSpec(key);
+      for (const need of requires) {
+        expect(isOptInFlag(need), `${key} requires ${need}, which is not an opt-in flag`).toBe(true);
+        expect(need, `${key} requires itself`).not.toBe(key);
+      }
+      const primary = entryFlags.get(entry) ?? [];
+      const named = primary.filter((k) => k !== key && isOptInFlag(k));
+      expect([...named].sort(), `${key}: ${entry}.md names ${named.join(', ') || 'no other opt-in flag'}; list exactly those in requires`).toEqual([...requires].sort());
+      for (const [id, flags] of entryFlags) {
+        if (!flags.includes(key)) continue;
+        for (const need of requires) expect(flags, `${id}.md names ${key} but not ${need}, which it requires`).toContain(need);
+      }
+    }
+  });
+
+  it('has no requires that loop back', () => {
+    const requiresOf = (key: string): readonly string[] => (isOptInFlag(key) ? optInSpec(key).requires ?? [] : []);
+    for (const key of OPT_IN_FLAGS) {
+      const seen = new Set<string>();
+      const walk = (k: string): void => {
+        for (const need of requiresOf(k)) {
+          expect(need, `${key} requires itself through ${k}`).not.toBe(key);
+          if (!seen.has(need)) { seen.add(need); walk(need); }
+        }
+      };
+      walk(key);
     }
   });
 });

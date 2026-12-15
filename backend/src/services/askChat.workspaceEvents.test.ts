@@ -28,6 +28,8 @@ const prisma = {
     findUniqueOrThrow: vi.fn(),
   },
   agentThread: { update: vi.fn(through('AgentThread', 'update', async () => ({}))) },
+  // Main's agent row, which a new thread's chat starts on (askChat.ts projectAskChoice): none here.
+  workflow: { findFirst: vi.fn(async () => null) },
   project: {
     findMany: vi.fn(async () => [{ userId: 'owner', shares: [{ userId: 'collab' }] }]),
   },

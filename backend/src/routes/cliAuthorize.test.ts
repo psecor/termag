@@ -71,8 +71,8 @@ describe('GET /auth/cli/authorize', () => {
     expect(res.headers.get('content-security-policy')).toContain("form-action 'self' http://127.0.0.1:53682");
     expect(res.headers.get('x-frame-options')).toBe('DENY');
     const html = await res.text();
-    expect(html).toContain('alice@example.com');
-    expect(html).toContain('<strong>mbp</strong>');
+    expect(html).toContain('<dt>Account</dt><dd>alice@example.com</dd>');
+    expect(html).toContain('<dt>Device</dt><dd><code>mbp</code></dd>');
     expect(html).toContain('action="/termag/auth/cli/authorize"');
   });
 

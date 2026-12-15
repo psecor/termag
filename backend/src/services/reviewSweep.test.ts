@@ -372,7 +372,7 @@ describe('probeReviewPane (the classifier the route and sweep share)', () => {
   });
 });
 
-describe('review slots (docs/parallel-reviews.md)', () => {
+describe('review slots', () => {
   const slot = (n: number) => identityOf({ host: HOST, projectId: 'p1', projectName: 'widget', ownerUsername: 'alice', workstream: 'main', slot: n });
 
   it('files each slot apart and publishes the whole list, slot 1 alone as review', () => {

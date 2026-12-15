@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const sendForProject = vi.fn();
-vi.mock('./agentRegistry', () => ({ sendForProject }));
+class AgentTransportError extends Error {
+  constructor(message: string) { super(message); this.name = 'AgentTransportError'; }
+}
+class AgentReplyError extends Error {
+  constructor(message: string) { super(message); this.name = 'AgentReplyError'; }
+}
+vi.mock('./agentRegistry', () => ({ sendForProject, AgentTransportError, AgentReplyError }));
 vi.mock('./workspaceSetup', () => ({
   workspaceRoot: (_p: unknown, ws = 'main') => (ws === 'main' ? '/h/p' : `/h/p/.worktrees/${ws}`),
   writeGuide: vi.fn(async () => {}),
@@ -153,8 +159,14 @@ describe('removeWorkstreamTree without force', () => {
 
   it('refuses when the box cannot say what the folder holds', async () => {
     box({ 'workspace-root-state': () => { throw new Error('Unknown command: workspace-root-state'); } });
-    expect(await removeWorkstreamTree(project, repos, ws, { force: false })).toMatchObject({ ok: false, status: 409 });
+    // An agent that answered with an error will not clear by itself: counted by the sweep, not retried every tick.
+    expect(await removeWorkstreamTree(project, repos, ws, { force: false })).toMatchObject({ ok: false, status: 409, transient: false });
     expect(sent('git-worktree-remove')).toEqual([]);
+  });
+
+  it('marks a check that timed out as transient, so the sweep retries it', async () => {
+    box({ 'workspace-root-state': () => { throw new AgentTransportError('Agent request timed out: workspace-root-state'); } });
+    expect(await removeWorkstreamTree(project, repos, ws, { force: false })).toMatchObject({ ok: false, status: 409, transient: true });
   });
 });
 
@@ -165,5 +177,22 @@ describe('removeWorkstreamTree with force', () => {
     expect(sent('workspace-root-state')).toEqual([]);
     expect(sent('git-worktree-remove').every(p => p.force === true && p.branch === 'ccs/fix')).toBe(true);
     expect(sent('workspace-root-remove')).toEqual([{ wsRoot: '/h/p/.worktrees/fix', force: true }]);
+  });
+
+  it('does not mark the root removal as transient when the agent refused it (Bugbot, #2622)', async () => {
+    box({
+      'git-worktree-remove': () => ({ branchDeleteWarning: null }),
+      'workspace-root-remove': () => { throw new AgentReplyError('/h/p/.worktrees/fix still holds .claude, notes.md'); },
+    });
+    // A refusal that will not clear by itself must be counted, or the sweep asks every tick forever.
+    expect(await removeWorkstreamTree(project, repos, ws, { force: true })).toMatchObject({ ok: false, status: 409, transient: false });
+  });
+
+  it('marks a root removal that timed out as transient', async () => {
+    box({
+      'git-worktree-remove': () => ({ branchDeleteWarning: null }),
+      'workspace-root-remove': () => { throw new AgentTransportError('Agent request timed out: workspace-root-remove'); },
+    });
+    expect(await removeWorkstreamTree(project, repos, ws, { force: true })).toMatchObject({ ok: false, status: 409, transient: true });
   });
 });

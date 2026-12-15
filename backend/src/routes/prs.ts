@@ -1,21 +1,26 @@
 import { Router, RequestHandler } from 'express';
 import { requireAuth, requireAuthOrAgentToken } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
-import { connectedOwnedBoxes, instanceAgentTransport } from '../services/agentRegistry';
+import { connectedOwnedBoxes, isProjectAgentConnected, projectAgentCapabilities, sendForProject } from '../services/agentRegistry';
+import { powerStateError } from '../services/boxPowerPolicy';
+import { isWorkspace } from '../services/projectRepos';
+import { catchUpReviewCheckout, type ReviewCheckoutDeps } from '../services/reviewCheckout';
+import { projectDirFor } from '../services/tmux';
 import { githubTokenSource } from '../services/credentialStore';
 import { GithubApiError } from '../services/githubCredential';
+import { GithubLoadTally, GithubPausedError, GithubRateLimitError, LimitAbortedError } from '../services/githubGate';
 import { fetchPrFiles, fetchPrThreads, type PrFiles, type PrThread } from '../services/prFiles';
 import { MAX_ROUNDS, prismaReviewRounds, type LatestRound, type ReviewRoundStore } from '../services/prReviewRounds';
 
 /** A posted round with its PR as GitHub has it now: null when it could not be read. */
 export type RoundNow = LatestRound & { now: { state: 'open' | 'merged' | 'closed'; headSha: string | null; askedAgain: boolean; title: string; author: string | null; url: string } | null };
 import {
-  TERMAG_REPO, assignLanes, branchLane, deployState, followsDeploy, groupByLane, isReviewLane, linkWorkstream, prKey, reviewTarget, touchesBoxes,
+  TERMAG_REPO, assignLanes, branchLane, coveredBranches, deployState, followsDeploy, groupByLane, isReviewLane, linkWorkstream, prKey, reviewTarget, touchesBoxes,
   type DeployState, type LinkableWorkstream, type MergedPr, type PrRow,
 } from '../services/prPipeline';
 import {
-  GithubTimeoutError, MERGED_WINDOW_DAYS, ORGS, commitContains, fetchPrLite, fetchPrsByNumber, mergedHeads, searchPrs, viewerLogin,
-  type LitePr, type NumberedPr, type PrSearchResult,
+  GithubTimeoutError, GithubUnreachableError, MERGED_WINDOW_DAYS, ORGS, compareCommits, fetchPrLite, fetchPrsByNumber, headKey, mergedHeads, searchPrs, viewerLogin,
+  type LitePr, type MergedHeadsResult, type NumberedPr, type PrSearchResult, type SearchName,
 } from '../services/prPipelineGithub';
 import {
   bodySources, prismaSuggestionDismissals, suggestGroups, unknownRefs, type GroupSuggestion, type SuggestionDismissalStore,
@@ -32,10 +37,10 @@ import { termagVersion, type TermagVersion } from '../services/termagVersion';
 import { BAKE_WORKFLOW_URL, bakeRuns, dispatchBake, newestOrchestratorImage, type BakeRun, type OrchestratorImage } from '../services/prDeploy';
 import { swrMemo } from '../services/ttlMemo';
 import { createWorkstreamFor } from './workstreams';
+import { reviewSessionTitle, seedReviewSessionTitle, titleReviewSessions } from '../services/reviewSessionTitle';
 import { parseFirstPrompt } from '../services/firstPrompt';
 import { sendResult, type RouteResult } from './routeResult';
-import { CHAT_PROVIDER_ID, chatEngineOf } from '../providers/registry';
-import { chatEngineRefusal } from '../services/chatRunner';
+import { CHAT_PROVIDER_ID } from '../providers/registry';
 import { parseDeferInput, parseDeferKey, prismaDeferrals, type DeferralStore, type PrDeferral } from '../services/prDeferrals';
 import {
   assembleGroups, finishedGroups, parseCreateInput, parseMembers, parsePatchInput, prismaReviewGroups,
@@ -68,6 +73,7 @@ import {
 //   DELETE /api/prs/groups/:id                 delete it
 //   POST /api/prs/group-suggestions/dismiss    "Not these" on a suggested group ({ key })
 //   GET  /api/version                          the termag commit this orchestrator runs
+//   GET  /api/prs/receipts, /api/prs/:owner/:repo/:number/receipt   what a PR cost (routes/prReceipts.ts)
 //
 // GitHub is read as the user, with their stored gh token; a user with none
 // gets `{ connected: false }` and the client hides the section. Results are
@@ -96,6 +102,15 @@ export interface PipelineResponse {
   mergedWindowDays: number;
   fetchedAt: string;
   notes: string[];
+  /**
+   * The parts of the list that could not be read this time, so a page can
+   * say its list may be short rather than empty (a notes line says the same in
+   * words): a GitHub search that did not answer (`authored`, `review`,
+   * `merged`), the boxes' branches (`branches`), or the merged-head lookup that
+   * would have said whether an unread merged search covered a pushed branch
+   * (`merged_heads`). Empty when all were read.
+   */
+  incomplete: IncompletePart[];
   /** Which repository each of the user's workstreams is a checkout of, when its box said: the overlay's Attach picker offers those first. */
   checkouts: { projectId: string; workstream: string; repo: string }[];
   /**
@@ -120,6 +135,8 @@ export type PrsResponse = PipelineResponse & {
   reviewRounds?: RoundNow[];
 };
 
+export type IncompletePart = SearchName | 'branches' | 'merged_heads';
+
 export interface DeployPipeline {
   image: OrchestratorImage | null;
   /** Publish AMI runs on main queued or running; null when not asked (nothing waiting) or GitHub could not say. */
@@ -132,8 +149,13 @@ export interface PipelineDeps {
   search: (token: string, now: Date) => Promise<PrSearchResult>;
   branches: (userId: string) => Promise<BranchSweep>;
   version: () => Promise<TermagVersion>;
-  contains: (token: string, repo: string, running: string, commit: string) => Promise<boolean | null>;
-  mergedHeads: (token: string, viewer: string, heads: { repo: string; branch: string }[]) => Promise<Set<string> | null>;
+  /**
+   * Whether `commit` is in `running` (prPipelineGithub compareCommits): null when GitHub cannot place it,
+   * 'unanswered' when it did not answer (a network error, a 5xx). `signal` drops its GitHub request while still queued.
+   */
+  contains: (token: string, repo: string, running: string, commit: string, signal?: AbortSignal) => Promise<boolean | null | 'unanswered'>;
+  /** Merged heads among the ones it answered for; null when GitHub could not answer (prPipelineGithub.mergedHeads). */
+  mergedHeads: (token: string, viewer: string, heads: { repo: string; branch: string }[]) => Promise<MergedHeadsResult | null>;
   /** The commit each of the user's connected boxes' agent runs (null when it did not say). */
   boxCommits: (userId: string) => (string | null)[];
   orchestratorImage: () => Promise<OrchestratorImage | null>;
@@ -160,7 +182,7 @@ const defaultDeps: PipelineDeps = {
   search: (token, now) => searchPrs(token, now),
   branches: readBranches,
   version: termagVersion,
-  contains: (token, repo, running, commit) => commitContains(token, repo, running, commit),
+  contains: (token, repo, running, commit, signal) => compareCommits(token, repo, running, commit, fetch, signal),
   mergedHeads: (token, viewer, heads) => mergedHeads(token, viewer, heads),
   boxCommits: userId => connectedOwnedBoxes().filter(b => b.user.id === userId).map(b => b.agentCommit),
   orchestratorImage: newestOrchestratorImage,
@@ -171,13 +193,13 @@ const defaultDeps: PipelineDeps = {
   lite: (token, refs, withBody) => fetchPrLite(token, refs, withBody),
   reviewsOn: async userId => {
     const user = await prisma.user.findUnique({
-      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     return user ? boolVariation('simple-ui-reviews-enabled', user, false) : false;
   },
   justOpened: async (userId, since) => {
     const user = await prisma.user.findUnique({
-      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     if (!user || !await boolVariation('pr-live-updates-enabled', user, false)) return [];
     return prisma.workstreamPr.findMany({
@@ -224,53 +246,114 @@ export async function withJustOpened(
   return added.length ? { ...search, authored: [...search.authored, ...added] } : search;
 }
 
-// Compare calls are cached forever, so this caps only a cold load's burst
-// (merges × boxes), which could otherwise trip GitHub's secondary rate limit.
-const COMPARE_CONCURRENCY = 6;
+// The lookups' GitHub requests go through the token's gate
+// (services/githubGate.ts, inside commitContains, so a cache hit never waits):
+// paced, CONCURRENCY at once, paused on a rate limit.
+export { LimitAbortedError };
 
-/** A tiny limiter: at most `n` of the returned function's calls run at once. */
-export function limit(n: number): <T>(fn: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const queue: (() => void)[] = [];
-  const next = () => { active--; queue.shift()?.(); };
-  return fn => new Promise((resolve, reject) => {
-    const run = () => { active++; fn().then(resolve, reject).finally(next); };
-    if (active < n) run(); else queue.push(run);
-  });
+/** How long a load waits for the deploy status of termag's own merges: past it, a cell not yet worked out is `checking`. */
+export const RELEASE_BUDGET_MS = 10_000;
+/** How long a load's lookups run on after its deadline, so the next load has their answers. */
+export const RELEASE_BACKGROUND_MS = 2 * 60_000;
+
+/**
+ * What a load does with a lookup GitHub refused: a rate limit, a lookup
+ * skipped while the token is paused, or a 403 (no access) is counted for the
+ * load's one warning and answers null, unknown this time, never cached. Any
+ * other failure rejects as before.
+ */
+function refusedAsUnknown(tally: GithubLoadTally, onLimit?: () => void) {
+  return (err: unknown): null => {
+    if (!tally.note(err)) throw err;
+    if (onLimit && (err instanceof GithubRateLimitError || err instanceof GithubPausedError)) onLimit();
+    return null;
+  };
 }
+
+const NO_ANSWER = Symbol('no answer');
 
 /** Deploy state of each termag merge into main, keyed by prKey. */
 export async function termagDeploys(
   token: string, merged: MergedPr[], prod: TermagVersion, deps: Pick<PipelineDeps, 'contains' | 'boxCommits'>,
-  userId: string, image: OrchestratorImage | null = null,
+  userId: string, image: OrchestratorImage | null = null, tally: GithubLoadTally = new GithubLoadTally(),
+  budgetMs = RELEASE_BUDGET_MS,
 ): Promise<Map<string, DeployState>> {
   const out = new Map<string, DeployState>();
   const termag = merged.filter(pr => followsDeploy(pr) && pr.mergeCommit);
   if (termag.length === 0) return out;
   // The viewer's own boxes: the ones they can update. The fleet's are the admin's view.
   const boxShas = deps.boxCommits(userId);
-  const gate = limit(COMPARE_CONCURRENCY);
-  const contains = (running: string, commit: string) => gate(() => deps.contains(token, TERMAG_REPO, running, commit));
+  // One ask per pair in this load, however many boxes run the same commit, and
+  // even when GitHub refuses it (a refusal is not cached). A compare still
+  // queued behind the token's other lookups at the load's budget is unknown this
+  // time, so it never holds up the list; it runs on, and its answer is cached.
+  //
+  // NO_ANSWER marks a compare GitHub has not answered: past the budget,
+  // refused (a 403, a rate limit, the token paused) or failed (a network error,
+  // a 5xx). A null answer is GitHub saying it cannot place the commit (a
+  // public-mirror clone, a hot-patch).
+  const asked = new Map<string, Promise<boolean | null | typeof NO_ANSWER>>();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<typeof NO_ANSWER>(r => { timer = setTimeout(() => r(NO_ANSWER), budgetMs); timer.unref?.(); });
+  const refused = refusedAsUnknown(tally);
+  const ask = (running: string, commit: string) => {
+    const key = `${running}...${commit}`;
+    let p = asked.get(key);
+    if (!p) {
+      p = deps.contains(token, TERMAG_REPO, running, commit)
+        .then(v => (v === 'unanswered' ? NO_ANSWER : v), (err: unknown) => (refused(err), NO_ANSWER));
+      asked.set(key, p);
+    }
+    return Promise.race([p, deadline]);
+  };
+  const contains = async (running: string, commit: string) => {
+    const v = await ask(running, commit);
+    return v === NO_ANSWER ? null : v;
+  };
   await Promise.all(termag.map(async pr => {
     const oid = pr.mergeCommit!;
     const inProd = prod.sha ? await contains(prod.sha, oid) : null;
     const boxSide = touchesBoxes(pr.files, pr.filesTruncated);
-    const inBox = inProd && boxSide
-      ? await Promise.all(boxShas.map(sha => sha ? contains(sha, oid) : Promise.resolve(null)))
+    const boxAnswers = inProd && boxSide
+      ? await Promise.all(boxShas.map(sha => sha ? ask(sha, oid) : Promise.resolve(null)))
       : [];
-    const state = deployState(inProd, boxSide, inBox);
+    // A box compare GitHub has not answered (past the budget, or refused) may
+    // still be behind: unknown this load, never "deployed". A box that reported
+    // no commit, or one GitHub cannot place, stays one of boxesUnknown.
+    const state: DeployState = boxAnswers.includes(NO_ANSWER)
+      ? { state: 'unknown', reason: 'cannot tell yet whether every box runs it' }
+      : deployState(inProd, boxSide, boxAnswers as (boolean | null)[]);
     // Not on prod: is it at least in the image the next rollout ships?
     if (state.state === 'not_deployed') state.baked = image?.sha ? await contains(image.sha, oid) : null;
     out.set(prKey(pr.repo, pr.number), state);
   }));
+  clearTimeout(timer);
+  // A compare past the budget still counts toward the load's one warning: the
+  // warning waits for it, for at most the release lookups' background window.
+  let bound: NodeJS.Timeout | undefined;
+  const settled = Promise.allSettled(asked.values());
+  tally.hold(Promise.race([settled, new Promise<void>(r => { bound = setTimeout(r, RELEASE_BACKGROUND_MS); bound.unref?.(); })])
+    .finally(() => clearTimeout(bound)));
   return out;
 }
 
 const SEARCH_NAME = { authored: 'your open pull requests', review: 'review requests', merged: 'your merges of the last 14 days' };
 
+const FAILED_SEARCH_NOTE: Record<SearchName, string> = {
+  authored: 'your open pull requests',
+  review: 'the pull requests that ask for your review',
+  merged: 'your recent merges',
+};
+
 /** The response's notes: whatever is missing from the lanes, and why. */
-export function pipelineNotes(search: Pick<PrSearchResult, 'truncated'> & Partial<Pick<PrSearchResult, 'checksMissing'>>, sweep: Pick<BranchSweep, 'offline' | 'outdatedAgent' | 'failed'>, prod: TermagVersion): string[] {
+export function pipelineNotes(
+  search: Pick<PrSearchResult, 'truncated'> & Partial<Pick<PrSearchResult, 'checksMissing' | 'failed'>>,
+  sweep: Pick<BranchSweep, 'offline' | 'outdatedAgent' | 'failed'> & { unread?: boolean },
+  prod: TermagVersion,
+): string[] {
   const notes: string[] = [];
+  for (const k of search.failed ?? []) notes.push(`GitHub did not answer for ${FAILED_SEARCH_NOTE[k]}: they may be missing from this list until the next read.`);
+  if (sweep.unread) notes.push('Your workstreams\' branches could not be read: not shown in In progress / Needs a PR.');
   for (const t of search.truncated) notes.push(`Showing ${t.shown} of ${t.total} ${SEARCH_NAME[t.search]}.`);
   if (search.checksMissing) notes.push(`GitHub did not list the checks of ${plural(search.checksMissing, 'pull request')}: their failing or pending state shows, the check names do not.`);
   if (sweep.offline) notes.push(`${plural(sweep.offline, 'workstream')} on a box that is offline or stopped: not shown in In progress / Needs a PR.`);
@@ -284,7 +367,11 @@ export async function loadPipeline(userId: string, token: string, deps: Pipeline
   const now = deps.now();
   const [searched, sweep, prod, image, opened] = await Promise.all([
     deps.search(token, now),
-    deps.branches(userId),
+    // The boxes' branches are lanes 1 and 2 only: a failed read (the database, an RPC) costs those, not the list.
+    deps.branches(userId).catch((err: unknown): BranchSweep & { unread: true } => {
+      console.warn(`[PRS] ${userId}: could not read the workstreams' branches: ${err instanceof Error ? err.message : String(err)}`);
+      return { branches: [], workstreams: [], offline: 0, outdatedAgent: 0, failed: 0, unread: true };
+    }),
     deps.version(),
     deps.orchestratorImage(),
     deps.justOpened ? deps.justOpened(userId, new Date(now.getTime() - JUST_OPENED_MS)).catch(() => []) : Promise.resolve([]),
@@ -292,11 +379,41 @@ export async function loadPipeline(userId: string, token: string, deps: Pipeline
   // A PR a session just opened, before GitHub's search has it (services/prLiveUpdates.ts).
   const search = await withJustOpened(searched, opened, token, deps);
   const candidates = sweep.branches.filter(b => b.repo && branchLane(b)).map(b => ({ repo: b.repo!, branch: b.branch }));
+  // One warning for the load when GitHub refused any of its lookups.
+  const tally = new GithubLoadTally();
   const [deploys, merged] = await Promise.all([
-    termagDeploys(token, search.merged, prod, deps, userId, image),
-    candidates.length ? deps.mergedHeads(token, search.viewer, candidates) : Promise.resolve(new Set<string>()),
+    termagDeploys(token, search.merged, prod, deps, userId, image, tally),
+    candidates.length ? deps.mergedHeads(token, search.viewer, candidates) : Promise.resolve({ merged: new Set<string>(), checked: new Set<string>() }),
   ]);
-  const rows = assignLanes({ ...search, deploys, branches: sweep.branches, workstreams: sweep.workstreams, mergedHeads: merged ?? undefined });
+  void tally.finish();
+  const failed = search.failed ?? [];
+  // The merged search reaches an attention lane only through a pushed branch's merged coverage
+  // (Needs a PR): without it, only the heads the merged-head lookup answered for (its aliases with
+  // a usable PR list, inside MAX_HEADS) are safe to call Needs a PR.
+  const mergedUnread = failed.includes('merged');
+  const checkedHeads = merged?.checked ?? new Set<string>();
+  // Only a branch that would otherwise stay a Needs a PR candidate counts: one an open or merged
+  // PR covers is dropped by assignLanes anyway, so nothing is withheld from the list (or count).
+  const covered = coveredBranches(search.authored, search.merged);
+  const branchCoverageUnread = mergedUnread && sweep.branches.some(b => {
+    if (!b.repo || branchLane(b) !== 'needs_pr') return false;
+    // As assignLanes: a branch with a repo is covered only by a PR on the same repo and head
+    // (`:${branch}` is for a checkout whose repo is unknown, not a same-named branch elsewhere).
+    const key = headKey(b.repo, b.branch);
+    if (covered.has(key) || merged?.merged.has(key)) return false;
+    return !checkedHeads.has(key);
+  });
+  const rows = assignLanes({
+    ...search,
+    deploys,
+    branches: sweep.branches,
+    workstreams: sweep.workstreams,
+    mergedHeads: merged?.merged,
+    // A pushed branch that has an open PR must not come back as Needs a PR when that search did not answer.
+    openPrsUnread: failed.includes('authored'),
+    mergedSearchUnread: mergedUnread,
+    mergedHeadsChecked: checkedHeads,
+  });
   // Remembered, so the PR keeps its workstream once the checkout moves on. Never holds up the list.
   deps.recordLinks?.(userId, rows).catch(err => console.warn('[PRS] could not store workstream links:', err instanceof Error ? err.message : String(err)));
   // Bakes in flight only matter while something waits on one.
@@ -311,7 +428,15 @@ export async function loadPipeline(userId: string, token: string, deps: Pipeline
     deploy: { image, bakes, workflowUrl: BAKE_WORKFLOW_URL },
     mergedWindowDays: MERGED_WINDOW_DAYS,
     fetchedAt: now.toISOString(),
-    notes: pipelineNotes(search, sweep, prod),
+    notes: [
+      ...pipelineNotes(search, sweep, prod),
+      ...(branchCoverageUnread ? ['GitHub did not say whether a pushed branch already has a merged pull request: it is not shown in Needs a PR.'] : []),
+    ],
+    incomplete: [
+      ...failed,
+      ...('unread' in sweep && sweep.unread ? ['branches' as const] : []),
+      ...(branchCoverageUnread ? ['merged_heads' as const] : []),
+    ],
     checkouts: sweep.workstreams.filter(w => w.repo).map(w => ({ projectId: w.projectId, workstream: w.workstream, repo: w.repo! })),
     linkable: sweep.workstreams,
   };
@@ -491,6 +616,11 @@ const defaultActions: PrActionDeps = {
 export function githubFailure(err: GithubApiError): { status: number; error: string } {
   if (err.status === 401) return { status: 502, error: 'GitHub rejected your stored token. Reconnect GitHub in Settings.' };
   if (err instanceof GithubTimeoutError) return { status: 504, error: 'GitHub timed out listing your pull requests. It retries in a minute.' };
+  if (err instanceof GithubUnreachableError) {
+    return err.timedOut
+      ? { status: 504, error: 'GitHub did not answer in time. Try again in a minute.' }
+      : { status: 502, error: 'Could not reach GitHub. Try again in a minute.' };
+  }
   return { status: [403, 404, 405, 409, 422].includes(err.status) ? err.status : 502, error: err.message };
 }
 
@@ -551,6 +681,8 @@ async function roundsFor(
  * GET /api/prs's answer for a user, so the CLI's `GET /api/cli/v1/prs` (the
  * TUI's pills, routes/cliTui.ts) serves the same memoized read: `{ connected:
  * false }` with no stored GitHub token, 502 (504 on a timeout) when GitHub fails.
+ * `refresh` reads from GitHub now and waits for it (GET /api/prs?refresh=1: an
+ * explicit retry after a partial answer), joining a load already in flight.
  */
 export function prsLister(
   deps: PipelineDeps = defaultDeps,
@@ -561,7 +693,8 @@ export function prsLister(
   dismissals: SuggestionDismissalStore = prismaSuggestionDismissals,
   rounds: ReviewRoundStore = prismaReviewRounds,
   headOf: (token: string, ref: PrRef) => Promise<PrHead> = fetchPrHead,
-): (userId: string) => Promise<RouteResult> {
+  titleSessions: (rows: PrRow[], links: StoredLink[], viewer: string) => Promise<unknown> = titleReviewSessions,
+): (userId: string, refresh?: boolean) => Promise<RouteResult> {
   // Outside the memo: a deferral shows on the next read. A database hiccup hides no PR, it only un-defers.
   const deferredFor = (userId: string): Promise<PrDeferral[]> => deferrals.list(userId, deps.now()).catch(err => {
     console.warn('[PRS] could not read deferrals:', err instanceof Error ? err.message : String(err));
@@ -639,15 +772,18 @@ export function prsLister(
       return false;
     }
   };
-  return async (userId) => {
+  return async (userId, refresh = false) => {
     const token = await tokenFor(userId);
     if (!token) return { status: 200, body: { connected: false } };
     try {
       const [{ linkable = [], ...pipeline }, deferred, stored, storedGroups] = await Promise.all([
-        pipelineFor(userId, token, deps), deferredFor(userId), linksFor(userId), storedGroupsFor(userId),
+        pipelineFor(userId, token, deps, refresh), deferredFor(userId), linksFor(userId), storedGroupsFor(userId),
       ]);
       const lanes = pipeline.lanes.map(l => ({ ...l, rows: applyLinks(l.rows, stored) }));
       const laneRows = lanes.flatMap(l => l.rows);
+      // Review sessions made before they were titled get their PR's title (services/reviewSessionTitle.ts). Never
+      // holds up the list.
+      void titleSessions(laneRows, stored, pipeline.viewer);
       const earlier = earlierLinks(laneRows, stored, pipeline.fetchedAt);
       const [{ groups, groupsError }, suggestions] = await Promise.all([
         groupsFor(userId, token, pipeline.viewer, storedGroups, laneRows, stored, linkable),
@@ -683,24 +819,18 @@ export const REVIEW_CHAT_PROVIDERS: readonly string[] = [CHAT_PROVIDER_ID, 'curs
 /**
  * The cookie route's `provider` (simple-ui-review-chat-enabled): Review with Claude, Cursor or Devin makes its review
  * session as that chat-runner provider, even in a Lab project whose main runs a pane agent, so it opens as a chat.
- * Only those, only with the flag on for the caller, and Cursor's or Devin's only on a box whose agent can run it
- * (`boxCapabilities`, read only then): a chat it couldn't send a message to is refused before its checkout is made.
- * A body that names none gets main's, as before.
+ * Only those, and only with the flag on for the caller. Cursor's or Devin's is made on a box whose agent can't run it
+ * yet too (an older agent, which termag's box update restarts with one that can): the review opens as its chat, never
+ * a pane, and the chat's first send says what the box needs (chatEngineRefusal) until it can. A body that names none
+ * gets main's, as before.
  */
-export async function prWorkstreamProvider(
-  body: unknown, reviewChatOn: () => Promise<boolean>, boxCapabilities: () => Promise<readonly string[] | null> = async () => null,
-): Promise<{ provider?: string } | RouteResult> {
+export async function prWorkstreamProvider(body: unknown, reviewChatOn: () => Promise<boolean>): Promise<{ provider?: string } | RouteResult> {
   const provider = body && typeof body === 'object' ? (body as Record<string, unknown>).provider : undefined;
   if (provider === undefined || provider === null) return {};
   if (typeof provider !== 'string' || !REVIEW_CHAT_PROVIDERS.includes(provider)) {
     return { status: 400, body: { error: `provider must be one of ${REVIEW_CHAT_PROVIDERS.join(', ')}` } };
   }
   if (!await reviewChatOn()) return { status: 403, body: { error: 'Review chats are off for you.', code: 'review-chat-off' } };
-  // An agent that isn't connected (a box just woken, its agent not yet in) says nothing of its engines: the create
-  // goes on as it would for Claude, and the chat's first send says why if the agent then lacks the engine.
-  const capabilities = chatEngineOf(provider) === 'claude' ? null : await boxCapabilities();
-  const refusal = capabilities ? chatEngineRefusal(chatEngineOf(provider), capabilities) : null;
-  if (refusal) return refusal;
   return { provider };
 }
 
@@ -728,6 +858,23 @@ export async function prWorkstreamCopy(
   return { copyFrom: branch, ...(keep ? { keepLink: true } : {}) };
 }
 
+/**
+ * A review chat that copies no session (review-chat-own-branch-enabled) asks the box for a branch of its own
+ * when the PR's branch is already a local branch there, or a worktree has it: often the person's own (a stacked PR
+ * worked in one worktree, which the workstreams list can't see), and a checkout of it would mark it a pull request's,
+ * so every later turn on it reads only. Without the flag, or for any other caller (Lab's New workstream for #N, the
+ * desktop's PR thread, which work on the PR's own branch so a push updates it), the box checks that branch out as before.
+ * Such a review is a copy's in all but name, so a review of your own PR (`copyKeepsLink`) leaves the PR's link where it
+ * is, as a copy's does (prWorkstreamCopy); only when the box made that branch, never on the PR's own checkout.
+ */
+export async function prWorkstreamOwnBranch(
+  body: unknown, provider: string | undefined, copy: { copyFrom?: string }, ownBranchOn: () => Promise<boolean>,
+): Promise<{ reviewBranch?: true; ownBranchKeepsLink?: true }> {
+  if (!provider || copy.copyFrom || !await ownBranchOn()) return {};
+  const keep = !!body && typeof body === 'object' && (body as Record<string, unknown>).copyKeepsLink === true;
+  return { reviewBranch: true, ...(keep ? { ownBranchKeepsLink: true } : {}) };
+}
+
 /** The branch of a workstream in one of the user's own projects, or null. */
 async function workstreamBranch(userId: string, projectId: unknown, name: string): Promise<string | null> {
   if (typeof projectId !== 'string' || !projectId) return null;
@@ -735,22 +882,16 @@ async function workstreamBranch(userId: string, projectId: unknown, name: string
   return ws?.branch || null;
 }
 
-/** The capabilities the agent of the user's project's box announced; null when it isn't connected (nothing known). */
-async function projectBoxCapabilities(userId: string, projectId: unknown): Promise<readonly string[] | null> {
-  if (typeof projectId !== 'string' || !projectId) return null;
-  const project = await prisma.project.findFirst({ where: { id: projectId, userId }, select: { instanceId: true } });
-  return project?.instanceId ? instanceAgentTransport(project.instanceId)?.capabilities ?? null : null;
-}
-
 export async function prWorkstreamFor(
   user: Express.User,
   params: { owner?: string; repo?: string; number?: string },
   body: unknown,
-  options: { provider?: string; copyFrom?: string; keepLink?: boolean },
+  options: { provider?: string; copyFrom?: string; keepLink?: boolean; reviewBranch?: boolean; ownBranchKeepsLink?: boolean },
   tokenFor: (userId: string) => Promise<string | null> = githubTokenSource,
   head: PrActionDeps['head'] = defaultActions.head,
   createWorkstream: typeof createWorkstreamFor = createWorkstreamFor,
   links: WorkstreamPrStore = prismaWorkstreamPrs,
+  seedTitle: typeof seedReviewSessionTitle = seedReviewSessionTitle,
 ): Promise<RouteResult> {
   let ref: PrRef;
   try { ref = parsePrRef(params.owner, params.repo, params.number); } catch (err) {
@@ -785,14 +926,28 @@ export async function prWorkstreamFor(
       firstPrompt: first.prompt, ...(options.provider ? { provider: options.provider } : {}),
     }
     : {
-      name, branch: prHead.branch, pr: { repo: `${ref.owner}/${ref.name}`, number: ref.number, sameRepo: prHead.sameRepo, headOid: prHead.headOid },
+      // A review chat's own branch where the PR's is already on the box (prWorkstreamOwnBranch): named for the chat, as
+      // a copy's is, so a later copy's `<name>-review` never meets it.
+      name, branch: prHead.branch, pr: {
+        repo: `${ref.owner}/${ref.name}`, number: ref.number, sameRepo: prHead.sameRepo, headOid: prHead.headOid,
+        ...(options.reviewBranch ? { reviewBranch: name } : {}),
+      },
       firstPrompt: first.prompt, ...(options.provider ? { provider: options.provider } : {}),
     });
   if (result.status === 201) {
     const ws = (result.body as { name?: string }).name ?? name;
-    // A copy of your own PR's session (keepLink) links only where nothing is linked ('created' never replaces).
-    await links.record(user.id, { repo: `${ref.owner}/${ref.name}`, number: ref.number }, { projectId, workstream: ws }, options.keepLink ? 'created' : 'manual')
+    // A copy of your own PR's session (keepLink), or a review of it on a branch the box made it (ownBranchKeepsLink,
+    // a row not on the PR's branch), links only where nothing is linked ('created' never replaces).
+    const madeOwn = options.ownBranchKeepsLink === true && (result.body as { branch?: unknown }).branch !== prHead.branch;
+    await links.record(user.id, { repo: `${ref.owner}/${ref.name}`, number: ref.number }, { projectId, workstream: ws }, options.keepLink || madeOwn ? 'created' : 'manual')
       .catch(err => console.warn('[PRS] could not attach the new workstream:', err instanceof Error ? err.message : String(err)));
+    // Named for its PR from the start (services/reviewSessionTitle.ts), not by its workstream's name: Claude's own
+    // title replaces it later, a person's rename always wins.
+    const title = reviewSessionTitle(`${ref.owner}/${ref.name}`, ref.number, prHead.title);
+    if (title) {
+      await seedTitle({ projectId, workstream: ws }, title)
+        .catch(err => console.warn('[PRS] could not title the new workstream:', err instanceof Error ? err.message : String(err)));
+    }
   }
   return result;
 }
@@ -1096,21 +1251,41 @@ export function prsRouter(
 
   const list = prsLister(deps, tokenFor, deferrals, links, groupStore, dismissals, rounds);
   const prs: RequestHandler = async (req, res) => {
-    sendResult(res, await list(req.user!.id));
+    // `refresh=1`: an explicit retry (a partial answer's "Try again") reads from GitHub
+    // now instead of serving the memo's answer; an ordinary poll keeps the cached read.
+    sendResult(res, await list(req.user!.id, req.query.refresh === '1'));
   };
 
   // A new workstream on the PR's own branch (routes/workstreams.ts, `pr`), attached to the PR by hand.
   const newWorkstream: RequestHandler = async (req, res) => {
-    const options = await prWorkstreamProvider(
-      req.body, () => boolVariation('simple-ui-review-chat-enabled', req.user!, false),
-      () => projectBoxCapabilities(req.user!.id, (req.body as { projectId?: unknown } | undefined)?.projectId),
-    );
+    const options = await prWorkstreamProvider(req.body, () => boolVariation('simple-ui-review-chat-enabled', req.user!, false));
     if ('status' in options) { sendResult(res, options); return; }
     const projectId = (req.body as { projectId?: unknown } | undefined)?.projectId;
     const copy = await prWorkstreamCopy(req.body, options.provider, name => workstreamBranch(req.user!.id, projectId, name));
     if ('status' in copy) { sendResult(res, copy); return; }
-    sendResult(res, await prWorkstreamFor(req.user!, req.params, req.body, { ...options, ...copy }, tokenFor, actions.head, createWorkstream, links));
+    const own = await prWorkstreamOwnBranch(req.body, options.provider, copy, () => boolVariation('review-chat-own-branch-enabled', req.user!, false));
+    sendResult(res, await prWorkstreamFor(req.user!, req.params, req.body, { ...options, ...copy, ...own }, tokenFor, actions.head, createWorkstream, links));
   };
+
+  // A review session's checkout brought to its PR's head before a later round reads it (services/reviewCheckout.ts).
+  const checkoutDeps: ReviewCheckoutDeps = {
+    tokenFor, head: actions.head, links: userId => links.list(userId),
+    project: async (userId, projectId) => {
+      const p = await prisma.project.findFirst({
+        where: { id: projectId, userId, archived: false },
+        select: { name: true, userId: true, instanceId: true, layout: true, user: { select: { unixUsername: true } }, instance: { select: { hostHome: true, status: true } } },
+      });
+      if (!p) return null;
+      return {
+        dir: projectDirFor(p), host: { userId: p.userId, instanceId: p.instanceId }, workspace: isWorkspace(p),
+        parked: p.instance ? powerStateError(p.instance.status) : null,
+      };
+    },
+    // Read at call time: a test's agentRegistry mock may have only what it uses.
+    connected: host => isProjectAgentConnected(host), capabilities: host => projectAgentCapabilities(host),
+    send: (host, type, payload, timeoutMs) => sendForProject(host, type, payload, timeoutMs), githubFailure,
+  };
+  const reviewCheckout = ifReviews(byUser((userId, req) => catchUpReviewCheckout(userId, req.params, req.body, checkoutDeps)));
 
   const version: RequestHandler = async (_req, res) => {
     res.json(await deps.version());
@@ -1138,6 +1313,7 @@ export function prsRouter(
   router.post('/prs/:owner/:repo/:number/reviewers', requireAuth, asyncHandler(reviewers));
   router.post('/prs/:owner/:repo/:number/comment', requireAuth, asyncHandler(comment));
   router.post('/prs/:owner/:repo/:number/workstream', requireAuth, asyncHandler(newWorkstream));
+  router.post('/prs/:owner/:repo/:number/review-checkout', requireAuth, asyncHandler(reviewCheckout));
   router.get('/version', requireAuthOrAgentToken, asyncHandler(version));
   return router;
 }

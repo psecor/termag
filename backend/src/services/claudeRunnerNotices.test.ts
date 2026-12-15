@@ -17,7 +17,7 @@ vi.mock('../db', () => {
   prisma.$transaction = vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma));
   return { prisma };
 });
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 
 const input = { sessionId: 'cse_01ABC', text: 'the reason', boxName: 'claude-20261009', termagUrl: 'https://termag.example.test/termag' };

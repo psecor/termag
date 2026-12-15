@@ -33,7 +33,7 @@ vi.mock('../services/boxLifecycle', () => ({
   lifecycleViewFor: vi.fn(async (_user: unknown, row: any) =>
     (await import('../services/boxLifecyclePolicy')).lifecycleView(row, 90, { idleStopHours: 2, warnMinutes: 120 })),
 }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
 vi.mock('../services/warmPool', () => ({ poolSpecHashOrNull: vi.fn(async () => null), reconcileWarmPool: vi.fn() }));
 vi.mock('../services/agentRegistry', () => ({
   isInstanceAgentConnected: vi.fn(() => true), sendToInstanceAgent: vi.fn(), connectedInstanceIds: vi.fn(() => []),

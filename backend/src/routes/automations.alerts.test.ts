@@ -30,19 +30,30 @@ const db = vi.hoisted(() => ({
 
 // Prisma's writes are lazy until awaited or handed to $transaction, which applies all or none.
 const lazy = <T>(run: () => Promise<T>) => ({ run, then: (ok: (v: T) => unknown, bad?: (e: unknown) => unknown) => run().then(ok, bad) });
-vi.mock('../db', () => ({
-  prisma: {
-    $transaction: async (ops: Array<{ run: () => Promise<unknown> }>) => {
+vi.mock('../db', () => {
+  const prisma = {
+    // A list of lazy writes (applied all or none), or an interactive transaction handed this same client.
+    // A row lock (triggerStore.ts lockAutomation): nothing to lock in a fake.
+    $queryRaw: async () => [],
+    $transaction: async (ops: Array<{ run: () => Promise<unknown> }> | ((tx: unknown) => Promise<unknown>)) => {
       const before = { creds: [...db.creds], updates: [...db.automationUpdates] };
-      const out: unknown[] = [];
       try {
+        if (typeof ops === 'function') return await ops(prisma);
+        const out: unknown[] = [];
         for (const op of ops) out.push(await op.run());
+        return out;
       } catch (err) {
         db.creds = before.creds;
         db.automationUpdates = before.updates;
         throw err;
       }
-      return out;
+    },
+    automationTrigger: {
+      findMany: async () => [],
+      count: async () => 0,
+      create: async ({ data }: { data: Record<string, unknown> }) => ({ id: 't-new', ...data }),
+      update: async ({ data }: { data: Record<string, unknown> }) => data,
+      deleteMany: async () => ({ count: 0 }),
     },
     userCredential: {
       upsert: ({ where, create }: { where: { userId_provider: { provider: string } }; create: { ciphertext: { sealed: unknown } } }) =>
@@ -54,9 +65,11 @@ vi.mock('../db', () => ({
       }),
     },
     instance: { findUnique: async () => ({ id: 'box1', name: 'box', kind: 'box' }), findFirst: async () => ({ id: 'box1', name: 'box', kind: 'box' }) },
-    project: { updateMany: async () => ({ count: 0 }), findFirst: async () => null },
+    project: { updateMany: () => lazy(async () => ({ count: 0 })), findFirst: async () => null },
     user: { findUnique: async () => ({ id: 'alice', slackUserId: 'U-alice', googleEmail: 'alice@example.com' }) },
     automation: {
+      // The trigger backfill: this fake's automation is read with its triggers already.
+      findMany: async () => [],
       findFirst: async ({ where }: { where: { project: { OR: Array<{ userId?: string; shares?: { some: { userId: string } } }> } } }) => {
         const viewer = where.project.OR[0].userId!;
         const a = db.automation as { userId: string; shares: string[] } | null;
@@ -74,16 +87,17 @@ vi.mock('../db', () => ({
     automationRun: { findFirst: async () => null, findMany: async () => [] },
     workflow: {
       findFirst: async () => db.mainAgent,
-      update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+      update: (args: { where: { id: string }; data: Record<string, unknown> }) => lazy(async () => {
         db.workflowUpdates.push(args);
         db.mainAgent = { ...db.mainAgent!, ...args.data } as typeof db.mainAgent;
         return db.mainAgent;
-      },
+      }),
     },
-  },
-}));
+  };
+  return { prisma };
+});
 vi.mock('../middleware/auth', () => ({ requireAuth: () => {} }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: async (key: string) => (key === 'automations-enabled' ? db.flag : key === 'automation-alerts-enabled' ? db.alertsFlag : key === 'automation-space-folder-enabled' ? db.folders : false),
   jsonVariation: async () => null,
 }));

@@ -51,6 +51,11 @@ describe('statusForError', () => {
     expect(statusForError(err)).toEqual({ status: 409, error: 'Already exists' });
   });
 
+  it('maps a transaction timeout or write conflict to a retryable 503', () => {
+    expect(statusForError({ code: 'P2028' })).toEqual({ status: 503, error: 'Busy, try again' });
+    expect(statusForError({ code: 'P2034' })).toEqual({ status: 503, error: 'Busy, try again' });
+  });
+
   it('maps a Prisma record-not-found to 404', () => {
     expect(statusForError({ code: 'P2025' })).toEqual({ status: 404, error: 'Not found' });
   });

@@ -229,6 +229,31 @@ describe.skipIf(!adminUrl)('Project files and My files against Postgres', () => 
     expect(await pf.useExistingSpace(kim, { kind: 'project', userProjectId: q.id }, made.name)).toMatchObject({ ok: true });
   });
 
+  it("puts a team project's new files on every member's boxes running it when an owner swaps them, not only the swapper's", async () => {
+    const ula = await person('ula');
+    const vic = await person('vic');
+    const p = await prisma.userProject.create({ data: { userId: ula.id, name: 'team', nameKey: 'team', repoSetKey: `set-${++seq}`, teamAt: new Date() } });
+    await prisma.userProjectMember.createMany({ data: [
+      { userProjectId: p.id, userId: ula.id, role: 'owner', name: 'team', nameKey: 'team', addedById: ula.id },
+      { userProjectId: p.id, userId: vic.id, role: 'editor', name: 'team', nameKey: 'team', addedById: ula.id },
+    ] });
+    const made = (await pf.ensureProjectFiles(p.id, ula.id))!;
+    const ulaBox = await box(ula.id);
+    const vicBox = await box(vic.id);
+    await checkoutOn(ula.id, ulaBox.id, p.id);
+    await checkoutOn(vic.id, vicBox.id, p.id);
+    await pf.grantOnHello(ula, ulaBox, CAPABLE);
+    await pf.grantOnHello(vic, vicBox, CAPABLE);
+    expect(await grantsOf(vicBox.id)).toEqual([made.name, 'vic-my-files'].sort());
+    connected.boxes = [{ box: ulaBox, user: ula }, { box: vicBox, user: vic }].map(c => ({ instance: c.box, user: { id: c.user.id }, agentCommit: null, capabilities: CAPABLE }));
+    const next = await prisma.space.create({ data: { name: 'ula-team-next', createdById: ula.id, members: { create: { userId: ula.id, role: 'owner', addedById: ula.id } } } });
+    expect(await pf.useExistingSpace(ula, { kind: 'project', userProjectId: p.id }, next.name)).toMatchObject({ ok: true, previous: made.id });
+    expect(await grantsOf(ulaBox.id)).toEqual([made.name, 'ula-my-files', 'ula-team-next'].sort());
+    // vic came off the old space (releaseFromSpace) and their box holds the new one now, not at their next turn.
+    expect(await grantsOf(vicBox.id)).toEqual(['ula-team-next', 'vic-my-files']);
+    connected.boxes = [];
+  });
+
   it('grants nothing to a box while a box below it can\'t address the new spaces', async () => {
     const nia = await person('nia');
     const p = await project(nia.id, 'kids');

@@ -25,7 +25,7 @@ import { getCredentialStoreConfig, githubStoreDeps } from '../services/credentia
 import { getGithubBrokerUrl } from '../services/githubBroker';
 
 vi.mock('../db', () => ({ prisma: { instance: { findMany: vi.fn(), findUnique: vi.fn() } } }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async () => false),
   numberVariation: vi.fn(async (_key: string, _user: unknown, fallback: number) => fallback),
 }));
@@ -182,7 +182,8 @@ describe('POST /internal/claude-runner/spawn', () => {
     expect(vi.mocked(console.error).mock.calls.map(c => String(c[0]))).toContain('[CLAUDE-RUNNER] order ord.1: recording the start failed:');
   });
 
-  it('logs one outcome line per order naming the owner, refusals included, never the email', async () => {
+  it('logs the outcome lines per order naming the owner, refusals included, never the email', async () => {
+    const today = `claude-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
     vi.mocked(prisma.instance.findMany).mockResolvedValue([] as never);
     await spawn();
     vi.mocked(prisma.instance.findMany).mockResolvedValue([box('box-a')] as never);
@@ -191,23 +192,26 @@ describe('POST /internal/claude-runner/spawn', () => {
     vi.mocked(findUserByEmail).mockResolvedValue(null);
     await spawn();
     expect(outcomeLines()).toEqual([
-      '[CLAUDE-RUNNER] order ord.1 for ada: 503 no ready termag box with a connected agent for the session owner; start or add a box in termag',
-      expect.stringMatching(/^\[CLAUDE-RUNNER\] order ord\.1 for ada: 503 every box of the session owner \(.+\) already runs 3 cloud sessions/),
+      `[CLAUDE-RUNNER] order ord.1: cold-provisioning box ${today} for ada`,
+      `[CLAUDE-RUNNER] order ord.1 for ada: 503 provisioning termag box "${today}" for this session (a few minutes); retried when its agent connects`,
+      `[CLAUDE-RUNNER] order ord.1: every ready box of ada (1, at most 5) is full; getting another`,
+      `[CLAUDE-RUNNER] order ord.1: cold-provisioning box ${today} for ada`,
+      `[CLAUDE-RUNNER] order ord.1 for ada: 503 provisioning termag box "${today}" for this session (a few minutes); retried when its agent connects`,
       '[CLAUDE-RUNNER] order ord.1: 404 the session owner is not a termag user',
     ]);
     expect(outcomeLines().join('\n')).not.toContain('ada@example.com');
-    // One queued event per refusal, with the reason the Activity tab shows; none for the unknown owner.
+    // One queued event per 503 refusal, with the reason the Activity tab shows; none for the unknown owner.
     expect(events()).toEqual([
-      ['queued', 'no ready termag box with a connected agent for the session owner; start or add a box in termag', null],
-      ['queued', expect.stringMatching(/^every box of the session owner/), null],
+      ['queued', expect.stringContaining('provisioning termag box'), null],
+      ['queued', expect.stringContaining('provisioning termag box'), null],
     ]);
     // ... and its stable code, which the body carries too (the hook ignores it).
-    expect(codes()).toEqual(['no-box', 'boxes-full']);
+    expect(codes()).toEqual(['box-provisioning', 'box-provisioning']);
   });
 
   it('answers every refusal with its code beside the text', async () => {
     vi.mocked(prisma.instance.findMany).mockResolvedValue([] as never);
-    expect((await spawn()).json).toHaveBeenCalledWith({ error: expect.stringContaining('start or add a box'), code: 'no-box' });
+    expect((await spawn()).json).toHaveBeenCalledWith({ error: expect.stringContaining('provisioning termag box'), code: 'box-provisioning' });
     vi.mocked(prisma.instance.findMany).mockResolvedValue([box('box-a')] as never);
     vi.mocked(instanceAgentTransport).mockReturnValue({ conn: {} as never, capabilities: ['credentials-v1'], agentCommit: null });
     expect((await spawn()).json).toHaveBeenCalledWith({ error: expect.stringContaining('too old'), code: 'agent-too-old' });
@@ -218,7 +222,7 @@ describe('POST /internal/claude-runner/spawn', () => {
     expect(listFailed.json).toHaveBeenCalledWith({ error: expect.stringContaining('did not list'), code: 'agent-list-failed' });
     agents({}, ['tmux-create']);
     expect((await spawn()).json).toHaveBeenCalledWith({ error: expect.stringContaining('refused the launch'), code: 'agent-launch-failed' });
-    expect(codes()).toEqual(['no-box', 'agent-too-old', 'agent-list-failed', 'agent-launch-failed']);
+    expect(codes()).toEqual(['box-provisioning', 'agent-too-old', 'agent-list-failed', 'agent-launch-failed']);
     expect(events().map(e => e[0])).toEqual(['queued', 'queued', 'agent-failed', 'agent-failed']);
   });
 
@@ -355,15 +359,7 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
   afterEach(() => vi.clearAllMocks());
 
-  it('only queues while the flag is off', async () => {
-    const res = await spawn();
-    expect(res.status).toHaveBeenCalledWith(503);
-    expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('start or add a box'), code: 'no-box' });
-    expect(provisionNewBox).not.toHaveBeenCalled();
-  });
-
   it('cold-provisions one box named for the day, and a burst of sessions waits on it', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const [a, b] = await Promise.all([spawn(), spawn()]);
     expect(provisionNewBox).toHaveBeenCalledTimes(1);
     expect(provisionNewBox).toHaveBeenCalledWith(user, today, expect.any(Function), { image: { kind: 'published' }, flavor: 'full' }, null);
@@ -376,7 +372,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('provisions even when the owner only has failed, external-only or id-less boxes (Bugbot on #191)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
     owned = [
       { id: 'f', name: 'default', kind: 'ec2', status: 'failed', ec2InstanceId: null, lastConnectedAt: null, createdAt: old },
@@ -387,7 +382,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('holds off after a box failed within the hour', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     owned = [{ id: 'f', name: today, kind: 'ec2', status: 'failed', ec2InstanceId: null, lastConnectedAt: null, createdAt: new Date() }];
     const res = await spawn();
     expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('failed to provision less than an hour ago'), code: 'box-hold' });
@@ -395,7 +389,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('starts a stopped box instead of making one', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const stopped = { id: 'old', name: 'old', kind: 'ec2', status: 'stopped', ec2InstanceId: 'i-1', lastConnectedAt: null, createdAt: new Date(0), userId: 'u1' };
     owned = [stopped];
     vi.mocked(prisma.instance.findUnique).mockResolvedValue(stopped as never);
@@ -406,7 +399,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('resumes a hibernated box instead of making one', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const napping = { id: 'nap', name: 'nap', kind: 'ec2', status: 'hibernated', ec2InstanceId: 'i-2', lastConnectedAt: null, createdAt: new Date(0), userId: 'u1' };
     owned = [napping];
     vi.mocked(prisma.instance.findUnique).mockResolvedValue(napping as never);
@@ -420,7 +412,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
     // The claimed row carries no host home yet (an agent that never said hello
     // with one), so the runner cannot be placed in this request: 503, and the
     // box is theirs for the re-offer.
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
     names = [today];
     vi.mocked(claimWarmBox).mockResolvedValue({ claimed: true, instance: { id: 'w1', name: `${today}-2` }, candidatesTried: 1 } as never);
@@ -438,7 +429,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('skips the pool for an owner whose box-image flag differs from the pool, and launches with their values', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
     vi.mocked(boxImageSelectionFor).mockResolvedValueOnce({ kind: 'ami', amiId: 'ami-123' } as never);
     await spawn();
@@ -456,7 +446,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it("claims at the owner's size from that size's pool, and asks the claim for only that size", async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
     vi.mocked(ownerDefaultSize).mockResolvedValueOnce('small');
     vi.mocked(claimWarmBox).mockResolvedValueOnce({ claimed: false, reason: 'no-warm-box', candidatesTried: 0 });
@@ -468,7 +457,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('hands the create a re-check for inside its transaction, and stands down when it says a box is already on its way (Bugbot on #191)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(provisionNewBox).mockResolvedValue(null);
     const res = await spawn();
     expect(res.status).toHaveBeenCalledWith(503);
@@ -480,7 +468,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('starts, claims or buys nothing once the hook has stopped waiting', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     let release!: () => void;
     const held = new Promise<void>(r => { release = r; });
     vi.mocked(prisma.instance.findMany).mockImplementation((async (args: { where: { status?: unknown }; select?: { createdAt?: boolean } }) => {
@@ -501,7 +488,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('applies the Add box gate: no box for an owner it refuses, retried instead (#226)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(boxCreationRefusal).mockReturnValueOnce({ status: 409, body: { error: 'Connect GitHub in Settings before adding a box', code: 'github-required' } } as never);
     const res = await spawn();
     expect(res.status).toHaveBeenCalledWith(503);
@@ -511,7 +497,6 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
   });
 
   it('does not buy a box for an owner whose connected box only needs a newer agent', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(prisma.instance.findMany).mockImplementation((async () => [box('box-a')]) as never);
     vi.mocked(instanceAgentTransport).mockReturnValue({ conn: {} as never, capabilities: [] });
     const res = await spawn();
@@ -524,8 +509,7 @@ describe('POST /internal/claude-runner/spawn, owner with no box', () => {
       lastConnectedAt: new Date('2026-10-09T10:00:00Z'), userId: 'u1',
     };
     beforeEach(() => {
-      flags({ 'claude-runner-auto-box-enabled': true });
-      vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
+        vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
       vi.mocked(claimWarmBox).mockResolvedValue({ claimed: true, instance: claimed, candidatesTried: 1 } as never);
       agents({});
     });
@@ -667,16 +651,7 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
   afterEach(() => vi.clearAllMocks());
 
-  it('answers boxes-full as before while the auto-box flag is off, and gets no box', async () => {
-    const res = await spawn();
-    expect(res.status).toHaveBeenCalledWith(503);
-    expect(res.json).toHaveBeenCalledWith({ error: REFUSAL_TEXTS.boxesFull(1, 3), code: 'boxes-full' });
-    expect(numberVariation).not.toHaveBeenCalled();
-    for (const fn of [requestPower, claimWarmBox, provisionNewBox]) expect(fn).not.toHaveBeenCalled();
-  });
-
   it("starts the owner's stopped box when every ready one is full (the 11-09 refusals)", async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const stopped = row('autofac', { status: 'stopped', lastConnectedAt: new Date('2026-10-05T10:00:00Z'), userId: 'u1' });
     owned.push(stopped);
     vi.mocked(prisma.instance.findUnique).mockResolvedValue(stopped as never);
@@ -689,7 +664,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('cold-provisions another box when no other box is there, and the write re-checks without waiting on the full one', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const res = await spawn();
     expect(provisionNewBox).toHaveBeenCalledTimes(1);
     expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining(`provisioning termag box "${today}"`), code: 'box-provisioning' });
@@ -705,7 +679,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('places the session on a warm box claimed in the same request', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     vi.mocked(poolSpecHashOrNull).mockResolvedValue('hash');
     const claimed = { id: 'w1', name: today, kind: 'ec2', status: 'ready', hostHome: '/home/termag', hostUnixUser: 'termag', lastConnectedAt: new Date(), userId: 'u1' };
     vi.mocked(claimWarmBox).mockResolvedValue({ claimed: true, instance: claimed, candidatesTried: 1 } as never);
@@ -717,7 +690,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('gets a burst of sessions one box, and the rest wait on it', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const [a, b] = await Promise.all([spawn(), spawn()]);
     expect(provisionNewBox).toHaveBeenCalledTimes(1);
     expect(a.json).toHaveBeenCalledWith({ error: expect.stringContaining(`provisioning termag box "${today}"`), code: 'box-provisioning' });
@@ -725,7 +697,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('gets no box once the owner has as many ready boxes as the ceiling, 5 by default', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     fullBoxes('box-a', 'box-b', 'box-c', 'box-d', 'box-e');
     const res = await spawn();
     expect(numberVariation).toHaveBeenCalledWith('claude-runner-auto-box-max-boxes', expect.objectContaining({ id: 'u1' }), 5);
@@ -735,7 +706,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('takes the ceiling from the flag, clamped', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     fullBoxes('box-a', 'box-b');
     vi.mocked(numberVariation).mockResolvedValue(2);
     expect((await spawn()).json).toHaveBeenCalledWith({ error: REFUSAL_TEXTS.boxesFull(2, 3, 2), code: 'boxes-full' });
@@ -752,7 +722,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
     ['provisioning a cold box', null],
     ['starting a stopped one', row('old', { status: 'stopped', userId: 'u1' })],
   ])('takes a slot that freed while it looked for a box, instead of %s (Devin on #1592)', async (_what, stopped) => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     if (stopped) {
       owned.push(stopped);
       vi.mocked(prisma.instance.findUnique).mockResolvedValue(stopped as never);
@@ -772,7 +741,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('buys nothing when the hook stops waiting during the freed-slot listing (Devin on #1592)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     let hook!: EventEmitter;
     let lists = 0;
     vi.mocked(sendToInstanceAgent).mockImplementation(async (_id: string, type: string) => {
@@ -791,7 +759,6 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   it("gets another box when a boxless owner's burst has filled the one it just got", async () => {
     // The spawn saw no ready box before the lock; by the time it holds it, an
     // earlier session's claimed box is ready and running three.
-    flags({ 'claude-runner-auto-box-enabled': true });
     let reads = 0;
     vi.mocked(prisma.instance.findMany).mockImplementation((async (args: { where: { status?: unknown }; select?: { createdAt?: boolean } }) => {
       if (args.where.status === 'ready') return reads++ === 0 ? [] : ready;
@@ -804,13 +771,11 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
   });
 
   it('still places on a ready box with a free slot before getting one', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     ready = [box('box-a', { lastConnectedAt: new Date('2026-10-06T12:00:00Z') }), box('box-b')];
     agents({ 'box-a': FULL });
     const res = await spawn();
     expect(res.status).toHaveBeenCalledWith(202);
     expect(calls('tmux-create')[0][0]).toBe('box-b');
-    expect(boolVariation).not.toHaveBeenCalledWith('claude-runner-auto-box-enabled', expect.anything(), false);
     expect(provisionNewBox).not.toHaveBeenCalled();
   });
 
@@ -836,19 +801,8 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
       expect(calls('tmux-create')).toEqual([]);
     });
 
-    it('answers no-box for an owner whose only ready boxes are ask boxes, while the auto-box flag is off', async () => {
-      ready = [askBox('rv-spend')];
-      owned = [row('rv-spend', { createdFor: 'ask' })];
-      agents({});
-      const res = await spawn();
-      expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('start or add a box'), code: 'no-box' });
-      expect(calls('tmux-create')).toEqual([]);
-      expect(provisionNewBox).not.toHaveBeenCalled();
-    });
-
     it('gets an owner whose only ready boxes are ask boxes a box of their own, starting no stopped ask box', async () => {
-      flags({ 'claude-runner-auto-box-enabled': true });
-      ready = [askBox('rv-spend')];
+        ready = [askBox('rv-spend')];
       owned = [row('rv-spend', { createdFor: 'ask' }), row('rb-release', { status: 'stopped', createdFor: 'ask' })];
       agents({});
       const res = await spawn();
@@ -859,8 +813,7 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
     });
 
     it("answers agent-too-old when the owner's own box needs a newer agent and only an ask box can run a runner (Bugbot on #1597)", async () => {
-      flags({ 'claude-runner-auto-box-enabled': true });
-      ready = [askBox('rv-spend'), box('box-a')];
+        ready = [askBox('rv-spend'), box('box-a')];
       owned = [row('rv-spend', { createdFor: 'ask' }), row('box-a')];
       vi.mocked(instanceAgentTransport).mockImplementation(((id: string) =>
         ({ conn: {} as never, capabilities: id === 'box-a' ? ['credentials-v1'] : ['tmux-create-command-v1'] })) as never);
@@ -872,8 +825,7 @@ describe('POST /internal/claude-runner/spawn, every ready box full', () => {
     });
 
     it('does not count ask boxes toward the ceiling', async () => {
-      flags({ 'claude-runner-auto-box-enabled': true });
-      vi.mocked(numberVariation).mockResolvedValue(2);
+        vi.mocked(numberVariation).mockResolvedValue(2);
       ready = [box('box-a'), askBox('ask-1'), askBox('ask-2'), askBox('ask-3')];
       owned = [row('box-a'), ...['ask-1', 'ask-2', 'ask-3'].map(id => row(id, { createdFor: 'ask' }))];
       agents({ 'box-a': FULL });
@@ -995,7 +947,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
   it("answers the GitHub refusal, not boxes-full, when a burst's second session finds only old-wrapper boxes ready (Bugbot on #287)", async () => {
     broker('absent');
-    flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+    flags({ 'claude-runner-anthropic-git-enabled': true });
     vi.mocked(instanceAgentTransport).mockReturnValue({ conn: {} as never, capabilities: OLD_WRAPPER, agentCommit: null });
     // The first read sees no ready box (the burst's first session is mid-claim); the re-read under the lock sees an old-wrapper one.
     vi.mocked(prisma.instance.findMany)
@@ -1039,7 +991,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
     it('claims a warm box for an owner the Add box gate refuses, but never a cold one (B3)', async () => {
       broker('absent'); stored(false);
-      flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': true });
       vi.mocked(boxCreationRefusal).mockReturnValue({ status: 409, body: { error: 'Connect GitHub in Settings before adding a box', code: 'github-required' } } as never);
       const res = await spawn();
       expect(claimWarmBox).toHaveBeenCalledTimes(1);
@@ -1052,7 +1004,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
     it('claims only a pool box whose agent announces claude-runner-wrapper-v2 for an owner the gate refuses, and the gate\'s refusal when the pool has none (B3; Bugbot on #285)', async () => {
       broker('absent'); stored(false);
-      flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': true });
       vi.mocked(boxCreationRefusal).mockReturnValue({ status: 409, body: { error: 'Connect GitHub in Settings before adding a box', code: 'github-required' } } as never);
       vi.mocked(instanceAgentTransport).mockImplementation(((id: string) =>
         ({ conn: {} as never, capabilities: id === 'pool-new' ? CAPABLE : OLD_WRAPPER, agentCommit: null })) as never);
@@ -1073,7 +1025,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
     it('claims any pool box for an owner with a stored GitHub credential', async () => {
       broker('present'); stored(true);
-      flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': true });
       await spawn();
       expect(claimWarmBox).toHaveBeenCalledTimes(1);
       expect(vi.mocked(claimWarmBox).mock.calls[0][0].eligible).toBeUndefined();
@@ -1081,7 +1033,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
     it('never cold-provisions for an owner without a stored credential even when the Add box gate is not enforcing', async () => {
       broker('absent'); stored(false);
-      flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': true });
       const res = await spawn();
       expect(claimWarmBox).toHaveBeenCalledTimes(1);
       expect(provisionNewBox).not.toHaveBeenCalled();
@@ -1096,23 +1048,21 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
       vi.mocked(githubStoreDeps).mockReturnValue({ read: async () => { throw new Error('KMS down'); } } as never);
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       stored(true);
-      flags({ 'claude-runner-auto-box-enabled': true });
-      const withRow = await spawn();
+        const withRow = await spawn();
       expect(provisionNewBox).toHaveBeenCalledTimes(1);
       expect(withRow.json).toHaveBeenCalledWith({ error: expect.stringContaining('provisioning termag box'), code: 'box-provisioning' });
       vi.clearAllMocks();
       vi.spyOn(console, 'log').mockImplementation(() => {});
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       stored(false);
-      flags({ 'claude-runner-auto-box-enabled': true });
-      const noRow = await spawn();
+        const noRow = await spawn();
       expect(provisionNewBox).not.toHaveBeenCalled();
       expect(noRow.json).toHaveBeenCalledWith({ error: expect.stringContaining('Connect GitHub'), code: 'box-creation-refused' });
     });
 
     it('still cold-provisions for an owner with GitHub connected, flag on', async () => {
       broker('present'); stored(true);
-      flags({ 'claude-runner-anthropic-git-enabled': true, 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': true });
       const res = await spawn();
       expect(provisionNewBox).toHaveBeenCalledTimes(1);
       expect(res.json).toHaveBeenCalledWith({ error: expect.stringContaining('provisioning termag box'), code: 'box-provisioning' });
@@ -1120,7 +1070,7 @@ describe('POST /internal/claude-runner/spawn, Anthropic-managed git', () => {
 
     it('still applies the Add box gate to the warm claim while the flag is off', async () => {
       broker('present'); stored(true);
-      flags({ 'claude-runner-auto-box-enabled': true });
+      flags({ 'claude-runner-anthropic-git-enabled': false });
       vi.mocked(boxCreationRefusal).mockReturnValueOnce({ status: 409, body: { error: 'Connect GitHub in Settings before adding a box', code: 'github-required' } } as never);
       const res = await spawn();
       expect(claimWarmBox).not.toHaveBeenCalled();
@@ -1158,7 +1108,7 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
   });
 
   it('creates the user, logs it, records it, and places the session (U1, U5)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     vi.mocked(slackRealName).mockResolvedValue('Ada Lovelace');
     const res = await spawn({ body: withId });
     expect(res.status).toHaveBeenCalledWith(202);
@@ -1169,36 +1119,22 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
     expect(outcomeLines().join('\n')).not.toContain('ada@example.com');
   });
 
-  it('reads both flags on a context keyed by the account id, never the email (U7, U8), and needs auto-box on', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+  it('reads the flag on a context keyed by the account id, never the email (U7, U8)', async () => {
+    flags({ 'claude-runner-auto-user-enabled': true });
     await spawn({ body: withId });
-    expect(contexts()).toEqual(expect.arrayContaining([['claude-runner-auto-box-enabled', 'claude:user_01HXYZ'], ['claude-runner-auto-user-enabled', 'claude:user_01HXYZ']]));
+    expect(contexts()).toEqual(expect.arrayContaining([['claude-runner-auto-user-enabled', 'claude:user_01HXYZ']]));
     // The context carries the unix username the allowlist derives, as the row will (Bugbot on #288).
     expect(vi.mocked(boolVariation).mock.calls[0][1]).toMatchObject({ unixUsername: 'ada' });
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
-    flags({ 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': false });
     const res = await spawn({ body: withId });
     expect(res.status).toHaveBeenCalledWith(404);
     expect(createOwnerFromAllowlist).not.toHaveBeenCalled();
-    expect(contexts().map(c => c[0])).not.toContain('claude-runner-auto-user-enabled');
-  });
-
-  it('keeps reading the flags on the placeholder key once the row exists, so a rule targeting it decides the box too (Devin on #288)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
-    const placeholder = { ...ada, googleId: 'claude:user_01HXYZ' };
-    vi.mocked(createOwnerFromAllowlist).mockResolvedValue({ kind: 'created', user: placeholder } as never);
-    vi.mocked(prisma.instance.findMany).mockImplementation((async (args: { where: { status?: unknown } }) => (args.where.status === 'ready' ? [] : [])) as never);
-    await spawn({ body: withId });
-    // The auto-box read after creation is on the same key as before it.
-    const autoBoxKeys = contexts().filter(c => c[0] === 'claude-runner-auto-box-enabled').map(c => c[1]);
-    expect(autoBoxKeys.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(autoBoxKeys)).toEqual(new Set(['claude:user_01HXYZ']));
-    expect(provisionNewBox).toHaveBeenCalledTimes(1);
   });
 
   it('creates nobody for a body without the account id (an older hook), and is the 404 as today', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     const res = await spawn();
     expect(res.status).toHaveBeenCalledWith(404);
     expect(createOwnerFromAllowlist).not.toHaveBeenCalled();
@@ -1206,7 +1142,7 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
   });
 
   it('answers 404 and names the derived username, never the email, on a collision (U4)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     vi.mocked(createOwnerFromAllowlist).mockResolvedValue({ kind: 'collision', unixUsername: 'ada' } as never);
     const res = await spawn({ body: withId });
     expect(res.status).toHaveBeenCalledWith(404);
@@ -1217,7 +1153,7 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
   });
 
   it('answers 404 and places nothing when the account id is bound to another email (Security Agent on #288)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     vi.mocked(createOwnerFromAllowlist).mockResolvedValue({ kind: 'account-bound', unixUsername: 'ada.old' } as never);
     const res = await spawn({ body: withId });
     expect(res.status).toHaveBeenCalledWith(404);
@@ -1228,7 +1164,7 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
   });
 
   it('answers 404 for an email the allowlist does not admit, flags on (U2)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     vi.mocked(createOwnerFromAllowlist).mockResolvedValue({ kind: 'not-allowed' } as never);
     const res = await spawn({ body: withId });
     expect(res.status).toHaveBeenCalledWith(404);
@@ -1236,7 +1172,7 @@ describe('POST /internal/claude-runner/spawn, owner unknown to termag', () => {
   });
 
   it('creates one row for a burst of two sessions and places both (U4)', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true, 'claude-runner-auto-user-enabled': true });
+    flags({ 'claude-runner-auto-user-enabled': true });
     // The second spawn, serialized behind the first, finds the row by email.
     vi.mocked(createOwnerFromAllowlist).mockImplementation(async () => {
       vi.mocked(findUserByEmail).mockResolvedValue(ada as never);
@@ -1286,18 +1222,18 @@ describe('POST /internal/claude-runner/spawn, owner notices', () => {
     const res = await spawn();
     expect(res.status).toHaveBeenCalledWith(503);
     // The persisted user (the notice's foreign key), never the flag identity.
-    expect(notifyRefusal).toHaveBeenCalledWith(expect.objectContaining({ id: 'u1', googleEmail: 'ada@example.com' }), 'sess-1', 'no-box', expect.stringContaining('start or add a box'), null);
+    expect(notifyRefusal).toHaveBeenCalledWith(expect.objectContaining({ id: 'u1', googleEmail: 'ada@example.com' }), 'sess-1', 'box-provisioning', expect.stringContaining('provisioning termag box'), expect.any(String));
     expect(vi.mocked(notifyRefusal).mock.invocationCallOrder[0]).toBeGreaterThan(res.json.mock.invocationCallOrder[0]);
     vi.clearAllMocks();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     agents({ 'box-a': ['ada-claude-runner-s2-x-r', 'ada-claude-runner-s3-y-r', 'ada-claude-runner-s4-z-r'] });
     vi.mocked(prisma.instance.findMany).mockResolvedValue([box('box-a')] as never);
+    vi.mocked(numberVariation).mockResolvedValue(1);
     await spawn();
     expect(notifyRefusal).toHaveBeenCalledWith(expect.anything(), 'sess-1', 'boxes-full', expect.any(String), null);
   });
 
   it('names the box a refusal is about', async () => {
-    flags({ 'claude-runner-auto-box-enabled': true });
     const stopped = { id: 'old', name: 'old-box', kind: 'ec2', status: 'stopped', ec2InstanceId: 'i-1', lastConnectedAt: null, createdAt: new Date(0), userId: 'u1' };
     vi.mocked(prisma.instance.findMany).mockImplementation((async (args: { where: { status?: unknown }; select?: { createdAt?: boolean } }) => {
       if (args.where.status === 'ready') return [];
@@ -1326,7 +1262,7 @@ describe('POST /internal/claude-runner/spawn, owner notices', () => {
   });
 });
 
-describe('POST /internal/claude-runner/spawn, the Claude Code floor (docs/claude-code-updates.md)', () => {
+describe('POST /internal/claude-runner/spawn, the Claude Code floor', () => {
   beforeEach(() => {
     vi.mocked(findUserByEmail).mockResolvedValue({ id: 'u1', googleEmail: 'ada@example.com', unixUsername: 'ada' } as never);
     vi.spyOn(console, 'log').mockImplementation(() => {});

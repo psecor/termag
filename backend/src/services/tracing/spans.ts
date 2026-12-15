@@ -22,12 +22,25 @@
 // synchronous, a throw stays a throw, a promise is returned as one. The
 // attributes pass ScrubbingExporter unchanged, so callers give ids and enums
 // only, never user text.
-import { context, createContextKey, INVALID_SPAN_CONTEXT, ROOT_CONTEXT, SpanStatusCode, trace, type Attributes, type Span } from '@opentelemetry/api';
+import { context, createContextKey, INVALID_SPAN_CONTEXT, propagation, ROOT_CONTEXT, SpanStatusCode, trace, type Attributes, type Span } from '@opentelemetry/api';
 import { tracingRegistered } from './state';
 
 const TRACER = 'termag';
 const NOOP_SPAN: Span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
 const ROOT_SPAN = createContextKey('termag.tracing.root-span');
+export const AGENT_TRACE_PROPAGATED = 'termag.agent.trace.propagated';
+export const AGENT_TRACE_CONTEXT_CAPABILITY = 'agent-trace-context-v1';
+
+/** Keep the parent when handing work to an agent that exports its own spans. */
+export function agentTraceparent(): string | undefined {
+  const ctx = context.active();
+  const span = trace.getSpan(ctx);
+  if (!span?.isRecording()) return;
+  const carrier: { traceparent?: string } = {};
+  propagation.inject(ctx, carrier);
+  if (carrier.traceparent) span.setAttribute(AGENT_TRACE_PROPAGATED, true);
+  return carrier.traceparent;
+}
 
 // Looked up per span rather than held: a tracer from the global API outlives
 // a trace.disable() and would stay a no-op after (prismaSpans.test.ts).

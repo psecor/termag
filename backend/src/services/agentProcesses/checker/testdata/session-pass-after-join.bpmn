@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Passes: build ("dev") runs in parallel with lint ("lint"), and test ("dev") only after the parallel join. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_after_join" targetNamespace="https://termag/processes/session_after_join">
+  <bpmn:process id="session_after_join" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="fork" />
+    <bpmn:parallelGateway id="fork" />
+    <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="build" />
+    <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="lint" />
+    <bpmn:serviceTask id="build" name="Agent: builder" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="build" targetRef="join" />
+    <bpmn:serviceTask id="lint" name="Agent: linter" operaton:type="external" operaton:topic="agent.linter">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="lint" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f6" sourceRef="lint" targetRef="join" />
+    <bpmn:parallelGateway id="join" />
+    <bpmn:sequenceFlow id="f8" sourceRef="join" targetRef="test" />
+    <bpmn:serviceTask id="test" name="Agent: tester" operaton:type="external" operaton:topic="agent.tester">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f9" sourceRef="test" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

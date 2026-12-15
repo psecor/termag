@@ -17,11 +17,14 @@ import {
   BOT_WORKSPACE_RETRY_MS,
   botWorkspaceLookup,
   gateSlackClient,
+  isNotificationCall,
   resetSlackInteractionsForTests,
   SLACK_OFF_COMMAND_TEXT,
   SLACK_OFF_ERROR,
   slackInteractionsEnabled,
   slackInteractionsMiddleware,
+  slackNotificationsEnabled,
+  slackNotifier,
   workspaceOfRequest,
 } from './slackInteractionsFlag';
 
@@ -253,5 +256,182 @@ describe('slackInteractionsMiddleware', () => {
     const wrapped = (listenerClient as any).makeRequest;
     gateSlackClient(listenerClient, async () => null);
     expect((listenerClient as any).makeRequest).toBe(wrapped);
+  });
+});
+
+describe('slackNotificationsEnabled', () => {
+  it('reads its own flag for the same service + Slack context, falling back off', async () => {
+    ld.value = true;
+    expect(await slackNotificationsEnabled({ teamId: 'T0ABC' })).toBe(true);
+    expect(ld.calls).toEqual([{
+      key: 'slack-notifications-enabled',
+      context: expect.objectContaining({ kind: 'multi', 'slack-workspace': { key: 'T0ABC' } }),
+      fallback: false,
+    }]);
+  });
+
+  it('is off while a flag source is configured but has no flags yet, without evaluating', async () => {
+    ld.initialized = false;
+    expect(await slackNotificationsEnabled({ teamId: 'T0ABC' })).toBe(false);
+    expect(ld.calls).toEqual([]);
+  });
+});
+
+describe('isNotificationCall', () => {
+  const link = { type: 'actions', elements: [{ type: 'button', action_id: 'chat_member_join', text: { type: 'plain_text', text: 'Join' }, url: 'https://t.example' }] };
+
+  it('takes person lookups and one-person DMs', () => {
+    expect(isNotificationCall('users.lookupByEmail', { email: 'a@b.com' })).toBe(true);
+    expect(isNotificationCall('users.info', { user: 'U0ABC' })).toBe(true);
+    expect(isNotificationCall('users.info', { user: 'W0ABC' })).toBe(true);
+    expect(isNotificationCall('conversations.open', { users: 'U0ABC' })).toBe(true);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', text: 'hi', blocks: [{ type: 'section', text: { type: 'mrkdwn', text: 'x' } }, link] })).toBe(true);
+    expect(isNotificationCall('chat.postMessage', { channel: 'D0ABC', text: 'hi', blocks: JSON.stringify([link]) })).toBe(true);
+    expect(isNotificationCall('chat.update', { channel: 'D0ABC', ts: '1.2', text: 'hi' })).toBe(true);
+  });
+
+  it('refuses channels, group DMs, threads, broadcasts and other methods', () => {
+    expect(isNotificationCall('chat.postMessage', { channel: 'C0ABC', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'G0ABC', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: '#general', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', thread_ts: '1.2', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'D0ABC', reply_broadcast: true, text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.update', { channel: 'C0ABC', ts: '1.2', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('chat.update', { channel: 'U0ABC', ts: '1.2', text: 'hi' })).toBe(false);
+    expect(isNotificationCall('conversations.open', { users: 'U0ABC,U0DEF' })).toBe(false);
+    expect(isNotificationCall('conversations.open', { channel: 'G0ABC' })).toBe(false);
+    expect(isNotificationCall('users.lookupByEmail', {})).toBe(false);
+    expect(isNotificationCall('users.info', { user: 'C0ABC' })).toBe(false);
+    for (const m of ['chat.postEphemeral', 'views.publish', 'views.open', 'conversations.create', 'conversations.invite', 'conversations.members', 'reactions.add', 'chat.getPermalink']) {
+      expect(isNotificationCall(m, { channel: 'D0ABC', user: 'U0ABC', users: 'U0ABC' }), m).toBe(false);
+    }
+  });
+
+  it('refuses a DM with a control other than a link button, or legacy attachments', () => {
+    const plain = { type: 'actions', elements: [{ type: 'button', action_id: 'briefing_run_again', text: { type: 'plain_text', text: 'Run again' }, value: 'run' }] };
+    const menu = { type: 'section', text: { type: 'mrkdwn', text: 'x' }, accessory: { type: 'static_select', action_id: 'm', options: [] } };
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', blocks: [link, plain] })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', blocks: [menu] })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', blocks: [{ type: 'input', element: { type: 'plain_text_input' } }] })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', blocks: 'not json' })).toBe(false);
+    expect(isNotificationCall('chat.postMessage', { channel: 'U0ABC', text: 'hi', attachments: [{ text: 'x' }] })).toBe(false);
+    expect(isNotificationCall('chat.update', { channel: 'D0ABC', ts: '1.2', blocks: [plain] })).toBe(false);
+  });
+});
+
+describe('the notification path (slackNotifier through gateSlackClient)', () => {
+  function gated(o: { interactions: boolean; notifications: boolean; workspace?: FlagSlackWorkspace | null }) {
+    const client = new WebClient('xoxb-test', { retryConfig: { retries: 0 } });
+    const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
+    (client as any).makeRequest = vi.fn(async (url: string, body: Record<string, unknown>) => {
+      sent.push({ method: url, body });
+      return { status: 200, headers: {}, request: { path: url }, data: { ok: true, channel: { id: 'D0DM' }, user: { id: 'U0ABC' } } };
+    });
+    const asked = { interactions: [] as Array<FlagSlackWorkspace>, notifications: [] as Array<FlagSlackWorkspace> };
+    const ws = o.workspace === undefined ? { teamId: 'T03NX240W' } : o.workspace;
+    gateSlackClient(client, async () => ws,
+      async w => { asked.interactions.push(w); return o.interactions; },
+      async w => { asked.notifications.push(w); return o.notifications; });
+    return { client, notifier: slackNotifier(client)!, sent, asked };
+  }
+  const off = { data: { error: SLACK_OFF_ERROR } };
+  const invite = { channel: 'U0ABC', text: 'Sammy invited you', blocks: [{ type: 'actions', elements: [{ type: 'button', action_id: 'chat_member_join', text: { type: 'plain_text', text: 'Join' }, url: 'https://t.example/p/x?invite=m1' }] }] };
+
+  it('interactions off, notifications on: lookups and one-person DMs from the notifier go', async () => {
+    const { notifier, sent, asked } = gated({ interactions: false, notifications: true });
+    await notifier.users.lookupByEmail({ email: 'a@b.com' });
+    await notifier.users.info({ user: 'U0ABC' });
+    await notifier.conversations.open({ users: 'U0ABC' });
+    await notifier.chat.postMessage(invite);
+    await notifier.chat.postMessage({ channel: 'D0DM', text: 'hi' });
+    await notifier.chat.update({ channel: 'D0DM', ts: '1.2', text: 'hi' });
+    expect(sent.map(s => s.method)).toEqual(['users.lookupByEmail', 'users.info', 'conversations.open', 'chat.postMessage', 'chat.postMessage', 'chat.update']);
+    expect(sent[3].body).toMatchObject({ channel: 'U0ABC', text: 'Sammy invited you' });
+    expect(asked.notifications).toEqual(Array(6).fill({ teamId: 'T03NX240W' }));
+  });
+
+  it('interactions off, notifications on: the same calls on the app client itself stay refused', async () => {
+    const { client, sent } = gated({ interactions: false, notifications: true });
+    await expect(client.users.lookupByEmail({ email: 'a@b.com' })).rejects.toMatchObject(off);
+    await expect(client.users.info({ user: 'U0ABC' })).rejects.toMatchObject(off);
+    await expect(client.chat.postMessage(invite)).rejects.toMatchObject(off);
+    expect(sent).toEqual([]);
+  });
+
+  it('interactions off, notifications on: the notifier is still refused outside the notification shape', async () => {
+    const { notifier, sent } = gated({ interactions: false, notifications: true });
+    await expect(notifier.chat.postMessage({ channel: 'C0CHAN', text: 'hi' })).rejects.toMatchObject(off);
+    await expect(notifier.chat.postMessage({ channel: 'U0ABC', thread_ts: '1.2', text: 'a reply' })).rejects.toMatchObject(off);
+    await expect(notifier.chat.postMessage({ channel: 'U0ABC', text: 'x', blocks: [{ type: 'actions', elements: [{ type: 'button', action_id: 'briefing_run_again', text: { type: 'plain_text', text: 'Run again' } }] }] })).rejects.toMatchObject(off);
+    await expect(notifier.conversations.open({ users: 'U0ABC,U0DEF' })).rejects.toMatchObject(off);
+    await expect(notifier.chat.update({ channel: 'C0CHAN', ts: '1.2', text: 'hi' })).rejects.toMatchObject(off);
+    expect(sent).toEqual([]);
+  });
+
+  it('a call made right after a notifier call, outside it, is not let through', async () => {
+    const { client, notifier, sent } = gated({ interactions: false, notifications: true });
+    const viaNotifier = notifier.chat.postMessage({ channel: 'U0ABC', text: 'hi' });
+    const direct = client.chat.postMessage({ channel: 'U0ABC', text: 'hi' });
+    await viaNotifier;
+    await expect(direct).rejects.toMatchObject(off);
+    expect(sent.map(s => s.method)).toEqual(['chat.postMessage']);
+  });
+
+  it('both off: the notifier is refused like everything else, and auth.test still goes', async () => {
+    const { client, notifier, sent } = gated({ interactions: false, notifications: false });
+    await expect(notifier.users.lookupByEmail({ email: 'a@b.com' })).rejects.toMatchObject(off);
+    await expect(notifier.chat.postMessage(invite)).rejects.toMatchObject(off);
+    await client.auth.test();
+    expect(sent.map(s => s.method)).toEqual(['auth.test']);
+  });
+
+  it('interactions on: everything goes as before, and notifications is not asked', async () => {
+    const { client, notifier, sent, asked } = gated({ interactions: true, notifications: false });
+    await notifier.chat.postMessage({ channel: 'C0CHAN', text: 'hi' });
+    await client.chat.postMessage({ channel: 'C0CHAN', text: 'hi' });
+    expect(sent.map(s => s.method)).toEqual(['chat.postMessage', 'chat.postMessage']);
+    expect(asked.notifications).toEqual([]);
+  });
+
+  it('fails closed: with the workspace unknown, the notifier is refused without asking either flag', async () => {
+    const { notifier, sent, asked } = gated({ interactions: true, notifications: true, workspace: null });
+    await expect(notifier.users.lookupByEmail({ email: 'a@b.com' })).rejects.toMatchObject(off);
+    await expect(notifier.chat.postMessage(invite)).rejects.toMatchObject(off);
+    expect(sent).toEqual([]);
+    expect(asked).toEqual({ interactions: [], notifications: [] });
+  });
+
+  it('decides per workspace: notifications on for one workspace leaves another refused', async () => {
+    const client = new WebClient('xoxb-test', { retryConfig: { retries: 0 } });
+    const sent: string[] = [];
+    (client as any).makeRequest = vi.fn(async (url: string) => { sent.push(url); return { status: 200, headers: {}, request: { path: url }, data: { ok: true } }; });
+    let ws: FlagSlackWorkspace = { teamId: 'T0OTHER' };
+    gateSlackClient(client, async () => ws, async () => false, async w => w.teamId === 'T03NX240W');
+    const notifier = slackNotifier(client)!;
+    await expect(notifier.users.info({ user: 'U0ABC' })).rejects.toMatchObject(off);
+    ws = { teamId: 'T03NX240W' };
+    await notifier.users.info({ user: 'U0ABC' });
+    expect(sent).toEqual(['users.info']);
+  });
+
+  it('is null without a client, and a missing method rejects rather than throwing', async () => {
+    expect(slackNotifier(null)).toBeNull();
+    expect(slackNotifier(undefined)).toBeNull();
+    await expect(slackNotifier({})!.chat.postMessage({ channel: 'U0ABC' })).rejects.toThrow(/no chat.postMessage/);
+  });
+});
+
+describe('the DMs’ link buttons while interactions are off', () => {
+  it('acks a Join / Decline / Open chat click with nothing, so Slack shows no error, and runs no listener', async () => {
+    for (const action_id of ['chat_member_join', 'chat_member_decline', 'chat_member_open']) {
+      const ack = vi.fn(async () => {});
+      const next = vi.fn(async () => {});
+      await slackInteractionsMiddleware(async () => false)({
+        body: { type: 'block_actions', team: { id: 'T03NX240W' }, actions: [{ action_id, type: 'button', url: 'https://t.example' }] },
+        context: { teamId: 'T03NX240W' }, ack, next,
+      });
+      expect(ack).toHaveBeenCalledWith();
+      expect(next).not.toHaveBeenCalled();
+    }
   });
 });

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: two unconditional flows out of the start event start build and docs ("dev") at once. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_implicit" targetNamespace="https://termag/processes/session_implicit">
+  <bpmn:process id="session_implicit" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="build" />
+    <bpmn:sequenceFlow id="f2" sourceRef="start" targetRef="docs" />
+    <bpmn:serviceTask id="build" name="Agent: builder" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="build" targetRef="end" />
+    <bpmn:serviceTask id="docs" name="Agent: writer" operaton:type="external" operaton:topic="agent.writer">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f5" sourceRef="docs" targetRef="end2" />
+    <bpmn:endEvent id="end" />
+    <bpmn:endEvent id="end2" />
+  </bpmn:process>
+</bpmn:definitions>

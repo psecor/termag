@@ -65,6 +65,17 @@ export class LastOwnerError extends Error {
   constructor() { super('A space needs at least one owner; make someone else an owner first'); }
 }
 
+/**
+ * The space is a team project's Project files (T9): its members are the project's, written by
+ * services/projectMembers.ts, so a member write here is refused. The store checks it under the space's row lock,
+ * which make team takes too, so a write that passed the route's check before the project became a team one can't
+ * land after it.
+ */
+export class ManagedSpaceError extends Error {
+  readonly code = 'managed_by_project';
+  constructor(projectName: string) { super(`Members are managed by the project ${projectName}: change them in its Project settings`); }
+}
+
 /** What a quota charge paid for: an object, and for a part batch its multipart upload and part numbers. */
 export interface ChargeRef { key: string; uploadId?: string; partNumbers?: number[] }
 export interface LiveCharge { id: string; bytes: bigint; createdAt: Date; liveUntil: Date; key: string | null; uploadId: string | null; partNumbers: number[] }
@@ -157,7 +168,9 @@ export interface SpaceStore {
   /** When the newest `file.put` event for this path was recorded, if any. */
   lastPutAt(spaceId: string, path: string): Promise<Date | null>;
   /** The newest write of this path (file.put or file.put.signed), for a conflict's "by <who> at <when>". */
-  lastWrite(spaceId: string, path: string): Promise<SpaceEventRecord | null>;
+  lastWrite(spaceId: string, path: string, opts?: { landedOnly?: boolean }): Promise<SpaceEventRecord | null>;
+  /** This space's events of one action, over its whole history kept (sessions/move-to's memory.copy records). */
+  eventsOfAction(spaceId: string, action: string): Promise<Array<{ path: string | null; note: string | null }>>;
 
   // The hourly sweep (spaceSweeper.ts).
   deletedSpaces(): Promise<SpaceRecord[]>;

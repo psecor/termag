@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  initialState, parseDestination, reduce, toOtlp,
+  initialState, parseDestination, parseTraceparent, reduce, toOtlp,
   type PiEventLike, type Span, type State,
 } from '../../../deploy/pi-ext/termag-otel-core';
 
@@ -60,6 +60,20 @@ describe('parseDestination', () => {
 });
 
 describe('termag pi telemetry reducer', () => {
+  it('exports a Pi interaction and its model turn under the calling span', () => {
+    const traceId = '0af7651916cd43dd8448eb211c80319c';
+    const parentSpanId = 'b7ad6b7169203331';
+    const parent = parseTraceparent(`00-${traceId}-${parentSpanId}-01`);
+    const { state } = reduce(initialState(), { type: 'agent_start' }, 900, () => '000000000000000a', parent);
+    const { spans } = run([{ type: 'turn_start' }, { type: 'turn_end' }, { type: 'agent_end' }], state);
+    const [interaction] = named(spans, 'pi.interaction');
+    expect(interaction).toMatchObject({ traceId, parentSpanId });
+    expect(named(spans, 'pi.turn')[0]).toMatchObject({ traceId, parentSpanId: interaction.spanId });
+    expect(parseTraceparent(`00-${traceId}-${parentSpanId}-00`)).toBeUndefined();
+    expect(parseTraceparent(`00-${traceId}-0000000000000000-01`)).toBeUndefined();
+    expect(parseDestination(RECORD, undefined, undefined, 'chat')?.resource['termag.session.kind']).toBe('chat');
+  });
+
   const run1 = () => run([
     { type: 'session_start', sessionId: 'sess-1' },
     { type: 'agent_start' },

@@ -86,6 +86,7 @@ describe('claudeModelArg', () => {
 const tier = (model: string | null) => ({ backend: null, model });
 const KIMI = 'accounts/fireworks/models/kimi-k3';
 const FW = { defaultModel: KIMI, fastModel: KIMI, models: [{ id: KIMI, label: 'Kimi K3' }, { id: 'accounts/fireworks/models/glm-5', label: 'GLM 5' }] };
+const FW_AUTO = { ...FW, models: [{ id: 'auto', label: 'Fireworks Auto', kind: 'auto' as const }, ...FW.models] };
 
 describe('storedChatChoice', () => {
   it("reads the workstream's row: a tier on the default backend, any model on fireworks", () => {
@@ -128,13 +129,35 @@ describe('chatTurnChoice', () => {
   });
   it("moves onto Fireworks with one of the sender's models, and back to a tier", () => {
     expect(chatTurnChoice(tier('opus'), { backend: 'fireworks', model: KIMI }, FW)).toEqual({ ok: true, choice: { backend: 'fireworks', model: KIMI }, changed: true });
-    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'auto' }, FW)).toEqual({ ok: true, choice: { backend: 'fireworks', model: null }, changed: true });
+    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: '' }, FW)).toEqual({ ok: true, choice: { backend: 'fireworks', model: null }, changed: true });
     expect(chatTurnChoice({ backend: 'fireworks', model: KIMI }, { model: 'sonnet' }, null)).toEqual({ ok: true, choice: tier('sonnet'), changed: true });
+  });
+
+  it('treats the documented auto id as Nexus Auto, not the default, and accepts its canonical resource id', () => {
+    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'auto' }, FW_AUTO))
+      .toEqual({ ok: true, choice: { backend: 'fireworks', model: 'auto' }, changed: true });
+    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'accounts/fireworks/routers/auto' }, FW_AUTO))
+      .toEqual({ ok: true, choice: { backend: 'fireworks', model: 'auto' }, changed: true });
+    // A caller-built list may still carry the canonical id (a stored choice).
+    const canonical = { ...FW, models: [{ id: 'accounts/fireworks/routers/auto', label: 'Fireworks Auto' }, ...FW.models] };
+    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'auto' }, canonical))
+      .toEqual({ ok: true, choice: { backend: 'fireworks', model: 'auto' }, changed: true });
+    // Auto is a model choice: without it on the list, the explicit id is refused, not read as default.
+    expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'auto' }, FW).ok).toBe(false);
   });
 
   it('refuses Fireworks while it is off for the sender, a model not on their list, and another backend', () => {
     expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: KIMI }, null)).toEqual({ ok: false, error: 'Fireworks models are not on for you' });
     expect(chatTurnChoice(tier(null), { backend: 'fireworks', model: 'accounts/fireworks/models/other' }, FW).ok).toBe(false);
     expect(chatTurnChoice(tier(null), { backend: 'bedrock', model: 'opus' }, FW).ok).toBe(false);
+  });
+});
+
+describe('Vercel AI Gateway chat choice', () => {
+  it('leaves new Gateway picks to the Codex chat route while retaining legacy rows for history', () => {
+    const stored = storedChatChoice(null, 'sonnet');
+    const choice = { backend: 'vercel', model: 'moonshotai/kimi-k3' };
+    expect(chatTurnChoice(stored, choice, null).ok).toBe(false);
+    expect(storedChatChoice(choice.backend, choice.model)).toEqual(choice);
   });
 });

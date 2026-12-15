@@ -36,10 +36,10 @@ vi.mock('../services/sessionAccess', () => ({
   })),
 }));
 const ld = vi.hoisted(() => ({ on: new Set<string>() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
 const flags = vi.hoisted(() => ({ box: null as unknown, viewer: null as unknown }));
 vi.mock('../services/fireworksFlag', () => ({
-  fireworksModelsForBox: vi.fn(async () => flags.box),
+  fireworksModelsForBox: vi.fn(async () => flags.box), fireworksToolSearchForBox: vi.fn(async () => false),
   fireworksOfferedTo: vi.fn(async () => flags.viewer),
 }));
 vi.mock('../services/automations/chatGate', () => ({ runChatRefusalFor: vi.fn(async () => null), RUN_CHAT_REFUSAL_TEXT: {} }));

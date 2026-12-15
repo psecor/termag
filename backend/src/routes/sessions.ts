@@ -3,7 +3,14 @@ import { prisma } from '../db';
 import { requireAuthOrAgentToken } from '../middleware/auth';
 import { sendForProject, isProjectAgentConnected } from '../services/agentRegistry';
 import { noteBoxActivity } from '../services/boxActivity';
-import { askChatPaneRefusal, assertSessionAccess, SessionAccessError } from '../services/sessionAccess';
+import { lastHumanHeartbeat } from '../services/humanActivity';
+import { boolVariation } from '../services/featureFlags';
+import { askChatPaneRefusal, assertSessionAccess, SessionAccessError, type SessionAccess } from '../services/sessionAccess';
+import {
+  boxSendDecision, sendKeysCaller, SEND_KEYS_CROSS_BOX_FLAG, type SendKeysRefusal,
+} from '../services/sendKeysPolicy';
+import { effectiveParent } from '../services/spawnOrphans';
+import { getStatus } from '../services/status';
 import { exactPaneTarget } from '../services/tmux';
 import { collectSessionRows, inventoryInclude } from '../services/sessionInventory';
 import {
@@ -11,6 +18,7 @@ import {
   type SearchDeps, type SearchResult,
 } from '../services/sessionSearch';
 import { LISTED_PROJECT_KINDS } from '../services/projectKind';
+import { asyncHandler } from '../middleware/errors';
 
 // Permissioned, token-friendly session surface for non-browser callers — built
 // for the MetaTerm MCP server, usable by anything holding a Bearer agent token.
@@ -77,7 +85,7 @@ export function sessionsRouter(): Router {
   // POST /api/projects/:id/sessions/:role/send-keys { workstream?, keys, enter?, literal? }
   // The missing "drive" primitive. Same guard + failure modes as capture.
   const sendKeys: RequestHandler = async (req, res) => {
-    const result = await sendKeysFor(req.user!.id, req.params.id, req.params.role, req.body, req.agentInstanceId ?? 'browser');
+    const result = await sendKeysFor(req.user!, req.params.id, req.params.role, req.body, req.agentInstanceId);
     res.status(result.status).json(result.body);
   };
 
@@ -113,15 +121,15 @@ export function sessionsRouter(): Router {
     res.status(result.status).json(result.body);
   };
 
-  router.get('/sessions/search', requireAuthOrAgentToken, search);
-  router.get('/sessions', requireAuthOrAgentToken, list);
-  router.post('/projects/:id/sessions/:role/send-keys', requireAuthOrAgentToken, sendKeys);
+  router.get('/sessions/search', requireAuthOrAgentToken, asyncHandler(search));
+  router.get('/sessions', requireAuthOrAgentToken, asyncHandler(list));
+  router.post('/projects/:id/sessions/:role/send-keys', requireAuthOrAgentToken, asyncHandler(sendKeys));
   // POST /api/projects/:id/sessions/:role/paste-image?workstream=  (body: image/png)
   // Same guard + failure modes as send-keys, plus 413 / 501.
-  router.post('/projects/:id/sessions/:role/paste-image', requireAuthOrAgentToken, pngBody, pasteImage);
+  router.post('/projects/:id/sessions/:role/paste-image', requireAuthOrAgentToken, pngBody, asyncHandler(pasteImage));
   // GET /api/projects/:id/image?workstream=&path=/abs/shot.png → the image bytes.
   // Same guard as send-keys; 404 for no such file, 415 for not an image, 501 for an old box.
-  router.get('/projects/:id/image', requireAuthOrAgentToken, readImage);
+  router.get('/projects/:id/image', requireAuthOrAgentToken, asyncHandler(readImage));
   return router;
 }
 
@@ -145,11 +153,15 @@ export async function listSessionRowsFor(userId: string, callerInstanceId?: stri
   return rows.map(({ ownerUserId: _omit, ...r }) => r);
 }
 
-/** Type into a project session the user may reach (send-keys route, cookie or agent token). */
+/**
+ * Type into a project session the user may reach (send-keys route, cookie or
+ * agent token). A box token's send is scoped further (services/sendKeysPolicy.ts).
+ */
 export async function sendKeysFor(
-  userId: string, projectId: string, role: string, body: unknown,
-  /** Who is sending, for the rate-limit key (see captureFor). */
-  callerId: string = 'browser',
+  user: Express.User, projectId: string, role: string, body: unknown,
+  /** req.agentInstanceId: undefined for a cookie session, null for a per-user host token, else the calling box. */
+  callerInstanceId?: string | null,
+  now: number = Date.now(),
 ): Promise<{ status: number; body: unknown }> {
   const { workstream, keys, enter, literal } = (body ?? {}) as {
     workstream?: string; keys?: string; enter?: boolean; literal?: boolean;
@@ -162,24 +174,30 @@ export async function sendKeysFor(
   }
   let access;
   try {
-    access = await assertSessionAccess(userId, projectId, role, workstream || 'main');
+    access = await assertSessionAccess(user.id, projectId, role, workstream || 'main');
   } catch (err) {
     if (err instanceof SessionAccessError) return { status: err.status, body: { error: err.message } };
     throw err;
   }
   const noPane = askChatPaneRefusal(access);
   if (noPane) return noPane;
+  const caller = sendKeysCaller(callerInstanceId);
+  const scoped = caller.kind === 'box' ? await boxSendCheck(user, caller.instanceId, access, now) : null;
+  if (scoped && !scoped.ok) {
+    return { status: scoped.status, body: { error: scoped.error, code: scoped.code } };
+  }
   if (!isProjectAgentConnected(access.host)) {
     return { status: 503, body: { error: "Owner's agent is offline" } };
   }
   // Per caller (see the capture route): token callers by box, browsers as one.
-  const rateKey = `${userId}:${callerId}:${access.session}`;
-  const now = Date.now();
+  const rateKey = `${user.id}:${callerInstanceId ?? 'browser'}:${access.session}`;
   if (now - (sendRateLimits.get(rateKey) ?? 0) < SEND_MIN_INTERVAL_MS) {
     return { status: 429, body: { error: 'Rate limited (max 2 sends/sec per caller and session)' } };
   }
   sendRateLimits.set(rateKey, now);
-  noteBoxActivity(access.host.instanceId);
+  // A person's send is someone using the box. A scoped box's is an agent's,
+  // and must not keep the target box from parking (boxActivity.ts).
+  if (!scoped) noteBoxActivity(access.host.instanceId);
   try {
     // literal (default true): type `keys` verbatim. literal:false sends tmux
     // KEY NAMES (C-c, Escape, Up…) — deliberate control-tower use only. Old
@@ -193,6 +211,53 @@ export async function sendKeysFor(
   } catch (err) {
     return { status: 503, body: { error: `send-keys failed: ${(err as Error).message}` } };
   }
+}
+
+/**
+ * A box token's send: boxSendDecision's answer. Reads only what the rules
+ * reach; the box's row only for the cross-box flag, read for the owner and
+ * the calling box.
+ */
+async function boxSendCheck(
+  user: Express.User, box: string, access: SessionAccess, now: number,
+): Promise<{ ok: true } | ({ ok: false } & SendKeysRefusal)> {
+  const { project } = access;
+  const elsewhere = access.isOwner && access.role === 'agent' && project.instanceId !== box;
+  const ownSpawn = elsewhere && await spawnReportsToBox(user.id, project.id, access.workstream, box);
+  const crossBoxEnabled = elsewhere && !ownSpawn && await boolVariation(
+    SEND_KEYS_CROSS_BOX_FLAG, user, false,
+    await prisma.instance.findUnique({ where: { id: box }, select: { id: true, name: true, kind: true } }),
+  );
+  return boxSendDecision({
+    callerInstanceId: box,
+    role: access.role,
+    isOwner: access.isOwner,
+    projectInstanceId: project.instanceId,
+    ownSpawn,
+    crossBoxEnabled,
+    paneStatus: getStatus(access.session, project.instanceId).status,
+    humanLastTyped: lastHumanHeartbeat(project.ownerUsername, project.name, project.instanceId),
+    now,
+  });
+}
+
+/**
+ * Is this workstream a live spawn whose reports go to an agent on `box`: its
+ * foster's once one adopted it, else its parent's?
+ * An orphan reports to nobody, a spawn whose parent (or foster) is a ctrl or
+ * other non-agent pane reports to no agent, and a failed spawn is not one
+ * (as agentSpawnStore.ts and spawnStatusLog.ts read them).
+ */
+async function spawnReportsToBox(userId: string, projectId: string, workstream: string, box: string): Promise<boolean> {
+  const spawn = await prisma.agentSpawn.findFirst({
+    where: { userId, childProjectId: projectId, childWorkstream: workstream, retiredAt: null, orphanedAt: null, state: { not: 'failed' } },
+    orderBy: { createdAt: 'desc' },
+    select: { parentProjectId: true, parentWorkstream: true, parentRole: true, fosterProjectId: true, fosterWorkstream: true, fosterRole: true },
+  });
+  const to = spawn && effectiveParent(spawn);
+  if (!to || to.role !== 'agent') return false;
+  const parent = await prisma.project.findFirst({ where: { id: to.projectId, userId, archived: false }, select: { instanceId: true } });
+  return parent?.instanceId === box;
 }
 
 /**

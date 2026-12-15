@@ -61,6 +61,11 @@ export interface SpaceFilesRouterDeps {
   folderPage?: (userId: string, space: string, dir: string) => Promise<string | null>;
   /** The file-sharing kill switch; defaults to SPACE_FILE_SHARING_DISABLED. */
   sharingDisabled?: () => boolean;
+  /**
+   * Where a member's link to an HTML page opens it with its comments: the simple
+   * UI's file view, or null where page comments are off for them. Unset or null, the link serves the page as before.
+   */
+  pageView?: (userId: string, space: string, path: string) => Promise<string | null>;
   now?: () => number;
 }
 
@@ -95,6 +100,7 @@ export function spaceFilesRouter(deps: SpaceFilesRouterDeps): Router {
   // answers a malformed escape with its own 400 page instead of our 404.
   router.use(asyncHandler(async (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') { next(); return; }
+    if (/^\/[^/]+$/.test(req.path) && req.get('accept')?.includes('text/html')) { next(); return; }
     res.set('Cache-Control', 'no-store');
     const userId = deps.userId(req);
     if (!userId) {
@@ -149,6 +155,12 @@ export function spaceFilesRouter(deps: SpaceFilesRouterDeps): Router {
         spaceId: found.space.id, actorUserId: userId, actorInstanceId: null, via: found.shared ? 'share' : null, action: 'file.get', path, bytes,
       });
       res.set('Referrer-Policy', 'no-referrer');
+      // A member (never a share's reader) opening a page in the browser gets it in termag, with its comments.
+      // Only a page the link would show inline (up to HTML_LINK_MAX_BYTES): a bigger one stays the download it was.
+      if (isHtmlLink(path) && head.size <= HTML_LINK_MAX_BYTES && !found.shared && deps.pageView && req.get('accept')?.includes('text/html')) {
+        const page = await deps.pageView(userId, found.space.name, path);
+        if (page) { res.redirect(302, page); return; }
+      }
       if (isHtmlLink(path) && head.size <= HTML_LINK_MAX_BYTES) {
         // Bounded read: the file may have grown past the cap since the HEAD.
         const body = await objects.read(key, HTML_LINK_MAX_BYTES);

@@ -28,6 +28,7 @@ vi.mock('../db', () => ({
 }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: () => true,
+  projectAgentCapabilities: () => box.capabilities,
   instanceAgentTransport: () => ({ conn: box.conn, capabilities: box.capabilities, agentCommit: box.commit, agentCommitAt: null, helloReceived: true }),
   instanceAgentSettled: () => true,
   dropInstanceAgent: () => true,
@@ -43,6 +44,7 @@ vi.mock('./fireworksFlag', () => ({
     defaultModel: 'accounts/fireworks/models/kimi-k2',
     fastModel: 'accounts/fireworks/models/kimi-k2',
   }),
+  fireworksToolSearchForBox: async () => false,
 }));
 vi.mock('./boxUpdate', () => ({ BOX_UPDATE_CAPABILITY: 'box-update-v1', noteClaimUpdated: () => {} }));
 vi.mock('./termagVersion', () => ({ termagVersion: async () => ({ sha: MAIN, source: 'git' }) }));
@@ -106,7 +108,7 @@ describe('a new project on a stale pool box', () => {
 
     const typed = box.rpcs.findIndex(r => r.startsWith('tmux-send-keys'));
     expect(box.rpcs.slice(0, 3)).toEqual(['box-update', '(agent restarted, hello)', 'tmux-create']);
-    expect(box.rpcs[typed]).toMatch(/termag-credentials launch-settings --backend fireworks .*--models \S+ -\) && (\S+=\S+ )*claude --settings/);
+    expect(box.rpcs[typed]).toMatch(/termag-credentials launch-settings --backend fireworks .*--models \S+ -\) && (\S+=\S+ )*command claude --settings/);
   });
 
   it('launches on the old commit when the update never reports, without the menu', async () => {

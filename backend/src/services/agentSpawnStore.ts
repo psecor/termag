@@ -51,9 +51,11 @@ export async function claimSpawnLaunch(k: {
       select: { id: true },
     });
     if (!row) return null;
+    // Launched, it hasn't ended: the end sweep can sample a spawn while its create is still making the checkout
+    // (no workstream row yet) and stamp endedAt, which would leave a running spawn reading as ended.
     const claimed = await prisma.agentSpawn.updateMany({
       where: { id: row.id, launchedAt: null },
-      data: { launchedAt: new Date(), state: 'running' },
+      data: { launchedAt: new Date(), state: 'running', endedAt: null },
     });
     if (claimed.count !== 1) return null;
     console.log(`[SPAWN] ${k.workstream}: launching on brief ${row.id}`);

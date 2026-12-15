@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prisma = vi.hoisted(() => ({
   collabRequest: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
@@ -15,10 +15,10 @@ const client = vi.hoisted(() => ({
 vi.mock('../db', () => ({ prisma }));
 vi.mock('./app', () => ({ getSlackApp: () => ({ client }) }));
 vi.mock('./channels', () => ({ createChannelFor: vi.fn(async () => 'CNEW0001') }));
-vi.mock('../services/briefing/slack', () => ({
+// The real link builders, with the web base the test sets (FRONTEND_URL); only the Slack lookup is stubbed.
+vi.mock('../services/briefing/slack', async importOriginal => ({
+  ...await importOriginal<typeof import('../services/briefing/slack')>(),
   slackIdFor: vi.fn(async (_c: unknown, u: { slackUserId: string | null }) => u.slackUserId),
-  sessionLink: () => null,
-  webBase: () => null,
 }));
 
 import {
@@ -36,7 +36,7 @@ const row = (over: object = {}) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
-  prisma.project.findUnique.mockResolvedValue({ id: 'p1', name: 'termag', slackChannelId: 'CPROJ001' });
+  prisma.project.findUnique.mockResolvedValue({ id: 'p1', name: 'termag', kind: 'normal', slackChannelId: 'CPROJ001', workstreams: [{ name: 'main' }, { name: 'feat' }] });
   prisma.collabRequest.updateMany.mockResolvedValue({ count: 1 });
   prisma.collabRequest.update.mockResolvedValue({});
   client.chat.postMessage.mockResolvedValue({ ok: true, channel: 'CPROJ001', ts: '2.2' });
@@ -50,6 +50,40 @@ beforeEach(() => {
 function storedReply(over: object = {}) {
   prisma.collabResponse.findUnique.mockResolvedValue({ id: 'r1', requestId: 'cr1', responderSlackId: 'UZANE001', responderName: 'Zane', text: 'try y', ...over });
 }
+
+describe('the card\'s open button', () => {
+  const lastCard = () => client.chat.postMessage.mock.calls.map((c: any[]) => c[0]).filter((m: any) => m.blocks).at(-1).blocks;
+  const buttonOf = async (r: Partial<ReturnType<typeof row>>) => {
+    prisma.collabRequest.findUnique.mockResolvedValue(row(r));
+    await sendRequest('cr1', 'USENDER1');
+    const actions = (lastCard() as any[]).find(b => b.type === 'actions');
+    return actions.elements.find((e: any) => e.action_id === 'collab_open_link');
+  };
+  beforeEach(() => { process.env.FRONTEND_URL = 'https://t.example'; process.env.BASE_PATH = '/termag'; });
+  afterEach(() => { delete process.env.FRONTEND_URL; delete process.env.BASE_PATH; });
+
+  it('opens the session\'s chat view when it has one', async () => {
+    expect(await buttonOf({ workstream: 'feat' })).toMatchObject({ text: { text: 'Open in the chat view' }, url: 'https://t.example/termag/p/p1?ws=feat' });
+    expect(await buttonOf({ workstream: 'main' })).toMatchObject({ url: 'https://t.example/termag/p/p1' });
+  });
+
+  it('falls back to Lab, named as Lab, for a workstream with no chat or a project kind that has none', async () => {
+    expect(await buttonOf({ workstream: 'gone' })).toMatchObject({ text: { text: 'Open in Lab' }, url: 'https://t.example/termag/labs?project=p1&ws=gone' });
+    prisma.project.findUnique.mockResolvedValue({ id: 'p1', name: 'termag', kind: 'metaterm', slackChannelId: 'CPROJ001', workstreams: [{ name: 'main' }] });
+    expect(await buttonOf({ workstream: 'main' })).toMatchObject({ text: { text: 'Open in Lab' } });
+    prisma.project.findUnique.mockResolvedValue({ id: 'p1', name: 'termag', kind: 'automation', slackChannelId: 'CPROJ001', workstreams: [{ name: 'main' }, { name: 'run-1' }] });
+    expect(await buttonOf({ workstream: 'main' })).toMatchObject({ text: { text: 'Open in Lab' } });
+    expect(await buttonOf({ workstream: 'run-1' })).toMatchObject({ text: { text: 'Open in the chat view' } });
+  });
+
+  it('has no button for a card with no project', async () => {
+    prisma.collabRequest.findUnique.mockResolvedValue(row({ projectId: null, workstream: null, toChannel: null, toPeople: ['UZANE001'] }));
+    client.conversations.open.mockResolvedValue({ channel: { id: 'DX1' } });
+    await sendRequest('cr1', 'USENDER1');
+    const actions = (lastCard() as any[]).find(b => b.type === 'actions');
+    expect(actions.elements.some((e: any) => e.action_id === 'collab_open_link')).toBe(false);
+  });
+});
 
 describe('sendRequest', () => {
   it('refuses a Send from anyone but the sender', async () => {

@@ -193,7 +193,9 @@ export async function runSpawnEndTick(now: number = Date.now()): Promise<number>
       continue;
     }
     misses.delete(row.id);
-    const done = await prisma.agentSpawn.updateMany({ where: { id: row.id, endedAt: null }, data: { endedAt: new Date(now) } });
+    // Only as the tick read it: a launch claimed since (claimSpawnLaunch, launchedAt stamped as its checkout is made)
+    // was judged on a snapshot from before it, and the next tick reads it afresh.
+    const done = await prisma.agentSpawn.updateMany({ where: { id: row.id, endedAt: null, launchedAt: row.launchedAt }, data: { endedAt: new Date(now) } });
     if (done.count !== 1) continue;
     ended++;
     console.log(`[SPAWN] ${row.childProjectName}/${row.childWorkstream} ended (${decision.end}, ${row.id})`);

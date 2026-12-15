@@ -21,6 +21,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { PutCondition } from './spaceMemory';
+import { verifiesWithAny } from '../secrets';
 
 export interface ObjectVersionInfo { versionId: string | null; etag: string | null; lastModified: Date | null; deleteMarker: boolean }
 
@@ -60,11 +61,13 @@ export function uploadProof(secret: string, f: { spaceId: string; path: string; 
 
 const sameEtagKey = (etag: string) => etag.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
 
-export function uploadProofHolds(secret: string, proof: string | null, f: Parameters<typeof uploadProof>[1]): boolean {
+export function uploadProofHolds(secret: string | readonly string[], proof: string | null, f: Parameters<typeof uploadProof>[1]): boolean {
   if (!proof) return false;
-  const want = Buffer.from(uploadProof(secret, f));
   const got = Buffer.from(proof);
-  return got.length === want.length && timingSafeEqual(got, want);
+  return verifiesWithAny(secret, s => {
+    const want = Buffer.from(uploadProof(s, f));
+    return got.length === want.length && timingSafeEqual(got, want);
+  });
 }
 
 /**

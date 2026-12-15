@@ -61,7 +61,7 @@ vi.mock('../services/githubCredential', () => ({
 vi.mock('../services/fireworksGateway', () => ({
   getFireworksGatewayConfig: () => (state.fireworksConfigured ? { baseUrl: 'https://gateway.example/fireworks' } : null),
 }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: async (key: string) => key === 'fireworks-own-key-required-enabled' && state.fireworksRequired,
 }));
 vi.mock('../services/fireworksKey', () => ({

@@ -1,0 +1,361 @@
+{
+  "sources": {
+    "processes": [
+      "software-factory"
+    ],
+    "views": {
+      "kpis": "/kpi",
+      "board": "/board",
+      "attention": "/attention",
+      "timeline": "/timeline",
+      "instances": "/instances"
+    }
+  },
+  "root": "main",
+  "elements": {
+    "main": {
+      "type": "Stack",
+      "props": {
+        "gap": "medium"
+      },
+      "children": [
+        "title",
+        "about",
+        "kpis",
+        "tabs"
+      ]
+    },
+    "title": {
+      "type": "Heading",
+      "props": {
+        "text": "Software factory",
+        "level": 2
+      }
+    },
+    "about": {
+      "type": "Text",
+      "props": {
+        "text": "Live from the engine while this file is open. Times are UTC.",
+        "tone": "muted",
+        "size": "small"
+      }
+    },
+    "kpis": {
+      "type": "Grid",
+      "props": {
+        "columns": 4,
+        "gap": "medium"
+      },
+      "children": [
+        "kpi-running",
+        "kpi-waiting",
+        "kpi-incidents",
+        "kpi-done"
+      ]
+    },
+    "kpi-running": {
+      "type": "Stat",
+      "props": {
+        "label": "Running",
+        "value": {
+          "$state": "/kpi/running"
+        },
+        "caption": {
+          "$state": "/kpi/runningCaption"
+        }
+      }
+    },
+    "kpi-waiting": {
+      "type": "Stat",
+      "props": {
+        "label": "Waiting on a person",
+        "value": {
+          "$state": "/kpi/waiting"
+        },
+        "caption": {
+          "$state": "/kpi/waitingCaption"
+        },
+        "tone": {
+          "$state": "/kpi/waitingTone"
+        }
+      }
+    },
+    "kpi-incidents": {
+      "type": "Stat",
+      "props": {
+        "label": "Incidents",
+        "value": {
+          "$state": "/kpi/incidents"
+        },
+        "caption": {
+          "$state": "/kpi/incidentsCaption"
+        },
+        "tone": {
+          "$state": "/kpi/incidentsTone"
+        }
+      }
+    },
+    "kpi-done": {
+      "type": "Stat",
+      "props": {
+        "label": "Done this week",
+        "value": {
+          "$state": "/kpi/done"
+        },
+        "caption": {
+          "$state": "/kpi/doneCaption"
+        }
+      }
+    },
+    "tabs": {
+      "type": "Tabs",
+      "props": {
+        "tabs": [
+          {
+            "id": "board",
+            "label": "Board"
+          },
+          {
+            "id": "attention",
+            "label": "Needs attention"
+          },
+          {
+            "id": "timeline",
+            "label": "Timeline"
+          },
+          {
+            "id": "instances",
+            "label": "Instances"
+          }
+        ]
+      },
+      "children": [
+        "board",
+        "attention",
+        "timeline",
+        "instances"
+      ]
+    },
+    "board": {
+      "type": "Grid",
+      "props": {
+        "columns": 2,
+        "gap": "medium"
+      },
+      "repeat": {
+        "statePath": "/board/lanes",
+        "key": "id"
+      },
+      "children": [
+        "lane"
+      ]
+    },
+    "lane": {
+      "type": "Card",
+      "props": {
+        "title": {
+          "$item": "title"
+        },
+        "description": {
+          "$item": "summary"
+        }
+      },
+      "children": [
+        "lane-rows"
+      ]
+    },
+    "lane-rows": {
+      "type": "Table",
+      "props": {
+        "label": "Instances at this step",
+        "columns": [
+          {
+            "key": "instance",
+            "label": "Instance",
+            "format": "code"
+          },
+          {
+            "key": "since",
+            "label": "Since"
+          }
+        ],
+        "rows": {
+          "$item": "rows"
+        },
+        "rowKey": "id"
+      }
+    },
+    "attention": {
+      "type": "Stack",
+      "props": {
+        "gap": "small"
+      },
+      "children": [
+        "attention-summary",
+        "attention-rows"
+      ]
+    },
+    "attention-summary": {
+      "type": "Text",
+      "props": {
+        "text": {
+          "$state": "/attention/summary"
+        },
+        "tone": "muted",
+        "size": "small"
+      }
+    },
+    "attention-rows": {
+      "type": "Table",
+      "props": {
+        "label": "Questions, tasks and incidents",
+        "columns": [
+          {
+            "key": "kind",
+            "label": "What",
+            "format": "badge"
+          },
+          {
+            "key": "instance",
+            "label": "Instance",
+            "format": "code"
+          },
+          {
+            "key": "step",
+            "label": "Step"
+          },
+          {
+            "key": "detail",
+            "label": "Question or message"
+          },
+          {
+            "key": "since",
+            "label": "Since"
+          }
+        ],
+        "rows": {
+          "$state": "/attention/rows"
+        },
+        "rowKey": "id"
+      }
+    },
+    "timeline": {
+      "type": "Stack",
+      "props": {
+        "gap": "small"
+      },
+      "children": [
+        "timeline-empty",
+        "timeline-events"
+      ]
+    },
+    "timeline-empty": {
+      "type": "Text",
+      "props": {
+        "text": "Nothing has happened in the last 7 days.",
+        "tone": "muted"
+      },
+      "visible": {
+        "$state": "/timeline/count",
+        "eq": 0
+      }
+    },
+    "timeline-events": {
+      "type": "Timeline",
+      "props": {
+        "events": {
+          "$state": "/timeline/events"
+        }
+      },
+      "visible": {
+        "$state": "/timeline/count",
+        "gt": 0
+      }
+    },
+    "instances": {
+      "type": "Stack",
+      "props": {
+        "gap": "small"
+      },
+      "children": [
+        "instances-summary",
+        "instances-rows"
+      ]
+    },
+    "instances-summary": {
+      "type": "Text",
+      "props": {
+        "text": {
+          "$state": "/instances/summary"
+        },
+        "tone": "muted",
+        "size": "small"
+      }
+    },
+    "instances-rows": {
+      "type": "Table",
+      "props": {
+        "label": "Instances",
+        "columns": [
+          {
+            "key": "instance",
+            "label": "Instance",
+            "format": "code"
+          },
+          {
+            "key": "version",
+            "label": "Version"
+          },
+          {
+            "key": "status",
+            "label": "Status",
+            "format": "status"
+          },
+          {
+            "key": "step",
+            "label": "Current step"
+          },
+          {
+            "key": "started",
+            "label": "Started"
+          }
+        ],
+        "rows": {
+          "$state": "/instances/rows"
+        },
+        "rowKey": "id"
+      }
+    }
+  },
+  "state": {
+    "kpi": {
+      "running": 0,
+      "runningCaption": "",
+      "waiting": 0,
+      "waitingCaption": "",
+      "waitingTone": "default",
+      "incidents": 0,
+      "incidentsCaption": "",
+      "incidentsTone": "default",
+      "done": 0,
+      "doneCaption": ""
+    },
+    "board": {
+      "lanes": [],
+      "summary": ""
+    },
+    "attention": {
+      "rows": [],
+      "count": 0,
+      "summary": ""
+    },
+    "timeline": {
+      "events": [],
+      "count": 0
+    },
+    "instances": {
+      "rows": [],
+      "summary": ""
+    }
+  }
+}

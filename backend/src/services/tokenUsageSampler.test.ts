@@ -233,3 +233,34 @@ describe('dayUpsertSql / modelUpsertSql', () => {
     expect(q.sql).toContain('IS DISTINCT FROM');
   });
 });
+
+describe('T1: scannerVersion, fileSets and the subagents request', () => {
+  it('reads scannerVersion (1 when absent or nonsense) and a Claude bucket-day\'s filesHash', async () => {
+    const { normalizeScanResponse: n } = await import('./tokenUsageSampler');
+    const raw = (extra: Record<string, unknown>) => ({
+      schema: 2, ...extra,
+      sources: { claude: { buckets: [{ dir: '-d', cwdHint: null, days: { '2026-12-02': day(1), '2026-12-03': day(2) }, fileSets: { '2026-12-02': { hash: 'abc', count: 2 }, '2026-12-03': { hash: '', count: 0 } } }] } },
+    });
+    expect(n(raw({ scannerVersion: 3 })).scannerVersion).toBe(3);
+    expect(n(raw({})).scannerVersion).toBe(1);
+    expect(n(raw({ scannerVersion: 'x' })).scannerVersion).toBe(1);
+    expect(n(raw({ scannerVersion: 0 })).scannerVersion).toBe(1);
+    expect(n(raw({})).rows.map(r => [r.date, r.filesHash])).toEqual([['2026-12-02', 'abc'], ['2026-12-03', null]]);
+    expect(n({ providers: { claude: { '2026-12-02': day(1) } } }).scannerVersion).toBe(1);
+  });
+
+  it('asks for subagent logs only with the flag on and an agent that announces usage-scan-v2', async () => {
+    const { scanRequest, USAGE_SCAN_V2 } = await import('./tokenUsageSampler');
+    expect(scanRequest('2025-01-01', true, [USAGE_SCAN_V2])).toEqual({ schema: 2, since: '2025-01-01', subagents: true });
+    expect(scanRequest('2025-01-01', false, [USAGE_SCAN_V2])).toEqual({ schema: 2, since: '2025-01-01' });
+    expect(scanRequest('2025-01-01', true, ['pane-subagents-v1'])).toEqual({ schema: 2, since: '2025-01-01' });
+  });
+
+  it('asks for Codex chat homes only with the flag on and an agent that announces usage-scan-codex-chats (T15)', async () => {
+    const { scanRequest, USAGE_SCAN_V2, USAGE_SCAN_CODEX_CHATS } = await import('./tokenUsageSampler');
+    expect(scanRequest('2025-01-01', true, [USAGE_SCAN_V2, USAGE_SCAN_CODEX_CHATS])).toEqual({ schema: 2, since: '2025-01-01', subagents: true, codexChats: true });
+    expect(scanRequest('2025-01-01', false, [USAGE_SCAN_V2, USAGE_SCAN_CODEX_CHATS])).toEqual({ schema: 2, since: '2025-01-01' });
+    // An agent from T1/T2 announces usage-scan-v2 alone: no codexChats, which it would ignore anyway.
+    expect(scanRequest('2025-01-01', true, [USAGE_SCAN_V2])).toEqual({ schema: 2, since: '2025-01-01', subagents: true });
+  });
+});

@@ -30,7 +30,8 @@ export const HELD_MAX = 20;
 export const HELD_IMAGES_MAX = 8;
 
 /** An image as a send carries it: base64. */
-export interface HeldImage { mediaType: string; data: string }
+/** An image as a send carries it: base64, and a PDF's file name (services/chatImages.ts), which its turn shows Claude. */
+export interface HeldImage { mediaType: string; data: string; name?: string }
 
 export interface HeldBody {
   text: string;
@@ -38,6 +39,11 @@ export interface HeldBody {
   backend?: string | null;
   effort?: string | null;
   images?: HeldImage[];
+  /** The sender's id for this send (chatRunner.ts chatSendId): holding it again keeps the one row. */
+  sendId?: string | null;
+  selfhostAuthorized?: boolean;
+  /** Sent to wait for a turn of its own (Queue): delivered the same way, never into a running turn. */
+  queue?: boolean;
 }
 
 export interface HeldMessage extends HeldBody {
@@ -48,13 +54,17 @@ export interface HeldMessage extends HeldBody {
   error: string | null;
   /** When held delivery started the chat's box for it (a box still stopping when it was sent): at most once. */
   boxStartedAt?: Date | null;
+  /** When it was held: the people-only messages it may carry are those posted by then (routes/chat.ts sendChatMessage). */
+  createdAt?: Date;
 }
 
 /** A held message as its chat's view lists it: the images' types only, their bytes are fetched one by one (heldImage). */
 export interface HeldListing { id: string; text: string; error: string | null; senderId: string; imageTypes: string[] }
 
 function imagesOf(v: unknown): HeldImage[] {
-  return Array.isArray(v) ? v.filter((i): i is HeldImage => typeof i?.mediaType === 'string' && typeof i?.data === 'string') : [];
+  if (!Array.isArray(v)) return [];
+  return v.filter((i): i is HeldImage => typeof i?.mediaType === 'string' && typeof i?.data === 'string')
+    .map(i => ({ mediaType: i.mediaType, data: i.data, ...(typeof i.name === 'string' && i.name ? { name: i.name } : {}) }));
 }
 
 /** What a delivery attempt did: sent, not yet (the chat is still coming up), or refused with why. */
@@ -63,8 +73,23 @@ export type HeldSender = (m: HeldMessage) => Promise<DeliverOutcome>;
 
 const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
 
-/** Hold a message; null when the chat already holds HELD_MAX. */
-export async function holdMessage(k: { projectId: string; workstreamId: string; senderId: string }, b: HeldBody, opts: { boxStarted?: boolean } = {}): Promise<{ id: string; position: number } | null> {
+/** What holding a message did: its row, where it waits, and whether that row was already there (the same send id). */
+export interface Held { id: string; position: number; duplicate?: true }
+
+/**
+ * Hold a message; null when the chat already holds HELD_MAX. A send with an
+ * id this chat already holds is the same send (a retry whose answer was lost):
+ * the row already there answers it, and nothing new is held. Two of the same
+ * send at once may both get in (there is no unique index: boot-time db push
+ * won't add one); delivery hands the box the same id for both, and the box
+ * takes it once (agent/chat-send-ids.js).
+ */
+export async function holdMessage(k: { projectId: string; workstreamId: string; senderId: string }, b: HeldBody, opts: { boxStarted?: boolean } = {}): Promise<Held | null> {
+  const sendId = str(b.sendId);
+  if (sendId) {
+    const already = await heldBySendId(k.workstreamId, sendId);
+    if (already) return already;
+  }
   const waiting = await prisma.chatHeldMessage.findMany({ where: { workstreamId: k.workstreamId, error: null }, select: { imageTypes: true } });
   if (waiting.length >= HELD_MAX) return null;
   const images = b.images ?? [];
@@ -72,12 +97,24 @@ export async function holdMessage(k: { projectId: string; workstreamId: string; 
   const row = await prisma.chatHeldMessage.create({
     data: {
       ...k, text: b.text, model: str(b.model), backend: str(b.backend), effort: str(b.effort),
-      ...(images.length ? { images: images.map(i => ({ mediaType: i.mediaType, data: i.data })), imageTypes: images.map(i => i.mediaType) } : {}),
+      // A PDF keeps its name, which delivery hands on (checked again then, as any send's: checkChatImages).
+      ...(images.length ? { images: images.map(i => ({ mediaType: i.mediaType, data: i.data, ...(i.name ? { name: i.name } : {}) })), imageTypes: images.map(i => i.mediaType) } : {}),
       ...(opts.boxStarted ? { boxStartedAt: new Date() } : {}),
+      ...(sendId ? { sendId } : {}),
+      ...(b.selfhostAuthorized === true ? { selfhostAuthorized: true } : {}),
+      ...(b.queue === true ? { queue: true } : {}),
     },
     select: { id: true },
   });
   return { id: row.id, position: waiting.length + 1 };
+}
+
+/** The held row of this send, with where it waits (refused ones aside), or null when none holds it. */
+async function heldBySendId(workstreamId: string, sendId: string): Promise<Held | null> {
+  const row = await prisma.chatHeldMessage.findFirst({ where: { workstreamId, sendId }, select: { id: true, createdAt: true } });
+  if (!row) return null;
+  const ahead = await prisma.chatHeldMessage.count({ where: { workstreamId, error: null, createdAt: { lt: row.createdAt } } });
+  return { id: row.id, position: ahead + 1, duplicate: true };
 }
 
 /** The chat's held messages, oldest first, for its view. */
@@ -121,6 +158,26 @@ async function claim(id: string, now: Date): Promise<boolean> {
   return r.count === 1;
 }
 
+/** A held message the chat refused for good: who sent it, where, and its send's id. */
+export type HeldRefused = Pick<HeldMessage, 'id' | 'projectId' | 'workstreamId' | 'senderId'> & { sendId: string | null };
+const refusedListeners = new Set<(m: HeldRefused) => void>();
+
+/**
+ * Hear each held message the chat refuses for good (a page comment batch's threads go back to unsent by its send id,
+ * services/pageComments/sentSettle.ts). Returns the unsubscribe.
+ */
+export function onHeldRefused(listener: (m: HeldRefused) => void): () => void {
+  refusedListeners.add(listener);
+  return () => { refusedListeners.delete(listener); };
+}
+
+function noteHeldRefused(m: HeldRefused): void {
+  const told = { id: m.id, projectId: m.projectId, workstreamId: m.workstreamId, senderId: m.senderId, sendId: m.sendId ?? null };
+  for (const listener of refusedListeners) {
+    try { listener(told); } catch (err) { console.error('[RESUME] held message %s: a refusal listener failed: %s', m.id, err instanceof Error ? err.message : String(err)); }
+  }
+}
+
 // One delivery per chat at a time in this process; another process loses at claim().
 const delivering = new Map<string, Promise<number>>();
 
@@ -147,6 +204,7 @@ export function deliverHeld(workstreamId: string, send: HeldSender, now: () => D
       }
       if (outcome.kind === 'refused') {
         await prisma.chatHeldMessage.updateMany({ where: { id: next.id }, data: { claimedAt: null, error: outcome.error.slice(0, 500) } });
+        noteHeldRefused(next);
         continue;
       }
       await prisma.chatHeldMessage.updateMany({ where: { id: next.id }, data: { claimedAt: null } });

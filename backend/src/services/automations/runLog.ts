@@ -16,6 +16,8 @@ import { runName } from './schedule';
  * gone: `run-20261020-0900`, or `run-20261020-0900-manual` for Run now.
  */
 export function runLogName(run: { scheduledFor: Date; trigger: string }): string {
+  // A webhook run's key is its first event's arrival, so two may fall in one minute: the second names it.
+  if (run.trigger === 'webhook') return `${runName(run.scheduledFor)}${String(run.scheduledFor.getUTCSeconds()).padStart(2, '0')}-webhook`;
   return `${runName(run.scheduledFor)}${run.trigger === 'manual' ? '-manual' : ''}`;
 }
 
@@ -63,7 +65,7 @@ function cell(v: string): string {
 export function renderRunLog(i: RunLogInput): string {
   const rows: Array<[string, string | null]> = [
     ['Occurrence', i.occurrenceLabel],
-    ['Trigger', i.trigger === 'manual' ? 'manual (Run now)' : 'schedule'],
+    ['Trigger', i.trigger === 'manual' ? 'manual (Run now)' : i.trigger === 'webhook' ? 'incoming webhook' : 'schedule'],
     ['Agent', [i.provider, i.model].filter(Boolean).join(' · ') || null],
     ['State', `${i.state.replace('_', ' ')}${i.reasonLabel ? ` (${i.reasonLabel})` : ''}`],
     ['Workstream', i.workstream],

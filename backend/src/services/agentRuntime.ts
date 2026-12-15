@@ -1,5 +1,6 @@
 import * as tmux from './tmux';
-import { instanceAgentTransport, isProjectAgentConnected, sendForProject } from './agentRegistry';
+import { instanceAgentTransport, isProjectAgentConnected, projectAgentCapabilities, sendForProject } from './agentRegistry';
+import { AGENT_TRACE_CONTEXT_CAPABILITY, agentTraceparent, withSpan } from './tracing/spans';
 import { launchCommandFor, PANE_KIND_ENV } from './launchCommand';
 import { claimSpawnLaunch, isParkedSpawn, releaseSpawnLaunch, spawnTelemetryFor, unparkOnLaunch } from './agentSpawnStore';
 import { paneFilesFor } from './projectFiles';
@@ -9,11 +10,12 @@ import { claimHandoffLaunch, releaseHandoffLaunch } from './agentHandoffStore';
 import { registerPollerSession, unregisterPollerSession } from './tmuxPoller';
 import { PROVIDERS, isBackendFor } from '../providers/registry';
 import { isClaudeCode, isModelFor } from './modelChoices';
-import { fireworksContext, fireworksMenuArg, type FireworksModels } from './fireworksGateway';
-import { fireworksModelsForBox } from './fireworksFlag';
+import { FIREWORKS_AUTO_MODEL_ID, fireworksContext, fireworksMenuArg, normalizeFireworksModelId, type FireworksModels } from './fireworksGateway';
+import { fireworksModelsForBox, fireworksToolSearchForBox } from './fireworksFlag';
+import { vercelLaunchFor } from './vercelGateway';
 import { refusalLine, resumeOrFresh } from './launchCommand';
 import { NOTICE_SAFE } from './toolUpdate/notice';
-import { classifyForeground } from './foregroundProbe';
+import { classifyForeground, foregroundIsShell } from './foregroundProbe';
 import { refuseUnreadySessions, SessionGateError, type SetupAdmission } from './sessionGate';
 import { recordProductEvent } from './productEvents';
 import { rememberUserKey } from './userKeys';
@@ -21,6 +23,49 @@ import { firstPromptLaunchCommand, firstPromptPath } from './firstPrompt';
 import { resolveProjectRoot } from './projectPaths';
 import { prisma } from '../db';
 import { claimUpdateSettled } from './claimUpdateGate';
+import { isSpaceSlackChat } from './spaceSlack/slackChatName';
+import { isPanelessWorkstream } from './threadChat';
+import { codexPaneThreadResumeOn } from './codexPaneThreadFlag';
+
+/** What an agent announces when it records each Codex pane's thread and resumes it on `resumeThread` (agent/codex-pane.js). */
+export const CODEX_PANE_THREAD_CAPABILITY = 'codex-pane-thread-v1';
+
+/**
+ * What a relaunch's codex-session-start asks of the pane's thread record, on
+ * a box whose agent announces codex-pane-thread-v1 (an
+ * agent change is gated on a capability as well as its flag):
+ *   - `resumeThread` with codex-pane-thread-resume-enabled on for the pane's
+ *     owner and box: take the recorded thread back up;
+ *   - `keepThread` with it off: start fresh, but keep the record. A relaunch
+ *     (reconstruction, a dead client's, a rename's) is not a new pane, and a
+ *     rollout with the flag still off would otherwise wipe every pane's
+ *     record before the flag could use it (Bugbot on #2465).
+ * An older agent gets neither; it would ignore them anyway. The capability
+ * is read the way every project RPC finds its agent (an instance's, or a
+ * host agent's by user), so a project with no instanceId counts too.
+ */
+export async function codexThreadFields(userId: string, instanceId: string | null, workstreamId?: string | null, { resume = true }: { resume?: boolean } = {}): Promise<{ resumeThread?: true; keepThread?: true; paneKey?: string }> {
+  if (!projectAgentCapabilities({ userId, instanceId }).includes(CODEX_PANE_THREAD_CAPABILITY)) return {};
+  // paneKey: the workstream row's id. The box binds the record to it, so a
+  // later workstream reusing the name (a new row) never takes the thread,
+  // however the old one went (Bugbot on #2465). A rename keeps the row.
+  // Sent on every start, a first launch's too, so no record is left without
+  // it (Bugbot on #2465). resume false: the start is fresh or names its id.
+  const key = workstreamId ? { paneKey: workstreamId } : {};
+  if (!resume) return key;
+  return await codexPaneThreadResumeOn(userId, instanceId) ? { resumeThread: true, ...key } : { keepThread: true, ...key };
+}
+
+/** The workstream row's id, the Codex pane's paneKey (agent/codex-pane-threads.js); null when it can't be read. */
+async function workstreamIdOf(projectId: string | null | undefined, name: string): Promise<string | null> {
+  if (!projectId) return null;
+  try {
+    const row = await prisma.workstream.findUnique({ where: { projectId_name: { projectId, name } }, select: { id: true } });
+    return row?.id ?? null;
+  } catch {
+    return null;
+  }
+}
 
 
 /**
@@ -39,14 +84,72 @@ import { claimUpdateSettled } from './claimUpdateGate';
 async function probeAgentSession(
   project: { userId: string; instanceId: string | null },
   sessionName: string,
+  provider?: string,
 ): Promise<'running' | 'not-running' | 'unknown' | 'busy'> {
+  return (await probePaneForeground(project, sessionName, provider)).probe;
+}
+
+/**
+ * The probe with the pane's raw foreground command kept: classifyForeground
+ * files a shell and every unrecognized job (a `make`, an editor) under
+ * `not-running` alike, and only foregroundIsShell says which is which. An
+ * orphan flag rides along when the demotion to `not-running` was a dead
+ * bridge client's — a pane only its own start may interrupt.
+ */
+async function probePaneForeground(
+  project: { userId: string; instanceId: string | null },
+  sessionName: string,
+  provider?: string,
+): Promise<{ probe: 'running' | 'not-running' | 'unknown' | 'busy'; cmd: string | null; orphan?: true }> {
   try {
     const result = await sendForProject(project, 'tmux-foreground-cmd', { sessionName });
-    return classifyForeground(result?.cmd);
+    const probe = classifyForeground(result?.cmd);
+    // A dead Codex client is relaunched whatever codex-pane-thread-resume-enabled
+    // says: it never works again, and a pane whose bridge the orchestrator just
+    // stopped (a project rename) would otherwise stay at "Reconnect failed"
+    // (Devin on #2465). The flag decides only whether the relaunch resumes its thread.
+    const orphan = probe === 'running' && orphanBridgeClient(provider, result) ? true as const : undefined;
+    return {
+      probe: orphan ? 'not-running' : probe,
+      cmd: typeof result?.cmd === 'string' ? result.cmd : null,
+      ...(orphan ? { orphan } : {}),
+    };
   } catch {
-    return 'unknown';
+    return { probe: 'unknown', cmd: null };
   }
 }
+
+/**
+ * A bridge provider's client (Codex) still in the foreground of a pane whose
+ * bridge the box no longer runs: the app server it is a --remote client of is
+ * gone (an agent restart stops every bridge), and Codex does not exit for
+ * that, it sits at "Reconnect failed" for good. Such a pane is relaunched like
+ * one at its shell: the bridge's start interrupts the dead client first, and
+ * the relaunch resumes the pane's thread. Only the agent can tell such a
+ * client from a live standalone Codex, or from any other job the probe calls
+ * running (it reads the client's `--remote` port, agent/tmux-args.js
+ * isOrphanRemoteClient), so only its `codexOrphan: true` counts. An agent
+ * that predates it reports nothing, and the pane counts as running, as before.
+ */
+export function orphanBridgeClient(provider: string | undefined, result: { codexOrphan?: unknown } | null | undefined): boolean {
+  return !!provider && !!PROVIDERS[provider]?.needsBridge && result?.codexOrphan === true;
+}
+
+/**
+ * How long a `codex-session-start` may take on the box: it stops the pane's
+ * old bridge (up to 7 s) and any a previous agent left, waits for the pane's
+ * shell (3 s), then for the new app server to answer (20 s, agent/codex-pane.js).
+ * sendForProject's 10 s default would report a timeout for a start that is
+ * still on its way (Devin on #2465).
+ */
+export const CODEX_SESSION_START_TIMEOUT_MS = 45_000;
+
+/**
+ * How long a `codex-session-stop` may take: the agent waits for the bridge to
+ * exit (6 s, then 1 s more after a SIGKILL of its group), past sendForProject's
+ * 10 s default once the RPC queues behind others (Bugbot on #2465).
+ */
+export const CODEX_SESSION_STOP_TIMEOUT_MS = 15_000;
 
 /** What an agent announces when it can pre-accept Claude Code's folder-trust prompt (agent/claude-trust.js). */
 const CLAUDE_TRUST_CAPABILITY = 'claude-trust-folder-v1';
@@ -95,6 +198,106 @@ let paneLaunchSettleMs = PANE_LAUNCH_SETTLE_MS;
 /** Tests that launch into one pane again and again set this to 0 rather than wait it out each time. */
 export function setPaneLaunchSettleForTests(ms: number): void {
   paneLaunchSettleMs = ms;
+}
+
+/**
+ * What an agent announces when its tmux-send-keys takes `interruptFirst` — the
+ * C-c typed ahead of a launch into a shell (agent/pane-keys.js). An older
+ * agent ignores the field, so the backend gates the launch's interrupt and its
+ * one retype on this: a retype that would not interrupt first only appends to
+ * the line a stuck shell is still reading.
+ */
+export const PANE_INTERRUPT_CAPABILITY = 'pane-interrupt-v1';
+
+/**
+ * After a typed launch, how long the pane gets to name the agent (or a job) as
+ * its foreground. A launch can be typed into a shell that never runs it: a
+ * line mangled in flight (a lost first byte — the Oh My Zsh update prompt ate
+ * one before pane shells set DISABLE_AUTO_UPDATE, agent/tmux-args.js — or a
+ * pane still on a continuation prompt from an earlier mangled send) leaves the
+ * shell waiting for the rest, and the agent silently never starts. So the
+ * launch waits for the agent to appear, and at a bare shell types the whole
+ * launch once more, interrupting the stuck line first — the C-c the bridge's
+ * start also sends (agent/codex-pane.js). A git job in the foreground (a
+ * pre-launch checkout still running) is left alone to finish, and so is a
+ * pane whose foreground cannot be read. The second attempt is the last: what
+ * it leaves is logged, and the pane needs a restart or a Switch agent.
+ */
+export const LAUNCH_VERIFY_TIMEOUT_MS = 20_000;
+export const LAUNCH_VERIFY_INTERVAL_MS = 500;
+let launchVerifyTimeoutMs = LAUNCH_VERIFY_TIMEOUT_MS;
+let launchVerifyIntervalMs = LAUNCH_VERIFY_INTERVAL_MS;
+/** Tests set the timeout to 0 to skip the settle, or a small value to exercise it. */
+export function setLaunchVerifyForTests(timeoutMs: number, intervalMs = 10): void {
+  launchVerifyTimeoutMs = timeoutMs;
+  launchVerifyIntervalMs = intervalMs;
+}
+
+const launchVerifySleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Poll the pane until an agent (or a job) holds its foreground, or the timeout
+ * passes, and report the last classification.
+ */
+async function waitForPaneAgent(
+  project: { userId: string; instanceId: string | null },
+  sessionName: string,
+  provider: string,
+  timeoutMs: number,
+): Promise<'running' | 'busy' | 'not-running' | 'unknown'> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const probe = await probeAgentSession(project, sessionName, provider);
+    if (probe === 'running' || probe === 'busy') return probe;
+    if (Date.now() >= deadline) return probe;
+    await launchVerifySleep(launchVerifyIntervalMs);
+  }
+}
+
+/**
+ * A typed launch's settle: confirm the agent took the pane, and give a shell
+ * that never ran the line one interrupt-and-retype. `launched` is the line the
+ * first send typed, without any notice — a stuck shell does not need the echo
+ * twice. The capability gate is checked by the caller (launchUnlocked).
+ */
+async function settleLaunchedAgent(
+  project: { userId: string; instanceId: string | null },
+  sessionName: string,
+  provider: string,
+  projectName: string,
+  workstream: string,
+  launched: string,
+): Promise<void> {
+  if (launchVerifyTimeoutMs <= 0) return;
+  const probe = await waitForPaneAgent(project, sessionName, provider, launchVerifyTimeoutMs);
+  if (probe === 'running' || probe === 'busy') return;
+  if (probe !== 'not-running') {
+    console.warn(`[LAUNCH] ${projectName}/${workstream}: the pane's foreground is ${probe} after the launch; not typing again`);
+    return;
+  }
+  // The retype belongs only on a readable pane that names a shell:
+  // classifyForeground files an unrecognized job (`make`, an editor) under
+  // `not-running` with an idle shell, and a probe that went empty or unreadable
+  // at the reprobe is unknown, not a shell — the C-c would land somewhere the
+  // launch cannot see (Bugbot on #2593).
+  const pane = await probePaneForeground(project, sessionName, provider);
+  if (pane.probe !== 'not-running' || !pane.cmd?.trim() || !foregroundIsShell(pane.cmd)) {
+    console.warn(`[LAUNCH] ${projectName}/${workstream}: the pane's foreground is ${pane.probe} (${pane.cmd?.trim() || 'unreadable'}) after the launch; not typing again`);
+    return;
+  }
+  console.warn(`[LAUNCH] ${projectName}/${workstream}: the shell never ran the launch line; interrupting it and typing the launch again`);
+  try {
+    await sendForProject(project, 'tmux-send-keys', { sessionName, keys: launched, withEnter: true, interruptFirst: true });
+  } catch (err) {
+    console.warn(`[LAUNCH] ${projectName}/${workstream}: the retype failed (${(err as Error).message})`);
+    return;
+  }
+  const again = await waitForPaneAgent(project, sessionName, provider, launchVerifyTimeoutMs);
+  if (again === 'running' || again === 'busy') {
+    console.warn(`[LAUNCH] ${projectName}/${workstream}: the second launch took`);
+    return;
+  }
+  console.warn(`[LAUNCH] ${projectName}/${workstream}: the launch still did not take (pane foreground ${again}); the pane needs a restart`);
 }
 
 export async function withPaneLock<T>(key: string, fn: () => Promise<T>, settleMs: (result: T) => number = () => 0): Promise<T> {
@@ -162,8 +365,8 @@ interface AgentRuntimeContext {
    * With `resume`, the conversation to resume by id, for a bridge provider
    * (Codex), whose pane the agent's codex-session-start launches, or one with
    * a resumeById (Cursor): a tool update's report names the one the pane had
-   * (services/toolUpdate/panes.ts). Without it a bridge pane starts fresh, and
-   * any other its resumeCommand, as they always have.
+   * (services/toolUpdate/panes.ts). Without it a bridge pane resumes the thread
+   * its box recorded for it (resumeThread), and any other its resumeCommand.
    */
   resumeSessionId?: string;
   /**
@@ -197,6 +400,11 @@ export interface LaunchModel {
   context?: number;
   // On Fireworks: the flag's models for the harness's /model (fireworksMenuArg).
   models?: string;
+  // On Fireworks: the flag marks the picked model as taking no image input
+  // (fireworksGateway.ts FireworksModel), so a chat's send refuses its images.
+  modelTakesImages?: boolean;
+  // Claude Code on Fireworks with fireworks-tool-search-enabled on: MCP tool schemas are deferred.
+  toolSearch?: true;
   // Typed instead of the agent: the backend cannot be used for this owner and box.
   refusal?: string;
 }
@@ -208,40 +416,94 @@ export interface LaunchModel {
  * Fireworks the models are the fireworks-models flag for the owner and box:
  * no model picked starts on its default, and with the flag off the pane says
  * so rather than starting the agent on a model the gateway will refuse.
+ * `toolSearch` (fireworks-tool-search-enabled for the owner and box) is kept
+ * for Claude Code on Fireworks only: no other harness or backend reads it.
  */
 export function launchChoice(
   provider: string, backend: string | null | undefined, model: string | null | undefined, fireworks: FireworksModels | null,
+  toolSearch = false,
 ): LaunchModel {
   const b = backend && isBackendFor(provider, backend) ? backend : null;
-  if (b !== 'fireworks') return { backend: b, model: model && isModelFor(provider, b, model, null) ? model : null };
+  // A workstream that names a backend (or model) the harness being launched
+  // cannot run falls back to the default ("a list that
+  // changed"), but never quietly: this is how a Fireworks workstream ends up
+  // on the default (Bedrock) backend with nothing in the pane saying why.
+  if (backend && !b) console.warn(`[LAUNCH] ${provider} cannot run the ${backend} backend this workstream names; launching on the default backend`);
+  if (b !== 'fireworks') {
+    if (backend && model && !isModelFor(provider, b, model, null)) console.warn(`[LAUNCH] ${provider} does not offer the model this workstream names (${model}); launching on its default model`);
+    return { backend: b, model: model && isModelFor(provider, b, model, null) ? model : null };
+  }
   if (!fireworks) {
     return {
       backend: b, model: null,
       refusal: refusalLine(`termag: Fireworks models are not on for you (flag fireworks-models); switch this workstream to the default backend, or ask for access`),
     };
   }
-  const m = model && fireworks.models.some(x => x.id === model) ? model : fireworks.defaultModel;
+  // A stored or requested canonical Auto id is the documented `auto` (the
+  // flag's parser normalizes it too), so it is Auto here, not a missing model.
+  const requested = model ? normalizeFireworksModelId(model) : model;
+  const listed = requested !== null && fireworks.models.some(x => normalizeFireworksModelId(x.id) === requested);
+  const m = requested && listed ? requested : fireworks.defaultModel;
+  if (requested && m !== requested) console.warn(`[LAUNCH] ${requested} is not one of the Fireworks models on for this owner and box; starting on ${m}`);
+  // Nexus Auto is a mode, not just a main-model alias: Claude Code's
+  // small/fast calls go through Auto too, so a session on Auto has no hidden
+  // fixed-model calls. An exact model keeps the flag's fast model.
+  const claude = isClaudeCode(provider);
+  const auto = claude && m === FIREWORKS_AUTO_MODEL_ID;
+  const fastModel = auto ? m : fireworks.fastModel;
   // Claude Code takes one context window for every model it does not know,
   // its small/fast model included, so the smaller of the two.
-  const windows = (isClaudeCode(provider) ? [m, fireworks.fastModel] : [m]).map(id => fireworksContext(fireworks, id));
+  const windows = (claude ? [m, fastModel] : [m]).map(id => fireworksContext(fireworks, id));
   const context = windows.every(w => w !== null) ? Math.min(...(windows as number[])) : undefined;
+  // Claude Code's /model changes only the main model; its helper pins are
+  // launch settings (deploy/termag-credentials launch_settings). Keep the menu
+  // on one side of the Auto boundary, so a /model switch cannot leave helpers
+  // on the old mode: enter or leave Auto with Switch agent, which relaunches.
+  // pi has no helper pins, so its menu is the whole flag.
+  const isAuto = (id: string) => normalizeFireworksModelId(id) === FIREWORKS_AUTO_MODEL_ID;
+  const menuModels = claude
+    ? fireworks.models.filter(x => (auto ? isAuto(x.id) : !isAuto(x.id)))
+    : fireworks.models;
+  // The picked model's own answer (fireworksGateway.ts FireworksModel): false
+  // is the flag saying this model takes no image input.
+  const picked = fireworks.models.find(x => normalizeFireworksModelId(x.id) === m);
   return {
-    backend: b, model: m, fastModel: fireworks.fastModel, ...(context ? { context } : {}),
-    models: fireworksMenuArg(fireworks.models),
+    backend: b, model: m, fastModel, ...(context ? { context } : {}),
+    models: fireworksMenuArg(menuModels),
+    ...(picked?.imageInput === false ? { modelTakesImages: false } : {}),
+    ...(toolSearch && claude ? { toolSearch: true as const } : {}),
   };
 }
 
-/** launchChoice with the flags read for the owner and box; a failed read is no Fireworks. */
+/**
+ * launchChoice with the flags read for the owner and box; a failed read is no
+ * Fireworks, and a failed tool-search read is the flag's fallback (off).
+ */
 export async function resolveLaunch(
   provider: string, backend: string | null | undefined, model: string | null | undefined, userId: string, instanceId: string | null,
 ): Promise<LaunchModel> {
-  const fireworks = backend === 'fireworks' && instanceId
-    ? await fireworksModelsForBox(userId, instanceId).catch((err: Error) => {
-      console.warn(`[LAUNCH] fireworks flags for instance ${instanceId} unreadable: ${err.message}`);
-      return null;
-    })
-    : null;
-  return launchChoice(provider, backend, model, fireworks);
+  if (backend === 'vercel' && isClaudeCode(provider)) {
+    const capabilities = instanceId ? instanceAgentTransport(instanceId)?.capabilities ?? [] : [];
+    const check = await vercelLaunchFor(userId, instanceId, capabilities, model);
+    return check.ok ? check.launch : { backend, model: model ?? null, refusal: refusalLine(`termag: ${check.body.error}`) };
+  }
+  const onFireworks = backend === 'fireworks' && !!instanceId;
+  const [fireworks, toolSearch] = onFireworks
+    ? await Promise.all([
+      fireworksModelsForBox(userId, instanceId!).catch((err: Error) => {
+        console.warn(`[LAUNCH] fireworks flags for instance ${instanceId} unreadable: ${err.message}`);
+        return null;
+      }),
+      // Never fails the launch: any error, thrown or rejected, is the flag's fallback (off).
+      isClaudeCode(provider)
+        ? (async () => fireworksToolSearchForBox(userId, instanceId!))().catch((err: Error) => {
+          console.warn(`[LAUNCH] fireworks-tool-search-enabled for instance ${instanceId} unreadable: ${err.message}`);
+          return false;
+        })
+        : false,
+    ])
+    : [null, false];
+  return launchChoice(provider, backend, model, fireworks, toolSearch);
 }
 
 /**
@@ -321,22 +583,37 @@ async function launchUnlocked({
   const mainSession = tmux.sessionName(unixUsername, projectName, 'agent', workstream);
   const ctrlSession = tmux.sessionName(unixUsername, projectName, 'ctrl', workstream);
   const project = { userId, instanceId };
+  if (!instanceId) {
+    const localBackend = backendOverride === undefined && setup ? (await workflowChoice(setup.id, workstream)).backend : backendOverride;
+    if (localBackend === 'vercel') throw new Error('Vercel AI Gateway runs only on a box.');
+  }
 
   if (isProjectAgentConnected(project)) {
+    // Whether the box's agent honors the launch's C-c (PANE_INTERRUPT_CAPABILITY).
+    // It gates both the interrupt ahead of the typed launch and the retype a
+    // stuck shell's settle needs: without the interrupt, the retype would only
+    // append to the line the shell is still reading.
+    const canInterruptPane = projectAgentCapabilities(project).includes(PANE_INTERRUPT_CAPABILITY);
     await sendForProject(project, 'tmux-create', { sessionName: mainSession, cwd: projDir });
     await sendForProject(project, 'tmux-create', { sessionName: ctrlSession, cwd: projDir });
     await new Promise(resolve => setTimeout(resolve, 500));
 
     // The simple UI's chat runner runs this Claude; the pane stays a shell. A
     // repo checkout typed ahead of a pane agent's launch still runs, alone.
+    // The interrupt first is the launch's (PANE_INTERRUPT_CAPABILITY): a pane
+    // probed free may still hold a line its shell never finished reading.
     if (config.chatRunner) {
       if (!preLaunch) return 'launched';
-      const probe = await probeAgentSession(project, mainSession);
+      const pane = await probePaneForeground(project, mainSession);
       // Only type the checkout into a free pane: a `running` pane still holds
       // an agent (a chat recreated over an old pane-provider pane), and typing
       // would land in its prompt.
-      if (probe === 'running' || probe === 'busy' || probe === 'unknown') return probe;
-      await sendForProject(project, 'tmux-send-keys', { sessionName: mainSession, keys: preLaunch, withEnter: true });
+      if (pane.probe === 'running' || pane.probe === 'busy' || pane.probe === 'unknown') return pane.probe;
+      if (!foregroundIsShell(pane.cmd)) {
+        console.warn(`[LAUNCH] ${projectName}: ${pane.cmd} is in the foreground, skipping send-keys`);
+        return 'busy';
+      }
+      await sendForProject(project, 'tmux-send-keys', { sessionName: mainSession, keys: preLaunch, withEnter: true, ...(canInterruptPane ? { interruptFirst: true } : {}) });
       return 'launched';
     }
 
@@ -346,7 +623,8 @@ async function launchUnlocked({
     // active prompt. Same logic as reconstructAgentSessions — keeps the
     // re-create-an-existing-project path from typing `claude` (or `devin`,
     // `cursor`, etc.) into a pane that already has one running.
-    const probe = await probeAgentSession(project, mainSession);
+    const pane = await probePaneForeground(project, mainSession, provider);
+    const probe = pane.probe;
     if (probe === 'running' || probe === 'unknown' || probe === 'busy') {
       if (probe === 'unknown') {
         console.warn(`[LAUNCH] ${projectName}: probe failed, skipping send-keys to avoid clobber`);
@@ -354,7 +632,7 @@ async function launchUnlocked({
       if (probe === 'busy') {
         console.warn(`[LAUNCH] ${projectName}: git is in the foreground, skipping send-keys`);
       }
-      if (probe !== 'busy' && config.needsPoller) registerPollerSession(mainSession, provider);
+      if (probe !== 'busy' && config.needsPoller) registerPollerSession(mainSession, provider, unixUsername);
       return probe;
     }
 
@@ -382,10 +660,29 @@ async function launchUnlocked({
         ...(spawn ? { spawn } : {}),
         ...(bridgeFiles ? { files: bridgeFiles } : {}),
         ...(resume && resumeSessionId ? { resumeSessionId } : {}),
+        // A resume with no id (a parked spawn brought back, a project rename's
+        // restart) takes up the thread the pane's bridge recorded, when the box
+        // can trust it (agent/codex-pane-threads.js); else a fresh start. An
+        // older agent ignores it and starts fresh, as before.
+        // Only with codex-pane-thread-resume-enabled on (services/codexPaneThreadFlag.ts).
+        // paneKey goes on every start, fresh or named, so the record it makes is bound to this workstream.
+        ...(await codexThreadFields(userId, instanceId ?? null, await workstreamIdOf(setup?.id, workstream), { resume: Boolean(resume && !resumeSessionId) })),
         // An older agent ignores it, and the pane relaunches without the line.
         ...(notice ? { notice } : {}),
-      });
+      }, CODEX_SESSION_START_TIMEOUT_MS);
     } else {
+      // classifyForeground files a shell and every unrecognized job under
+      // `not-running` alike. A `make`, an editor, anything else in the
+      // foreground is a job of the pane's own: neither the launch's interrupt
+      // nor its keys belong there, and the settle would only read it as a
+      // shell that never ran the line. The pane is left alone, as a git-busy
+      // one is. (A dead Codex client above never reaches this: its relaunch
+      // is the bridge's start, which interrupts the client itself.)
+      if (!foregroundIsShell(pane.cmd)) {
+        console.warn(`[LAUNCH] ${projectName}: ${pane.cmd} is in the foreground, skipping send-keys`);
+        if (config.needsPoller) registerPollerSession(mainSession, provider, unixUsername);
+        return 'busy';
+      }
       const capabilities = instanceId ? instanceAgentTransport(instanceId)?.capabilities ?? [] : [];
       // A spawned agent's first launch starts on its brief,
       // wrapped for telemetry like any other launch.
@@ -413,14 +710,26 @@ async function launchUnlocked({
       const spawn = await spawnTelemetryFor({ userId, projectId: setup?.id ?? null, workstream });
       // Its Project files and My files on a box that can address them (project-files-enabled), granted first.
       const files = await paneFilesFor(setup?.id, capabilities);
+      // Pi consumes this on its first interaction. Supply it only when the launch itself carries a prompt.
+      // A child span, not the active one: a deferred launch runs after its request's entry ended (a claimed
+      // box still updating, a delivery still landing), and an ended span carries no traceparent.
+      const traceparent = !on.refusal && provider === 'pi' && (spawned || handedOff || prompted)
+        && capabilities.includes(AGENT_TRACE_CONTEXT_CAPABILITY)
+        ? withSpan('termag.agent.launch', { 'termag.agent.provider': provider }, () => agentTraceparent())
+        : undefined;
+      // A pull request's or a fork's checkout starts the agent confined (gotcha pane-pr-checkout-confined):
+      // a box's pane, never the orchestrator's own legacy ones; launchCommandFor picks the providers.
+      const confineCheckout = !!instanceId;
+      // launchCommandFor puts it on the agent's command: a backend launch is a `{ …; }` group, which no
+      // assignment can precede.
       const launch = on.refusal
-        ?? launchCommandFor(spawned?.command ?? handedOff?.command ?? prompted ?? fresh, { replaySessionId, capabilities, provider, project: projectName, workstream, spawn, files, ...on });
+        ?? launchCommandFor(spawned?.command ?? handedOff?.command ?? prompted ?? fresh, { replaySessionId, capabilities, provider, project: projectName, workstream, spawn, files, traceparent, confineCheckout, ...on });
       const launched = preLaunch ? `${preLaunch} && ${launch}` : launch;
       const keys = notice ? `${refusalLine(notice)}; ${launched}` : launched;
       // A spawned child's status history from its first turn on (services/spawnStatusLog.ts).
       await watchLaunchedSpawn({ userId, projectId: setup?.id ?? null, workstream, session: mainSession, instanceId });
       try {
-        await sendForProject(project, 'tmux-send-keys', { sessionName: mainSession, keys, withEnter: true });
+        await sendForProject(project, 'tmux-send-keys', { sessionName: mainSession, keys, withEnter: true, ...(canInterruptPane ? { interruptFirst: true } : {}) });
       } catch (err) {
         if (spawned) await releaseSpawnLaunch(spawned.id);
         if (handedOff) await releaseHandoffLaunch(handedOff.id);
@@ -430,10 +739,17 @@ async function launchUnlocked({
       // spawn's pane running again is no longer parked. Until this line the
       // sweep's live-pane guard keeps it from being retired.
       await unparkOnLaunch(userId, setup?.id ?? null, workstream);
+      // Under the pane lock still, so a second launcher cannot probe the
+      // starting shell while the settle decides whether to type again. A
+      // refusal's echo line is typed once and never verified: the shell is
+      // meant to stay its foreground, and verifying it would only stall the
+      // launch's caller through two polling windows and print the refusal
+      // twice.
+      if (canInterruptPane && !on.refusal) await settleLaunchedAgent(project, mainSession, provider, projectName, workstream, launched);
     }
 
     if (config.needsPoller) {
-      registerPollerSession(mainSession, provider);
+      registerPollerSession(mainSession, provider, unixUsername);
     }
     return 'launched';
   }
@@ -468,7 +784,7 @@ async function launchUnlocked({
   await tmux.sendKeys(mainSession, preLaunch ? `${preLaunch} && ${launch}` : launch);
 
   if (config.needsPoller) {
-    registerPollerSession(mainSession, provider);
+    registerPollerSession(mainSession, provider, unixUsername);
   }
   return 'launched';
 }
@@ -542,6 +858,12 @@ async function reconstructAgentSessions(
 
   if (projects.length === 0) return;
 
+  // Whether the box's agent honors the launch's C-c (PANE_INTERRUPT_CAPABILITY):
+  // a reconnect is exactly when a pane is found at a shell that never finished
+  // reading an earlier launch — the boot this fixes — so a reconstruction's
+  // typed relaunch interrupts first and settles like launchUnlocked's does.
+  const canInterruptPane = projectAgentCapabilities({ userId, instanceId }).includes(PANE_INTERRUPT_CAPABILITY);
+
   const user = await prisma.user.findUnique({ where: { id: userId } });
   const defaultProvider = user?.defaultAgentProvider ?? 'claude';
 
@@ -557,8 +879,10 @@ async function reconstructAgentSessions(
 
     for (const wf of project.workflows) {
       const wsName = wf.workstream.name;
-      // An ask's chat has no worktree and no pane (services/askChat.ts).
-      if (wf.workstream.askThread) continue;
+      // An ask's chat, or a desktop thread's, has no worktree and no pane (services/threadChat.ts). Nor does a
+      // Slack thread's chat in a space's orchestrator (services/spaceSlack/slackChat.ts): its turns run per message
+      // in main's checkout, and `.worktrees/slack-*` doesn't exist.
+      if (isPanelessWorkstream(wf.workstream) || isSpaceSlackChat(project, wsName)) continue;
       try {
         if (wf.type === 'agent') {
           const provider = resolveAgentProvider(wf.provider, defaultProvider);
@@ -570,10 +894,11 @@ async function reconstructAgentSessions(
               console.log(`[RECONSTRUCT] Skipping ${project.name}/${wsName}: a parked spawn`);
               return false;
             }
-            const probe = await probeAgentSession(projectHost, mainSession);
+            const pane = await probePaneForeground(projectHost, mainSession, provider);
+            const probe = pane.probe;
             if (probe === 'running') {
               const config = PROVIDERS[provider];
-              if (config?.needsPoller) registerPollerSession(mainSession, provider);
+              if (config?.needsPoller) registerPollerSession(mainSession, provider, unixUsername);
               return false;
             }
             if (probe === 'unknown') {
@@ -582,6 +907,15 @@ async function reconstructAgentSessions(
             }
             if (probe === 'busy') {
               console.warn(`[RECONSTRUCT] Skipping ${project.name}/${wf.type}: git is in the foreground`);
+              return false;
+            }
+            if (!foregroundIsShell(pane.cmd) && !pane.orphan) {
+              // A `make`, an editor, anything else the pane's own: the
+              // relaunch's keys and its interrupt would land in the job. A
+              // confirmed orphaned bridge client (its demotion above) is not
+              // left: the bridge's start interrupts it and restarts the
+              // bridge — leaving it would leave "Reconnect failed" up.
+              console.warn(`[RECONSTRUCT] Skipping ${project.name}/${wf.type}: ${pane.cmd} is in the foreground`);
               return false;
             }
 
@@ -621,7 +955,8 @@ async function reconstructAgentSessions(
             const on = await resolveLaunch(provider, wf.backend, wf.model, userId, instanceId);
             const spawn = await spawnTelemetryFor({ userId, projectId: project.id, workstream: wsName });
             const files = await paneFilesFor(project.id, capabilities);
-            const opts = { capabilities, provider, project: project.name, workstream: wsName, spawn, files, ...on };
+            const confineCheckout = !!instanceId;
+            const opts = { capabilities, provider, project: project.name, workstream: wsName, spawn, files, confineCheckout, ...on };
             const brief = spawned?.command ?? handedOff?.command;
             // A resume that needs a conversation the cwd may not have
             // (Claude Code's --continue) falls back to a fresh launch, so a
@@ -637,19 +972,27 @@ async function reconstructAgentSessions(
 
             await watchLaunchedSpawn({ userId, projectId: project.id, workstream: wsName, session: mainSession, instanceId });
             if (config?.needsBridge) {
-              await sendForProject(projectHost, 'codex-session-start', { sessionName: mainSession, cwd: projDir, project: project.name, workstream: wsName, ...(spawn ? { spawn } : {}), ...(files ? { files } : {}) });
+              // resumeThread: the pane takes up the exact thread its bridge
+              // recorded, never the cwd's newest (`codex resume --last`, which
+              // can be another pane's), and starts fresh when there is none the
+              // box can trust (agent/codex-pane-threads.js). An older agent
+              // ignores it and starts fresh, as before.
+              await sendForProject(projectHost, 'codex-session-start', { sessionName: mainSession, cwd: projDir, project: project.name, workstream: wsName, ...(spawn ? { spawn } : {}), ...(files ? { files } : {}), ...(await codexThreadFields(userId, instanceId, wf.workstream.id)) }, CODEX_SESSION_START_TIMEOUT_MS);
             } else {
               try {
-                await sendForProject(projectHost, 'tmux-send-keys', { sessionName: mainSession, keys: launchCmd, withEnter: true });
+                await sendForProject(projectHost, 'tmux-send-keys', { sessionName: mainSession, keys: launchCmd, withEnter: true, ...(canInterruptPane ? { interruptFirst: true } : {}) });
               } catch (err) {
                 if (spawned) await releaseSpawnLaunch(spawned.id);
                 if (handedOff) await releaseHandoffLaunch(handedOff.id);
                 throw err;
               }
+              // Under the pane lock still. A refusal's echo is typed once and
+              // never verified, as in launchUnlocked.
+              if (canInterruptPane && !on.refusal) await settleLaunchedAgent(projectHost, mainSession, provider, project.name, wsName, launchCmd);
             }
 
             if (config?.needsPoller) {
-              registerPollerSession(mainSession, provider);
+              registerPollerSession(mainSession, provider, unixUsername);
             }
 
             return true;
@@ -699,7 +1042,7 @@ export async function stopAgentPane({
 
   if (isProjectAgentConnected(project)) {
     if (config?.needsBridge) {
-      await sendForProject(project, 'codex-session-stop', { sessionName: mainSession }).catch(() => {});
+      await sendForProject(project, 'codex-session-stop', { sessionName: mainSession }, CODEX_SESSION_STOP_TIMEOUT_MS).catch(() => {});
     }
     // exact: a missing session must not let tmux prefix-match a sibling.
     await sendForProject(project, 'tmux-kill', { sessionName: mainSession, exact: true });
@@ -711,6 +1054,21 @@ export async function stopAgentPane({
   // Only once the pane is really gone: a stop that throws leaves the old agent
   // running, and it must keep its poller (its only status source) until then.
   if (config?.needsPoller) unregisterPollerSession(mainSession);
+}
+
+/**
+ * A Codex pane's workstream is gone for good: drop its thread record on the
+ * box, so a later workstream reusing the name never resumes it (Devin on
+ * #2465). Sent only after the removal succeeded. Its bridge is already
+ * stopped, so the stop is a no-op; an older agent ignores `forgetThread`.
+ */
+export async function forgetCodexPaneThread(
+  { userId, unixUsername, projectName, provider, instanceId, workstream }: AgentRuntimeContext,
+): Promise<void> {
+  const project = { userId, instanceId };
+  if (!PROVIDERS[provider]?.needsBridge || !isProjectAgentConnected(project)) return;
+  const sessionName = tmux.sessionName(unixUsername, projectName, 'agent', workstream);
+  await sendForProject(project, 'codex-session-stop', { sessionName, forgetThread: true }, CODEX_SESSION_STOP_TIMEOUT_MS).catch(() => {});
 }
 
 export async function stopAgentSessions({
@@ -738,7 +1096,10 @@ export async function stopAgentSessions({
 
   if (isProjectAgentConnected(project)) {
     if (config?.needsBridge) {
-      await sendForProject(project, 'codex-session-stop', { sessionName: mainSession }).catch(() => {});
+      // The pane's thread record stays: a removal can still be refused after
+      // this (a dirty checkout), and the workstream would lose its conversation.
+      // The caller drops it once the removal went through (forgetCodexPaneThread).
+      await sendForProject(project, 'codex-session-stop', { sessionName: mainSession }, CODEX_SESSION_STOP_TIMEOUT_MS).catch(() => {});
     }
     await sendForProject(project, 'tmux-kill', { sessionName: mainSession, exact: true }).catch(() => {});
     // `exact: true` (not a wrapped name): the agent's kill stops the Codex

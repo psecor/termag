@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Q15's test and demo definition, with no BPMNDI: log, a question whose 15-second deadline takes the default, a wait, then done. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_review" targetNamespace="https://termag/processes/review">
+  <bpmn:process id="review" name="Review demo" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Started" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="log" />
+    <bpmn:serviceTask id="log" name="Log it" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="review demo started" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="log" targetRef="ask" />
+    <bpmn:userTask id="ask" name="Ship it?">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.tier" value="3" />
+      </operaton:properties>
+      <operaton:formData>
+        <operaton:formField id="answer" label="Answer" type="enum">
+          <operaton:value id="ship" name="Ship it" />
+          <operaton:value id="hold" name="Hold it" />
+        </operaton:formField>
+      </operaton:formData></bpmn:extensionElements></bpmn:userTask>
+    <bpmn:boundaryEvent id="ask_deadline" name="15 s" attachedToRef="ask" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT15S</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f3" sourceRef="ask" targetRef="merge" />
+    <bpmn:sequenceFlow id="f4" sourceRef="ask_deadline" targetRef="take_default" />
+    <bpmn:serviceTask id="take_default" name="Take the default" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="no answer in time: shipping by default" />
+      </operaton:properties>
+      <operaton:inputOutput><operaton:outputParameter name="answer">ship</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f5" sourceRef="take_default" targetRef="merge" />
+    <bpmn:exclusiveGateway id="merge" />
+    <bpmn:sequenceFlow id="f6" sourceRef="merge" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait" name="Wait 3 min">
+      <bpmn:timerEventDefinition><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT3M</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f7" sourceRef="wait" targetRef="finish" />
+    <bpmn:serviceTask id="finish" name="Done?" operaton:type="external" operaton:topic="op.noop" />
+    <bpmn:sequenceFlow id="f8" sourceRef="finish" targetRef="end" />
+    <bpmn:endEvent id="end" name="Done" />
+  </bpmn:process>
+</bpmn:definitions>

@@ -3,7 +3,7 @@ import { prisma } from '../db';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
 import { getClaudeGatewayConfig } from '../services/claudeGateway';
-import { deleteCredentials, getCredentialStoreConfig, githubStoreDeps, readGithubOrgAccess } from '../services/credentialStore';
+import { deleteCredentials, getCredentialStoreConfig, githubStoreDeps, readGithubOrgAccess, writeCredentials } from '../services/credentialStore';
 import { deliverToUserBoxes } from '../services/credentialDelivery';
 import { connectGithub, CredentialInputError, recheckGithub } from '../services/githubCredential';
 import { boxGateState, readBoxCreationFacts } from '../services/boxCreationGate';
@@ -13,6 +13,7 @@ import {
   type FireworksKeyStatus,
 } from '../services/fireworksKey';
 import { boolVariation } from '../services/featureFlags';
+import { probeVercelKey, VERCEL_PROVIDER, vercelKeyInput, vercelOfferedTo, vercelStore } from '../services/vercelGateway';
 
 const STORE_OFF = 'The credential store is not configured on this orchestrator.';
 
@@ -43,7 +44,10 @@ export function credentialsRouter(): Router {
         fireworksUnreadable = true;
       }
     }
+    const vercelAvailable = await vercelOfferedTo(req.user!);
+    const vercel = user.credentials.find(c => c.provider === VERCEL_PROVIDER);
     res.json({
+      ...((vercelAvailable || vercel) ? { vercel: { available: vercelAvailable, key: vercel ? { hint: vercel.label, updatedAt: vercel.updatedAt } : null } } : {}),
       claudeGateway: { available: getClaudeGatewayConfig() !== null, enabled: user.claudeGatewayEnabled },
       github: {
         available: cfg !== null,
@@ -106,6 +110,25 @@ export function credentialsRouter(): Router {
       }
       throw err;
     }
+  }));
+
+  router.put('/vercel', asyncHandler(async (req, res) => {
+    const store = vercelStore();
+    if (!store || !await vercelOfferedTo(req.user!)) {
+      res.status(403).json({ error: 'Vercel AI Gateway is off for you.' }); return;
+    }
+    const key = vercelKeyInput(req.body?.key);
+    if (!key) { res.status(400).json({ error: 'Paste a Vercel AI Gateway API key.' }); return; }
+    const status = await probeVercelKey(key).catch(() => 502);
+    if (status === 401 || status === 403) { res.status(400).json({ error: 'Vercel rejected this AI Gateway key.' }); return; }
+    if (status !== 200) { res.status(502).json({ error: 'Vercel could not check the key. Try again shortly.' }); return; }
+    await writeCredentials(store, req.user!.id, { [VERCEL_PROVIDER]: { value: { key }, label: `••••${key.slice(-4)}` } });
+    res.status(204).end();
+  }));
+
+  router.delete('/vercel', asyncHandler(async (req, res) => {
+    await deleteCredentials(req.user!.id, [VERCEL_PROVIDER]);
+    res.status(204).end();
   }));
 
   router.put('/fireworks', asyncHandler(async (req, res) => {

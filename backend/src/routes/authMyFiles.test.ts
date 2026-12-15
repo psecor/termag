@@ -10,6 +10,7 @@ import type { Request, RequestHandler, Response, Router } from 'express';
 import { authRouter } from './auth';
 import { prisma } from '../db';
 import * as pf from '../services/projectFiles';
+import { setMyFilesOnBoxesFor } from './myFiles';
 
 vi.mock('../db', () => ({ prisma: { user: { upsert: vi.fn(), update: vi.fn() } } }));
 vi.mock('../services/featureFlags', async (importOriginal) => ({
@@ -133,5 +134,31 @@ describe('My files in /auth/me', () => {
     vi.mocked(pf.ensureMyFiles).mockResolvedValueOnce({ space: { id: 's-mine', name: 'ana-my-files' }, made: true });
     await call(ensure, undefined, { ...storedUser, myFilesOnBoxes: false });
     expect(pf.grantMyFilesEverywhere).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the desktop's PATCH /api/cli/v1/me/my-files (setMyFilesOnBoxesFor)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    on.value = false;
+    vi.mocked(prisma.user.update).mockImplementation(async ({ data }) => ({ ...storedUser, ...(data as object) }) as never);
+  });
+
+  it('is refused with project-files-enabled off, and changes nothing', async () => {
+    expect(await setMyFilesOnBoxesFor({ ...storedUser } as never, { myFilesOnBoxes: false })).toMatchObject({ status: 404, body: { code: 'project_files_disabled' } });
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('off takes My files off the boxes, on puts it on every capable one, as Settings does; anything else is refused', async () => {
+    on.value = true;
+    const user = { ...storedUser } as never as Express.User;
+    expect(await setMyFilesOnBoxesFor(user, { myFilesOnBoxes: false })).toEqual({ status: 200, body: { myFilesSpace: 'ana-my-files', myFilesOnBoxes: false } });
+    expect(pf.removeMyFilesGrants).toHaveBeenCalledWith('u1');
+    expect(user.myFilesOnBoxes).toBe(false);
+    expect(await setMyFilesOnBoxesFor(user, { myFilesOnBoxes: true })).toMatchObject({ status: 200, body: { myFilesOnBoxes: true } });
+    expect(pf.grantMyFilesEverywhere).toHaveBeenCalledTimes(1);
+    expect(await setMyFilesOnBoxesFor(user, { myFilesOnBoxes: 'yes' })).toMatchObject({ status: 400, body: { field: 'myFilesOnBoxes' } });
+    expect(await setMyFilesOnBoxesFor(user, null)).toMatchObject({ status: 400 });
+    expect(prisma.user.update).toHaveBeenCalledTimes(2);
   });
 });

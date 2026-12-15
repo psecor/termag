@@ -13,6 +13,7 @@ vi.mock('../db', () => ({
   },
 }));
 vi.mock('./userMapping', () => ({ resolveDiscordUser }));
+vi.mock('../services/userSuspended', () => ({ isUserSuspended: async () => false }));
 vi.mock('../services/agentRegistry', () => ({
   isAgentConnected: () => false,
   sendToAgent: vi.fn(),

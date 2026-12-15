@@ -73,7 +73,7 @@ vi.mock('./boxProvisioner', async importOriginal => ({
 vi.mock('./productEvents', () => ({ recordProductEvent: () => {} }));
 vi.mock('./status', () => ({ getAllStatuses: () => new Map() }));
 // The flags as they were for one user: the default window on at 6 h, auto-lifecycle and automations on.
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   boolVariation: async () => true,
   boolVariationForContext: async () => false,
   numberVariation: async (key: string, _u: unknown, fallback: number) => (key === 'box-idle-park-hours' ? 6 : fallback),

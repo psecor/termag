@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const ld = vi.hoisted(() => ({ on: new Set<string>() }));
-vi.mock('../featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), boolVariation: vi.fn(async (key: string) => ld.on.has(key)) }));
 
 import { slackRouterEnabled, slackRouterOverviewEnabled, spaceChannelsEnabled } from './flags';
 

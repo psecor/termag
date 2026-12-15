@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prisma = vi.hoisted(() => ({
   workstream: { findUnique: vi.fn() },
-  workflow: { findFirst: vi.fn() },
-  automationRun: { update: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn(async () => null) },
+  workflow: { findFirst: vi.fn(), updateMany: vi.fn() },
+  automationRun: { findMany: vi.fn(async () => []), update: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn(async (args?: { where?: { state?: unknown } }) => (args?.where?.state === 'running' ? { id: 'r1' } : null)) },
 }));
 vi.mock('./spaceSync', () => ({
   pullForRun: vi.fn(async () => ({ error: null, usable: true })),
@@ -12,6 +12,10 @@ vi.mock('./spaceSync', () => ({
   syncErrorText: (e: string) => `words for ${e}`,
 }));
 vi.mock('../../db', () => ({ prisma }));
+// effort-choice-enabled for the owner and box (services/effortChoice.ts).
+const effortOn = vi.hoisted(() => ({ value: false }));
+vi.mock('../effortChoice', async (orig) => ({ ...(await orig<typeof import('../effortChoice')>()), effortChoiceOnForBox: vi.fn(async () => effortOn.value) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), boolVariation: async () => true }));
 vi.mock('../agentRegistry', () => ({
   instanceAgentTransport: vi.fn(() => ({ capabilities: ['chat-runner-v1', 'chat-auto-v1'] })),
   isProjectAgentConnected: vi.fn(() => true),
@@ -30,7 +34,7 @@ vi.mock('../chatSpace', () => ({
     space: opts.requested?.name ? { id: `s-${opts.requested.name}`, name: opts.requested.name } : null, reachable: true,
   })),
 }));
-vi.mock('../chatTrust', () => ({ UNTRUSTED_MODE: 'plan' }));
+vi.mock('../chatTrust', () => ({ UNTRUSTED_MODE: 'dontAsk' }));
 vi.mock('../chatConfinedMcp', () => ({ brokerMcpFor: vi.fn(async () => null) }));
 // The choice's launch (services/chatLaunch.test.ts): a tier as itself, none as Sonnet, Fireworks refused here.
 vi.mock('../chatLaunch', () => ({
@@ -45,6 +49,7 @@ vi.mock('../../routes/workstreams', () => ({
 }));
 
 import { startRun } from './runner';
+import { modelView } from './model';
 import { chatLaunchFor } from '../chatLaunch';
 import { sendForProject } from '../agentRegistry';
 import { chatSendRpcPayload } from '../chatRunner';
@@ -55,10 +60,10 @@ import { pullForRun, spaceFoldersEnabledFor } from './spaceSync';
 
 const occurrence = new Date('2026-10-20T09:00:00Z');
 const target = {
-  automation: { id: 'a1', timezone: 'UTC', prompt: 'do it', tier: 'full', prOnChange: true } as never,
+  automation: { id: 'a1', projectId: 'p1', timezone: 'UTC', prompt: 'do it', tier: 'full', prOnChange: true } as never,
   run: { id: 'r1', scheduledFor: occurrence } as never,
   project: { id: 'p1', name: 'triage', userId: 'u1', instanceId: 'box1', repoDefaultBranch: 'main', chatTrustedAt: occurrence },
-  owner: { id: 'u1', unixUsername: 'me' },
+  owner: { id: 'u1', unixUsername: 'me', googleEmail: 'me@example.com', displayName: 'Me', defaultAgentProvider: 'claude' },
   box: { id: 'box1', hostHome: '/home/me' },
 };
 
@@ -68,11 +73,27 @@ beforeEach(() => {
   prisma.automationRun.update.mockResolvedValue({});
   prisma.automationRun.updateMany.mockResolvedValue({ count: 1 });
   prisma.workflow.findFirst.mockResolvedValue({ backend: null, model: null });
+  prisma.workflow.updateMany.mockResolvedValue({ count: 1 });
 });
 
 const chatSends = () => vi.mocked(sendForProject).mock.calls.filter(c => c[1] === 'chat-send');
 
 describe('startRun', () => {
+  it('sends the saved Codex profile through the gateway, and skips an old box before inference', async () => {
+    const { instanceAgentTransport } = await import('../agentRegistry');
+    vi.stubEnv('CODEX_BEDROCK_MODELS', 'gpt-6.2-sol=us.openai.gpt-6.2-sol');
+    vi.stubEnv('CODEX_GATEWAY_URL', 'https://gateway.example/openai/v1');
+    try {
+      prisma.workflow.findFirst.mockResolvedValue({ provider: 'codex-chat', model: 'gpt-6.2-sol' });
+      expect(await startRun(target)).toMatchObject({ reason: 'runner_outdated' });
+      expect(chatSends()).toHaveLength(0);
+      vi.mocked(instanceAgentTransport).mockReturnValueOnce({ capabilities: ['chat-auto-v1', 'chat-codex-auto-v1'] } as never);
+      expect(await startRun(target)).toMatchObject({ kind: 'started' });
+      expect(chatSends()[0][2]).toMatchObject({ engine: 'codex', permissionMode: 'auto', model: 'us.openai.gpt-6.2-sol', codexGateway: 'https://gateway.example/openai/v1', automationRun: true });
+      expect(brokerMcpFor).toHaveBeenCalledWith(expect.objectContaining({ engine: 'codex', automationRun: true, isOwner: true }));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('links the run row to its workstream before the brief is sent', async () => {
     const outcome = await startRun(target);
     expect(outcome).toMatchObject({ kind: 'started', workstreamId: 'w1', workstream: 'run-20261020-0900' });
@@ -95,9 +116,32 @@ describe('startRun', () => {
     expect(prisma.workflow.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { workstreamId: 'w1', type: 'agent' } }));
     expect(vi.mocked(chatLaunchFor).mock.calls.at(-1)?.[1]).toEqual({ ownerId: 'u1', instanceId: 'box1', capabilities: ['chat-runner-v1', 'chat-auto-v1'] });
     expect(vi.mocked(chatSendRpcPayload).mock.calls.at(-1)?.[0]).toMatchObject({ model: 'sonnet' });
+    // The row already holds the launched choice, so nothing is rewritten.
+    expect(prisma.workflow.updateMany).not.toHaveBeenCalled();
     vi.mocked(chatSendRpcPayload).mockClear();
     await startRun(target);
     expect(vi.mocked(chatSendRpcPayload).mock.calls.at(-1)?.[0]).toMatchObject({ model: 'sonnet' });
+    expect(prisma.workflow.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('launches a Vercel automation on the stored model and keeps it on the run for follow-ups', async () => {
+    const row = { id: 'wf', provider: 'claude-chat', backend: 'vercel', model: 'anthropic/claude-sonnet-5.5' };
+    prisma.workflow.findFirst.mockResolvedValueOnce(row);
+    const launch = { backend: 'vercel', model: row.model, context: 200000, models: 'menu' };
+    vi.mocked(chatLaunchFor).mockResolvedValueOnce({ ok: true, launch });
+    expect(await startRun(target)).toMatchObject({ kind: 'started' });
+    const choice = vi.mocked(chatLaunchFor).mock.calls.at(-1)?.[0];
+    const view = modelView(row);
+    expect(choice).toEqual({ backend: view.backend, model: view.model });
+    expect(vi.mocked(chatSendRpcPayload).mock.calls.at(-1)?.[0]).toMatchObject(launch);
+    expect(prisma.workflow.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('fails a Vercel run if the owner removed the key', async () => {
+    prisma.workflow.findFirst.mockResolvedValueOnce({ provider: 'claude-chat', backend: 'vercel', model: 'meta/muse-ember' });
+    vi.mocked(chatLaunchFor).mockResolvedValueOnce({ ok: false, status: 409, body: { error: 'Connect your Vercel key', code: 'vercel-key-required' } });
+    expect(await startRun(target)).toMatchObject({ kind: 'failed', reason: 'launch', error: 'Connect your Vercel key' });
+    expect(chatSendRpcPayload).not.toHaveBeenCalled();
   });
 
   it("sends the owner's launch as chatLaunchFor decides it: the gateway's profile, or the alias for an owner off the gateway", async () => {
@@ -111,11 +155,63 @@ describe('startRun', () => {
     expect(vi.mocked(chatSendRpcPayload).mock.calls.at(-1)?.[0]).toMatchObject({ model: 'opus' });
   });
 
+  it("sends the row's effort with the brief, only with effort-choice-enabled, a runner that takes one, and a model that does", async () => {
+    const { instanceAgentTransport } = await import('../agentRegistry');
+    const sent = () => vi.mocked(chatSendRpcPayload).mock.calls.at(-1)?.[3] as Record<string, unknown>;
+    prisma.workflow.findFirst.mockResolvedValue({ provider: 'claude-chat', backend: null, model: 'opus', effort: 'high' });
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: ['chat-runner-v1', 'chat-auto-v1', 'chat-effort-v1'] } as never);
+    effortOn.value = true;
+    await startRun(target);
+    expect(sent()).toMatchObject({ effort: 'high' });
+    effortOn.value = false;
+    await startRun(target);
+    expect(sent()).not.toHaveProperty('effort');
+    effortOn.value = true;
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: ['chat-runner-v1', 'chat-auto-v1'] } as never);
+    await startRun(target);
+    expect(sent()).not.toHaveProperty('effort');
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: ['chat-runner-v1', 'chat-auto-v1', 'chat-effort-v1'] } as never);
+    prisma.workflow.findFirst.mockResolvedValue({ provider: 'claude-chat', backend: 'fireworks', model: 'accounts/fireworks/models/kimi-k3', effort: 'high' });
+    await startRun(target);
+    expect(sent()).not.toHaveProperty('effort');
+    effortOn.value = false;
+    vi.mocked(instanceAgentTransport).mockReturnValue({ capabilities: ['chat-runner-v1', 'chat-auto-v1'] } as never);
+    prisma.workflow.findFirst.mockResolvedValue({ backend: null, model: null });
+  });
+
   it('fails the launch, and discards the tree, when the choice cannot start on this box', async () => {
     prisma.workflow.findFirst.mockResolvedValueOnce({ backend: 'fireworks', model: 'accounts/fireworks/models/kimi-k3' });
     expect(await startRun(target)).toEqual({ kind: 'failed', reason: 'launch', error: 'This box cannot run chats on Fireworks yet.' });
     expect(chatSends()).toHaveLength(0);
     expect(removeWorkstreamFor).toHaveBeenCalledWith(expect.objectContaining({ id: 'u1' }), 'p1', 'w1', { force: true, ownsRun: true });
+  });
+
+  it('sends a Fireworks read-tier run to its worktree with a checkout-first brief', async () => {
+    const launch = { backend: 'fireworks' as const, model: 'accounts/fireworks/models/deepseek-v4p1-flash-1017' };
+    prisma.workflow.findFirst.mockResolvedValueOnce({ provider: 'claude-chat', ...launch });
+    vi.mocked(chatLaunchFor).mockResolvedValueOnce({ ok: true, launch });
+    const automation = { id: 'a1', projectId: 'p1', timezone: 'UTC', prompt: 'Find fixture-marker in sample.txt.', tier: 'read', prOnChange: false } as typeof target.automation;
+
+    expect(await startRun({ ...target, automation })).toMatchObject({ kind: 'started' });
+    expect(chatSends()[0][2]).toMatchObject({
+      ...launch,
+      automationRun: true,
+      automationId: 'a1',
+      cwd: '/home/me/termag/projects/triage/.worktrees/run-20261020-0900',
+      permissionMode: 'dontAsk',
+      message: expect.stringContaining('Use the available file-reading and search tools with paths inside this checkout.'),
+    });
+    const brief = vi.mocked(chatSendRpcPayload).mock.calls[0][1];
+    expect(brief).toContain('Find fixture-marker in sample.txt.');
+    expect(brief).not.toContain('MEMORY.md');
+    expect(brief).not.toContain('append what the next run should know');
+  });
+
+  it('does not link a process PR to its hidden automation', async () => {
+    const automation = { ...target.automation, kind: 'process' } as typeof target.automation;
+    expect(await startRun({ ...target, automation })).toMatchObject({ kind: 'started' });
+    expect(chatSends()[0][2]).toMatchObject({ automationRun: true });
+    expect(chatSends()[0][2]).not.toHaveProperty('automationId');
   });
 
   it('removes the workstream and clears the link when the send fails', async () => {

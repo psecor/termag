@@ -14,7 +14,14 @@ vi.mock('../middleware/auth', () => {
   };
   return { requireAuth: auth, requireAuthOrAgentToken: auth };
 });
-const flag = vi.hoisted(() => ({ on: true }));
+const flag = vi.hoisted(() => ({ on: true, emoji: true }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => flag.emoji) }));
+const emoji = vi.hoisted(() => ({
+  list: vi.fn(async () => [{ name: 'rocket', aliases: ['ship'] }]),
+  bytes: vi.fn(async (name: string) => { if (name !== 'rocket') throw new Error('No such workspace emoji'); return Buffer.from('GIF89ahello'); }),
+  image: vi.fn(async () => 'data:image/gif;base64,R0lGODlh'),
+}));
+vi.mock('../services/projectEmoji', () => ({ projectEmoji: emoji }));
 vi.mock('../services/userProjects', () => ({ userProjectsEnabled: vi.fn(async () => flag.on) }));
 const push = vi.hoisted(() => ({ notifyWorkspaceChange: vi.fn() }));
 vi.mock('../services/workspaceEvents', () => push);
@@ -22,7 +29,9 @@ const store = vi.hoisted(() => ({
   saveUpload: vi.fn(async (): Promise<{ ok: true; id: string; mimeType: string } | { ok: false; error: string }> => ({ ok: true, id: 'up1', mimeType: 'image/png' })),
   projectIconsFor: vi.fn(async (_u: string, id: string) => (id === 'p1' ? { choice: 'auto', imageId: null, upload: null, repos: [] } : null)),
   setProjectIcon: vi.fn(async () => ({ status: 200, body: { ok: true } })),
-  projectRepoKeys: vi.fn(async (_u: string, id: string) => (id === 'p1' ? ['e2e-org/sample'] : null)),
+  projectRepoKeys: vi.fn(async (_u: string, id: string) => (id === 'p1' ? { ok: true, keys: ['e2e-org/sample'] }
+    : id === 'viewed' ? { ok: false, status: 403, body: { error: 'Only a project editor can do that', code: 'user_project_forbidden' } }
+      : { ok: false, status: 404, body: { error: 'No such project', code: 'user_project_not_found' } })),
   repoIcons: vi.fn(async (_u: string, repos: Array<{ repoKey: string; iconId: string | null }>) =>
     repos.map(r => ({ repoKey: r.repoKey, detectedId: r.iconId, checkedAt: null, candidates: [] }))),
   storedRepoIcons: vi.fn(async () => new Map([['e2e-org/other', 'stored-fav']])),
@@ -49,7 +58,7 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/user-projects`;
 });
 afterAll(() => new Promise<void>(r => server.close(() => r())));
-beforeEach(() => { vi.clearAllMocks(); flag.on = true; });
+beforeEach(() => { vi.clearAllMocks(); flag.on = true; flag.emoji = true; });
 
 const call = (path: string, init: RequestInit & { user?: string | null } = {}) => {
   const { user = 'u1', ...rest } = init;
@@ -57,6 +66,23 @@ const call = (path: string, init: RequestInit & { user?: string | null } = {}) =
 };
 
 describe('POST /icons', () => {
+  it('gates emoji listing, imports and emoji choices on the server', async () => {
+    flag.emoji = false;
+    expect((await call('/emoji')).status).toBe(404);
+    expect((await call('/emoji/rocket/import', { method: 'POST' })).status).toBe(404);
+    expect((await call('/p1/icon', { method: 'PUT', body: JSON.stringify({ choice: 'emoji', emoji: '🚀' }), headers: { 'content-type': 'application/json' } })).status).toBe(404);
+    expect(emoji.list).not.toHaveBeenCalled();
+    expect(store.setProjectIcon).not.toHaveBeenCalled();
+  });
+  it('imports only named workspace emoji for the authenticated user', async () => {
+    const response = await call('/emoji/rocket/import', { method: 'POST' });
+    expect(response.status).toBe(201);
+    expect(store.saveUpload).toHaveBeenCalledWith('u1', Buffer.from('GIF89ahello'));
+    store.saveUpload.mockClear();
+    expect((await call('/emoji/arbitrary/import', { method: 'POST', body: JSON.stringify({ url: 'https://example.com' }), headers: { 'content-type': 'application/json' } })).status).toBe(400);
+    expect(store.saveUpload).not.toHaveBeenCalled();
+    expect((await call('/emoji/rocket/import', { method: 'POST', user: null })).status).toBe(401);
+  });
   it('stores an image sent as a raster type', async () => {
     const res = await call('/icons', { method: 'POST', body: Buffer.from([0x89, 0x50]), headers: { 'content-type': 'image/png' } });
     expect([res.status, await res.json()]).toEqual([201, { id: 'up1', mimeType: 'image/png' }]);
@@ -79,10 +105,11 @@ describe('POST /icons', () => {
 });
 
 describe('GET /:id/icons and PUT /:id/icon', () => {
-  it("looks for the project's repositories' icons first, then answers the picker's view; 404 for a project that isn't the caller's", async () => {
+  it("looks for the project's repositories' icons first, then answers the picker's view; 404 for a project the caller isn't in, 403 for a viewer", async () => {
     expect((await call('/p1/icons')).status).toBe(200);
     expect(refresh.refreshForPicker).toHaveBeenCalledWith('u1', ['e2e-org/sample']);
     expect((await call('/nope/icons')).status).toBe(404);
+    expect((await call('/viewed/icons')).status).toBe(403);
     expect(refresh.refreshForPicker).toHaveBeenCalledTimes(1);
   });
 

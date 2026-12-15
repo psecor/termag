@@ -14,6 +14,21 @@ export const EC2_INSTANCE_NOT_FOUND = ['InvalidInstanceID.NotFound'] as const;
 export const EC2_GROUP_NOT_FOUND = ['InvalidGroup.NotFound'] as const;
 export const EC2_PERMISSION_NOT_FOUND = ['InvalidPermission.NotFound'] as const;
 export const IAM_NOT_FOUND = ['NoSuchEntity', 'NoSuchEntityException'] as const;
+/**
+ * TerminateInstances refused: termination protection (DisableApiTermination) is
+ * on. termag never sets it, so it is a person's hold, and teardown leaves it on.
+ */
+export const EC2_TERMINATION_REFUSED = ['OperationNotPermitted'] as const;
+/** The box SG is still attached to the terminated instance's ENI, which EC2 detaches a little after the instance is gone. */
+export const EC2_GROUP_IN_USE = ['DependencyViolation'] as const;
+
+/**
+ * The waits between DeleteSecurityGroup attempts while EC2 answers
+ * DependencyViolation: doubling from 5 s, 115 s in all over six attempts. A
+ * fixed 10 s made a burst of calls for an ENI that takes a minute or more to
+ * detach; any other answer ends the retries at once (deleteSgWithRetry).
+ */
+export const SG_DELETE_RETRY_DELAYS_MS: readonly number[] = [5_000, 10_000, 20_000, 40_000, 40_000];
 
 /** The AWS error code of an SDK v3 error: `name` for both the EC2 and the IAM client. */
 export function awsErrorCode(err: unknown): string {
@@ -57,7 +72,7 @@ function positiveSeconds(raw: string | undefined, fallback: number): number {
 /**
  * How long a terminated row waits, after it was terminated and after its last
  * teardown started, before the sweep starts another. Longer than one teardown
- * can take (about 5 minutes waiting for EC2, a minute of security-group
+ * can take (about 5 minutes waiting for EC2, two minutes of security-group
  * retries, then IAM), so a teardown still in flight is never started again.
  */
 export function teardownRetryAfterMs(env: NodeJS.ProcessEnv = process.env): number {

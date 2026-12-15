@@ -189,7 +189,10 @@ describe('header templates', () => {
     expect(renderHeaders({ a: 'Bearer {{secret.t}}' }, { t: big })).toEqual({ a: `Bearer ${big}` });
     expect(() => renderHeaders({ a: '{{secret.t}}{{secret.t}}' }, { t: big })).toThrow('header "a" is longer than 8192');
     const many = Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`h${i}`, '{{secret.t}}']));
-    expect(() => renderHeaders(many, { t: big })).toThrow('longer than 32768 characters in all');
+    expect(() => renderHeaders(many, { t: big })).toThrow('longer than 24576 characters in all');
+    // Three full headers fit: the allow they make stays under the checks ALB's 32 KiB.
+    const three = Object.fromEntries(Array.from({ length: 3 }, (_, i) => [`h${i}`, '{{secret.t}}']));
+    expect(Object.keys(renderHeaders(three, { t: big }))).toHaveLength(3);
   });
 
   it('never interprets a placeholder inside a secret value', () => {

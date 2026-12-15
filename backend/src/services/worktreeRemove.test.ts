@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { gitWorktreeRemoveLocal, lastGitError } from './worktreeRemove';
@@ -42,6 +42,88 @@ describe('gitWorktreeRemoveLocal', () => {
     expect(warning).toBeNull();
     expect(git(dir, 'worktree list --porcelain')).not.toContain('.worktrees/feat');
     expect(branches(dir)).toEqual(['main']);
+  });
+
+  it('a directory git calls "not a working tree" counts as removed: pruned, deleted when only its .git file is left', async () => {
+    const wt = join(dir, '.worktrees', 'feat');
+    // An earlier remove dropped git's record and left the directory behind.
+    rmSync(join(dir, '.git', 'worktrees', 'feat'), { recursive: true, force: true });
+    rmSync(join(wt, 'README'));
+    const warning = await gitWorktreeRemoveLocal(dir, 'feat', 'feat', false);
+    expect(warning).toBeNull();
+    expect(existsSync(wt)).toBe(false);
+    expect(branches(dir)).toEqual(['main']);
+  });
+
+  it('a "not a working tree" directory holding files stays on disk without force, and is not an error', async () => {
+    const wt = join(dir, '.worktrees', 'feat');
+    rmSync(join(dir, '.git', 'worktrees', 'feat'), { recursive: true, force: true });
+    await expect(gitWorktreeRemoveLocal(dir, 'feat', null, false)).resolves.toBeNull();
+    expect(existsSync(join(wt, 'README'))).toBe(true);
+    await expect(gitWorktreeRemoveLocal(dir, 'feat', null, true)).resolves.toBeNull();
+    expect(existsSync(wt)).toBe(false);
+  });
+
+  it('a replacement repository at the old path is not deleted, even with force (Devin, #2622)', async () => {
+    const wt = join(dir, '.worktrees', 'feat');
+    // Our record is gone and another repository now lives at the old path: its `.git` is a directory, not our marker.
+    rmSync(join(dir, '.git', 'worktrees', 'feat'), { recursive: true, force: true });
+    rmSync(wt, { recursive: true, force: true });
+    mkdirSync(wt, { recursive: true });
+    git(wt, 'init -q');
+    writeFileSync(join(wt, 'mine.txt'), 'work\n');
+    await expect(gitWorktreeRemoveLocal(dir, 'feat', null, true)).resolves.toBeNull();
+    expect(existsSync(join(wt, '.git', 'HEAD'))).toBe(true);
+    expect(readFileSync(join(wt, 'mine.txt'), 'utf8')).toBe('work\n');
+  });
+
+  it('a stale marker is recognised through a symlinked project path (Devin, #2622)', async () => {
+    // docs/agents/gotchas.md "Project dir symlinks": git writes the record from the repository it opens, so the marker
+    // names the canonical path while the project row holds the symlink.
+    const holder = mkdtempSync(join(tmpdir(), 'termag-wt-alias-'));
+    const alias = join(holder, 'project');
+    symlinkSync(dir, alias);
+    const wt = join(alias, '.worktrees', 'sym');
+    git(alias, `worktree add -q -b sym ${wt} HEAD`);
+    expect(readFileSync(join(wt, '.git'), 'utf8')).toContain(join(dir, '.git'));
+    rmSync(join(dir, '.git', 'worktrees', 'sym'), { recursive: true, force: true });
+    rmSync(join(wt, 'README'));
+    try {
+      await expect(gitWorktreeRemoveLocal(alias, 'sym', null, false)).resolves.toBeNull();
+      expect(existsSync(wt)).toBe(false);
+    } finally {
+      rmSync(holder, { recursive: true, force: true });
+    }
+  });
+
+  it('a gitfile whose worktree record still exists is a live worktree, left even with force', async () => {
+    const other = join(dir, '.worktrees', 'other');
+    git(dir, `worktree add -q -b other ${other} HEAD`);
+    const copy = join(dir, '.worktrees', 'copy');
+    mkdirSync(copy);
+    writeFileSync(join(copy, '.git'), `gitdir: ${join(dir, '.git', 'worktrees', 'other')}\n`);
+    await expect(gitWorktreeRemoveLocal(dir, 'copy', null, true)).resolves.toBeNull();
+    expect(existsSync(join(copy, '.git'))).toBe(true);
+    expect(git(dir, 'worktree list --porcelain')).toContain('.worktrees/other');
+  });
+
+  it('a "not a working tree" directory with no marker is left, even with force', async () => {
+    const wt = join(dir, '.worktrees', 'feat');
+    rmSync(join(dir, '.git', 'worktrees', 'feat'), { recursive: true, force: true });
+    rmSync(join(wt, '.git'));
+    writeFileSync(join(wt, 'notes.md'), 'theirs\n');
+    await expect(gitWorktreeRemoveLocal(dir, 'feat', null, true)).resolves.toBeNull();
+    expect(readFileSync(join(wt, 'notes.md'), 'utf8')).toBe('theirs\n');
+  });
+
+  it.skipIf(typeof process.getuid === 'function' && process.getuid() === 0)('a worktree path we cannot traverse is an error, not "already gone" (Devin, #2622)', async () => {
+    const parent = join(dir, '.worktrees');
+    execSync(`chmod 000 "${parent}"`);
+    try {
+      await expect(gitWorktreeRemoveLocal(dir, 'feat', null, false)).rejects.toThrow(/EACCES|permission denied/);
+    } finally {
+      execSync(`chmod 755 "${parent}"`);
+    }
   });
 
   it('a live worktree with uncommitted changes is still refused without force', async () => {

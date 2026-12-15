@@ -5,7 +5,7 @@
  * vitest here (this file is compiled with the app): tests spy with vi.spyOn.
  */
 import type { LinkSlackClient, SlackChannelInfo, ThreadFreezer } from './link';
-import type { NewChannelLink, SpaceChannelRow, SpaceSlackRow, SpaceSlackStore } from './linkStore';
+import type { ClaimResult, NewChannelLink, SpaceChannelRow, SpaceSlackRow, SpaceSlackStore } from './linkStore';
 
 export class MemorySpaceSlackStore implements SpaceSlackStore {
   slack = new Map<string, SpaceSlackRow>();
@@ -39,14 +39,17 @@ export class MemorySpaceSlackStore implements SpaceSlackStore {
     return [...this.channels.values()].filter(c => c.spaceSlackId === spaceSlackId && !c.unlinkedAt).length;
   }
 
-  async claimChannel(link: NewChannelLink) {
-    // Yield first, so two concurrent claims interleave as they would in Postgres.
+  async claimChannel(link: NewChannelLink, { maxActive }: { maxActive: number }): Promise<ClaimResult> {
+    // Yield first, so concurrent claims interleave; then count and write with
+    // no await between them, as the real store does under the SpaceSlack lock.
     await Promise.resolve();
     const existing = this.channels.get(link.channelId);
-    if (existing && !existing.unlinkedAt) return null;
+    if (existing && !existing.unlinkedAt) return { kind: 'taken' };
+    const active = [...this.channels.values()].filter(c => c.spaceSlackId === link.spaceSlackId && !c.unlinkedAt).length;
+    if (active >= maxActive) return { kind: 'cap' };
     const row: SpaceChannelRow = { ...link, linkedAt: new Date(), confirmTs: null, pausedAt: null, unlinkedAt: null, unlinkReason: null };
     this.channels.set(link.channelId, row);
-    return row;
+    return { kind: 'claimed', row };
   }
 
   async markUnlinked(channelId: string, reason: string, at: Date) {
@@ -57,6 +60,25 @@ export class MemorySpaceSlackStore implements SpaceSlackStore {
   }
 
   async setConfirmTs(channelId: string, ts: string) { this.channels.get(channelId)!.confirmTs = ts; }
+  async linkedChannels() { return [...this.channels.values()].filter(c => !c.unlinkedAt); }
+  async refreshChannel(channelId: string, patch: { name?: string; isPrivate?: boolean; lastCheckedAt?: Date }) {
+    const row = this.channels.get(channelId);
+    if (!row || row.unlinkedAt) return false;
+    Object.assign(row, patch);
+    return true;
+  }
+  async resumeChannel(channelId: string, reason: string) {
+    const row = this.channels.get(channelId);
+    if (!row || row.unlinkedAt || !row.pausedAt || row.pauseReason !== reason) return null;
+    Object.assign(row, { pausedAt: null, pauseReason: null });
+    return row;
+  }
+  async pauseChannel(channelId: string, reason: string, at: Date) {
+    const row = this.channels.get(channelId);
+    if (!row || row.unlinkedAt || row.pausedAt) return null;
+    Object.assign(row, { pausedAt: at, pauseReason: reason });
+    return row;
+  }
   async slackIdsOf(userIds: string[]) {
     return new Map(userIds.filter(id => this.slackIds.has(id)).map(id => [id, this.slackIds.get(id)!] as const));
   }

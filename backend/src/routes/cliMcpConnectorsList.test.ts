@@ -18,7 +18,7 @@ const NOT_LOADED = Symbol('not loaded');
 let allowlistFlag: unknown = ['https://linear.example'];
 vi.mock('../services/featureFlags', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/featureFlags')>()),
-  isLdEnabled: () => true,
+  flagSourceEnabled: () => true,
   jsonVariationOrUnknown: async (key: string, _user: unknown, fallback: unknown) => (
     key !== 'mcp-upstream-allowlist' ? { value: fallback } : allowlistFlag === NOT_LOADED ? null : { value: allowlistFlag }),
 }));

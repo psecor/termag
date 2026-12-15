@@ -14,7 +14,7 @@ vi.mock('../db', () => ({ prisma: {} }));
 // requireAuth itself is real; only its last-seen write is stubbed.
 vi.mock('../services/admin/adminAccess', () => ({ touchLastSeen: vi.fn() }));
 vi.mock('../services/agentRegistry', () => ({ isProjectAgentConnected: vi.fn(), projectAgentCapabilities: vi.fn(), sendForProject: vi.fn() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
 
 const { previewLinksRouter } = await import('./previewLinks');
 const { createCliPreviewLinks } = await import('./cliPreviewLinksPrisma');

@@ -4,10 +4,11 @@
  *
  * Signals per user-day (the same definition the offline study uses,
  * termag-user-engagement/SEGMENTS.md): agent working time on their sessions
- * (>= 5 min/day), human typing time, agent token usage — any of the three
- * marks the day active. Creation volumes (claimed boxes; projects +
- * workstreams) feed the Power booster. Warm-pool instances (userId NULL) are
- * not creator actions. Identity: tmux session names sanitize unix usernames
+ * (>= 5 min/day), human typing time, agent token usage (a Claude cloud
+ * session's own usage posts included) — any of the three marks the day
+ * active. Creation volumes (claimed boxes; projects + workstreams + Claude
+ * cloud sessions that did work) feed the Power booster. Warm-pool instances
+ * (userId NULL) are not creator actions. Identity: tmux session names sanitize unix usernames
  * (dots/dashes/underscores collapse), so the work-time join normalizes.
  *
  * Cadence: a cheap status check every 10 min; a rebuild when today's rows are
@@ -15,9 +16,10 @@
  * createdAt — the window is small today and the rows are tiny; prune nothing.
  */
 import { prisma } from'../../db';
-import { segmentFor, isActiveDay, type Segment } from './rules';
+import { segmentFor, isActiveDay, type CreationsDay, type Segment } from './rules';
 import { isoToday } from './dateutil';
 import { traceSweep } from '../tracing/spans';
+import { tokenSourceSql } from '../admin/tokenSource';
 
 export interface TrackerStatus {
   state: 'idle' | 'running' | 'error';
@@ -63,8 +65,10 @@ async function loadUserDays(): Promise<Map<string, Map<string, {
       GROUP BY 1, 2
     ),
     tk AS (
+      -- tokenSourceSql, not token_usage_days alone: a cloud session's own
+      -- usage posts (claude_runner_sessions, provider claude-cloud) count too.
       SELECT tu."userId" AS user_id, tu.date AS day, count(*) AS token_rows
-      FROM token_usage_days tu GROUP BY 1, 2
+      FROM ${tokenSourceSql('0000-01-01', '9999-12-31')} tu GROUP BY 1, 2
     ),
     vs AS (
       SELECT pv."userId" AS user_id, to_char(pv.timestamp, 'YYYY-MM-DD') AS day, true AS visited
@@ -93,8 +97,8 @@ async function loadUserDays(): Promise<Map<string, Map<string, {
   return out;
 }
 
-async function loadCreations(): Promise<Map<string, Map<string, { boxes: number; projects: number; workstreams: number }>>> {
-  const rows = await prisma.$queryRaw<Array<{ user_id: string; day: string; boxes: number; projects: number; workstreams: number }>>`
+async function loadCreations(): Promise<Map<string, Map<string, CreationsDay>>> {
+  const rows = await prisma.$queryRaw<Array<{ user_id: string; day: string; boxes: number; projects: number; workstreams: number; cloud_sessions: number }>>`
     WITH pr AS (
       SELECT p."userId" AS user_id, p."createdAt"::date::text AS day, count(*) AS projects, 0 AS boxes
       FROM projects p WHERE NOT p.archived GROUP BY 1, 2
@@ -105,20 +109,37 @@ async function loadCreations(): Promise<Map<string, Map<string, { boxes: number;
     ), bx AS (
       SELECT i."userId" AS user_id, i."createdAt"::date::text AS day, count(*) AS boxes
       FROM instances i WHERE i."userId" IS NOT NULL GROUP BY 1, 2
+    ), cs AS (
+      -- Claude cloud sessions that did work (posted token usage), by the UTC
+      -- day of the session's first run, the day tokenSourceSql dates it to.
+      -- A run without a session id (an older run) is its own session.
+      SELECT user_id, day, count(*) AS cloud_sessions FROM (
+        SELECT r."userId" AS user_id,
+               to_char(min(r."startedAt") AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day
+        FROM claude_runner_sessions r
+        GROUP BY r."userId", COALESCE(r."sessionId", r."orderId")
+        HAVING bool_or(r."usageAt" IS NOT NULL)
+      ) s GROUP BY 1, 2
     )
-    SELECT COALESCE(pr.user_id, ws.user_id, bx.user_id) AS user_id,
-           COALESCE(pr.day, ws.day, bx.day) AS day,
+    SELECT COALESCE(pr.user_id, ws.user_id, bx.user_id, cs.user_id) AS user_id,
+           COALESCE(pr.day, ws.day, bx.day, cs.day) AS day,
            COALESCE(pr.projects, 0) + COALESCE(ws.projects, 0) AS projects,
            COALESCE(ws.workstreams, 0) AS workstreams,
-           COALESCE(bx.boxes, 0) AS boxes
+           COALESCE(bx.boxes, 0) AS boxes,
+           COALESCE(cs.cloud_sessions, 0) AS cloud_sessions
     FROM pr FULL JOIN ws ON ws.user_id = pr.user_id AND ws.day = pr.day
     FULL JOIN bx ON bx.user_id = COALESCE(pr.user_id, ws.user_id) AND bx.day = COALESCE(pr.day, ws.day)
+    FULL JOIN cs ON cs.user_id = COALESCE(pr.user_id, ws.user_id, bx.user_id)
+                AND cs.day = COALESCE(pr.day, ws.day, bx.day)
   `;
-  const out = new Map<string, Map<string, { boxes: number; projects: number; workstreams: number }>>();
+  const out = new Map<string, Map<string, CreationsDay>>();
   for (const r of rows) {
     let m = out.get(r.user_id);
     if (!m) out.set(r.user_id, m = new Map());
-    m.set(r.day, { boxes: Number(r.boxes), projects: Number(r.projects), workstreams: Number(r.workstreams) });
+    m.set(r.day, {
+      boxes: Number(r.boxes), projects: Number(r.projects), workstreams: Number(r.workstreams),
+      cloudSessions: Number(r.cloud_sessions),
+    });
   }
   return out;
 }

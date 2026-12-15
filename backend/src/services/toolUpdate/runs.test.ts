@@ -91,7 +91,7 @@ const ld = vi.hoisted(() => ({
   off: new Set<string>(),
   offOnce: [] as string[],
 }));
-vi.mock('../featureFlags', () => ({
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()),
   boolVariation: vi.fn(async () => true),
   jsonVariation: vi.fn(async (key: string, ...rest: unknown[]) => {
     const v = await ld.raw(key, ...rest);

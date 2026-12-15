@@ -19,8 +19,9 @@ export interface ReadmeInput {
   automationName: string;
   spaceName: string;
   folder: string;
-  schedule: string;
-  timezone: string;
+  /** The first schedule trigger's (the legacy columns); null with none. */
+  schedule: string | null;
+  timezone: string | null;
   prompt: string;
   tier: string;
   /** Who owns it, as termag names them. */
@@ -42,7 +43,7 @@ export function renderReadme(i: ReadmeInput): string {
     '',
     `A termag automation owned by ${i.owner}: a fresh agent runs the task below on a schedule. termag rewrites this file when the automation changes; edits here are overwritten.`,
     '',
-    `- Schedule: \`${i.schedule}\` (${i.timezone})`,
+    i.schedule ? `- Schedule: \`${i.schedule}\` (${i.timezone ?? 'UTC'})` : '- Schedule: none',
     `- Access: ${i.tier === 'full' ? 'full (it may change and push code)' : 'read-only'}`,
     ...(i.link ? [`- Page: ${i.link}`] : []),
     '',

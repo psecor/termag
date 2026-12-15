@@ -31,6 +31,7 @@ import type { Instance, User } from '@prisma/client';
 import { prisma } from '../db';
 import { getBoxConfig } from './boxProvisioner';
 import { onAutoParkSettled, powerRequestedAt, PowerRequestConflict, requestPower } from './boxPower';
+import { preStopScan } from './boxStopScan';
 import { pauseAutomations, pauseDmFallback } from './automations/alerts';
 import { automationsPausedMessage, automationsSkippedWhileParked, parkedMessage, sendIdleNotice, stuckStartMessage, stuckStartWarningMessage, warningMessage } from './boxIdleNotices';
 import { recordProductEvent } from './productEvents';
@@ -73,6 +74,7 @@ import type { FlagUser } from './featureFlags';
 import { boolVariation, numberVariation } from './featureFlags';
 import { getAllStatuses } from './status';
 import { traceSweep } from './tracing/spans';
+import { PROCESS_AUTOMATION_KIND } from './automations/processKind';
 
 
 export const LIFECYCLE_SWEEP_MS = 5 * 60 * 1000;
@@ -171,10 +173,12 @@ registerBoxBusyCheck('ssh', async ids => {
 });
 
 /**
- * An open native port forward. It doesn't move the
- * idle clock, so without this a box serving a forwarded dev server could
- * auto-park under it. Two sources: the box's latest host sample, in which the
- * agent counts the forwards itself (`tunnels.port`), so it holds whichever
+ * An open native port forward, or a git transfer through the
+ * orchestrator.
+ * Neither moves the idle clock, so without this a box serving a forwarded dev
+ * server could auto-park under it, or a long pull be cut by a park (Devin on
+ * #1918). Two sources: the box's latest host sample, in which the agent counts
+ * them itself (`tunnels.port` + `tunnels.git`), so it holds whichever
  * orchestrator process carries the sockets, and only from the last
  * SSH_SAMPLE_MAX_AGE_MS, as for `ssh`; and the forwards this process carries
  * or is opening right now (setLiveTunnels), since a sample is up to five
@@ -187,7 +191,7 @@ registerBoxBusyCheck('ssh', async ids => {
  */
 let liveTunnels: (ids: string[]) => Set<string> = () => new Set();
 
-/** Where the `tunnels` check reads this process's open forwards (AgentTunnels.boxesWithTunnels, 'port'; never 'preview', services/previewLinkActivity.ts); index.ts sets it. */
+/** Where the `tunnels` check reads this process's open forwards and git transfers (AgentTunnels.boxesWithTunnels, BUSY_TUNNEL_KINDS; never 'preview', services/previewLinkActivity.ts); index.ts sets it. */
 export function setLiveTunnels(source: (ids: string[]) => Set<string>): void {
   liveTunnels = source;
 }
@@ -403,8 +407,12 @@ async function considerBox(
   if (isIdleSkip(decision)) return { box: box.name, decision };
 
   const scannedAt = await recordUnsavedWork(box);
-  // The scan can take minutes; decide again on the box as it is now, so
-  // typing, a working agent or a runner session during it keeps the box up.
+  // The last token-usage scan before the stop (services/boxStopScan.ts), here rather than in requestPower so the
+  // recheck below sees anything that happened during it too. Bounded; null for a box whose agent isn't connected.
+  const usageScan = preStopScan(box);
+  if (usageScan) await usageScan;
+  // The scans can take minutes; decide again on the box as it is now, so
+  // typing, a working agent or a runner session during them keeps the box up.
   const fresh = await prisma.instance.findUnique({ where: { id: box.id } });
   if (!fresh) return { box: box.name, decision, outcome: 'conflict' };
   const recheck = idleHibernateDecision(fresh, {
@@ -438,6 +446,7 @@ async function considerBox(
       // was woken from without its owner (babysit-1027, 2026-10-30).
       andSet: { lifecycleNote: autoStopNote(hours), autoParkedAt: new Date(facts.nowMs), parkedAt: null },
       sleepBy: 'idle' as const,
+      stopScanDone: true,
     };
     const status = await requestPower(fresh, 'stop', guard);
     autoStops++;
@@ -687,6 +696,8 @@ async function terminatePass(now: number, terminator: BoxTerminator): Promise<Sw
   const unsavedLimitDays = unsavedWorkTerminateDays();
   const results: SweepResult[] = [];
   for (const box of boxes) {
+    // A suspended owner cannot wake the box to clear its deadline; their data is kept until an admin lifts the suspension or purges the user.
+    if (box.user?.suspendedAt) continue;
     try {
       results.push(await considerTerminate(box, box.user!, { nowMs: now, unsavedLimitDays }, terminator));
     } catch (err) {
@@ -697,13 +708,20 @@ async function terminatePass(now: number, terminator: BoxTerminator): Promise<Sw
   return results;
 }
 
-/** The enabled automations whose project lives on the box, by name. */
-async function enabledAutomationsOn(boxId: string): Promise<Array<{ id: string; name: string; pausedReason: string | null }>> {
+/**
+ * Enabled automations that need this box for their home project or a pinned run. A process's hidden automation
+ *  needs it only while one of its steps is queued or running: it has no
+ * schedule, and its next step makes a checkout on the creator's current box.
+ */
+async function enabledAutomationsOn(boxId: string): Promise<Array<{ id: string; name: string; pausedReason: string | null; kind: string }>> {
   const rows = await prisma.automation.findMany({
-    where: { enabled: true, project: { instanceId: boxId, archived: false } },
-    select: { id: true, pausedReason: true, project: { select: { name: true } } },
+    where: {
+      enabled: true, project: { archived: false }, OR: [{ runBox: boxId }, { project: { instanceId: boxId } }],
+      AND: [{ OR: [{ kind: { not: PROCESS_AUTOMATION_KIND } }, { runs: { some: { state: { in: ['pending', 'running'] } } } }] }],
+    },
+    select: { id: true, kind: true, pausedReason: true, project: { select: { name: true } } },
   });
-  return rows.map(r => ({ id: r.id, name: r.project.name, pausedReason: r.pausedReason ?? null }));
+  return rows.map(r => ({ id: r.id, name: r.project.name, pausedReason: r.pausedReason ?? null, kind: r.kind }));
 }
 
 /** Boxes already logged as kept for their automations, so the line comes once per process, not every sweep. */
@@ -718,7 +736,8 @@ const keptForAutomation = new Set<string>();
  */
 export async function pauseAutomationsForTerminate(box: Pick<Instance, 'id' | 'name' | 'userId'>, by: 'lifecycle' | 'admin'): Promise<string[]> {
   try {
-    const automations = await enabledAutomationsOn(box.id);
+    // Never a process's: paused, its steps would be skipped at the claim; unpaused, its next step moves to another box.
+    const automations = (await enabledAutomationsOn(box.id)).filter(a => a.kind !== PROCESS_AUTOMATION_KIND);
     if (automations.length === 0) return [];
     // One transaction for the group, the pauses with their notices (the
     // channel and webhook ones; the summary DM below stands for the owner's),

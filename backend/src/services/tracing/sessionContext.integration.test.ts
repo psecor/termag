@@ -1,5 +1,5 @@
 /**
- * PR 3 of docs/server-tracing/implementation-plan.md: is every span a request
+ * Server tracing: is every span a request
  * makes after the session stack (its pg queries, its Prisma operations, its
  * outbound HTTP) filed under that request's own server span?
  *

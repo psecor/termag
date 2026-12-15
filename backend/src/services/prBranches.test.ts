@@ -56,7 +56,7 @@ describe('sweepBranches', () => {
   it('reads connected hosts and links by the checkout\'s repo', async () => {
     const send = vi.fn(async () => ok);
     const got = await sweepBranches([target()], { connected: () => true, send });
-    expect(send).toHaveBeenCalledWith({ userId: 'u1', instanceId: 'i1' }, 'git-branch-state', { cwd: target().cwd }, expect.any(Number));
+    expect(send).toHaveBeenCalledWith({ userId: 'u1', instanceId: 'i1' }, 'git-branch-state', { cwd: target().cwd, unavailable: true }, expect.any(Number));
     expect(got.branches).toHaveLength(1);
     expect(got.workstreams).toEqual([expect.objectContaining({ branch: 'feat', repo: 'example-org/termag' })]);
   });
@@ -85,9 +85,17 @@ describe('sweepBranches', () => {
     expect(got.workstreams).toHaveLength(2);
     expect(got).toMatchObject({ failed: 1, offline: 0, outdatedAgent: 0 });
   });
+  it('an unavailable answer (a removed worktree) is counted as a failed read and keeps the workstream by branch', async () => {
+    const send = vi.fn(async (_h: unknown, _t: string, p: Record<string, unknown>) =>
+      String(p.cwd).endsWith('gone') ? { unavailable: true, reason: 'missing', branch: null } : ok);
+    const got = await sweepBranches([target({ cwd: '/x/gone', workstream: 'gone' }), target()], { connected: () => true, send });
+    expect(got.branches).toHaveLength(1);
+    expect(got.workstreams).toEqual(expect.arrayContaining([expect.objectContaining({ workstream: 'gone', branch: 'feat' })]));
+    expect(got).toMatchObject({ failed: 1, offline: 0, outdatedAgent: 0 });
+  });
 });
 
-describe('multi-repo workstreams (docs/multi-repo-projects.md)', () => {
+describe('multi-repo workstreams', () => {
   const project = {
     id: 'p1', name: 'acme', userId: 'u1', instanceId: 'i1', user: { unixUsername: 'me' }, instance: { hostHome: '/home/me' },
     layout: 'workspace',

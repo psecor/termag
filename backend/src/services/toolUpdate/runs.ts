@@ -36,6 +36,7 @@ import { ORCHESTRATOR_HOST, orchestratorPreview, requestOrchestratorUpdate, sync
 import { INVENTORY_STALE_MS, behindReference, hostRefusal, selectFleet, slotsFree, type FleetScope, type FleetSelection, type HostFacts, type InventoryState } from './fleet';
 import { restartNotice, type ChatNoticeEntry } from './notice';
 import { recordChatNotices } from '../chatNotices';
+import { failRoot, traceSweep } from '../tracing/spans';
 
 const errMsg = (err: unknown) => (err instanceof Error ? err.message : String(err));
 type Box = Pick<Instance, 'id' | 'name' | 'kind'>;
@@ -207,11 +208,12 @@ export function pumpFleet(): Promise<void> {
         await dispatch(q.runId, q.instanceId, q.boxName, q.component).catch(err => console.error(`[TOOL-UPDATE] ${q.boxName}: dispatch failed:`, errMsg(err)));
       }
     } catch (err) {
+      failRoot(err);
       console.error('[TOOL-UPDATE] fleet pacer failed:', errMsg(err));
     } finally {
       pumping = null;
       if (queued.size && !pumpTimer) {
-        pumpTimer = setInterval(() => { void pumpFleet(); }, PUMP_MS);
+        pumpTimer = setInterval(pumpFleetTick, PUMP_MS);
         pumpTimer.unref?.();
       } else if (!queued.size && pumpTimer) {
         clearInterval(pumpTimer);
@@ -221,6 +223,15 @@ export function pumpFleet(): Promise<void> {
   })();
   return pumping;
 }
+
+/**
+ * The fleet pacer's 30 s tick: one root span per pump, so the dispatches'
+ * `termag.box.rpc` spans have one. The tick returns `pumpFleet()`'s promise to
+ * traceSweep, which ends the span when that promise settles; a `void
+ * pumpFleet()` here would end it as soon as the timer callback returned, before
+ * any dispatch ran.
+ */
+export const pumpFleetTick = traceSweep('tool-update-fleet', () => pumpFleet());
 
 /** How many runs the pacer holds, not yet sent. */
 export const queuedRuns = (): number => queued.size;
@@ -620,7 +631,7 @@ export async function recordBoxChatNotices(box: Pick<Instance, 'id' | 'name'>, o
     if (!panes.some(p => p.role === 'other' && p.notice)) return;
     const projects = await prisma.project.findMany({
       where: { userId: owner.id, instanceId: box.id, archived: false },
-      select: { id: true, name: true, workflows: { select: { type: true, provider: true, backend: true, model: true, workstream: { select: { name: true, askThread: { select: { id: true } } } } } } },
+      select: { id: true, name: true, workflows: { select: { type: true, provider: true, backend: true, model: true, workstream: { select: { name: true, askThread: { select: { id: true } }, handoffFromWorkstreamId: true } } } } },
     });
     const entries = boxChatNotices(panes, otherPaneIndex(projects, owner.unixUsername), owner.unixUsername);
     if (entries.length) await recordChatNotices(entries, runId);
@@ -651,7 +662,7 @@ export async function relaunchReportedPanes(
   if (!panes.some(p => p.role === 'agent')) return [];
   const projects = await prisma.project.findMany({
     where: { userId: owner.id, instanceId: box.id, archived: false },
-    select: { id: true, name: true, workflows: { select: { type: true, provider: true, backend: true, model: true, workstream: { select: { name: true, askThread: { select: { id: true } } } } } } },
+    select: { id: true, name: true, workflows: { select: { type: true, provider: true, backend: true, model: true, workstream: { select: { name: true, askThread: { select: { id: true } }, handoffFromWorkstreamId: true } } } } },
   });
   const plans = planRelaunches(panes, agentPaneIndex(projects, owner.unixUsername, owner.defaultAgentProvider ?? 'claude'), owner.unixUsername, tool.providers);
   const out: PaneResult[] = [];
@@ -661,8 +672,11 @@ export async function relaunchReportedPanes(
     const provider = PROVIDERS[t.provider];
     if (provider?.chatRunner) { out.push({ session: plan.session, outcome: 'chat-runner' }); continue; }
     if (await isParkedSpawn(owner.id, t.projectId, t.workstream)) { out.push({ session: plan.session, outcome: 'parked-spawn' }); continue; }
-    // A provider that resumes a conversation by id (Cursor) needs the id the box saw.
-    const resume = plan.resume && (!!provider?.resumeCommand || (!!provider?.resumeById && !!plan.sessionId));
+    // A provider that resumes a conversation by id (Cursor, Devin) needs the id
+    // the box saw — even when it also defines a resumeCommand for reconnect,
+    // two panes sharing a workspace intentionally report sessionId: null so
+    // neither steals the other's chat.
+    const resume = plan.resume && (provider?.resumeById ? !!plan.sessionId : !!provider?.resumeCommand);
     const notice = cause ? restartNotice({ tool: tool.displayName, version: cause.version, trigger: cause.trigger, restart: cause.restart, resume }) : null;
     try {
       const outcome = await ensureAgentSessionsAndLaunch({

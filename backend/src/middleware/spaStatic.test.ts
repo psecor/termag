@@ -49,7 +49,7 @@ describe('spaStatic', () => {
   });
 
   it('keeps the SPA fallback for app routes', async () => {
-    for (const path of ['/', '/projects/abc', '/m/prs', '/settings/appearance']) {
+    for (const path of ['/', '/p/abc', '/labs', '/labs/automations/a', '/labs/environments/e/history', '/m/prs', '/settings/appearance']) {
       const res = await fetch(`${base}${path}`);
       expect(res.status, path).toBe(200);
       expect(await res.text(), path).toContain('<title>termag</title>');

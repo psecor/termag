@@ -34,6 +34,12 @@ export function recordedBranch(input: {
 }
 
 /**
+ * A checkout whose team project is archived stays archived (services/teamArchiveHold.ts), so a plain create
+ * never picks one on another box to bring back: it doesn't hold the name there, and the create makes a new one.
+ */
+const NOT_HELD_BY_ARCHIVED_TEAM = { NOT: { userProject: { is: { teamAt: { not: null }, archivedAt: { not: null } } } } };
+
+/**
  * Where create looks for an archived project of the same name, in order. The
  * requested box comes first: its row is the one holding the name there, and
  * moving another box's row onto it would hit the (user, box, name) unique.
@@ -42,8 +48,8 @@ export function recordedBranch(input: {
 export function archivedLookups(
   hasRepo: boolean,
   instanceId: string | null,
-): Array<{ archived: true } | { archived: true; instanceId: string | null }> {
-  if (!hasRepo) return [{ archived: true, instanceId }, { archived: true }];
+): Array<{ archived: true; instanceId: string | null } | ({ archived: true } & typeof NOT_HELD_BY_ARCHIVED_TEAM)> {
+  if (!hasRepo) return [{ archived: true, instanceId }, { archived: true, ...NOT_HELD_BY_ARCHIVED_TEAM }];
   return [{ archived: true, instanceId }];
 }
 

@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CLAUDE_EXIT_KEYS, interruptAnswer, isSafeResumeLine, reclaimAnswer, reclaimChatFromPane, resumeChatInPane, sendUnlessTerminalHolds, TERMINAL_HOLDS_ANSWER, terminalAnswer, waitForClaude, type ReclaimDeps, type ResumeDeps } from './chatResume';
+import { AGENT_EXIT_KEYS, interruptAnswer, isSafeResumeLine, reclaimAnswer, reclaimChatFromPane, resumeChatInPane, sendUnlessTerminalHolds, terminalHoldsAnswer, terminalAnswer, waitForAgent, type ReclaimDeps, type ResumeDeps } from './chatResume';
 import { withPaneLock } from './agentRuntime';
+import { createRequire } from 'module';
+import path from 'path';
+
+const agentRequire = createRequire(import.meta.url);
 
 const SESSION = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
 const BARE = `claude --permission-mode bypassPermissions --resume ${SESSION}`;
@@ -31,19 +35,19 @@ function deps(over: Partial<ResumeDeps> & { probes?: Array<string | null> } = {}
   return { d, typed, now: clock.now };
 }
 
-describe('waitForClaude', () => {
+describe('waitForAgent', () => {
   it('returns true once a Claude is the foreground', async () => {
     const seq = ['zsh', 'zsh', 'claude'];
     const clock = fakeClock();
     const probe = vi.fn(async () => seq.shift() ?? 'claude');
-    await expect(waitForClaude(probe, { ...clock, intervalMs: 250, timeoutMs: 10_000 })).resolves.toBe(true);
+    await expect(waitForAgent(probe, { ...clock, intervalMs: 250, timeoutMs: 10_000 })).resolves.toBe(true);
     expect(probe).toHaveBeenCalledTimes(3);
   });
 
   it('gives up at the timeout when Claude never comes up', async () => {
     const clock = fakeClock();
     const probe = vi.fn(async () => 'zsh');
-    await expect(waitForClaude(probe, { ...clock, intervalMs: 250, timeoutMs: 1_000 })).resolves.toBe(false);
+    await expect(waitForAgent(probe, { ...clock, intervalMs: 250, timeoutMs: 1_000 })).resolves.toBe(false);
     expect(clock.now()).toBe(1_000);
     expect(probe).toHaveBeenCalledTimes(5);
   });
@@ -51,7 +55,21 @@ describe('waitForClaude', () => {
   it('treats an unreadable probe as not yet', async () => {
     const seq: Array<string | null> = [null, 'claude'];
     const clock = fakeClock();
-    await expect(waitForClaude(async () => seq.shift() ?? null, clock)).resolves.toBe(true);
+    await expect(waitForAgent(async () => seq.shift() ?? null, clock)).resolves.toBe(true);
+  });
+
+  it("takes the box's classification, so a renamed Codex launcher settles at once", async () => {
+    const clock = fakeClock();
+    // The line alone names no Codex (a renamed npm link); the box's `codex`
+    // says it is one, and the poll must believe it rather than wait.
+    const line = 'node /opt/Developer Tools/bin/my-codex resume abcd1234';
+    const classified = vi.fn(async () => ({ cmd: line, dead: false, codex: true }));
+    await expect(waitForAgent(classified, { ...clock, engine: 'codex', intervalMs: 250, timeoutMs: 10_000 })).resolves.toBe(true);
+    expect(classified).toHaveBeenCalledTimes(1);
+    // Without it the same line is not recognized, so the poll times out
+    // (the old behavior this fixes was a full settle window for nothing).
+    const blind = vi.fn(async () => ({ cmd: line, dead: false }));
+    await expect(waitForAgent(blind, { ...clock, engine: 'codex', intervalMs: 250, timeoutMs: 1_000 })).resolves.toBe(false);
   });
 });
 
@@ -85,6 +103,19 @@ describe('resumeChatInPane', () => {
   it('types the runner line at a shell and waits until Claude has the pane', async () => {
     const { d, typed } = deps({ probes: ['zsh', 'zsh', 'zsh', 'claude'], claim: claimLine(CONFINED) });
     await expect(resumeChatInPane(d)).resolves.toEqual({ status: 'resumed', sessionId: SESSION, settled: true });
+    expect(typed).toEqual([CONFINED]);
+  });
+
+  it('settles from the classified settle probe, not the bare command line', async () => {
+    // The command-line probe never names Codex; the classified one does. The
+    // settle poll must use the latter, or Open in Lab waits the whole window.
+    const settleProbe = vi.fn(async () => ({
+      cmd: 'node /opt/Developer Tools/bin/my-codex resume abcd1234', dead: false, codex: true,
+    }));
+    const { d, typed } = deps({ probes: ['zsh', 'zsh'], claim: claimLine(CONFINED), settleProbe });
+    await expect(resumeChatInPane(d, { engine: 'codex', timeoutMs: 1_000, intervalMs: 10 }))
+      .resolves.toEqual({ status: 'resumed', sessionId: SESSION, settled: true });
+    expect(settleProbe).toHaveBeenCalled();
     expect(typed).toEqual([CONFINED]);
   });
 
@@ -245,7 +276,7 @@ describe('terminalAnswer', () => {
     expect(terminalAnswer({ status: 'turn-running' })).toMatchObject({ status: 409, body: { code: 'turn-running' } });
     // The terminal-first UI is called Lab in what people read.
     expect(terminalAnswer({ status: 'turn-running' }).body).toMatchObject({ error: 'Claude is answering in the chat; open it in Lab when the turn ends' });
-    expect(TERMINAL_HOLDS_ANSWER.body.error).toBe('Claude is open in Lab. Return it to this chat, or continue there.');
+    expect(terminalHoldsAnswer().body.error).toBe('Claude is open in Lab. Return it to this chat, or continue there.');
     expect(terminalAnswer({ status: 'skipped', reason: 'pane-busy', sessionId: SESSION })).toEqual({
       status: 200, body: { resumed: false, reason: 'pane-busy', sessionId: SESSION },
     });
@@ -257,7 +288,7 @@ describe('terminalAnswer', () => {
 
 describe('interruptAnswer', () => {
   it('answers terminal-holds when the pane kept the queue, and 200 otherwise', () => {
-    expect(interruptAnswer({ held: true, interrupted: false, dropped: [] })).toEqual(TERMINAL_HOLDS_ANSWER);
+    expect(interruptAnswer({ held: true, interrupted: false, dropped: [] })).toEqual(terminalHoldsAnswer());
     expect(interruptAnswer({ interrupted: true, dropped: ['next'] })).toEqual({ status: 200, body: { interrupted: true, dropped: ['next'] } });
   });
 });
@@ -271,6 +302,34 @@ describe('isSafeResumeLine', () => {
     expect(isSafeResumeLine('exec "$HOME/.termag/chat-resume/p1--main"')).toBe(false);
     expect(isSafeResumeLine('"$HOME/.termag/chat-resume/p1--main" && claude')).toBe(false);
     expect(isSafeResumeLine('"$HOME/.termag/chat-resume/.."')).toBe(false);
+  });
+
+  it("accepts the launcher under another agent's state folder in the home, and no way out of it", () => {
+    expect(isSafeResumeLine('"$HOME/.termag-stage/state/chat-resume/p1--main"')).toBe(true);
+    expect(isSafeResumeLine('"$HOME/../other/chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"$HOME/.termag/../../x/chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"$HOME/./chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"$HOME/chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"$HOME/a b/chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"$HOME/$(id)/chat-resume/p1--main"')).toBe(false);
+    expect(isSafeResumeLine('"/srv/stage/chat-resume/p1--main"')).toBe(false);
+  });
+
+  it('accepts the launcher of every state_dir the agent starts with, and the agent refuses the rest', () => {
+    const { resolveStateDir } = agentRequire('../../../agent/state-dir.js') as { resolveStateDir: (value: unknown, home: string) => string };
+    const home = '/home/u';
+    const lineFor = (dir: string) => `"$HOME/${path.relative(home, dir)}/chat-resume/p1--main"`;
+    const values = [
+      undefined, '~/.termag-stage/state', '/home/u/.termag-stage/state', '~/a/b/c/d/e/f/g/h', '~/a/b/c/d/e/f/g/h/i',
+      '/srv/stage/state', '~/../u2/state', '~/my state', '~/$(id)', '~/x/"y', '~/x`id`', '~/./x', '~/é', '~',
+    ];
+    for (const value of values) {
+      let dir: string | null = null;
+      try { dir = resolveStateDir(value, home); } catch { /* the agent refuses to start */ }
+      const raw = String(value);
+      const candidate = dir ?? path.resolve(raw.startsWith('~') ? path.join(home, raw.slice(1)) : raw);
+      expect(isSafeResumeLine(lineFor(candidate)), String(value)).toBe(dir !== null);
+    }
   });
 });
 
@@ -311,7 +370,7 @@ function reclaimDeps(probes: Array<Awaited<ReturnType<ReclaimDeps['probe']>>>, n
   let noteAt = 0;
   const d: ReclaimDeps = {
     probe: async () => (queue.length > 1 ? queue.shift()! : queue[0] ?? null),
-    exitClaude: async () => { typed.push(CLAUDE_EXIT_KEYS); },
+    exitAgent: async () => { typed.push(AGENT_EXIT_KEYS); },
     notePane: async probe => { notes.push(probe); return noted[noteAt++] ?? { resume: true }; },
     ...clock,
   };
@@ -324,7 +383,7 @@ describe('reclaimChatFromPane', () => {
     await expect(reclaimChatFromPane(d)).resolves.toEqual({ status: 'free', typed: false });
     expect(typed).toEqual([]);
     expect(notes).toEqual(['shell']);
-    expect(CLAUDE_EXIT_KEYS).toBe('/exit');
+    expect(AGENT_EXIT_KEYS).toBe('/exit');
   });
 
   it('a dead pane still named claude is the same stale hold', async () => {
@@ -380,7 +439,7 @@ describe('reclaimAnswer', () => {
   it('a hold is the terminal-holds refusal and carries no send', () => {
     expect(reclaimAnswer({ status: 'held', typed: true, reason: 'claude-open' })).toEqual({
       status: 409,
-      body: { ...TERMINAL_HOLDS_ANSWER.body, reclaimed: false, typed: true, reason: 'claude-open' },
+      body: { ...terminalHoldsAnswer().body, reclaimed: false, typed: true, reason: 'claude-open' },
     });
     expect(reclaimAnswer({ status: 'free', typed: false })).toEqual({
       status: 200, body: { reclaimed: true, typed: false, sent: false },

@@ -7,7 +7,7 @@ vi.mock('../../db', () => ({ prisma: {
   automationRun: { updateMany: vi.fn(async () => ({ count: 1 })) },
   instance: { findUnique: vi.fn(async () => ({ userId: 'u1', status: 'running' })) },
 } }));
-vi.mock('../featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('../agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), projectAgentCapabilities: vi.fn(() => []), sendForProject: vi.fn() }));
 vi.mock('../spaces/spacesRuntime', () => ({
   spaceStore: {
@@ -22,7 +22,7 @@ vi.mock('../spaces/spacesRuntime', () => ({
 }));
 
 import {
-  LOG_MAX_BYTES, MEMORY_MAX_BYTES, memoryFile, previousRunFile, publishReadme, pullForRun, pulledMarkerPath, pullPath, pushAfterRun, pushRunLog, readmeFile,
+  LOG_MAX_BYTES, MEMORY_MAX_BYTES, memoryFile, previousRunFile, publishReadme, pullForRun, pulledMarkerPath, pullPath, pushAfterRun, pushRunLog, readmeFile, readmeFor,
   recheckMirror, remoteMemoryPath, runLogFile, shareesWithoutWrite, spaceSyncDecision, stateFile, syncCommand, syncErrorOf, syncFile, syncInFlight, syncMemory,
   syncSessionName, unwindMirror,
 } from './spaceSync';
@@ -32,6 +32,19 @@ import { spaceStore } from '../spaces/spacesRuntime';
 import { RUNNER_AGENT_CAPABILITY } from '../claudeRunnerSpawn';
 
 describe('memory sync helpers', () => {
+  it('links the automation README to Lab, and omits the link without a web base', () => {
+    const automation = { id: 'a1', spaceName: 'team', spaceFolder: null, projectId: 'p1', schedule: '0 9 * * *', timezone: 'UTC', prompt: 'triage', tier: 'full' };
+    try {
+      vi.stubEnv('FRONTEND_URL', 'https://t.example');
+      vi.stubEnv('BASE_PATH', '/termag');
+      expect(readmeFor(automation, 'triage', 'alice')).toContain('https://t.example/termag/labs/automations/p1');
+      vi.stubEnv('FRONTEND_URL', '');
+      expect(readmeFor(automation, 'triage', 'alice')).not.toContain('/labs/automations/');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('names the remote path and the CLI commands as argument lists', () => {
     // Under the automation's folder; rows from before folders are automations/<projectId>, so their notes stay put.
     expect(remoteMemoryPath('automations/p1')).toBe('automations/p1/memory/MEMORY.md');

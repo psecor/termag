@@ -5,6 +5,8 @@
  * Pure: rows in, views out. Agent connectivity and live status are passed in.
  */
 import type { LifecycleView } from './boxLifecyclePolicy';
+import type { DiskGrowState } from './boxDisk';
+import { diskFullHint, type DiskFullHint } from './boxDiskFull';
 import { resizeView, type ResizeEventRow, type ResizeView } from './boxResizePolicy';
 import { isValidBoxName } from './boxNames';
 import { cliSessionValidity, type CliSessionTimes } from './cliAuth';
@@ -64,6 +66,14 @@ export interface BoxRow {
   /** The box's latest `resize` row in box_events (services/boxEvents.ts), when it has one. */
   resizeEvent?: ResizeEventRow | null;
   diskGiB?: number | null;
+  /** Its unfinished or running disk grow (boxDisk.ts diskGrowState, from its latest `disk-grow` row), when it has one. */
+  diskGrow?: DiskGrowState | null;
+  /** The agent's last host sample of the home's disk, and the last update's report (boxDiskFull.ts reads them). */
+  diskUsedPct?: number | null;
+  lastUpdateOutcome?: string | null;
+  lastUpdateDetail?: string | null;
+  /** The connected agent's commit date, from its hello; null when it isn't connected or didn't say. */
+  agentCommitAt?: Date | null;
   createdFor?: string | null;
   lifecycle?: LifecycleView | null;
   /** Whether a project on the box (archived ones included) is shared; left out where the caller didn't read it. */
@@ -101,6 +111,16 @@ export interface CliBox {
   resize: ResizeView | null;
   /** The root disk in GiB it was made with (services/boxDiskSize.ts); null for older and external boxes. */
   diskGiB: number | null;
+  /**
+   * Present only while a disk grow runs, or when one got the volume to `diskGiB` but not its file system
+   * (the box is out of space for the grow step): `termag box resize --disk <same GB>` finishes it.
+   */
+  diskGrow?: DiskGrowState;
+  /**
+   * Present only when the box's disk is full (boxDiskFull.ts, at least DISK_FULL_PCT used): what to run to unstick it,
+   * which for a box whose agent predates the low-disk fixes (2026-11-20) starts with freeing space by hand.
+   */
+  diskFull?: DiskFullHint;
   /** 'ask' for a box made only for `termag ask` (`--for-ask`), else null. */
   createdFor: CreatedFor | null;
   /**
@@ -120,6 +140,11 @@ export interface CliBox {
 }
 
 export function shapeBox(row: BoxRow, agentConnected: boolean): CliBox {
+  const diskGrow = row.diskGrow ?? null;
+  const diskFull = diskFullHint({
+    name: row.name, kind: row.kind, ec2InstanceId: row.ec2InstanceId, diskUsedPct: row.diskUsedPct, diskGiB: row.diskGiB, lastUpdateOutcome: row.lastUpdateOutcome,
+    lastUpdateDetail: row.lastUpdateDetail, agentCommitAt: row.agentCommitAt, diskGrow,
+  });
   return {
     id: row.id,
     name: row.name,
@@ -141,6 +166,8 @@ export function shapeBox(row: BoxRow, agentConnected: boolean): CliBox {
     instanceType: row.instanceType ?? null,
     resize: resizeView(row.resizeEvent),
     diskGiB: row.diskGiB ?? null,
+    ...(diskGrow ? { diskGrow } : {}),
+    ...(diskFull ? { diskFull } : {}),
     createdFor: createdFor(row.createdFor),
     lifecycle: row.lifecycle ?? null,
     ...(row.shared === undefined ? {} : { shared: row.shared }),

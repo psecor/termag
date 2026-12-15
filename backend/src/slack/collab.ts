@@ -13,7 +13,7 @@
  * checks the clicking Slack user against the request's owner.
  */
 import { prisma } from '../db';
-import { sessionLink, slackIdFor, webBase } from '../services/briefing/slack';
+import { chatSessionLink, sessionLink, slackIdFor, webBase } from '../services/briefing/slack';
 import {
   ACTIONS,
   VIEWS,
@@ -36,6 +36,7 @@ import {
 } from '../services/collab';
 import { getSlackApp } from './app';
 import { createChannelFor } from './channels';
+import { projectKindTraits } from '../services/projectKind';
 
 type Row = NonNullable<Awaited<ReturnType<typeof loadRequest>>>;
 
@@ -48,10 +49,22 @@ async function loadRequest(id: string) {
 
 async function whereOf(row: Pick<Row, 'projectId' | 'workstream'>): Promise<CardInput['where']> {
   if (!row.projectId) return null;
-  const project = await prisma.project.findUnique({ where: { id: row.projectId }, select: { name: true } });
+  const project = await prisma.project.findUnique({
+    where: { id: row.projectId },
+    select: { name: true, kind: true, workstreams: { where: { archived: false }, select: { name: true } } },
+  });
   if (!project) return null;
   const ws = row.workstream && row.workstream !== 'main' ? row.workstream : null;
-  return { label: ws ? `${project.name} · ${ws}` : project.name, link: sessionLink(webBase(), row.projectId, row.workstream) };
+  const base = webBase();
+  // The chat link only where the chat has the session (frontend chat/simpleChat.ts sessionHasChat); else Lab's.
+  const wsName = ws ?? 'main';
+  const kind = project.kind ?? 'normal';
+  const hasChat = project.workstreams.some(w => w.name === wsName) && (kind === 'normal' || (kind === 'automation' && wsName !== 'main'));
+  return {
+    label: ws ? `${project.name} · ${ws}` : project.name,
+    link: sessionLink(base, row.projectId, row.workstream),
+    chatLink: hasChat ? chatSessionLink(base, row.projectId, row.workstream) : null,
+  };
 }
 
 async function cardInputFor(row: Row): Promise<CardInput> {
@@ -116,8 +129,11 @@ async function channelFor(client: any, row: Row): Promise<string> {
     return id;
   }
   if (!row.projectId) throw new Error('this request has no project, so there is no project channel to post in');
-  const project = await prisma.project.findUnique({ where: { id: row.projectId }, select: { id: true, name: true, slackChannelId: true } });
+  const project = await prisma.project.findUnique({ where: { id: row.projectId }, select: { id: true, name: true, kind: true, slackChannelId: true } });
   if (!project) throw new Error('the project is gone');
+  // A space's orchestrator has no proj- or workstream channel (routes/projects.ts startProjectChannel):
+  // making one would name a private space in a public channel.
+  if (!projectKindTraits(project.kind).inProjectLists) throw new Error('this project has no project channel to post in');
   const wsName = row.workstream ?? 'main';
   if (wsName === 'main') {
     if (project.slackChannelId) return project.slackChannelId;

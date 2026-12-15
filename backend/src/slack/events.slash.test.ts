@@ -15,7 +15,7 @@ vi.mock('./streaming', () => ({ StreamingMessageUpdater: vi.fn() }));
 vi.mock('./formatting', () => ({ formatResponse: vi.fn(), formatError: vi.fn(), formatWelcome: vi.fn(), splitMessage: vi.fn() }));
 vi.mock('./homeView', () => ({ publishHomeView: vi.fn() }));
 vi.mock('./userMapping', () => ({ resolveTermagUser: vi.fn() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn() }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn() }));
 vi.mock('../services/sessionAccess', () => {
   class SessionAccessError extends Error {}
   return { SessionAccessError, projectSessionAccess: vi.fn() };
@@ -67,13 +67,24 @@ const aliceProject = { id: 'p-alice', name: 'web', userId: alice.id, instanceId:
 const bobProject = { id: 'p-bob', name: 'api', userId: bob.id, instanceId: 'i-bob', user: bob, workstreams: [] };
 
 type Handler = (args: any) => Promise<void>;
-function slashT(): Handler {
-  let handler: Handler | undefined;
+/** The project words' dependencies: answers that show which path ran, without a database. */
+const linkingDeps = {
+  linkDeps: () => ({ channelsEnabled: async () => false, store: { channel: async () => null } }) as never,
+  resolveUser: async (slackId: string) => (slackId === 'UBOB' ? { id: bob.id } : null),
+  boxesOf: async () => [], userName: async () => null,
+  resolveTarget: async () => ({ kind: 'not_found' as const, asked: '' }), targetWords: async () => { throw new Error('unused'); },
+  linkChoices: async () => ({ projects: [], spaces: [] }),
+};
+function commands(): Map<string, Handler> {
+  const handlers = new Map<string, Handler>();
   registerEventHandlers({
-    event: vi.fn(), action: vi.fn(), view: vi.fn(), message: vi.fn(),
-    command: (name: string, fn: Handler) => { if (name === '/t') handler = fn; },
-  });
-  return handler!;
+    event: vi.fn(), action: vi.fn(), view: vi.fn(), message: vi.fn(), shortcut: vi.fn(),
+    command: (name: string, fn: Handler) => { handlers.set(name, fn); },
+  } as never, linkingDeps);
+  return handlers;
+}
+function slashT(name = '/t'): Handler {
+  return commands().get(name)!;
 }
 
 const postMessage = vi.fn(async (_args: Record<string, unknown>) => ({ ts: '1.0' }));
@@ -83,8 +94,8 @@ const respond = vi.fn(async (_args: Record<string, unknown>) => ({}));
 const replied = () => respond.mock.calls.map(([a]) => a);
 const repliedText = () => replied().map(a => a.text);
 
-async function run(user: string, text: string, channel: { id?: string; name?: string } = {}) {
-  await slashT()({ command: { user_id: user, text, channel_id: channel.id ?? 'C-dm', channel_name: channel.name ?? 'directmessage' }, ack: vi.fn(), client, respond });
+async function run(user: string, text: string, channel: { id?: string; name?: string } = {}, command = '/t') {
+  await slashT(command)({ command: { user_id: user, text, channel_id: channel.id ?? 'C-dm', channel_name: channel.name ?? 'directmessage' }, ack: vi.fn(), client, respond });
 }
 
 describe('/t project access', () => {
@@ -356,5 +367,55 @@ describe('/t parsing', () => {
   it('says so when none of the caller\'s boxes has a session', async () => {
     await run('UBOB', 'sessions');
     expect(said()).toEqual(['No tmux sessions on your boxes.']);
+  });
+});
+
+describe('/termag, the alias of /t', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.SLACK_COMMAND;
+    delete process.env.SLACK_COMMAND_ALIAS;
+    process.env.ALLOWED_SLACK_USERS = 'UOPS:ops';
+    vi.mocked(resolveTermagUser).mockImplementation(async id => (id === 'UBOB' ? bob : null) as never);
+    vi.mocked(projectSessionAccess).mockImplementation(async (userId, projectId) => {
+      if (userId === bob.id && projectId === bobProject.id) return (() => ({})) as never;
+      throw new (SessionAccessError as unknown as new (s: number, m: string) => Error)(404, 'Project not found');
+    });
+    prisma.workstream.findFirst.mockResolvedValue(null);
+    prisma.project.findFirst.mockImplementation(async ({ where }: any) => (where.slackChannelId === 'C-alice' ? aliceProject : null));
+    prisma.project.findMany.mockResolvedValue([]);
+    prisma.project.findUnique.mockResolvedValue(null);
+  });
+
+  it('registers both, and SLACK_COMMAND / SLACK_COMMAND_ALIAS rename them for a dev app', () => {
+    expect([...commands().keys()]).toEqual(['/t', '/termag']);
+    process.env.SLACK_COMMAND = '/tdev';
+    process.env.SLACK_COMMAND_ALIAS = '/termagdev';
+    expect([...commands().keys()]).toEqual(['/tdev', '/termagdev']);
+  });
+
+  it('gives exactly what /t gives, for every kind of word', async () => {
+    const texts = ['help', 'help link', 'projects', 'ls', 'switch nope', 'rm -rf .', 'link payments', 'unlink', 'project', 'project link payments', 'link the PR'];
+    const outcome = async (command: string) => {
+      const seen: unknown[] = [];
+      for (const text of texts) {
+        vi.clearAllMocks();
+        await run('UBOB', text, { id: 'C-alice', name: 'proj-alice-web' }, command);
+        seen.push({ text, replied: replied(), said: said(), keys: vi.mocked(sendKeys).mock.calls });
+      }
+      return seen;
+    };
+    const t = await outcome('/t');
+    expect(await outcome('/termag')).toEqual(t);
+    // The project words took the linking path (flag off here), not the agent's.
+    expect((t[6] as { replied: Array<{ text: string }> }).replied[0].text).toBe('Linking Slack channels to projects is not available yet.');
+  });
+
+  it('answers the project words without slack-bot-enabled, which gates only /t\'s projects', async () => {
+    vi.mocked(slackUserRefusal).mockResolvedValue('flag-off' as never);
+    await run('UBOB', 'link payments', {}, '/termag');
+    expect(repliedText()).toEqual(['Linking Slack channels to projects is not available yet.']);
+    await run('UBOB', 'projects', {}, '/termag');
+    expect(repliedText()[1]).toContain("don't have access");
   });
 });

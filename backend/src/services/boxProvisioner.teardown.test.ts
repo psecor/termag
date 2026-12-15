@@ -84,6 +84,8 @@ vi.mock('../db', () => ({
     get sharedRoleDeny() { return denies.table!.delegate; },
   },
 }));
+const remembered = vi.hoisted(() => [] as Array<[string, string]>);
+vi.mock('./boxSourceBinding', () => ({ rememberPrivateIp: (id: string, ip: string) => { remembered.push([id, ip]); } }));
 vi.mock('./sshKeySync', () => ({ ownerAuthorizedKeyLines: async () => [] }));
 const resumed = vi.hoisted(() => [] as string[]);
 vi.mock('./boxQuarantine', () => ({ resumeQuarantineAfterLaunch: async (id: string) => { resumed.push(id); } }));
@@ -104,6 +106,7 @@ const aws = {
   named: new Map<string, string>(), // Name tag -> a live instance RunInstances made without termag hearing back
   sent: [] as string[],
   seq: 0,
+  sgInUse: 0, // DeleteSecurityGroup answers DependencyViolation this many more times (the ENI still detaching)
 };
 const awsError = (name: string) => Object.assign(new Error(name), { name });
 
@@ -141,7 +144,7 @@ vi.mock('@aws-sdk/client-ec2', () => {
           }
           const state = aws.instances.get(i.InstanceIds[0]);
           if (!state) throw awsError('InvalidInstanceID.NotFound');
-          return { Reservations: [{ Instances: [{ State: { Name: state }, PrivateDnsName: 'ip-10-0-0-1.internal' }] }] };
+          return { Reservations: [{ Instances: [{ State: { Name: state }, PrivateDnsName: 'ip-10-0-0-1.internal', PrivateIpAddress: '10.0.7.7' }] }] };
         }
         case 'TerminateInstances':
           if (!aws.instances.has(i.InstanceIds[0])) throw awsError('InvalidInstanceID.NotFound');
@@ -149,6 +152,7 @@ vi.mock('@aws-sdk/client-ec2', () => {
           return {};
         case 'DescribeSecurityGroups': return { SecurityGroups: [] };
         case 'DeleteSecurityGroup':
+          if (aws.sgInUse > 0 && aws.sgs.has(i.GroupId)) { aws.sgInUse--; throw awsError('DependencyViolation'); }
           if (!aws.sgs.delete(i.GroupId)) throw awsError('InvalidGroup.NotFound');
           return {};
         default: return {};
@@ -262,7 +266,7 @@ beforeEach(() => {
   aws.instances.clear(); aws.sgs.clear(); aws.roles.clear(); aws.profiles.clear(); aws.fail.clear(); aws.before.clear();
   denies.table = sharedRoleDenyTable();
   aws.refuseRun = null; aws.runs = []; aws.launchedProfiles = []; aws.named.clear(); aws.policyDocs.clear();
-  aws.sent = []; aws.seq = 0;
+  aws.sent = []; aws.seq = 0; aws.sgInUse = 0;
   resumed.length = 0;
   for (const k of Object.keys(process.env)) if (k.startsWith('BOX_') || k === 'HOST_SECURITY_GROUP_ID') delete process.env[k];
   Object.assign(process.env, ENV);
@@ -278,6 +282,59 @@ describe('terminateBox', () => {
     awsIsEmpty();
     expect(rows.get('a')!.cleanedUpAt).toBeInstanceOf(Date);
     expect(rows.get('a')!.cleanupAttemptedAt).toBeInstanceOf(Date);
+  });
+
+  it('waits out DependencyViolation on the SG with a growing backoff, then deletes it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const box = liveBox('a');
+      aws.sgInUse = 3;
+      const done = terminateBox(box);
+      await vi.advanceTimersByTimeAsync(5_000 + 10_000 + 20_000);
+      expect(await done).toBe(true);
+      expect(aws.sent.filter(n => n === 'DeleteSecurityGroup')).toHaveLength(4);
+      expect(aws.sgs.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives up on the SG after its bounded retries, and leaves the teardown to the sweep', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const box = liveBox('a');
+      aws.sgInUse = 100;
+      const done = terminateBox(box);
+      await vi.advanceTimersByTimeAsync(115_000);
+      expect(await done).toBe(false);
+      expect(aws.sent.filter(n => n === 'DeleteSecurityGroup')).toHaveLength(6);
+      expect(rows.get('a')!.cleanedUpAt).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a termination-protected instance keeps its SG but loses its path to the backend, unfinished for a person', async () => {
+    const box = liveBox('a');
+    process.env.HOST_SECURITY_GROUP_ID = 'sg-host';
+    aws.fail.set('TerminateInstances', 'OperationNotPermitted');
+    expect(await terminateBox(box)).toBe(false);
+    // The still-running instance's :3040 ingress is revoked, so it cannot reach the backend listener even
+    // though Termag no longer trusts it. The SG stays (its ENI holds it) and protection is never turned off.
+    expect(aws.sent).toContain('RevokeSecurityGroupIngress');
+    expect(aws.sent).not.toContain('DeleteSecurityGroup');
+    expect(aws.sent).not.toContain('ModifyInstanceAttribute');
+    expect(aws.sgs.has('sg-a')).toBe(true);
+    expect(rows.get('a')!.cleanedUpAt).toBeNull();
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('termination protection is on'));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining(':3040 ingress revoked'));
+  });
+
+  it('does not retry an SG delete EC2 refuses for any other reason', async () => {
+    const box = liveBox('a');
+    aws.fail.set('DeleteSecurityGroup', 'UnauthorizedOperation');
+    expect(await terminateBox(box)).toBe(false);
+    expect(aws.sent.filter(n => n === 'DeleteSecurityGroup')).toHaveLength(1);
   });
 
   it('deletes every inline policy the role has, including ones this file never names', async () => {
@@ -593,6 +650,13 @@ describe('launchBox records each handle as it is created', () => {
     expect(rows.get('a')).toMatchObject({ ec2InstanceId: 'i-2', hostname: 'ip-10-0-0-1.internal', status: 'warming' });
     // A pool box never reads anyone's box-image flag: it is always the published image.
     expect(rows.get('a')).toMatchObject({ imageId: 'ami-1', imageSource: 'published' });
+  });
+
+  it("records the instance's private IP and tells the binding's caches", async () => {
+    remembered.length = 0;
+    expect(await pool('a')).toBe(true);
+    expect(rows.get('a')).toMatchObject({ privateIp: '10.0.7.7' });
+    expect(remembered).toEqual([['a', '10.0.7.7']]);
   });
 
   it('does not fail a running box when only the hostname write fails', async () => {

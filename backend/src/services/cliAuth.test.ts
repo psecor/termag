@@ -172,10 +172,12 @@ describe('approval page', () => {
 
   it('escapes what it echoes', () => {
     const html = renderApprovalPage({
-      port: 53682, state: 'abcdefghijklmnop', codeChallenge: CHALLENGE, deviceName: 'mbp',
+      port: 53682, state: 'abcdefghijklmnop', codeChallenge: CHALLENGE, deviceName: 'mbp"><script>device</script>',
       email: 'a"><script>x</script>@example.com', action: '/termag/auth/cli/authorize',
     });
     expect(html).not.toContain('<script>x');
+    expect(html).not.toContain('<script>device');
+    expect(html).toContain('mbp&quot;&gt;&lt;script&gt;device&lt;/script&gt;');
     expect(html).toContain('&lt;script&gt;');
     expect(html).toContain('name="code_challenge" value="' + CHALLENGE + '"');
   });

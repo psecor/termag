@@ -3,7 +3,7 @@ import express from 'express';
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
 import { memoryFeedback, type MemoryFeedback } from '../../services/feedbackMemory';
-import { parseFeedbackInput } from '../../services/feedback';
+import { parseFeedbackInput, webReporter } from '../../services/feedback';
 import type { Reporter } from '../../services/cliReporter';
 
 // The admin feedback routes (routes/admin/feedback.ts): the
@@ -90,6 +90,18 @@ describe('GET /feedback', () => {
     await log('one more');
     body = await (await get('/feedback')).json();
     expect([body.feedback.length, body.more]).toEqual([500, true]);
+  });
+
+  // Try early: feedback sent from a feature's row.
+  it('shows the feature and filters by it, with how much each feature has had', async () => {
+    await store.create({ body: 'Tabs!', kind: 'praise', redacted: [], projectId: null, workstream: null, feature: 'terminal-tabs-enabled' }, webReporter('u1'));
+    const body = await (await get('/feedback')).json();
+    expect(body.feedback[0]).toMatchObject({ id: 'fb4', feature: 'terminal-tabs-enabled', credential: 'web', box: null, project: null });
+    expect(body.feedback[1].feature).toBeNull();
+    expect(body.features).toEqual({ 'terminal-tabs-enabled': 1 });
+    expect(await ids('/feedback?feature=terminal-tabs-enabled')).toEqual(['fb4']);
+    expect(await ids('/feedback?feature=light-mode-enabled')).toEqual([]);
+    expect((await get('/feedback?feature=Not%20A%20Key')).status).toBe(400);
   });
 
   it('counts per status, zeros included', async () => {

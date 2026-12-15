@@ -1,4 +1,4 @@
-// Publishing to another PR (`termag ask --update-pr`, docs/agent-messaging.md,
+// Publishing to another PR (`termag ask --update-pr`,
 // "Publishing to another PR"), with real git: a fake GitHub serves a bare repo
 // over file://, and the thread's clone is made the way termag-subagent-run
 // makes it (one commit of the base) before the run fetches the PR's branch.
@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'fs'
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import {
-  bundlePrerequisites, publishBundle, resolveTargetPr, targetPrRefusal,
+  bundlePrerequisites, publishBundle, prWriteCheck, resolveTargetPr, targetPrRefusal,
   type PrOutcome, type PublishConfig, type PublishInput,
 } from './askPublish';
 import { askPrBranch, prBody, runSystemPrompt } from './agentMessages';
@@ -236,6 +236,63 @@ describe('resolveTargetPr: the ask-time check', () => {
     expect(t).toMatchObject({ number: PR, branch: PR_BRANCH, headSha: tip(PR_BRANCH) });
     expect(api.some(c => c.url.includes('/commits'))).toBe(false);
     expect(await resolveTargetPr(cfg(), { repo: 'org/repo', token: 't', number: 9, askerUnix: 'alice' })).toEqual({ refused: 'PR #9 is not a pull request in org/repo' });
+  });
+});
+
+describe('prWriteCheck: the verdict preflight', () => {
+  // A fine-grained token can read PR metadata without being able to write it, so the check is an
+  // empty PATCH, not the read. Sending no fields cannot overwrite a concurrent description edit.
+  const cfg = (patch: number | Error, headers: Record<string, string> = {}, message = ''): PublishConfig => ({
+    gitBaseUrl: 'https://github.com', apiBaseUrl: 'https://api.github.com',
+    fetch: async (_url, init) => {
+      expect(init?.method).toBe('PATCH');
+      expect(init?.body).toBe('{}');
+      if (patch instanceof Error) throw patch;
+      return new Response(JSON.stringify({ message }), { status: patch, headers });
+    },
+  });
+  const check = (c: PublishConfig) => prWriteCheck(c, { token: 't', repo: 'org/repo', number: PR });
+  it('says ok when the empty PATCH lands, and refuses a rejected or read-only credential', async () => {
+    expect(await check(cfg(200))).toBe('ok');
+    expect(await check(cfg(401))).toBe('refused');
+    expect(await check(cfg(403))).toBe('refused');
+    expect(await check(cfg(404))).toBe('refused');
+  });
+  it('keeps a rate-limited 403 retryable, not a write refusal', async () => {
+    // The primary limit (x-ratelimit-remaining: 0), the secondary limit (retry-after), and a
+    // body that names the limit are all a throttle (rateLimitPause), not a permission answer.
+    expect(await check(cfg(403, { 'x-ratelimit-remaining': '0' }, 'API rate limit exceeded'))).toBe('failed');
+    expect(await check(cfg(403, { 'retry-after': '30' }, 'You have exceeded a secondary rate limit'))).toBe('failed');
+    expect(await check(cfg(403, {}, 'You have exceeded a secondary rate limit'))).toBe('failed');
+    expect(await check(cfg(429, {}, 'API rate limit exceeded'))).toBe('failed');
+  });
+  it('says failed when GitHub could not say, not refused', async () => {
+    expect(await check(cfg(503))).toBe('failed');
+    expect(await check(cfg(new Error('unreachable')))).toBe('failed');
+  });
+});
+
+describe('resolveTargetPr: a throttle is retryable, a permission answer is not', () => {
+  // The lookup carries GitHub's status and whether the answer was a rate limit
+  // (rateLimitPause) so the caller never has to read it back out of the text.
+  const lookup = (status: number, headers: Record<string, string>, message: string): PublishConfig => ({
+    gitBaseUrl: 'https://github.com', apiBaseUrl: 'https://api.github.com',
+    fetch: async () => new Response(JSON.stringify({ message }), { status, headers }),
+  });
+  const resolve = (c: PublishConfig) => resolveTargetPr(c, { repo: 'org/repo', token: 't', number: PR, askerUnix: 'alice' });
+  it('marks a rate-limited 403 and a 429 as limited', async () => {
+    expect(await resolve(lookup(403, { 'x-ratelimit-remaining': '0' }, 'API rate limit exceeded')))
+      .toMatchObject({ status: 403, limited: true });
+    expect(await resolve(lookup(403, { 'retry-after': '30' }, 'You have exceeded a secondary rate limit')))
+      .toMatchObject({ status: 403, limited: true });
+    expect(await resolve(lookup(429, {}, 'API rate limit exceeded')))
+      .toMatchObject({ status: 429, limited: true });
+  });
+  it('leaves a permission 403 and a 401 unlimited', async () => {
+    expect(await resolve(lookup(403, {}, 'Resource not accessible by personal access token')))
+      .toMatchObject({ status: 403, limited: false });
+    expect(await resolve(lookup(401, {}, 'Bad credentials')))
+      .toMatchObject({ status: 401, limited: false });
   });
 });
 

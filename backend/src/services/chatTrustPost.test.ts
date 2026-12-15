@@ -1,10 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
-import { chatReclaimPostRefusal, chatContextPostRefusal, chatTerminalPostRefusal, chatTrustPostRefusal, runAfterPostRefusal } from './chatTrustPost';
+import { authorizesSelfhostSend, chatMembersPostRefusal, chatReclaimPostRefusal, chatContextPostRefusal, chatTerminalPostRefusal, chatTrustPostRefusal, runAfterPostRefusal } from './chatTrustPost';
 
 const env = { FRONTEND_URL: 'https://app.termag.example.com/termag/' };
 const app = 'https://app.termag.example.com';
 const sibling = 'https://deploy.shd.example.com';
 const json = { contentType: 'application/json', body: { trust: true } };
+
+it('only authorizes Self-hosted from a same-origin browser JSON send', () => {
+  const send = { contentType: 'application/json', body: { text: 'Hi' } };
+  expect(authorizesSelfhostSend({ ...send, secFetchSite: 'same-origin', origin: app }, env)).toBe(true);
+  expect(authorizesSelfhostSend({ ...send, origin: app }, env)).toBe(true);
+  expect(authorizesSelfhostSend({ ...send, secFetchSite: 'same-site', origin: sibling }, env)).toBe(false);
+  expect(authorizesSelfhostSend(send, env)).toBe(false);
+  expect(authorizesSelfhostSend({ ...send, origin: app, contentType: 'application/x-www-form-urlencoded' }, env)).toBe(false);
+});
 
 describe('chatTrustPostRefusal', () => {
   it('accepts a same-origin JSON trust from the app origin', () => {
@@ -111,6 +120,18 @@ describe('chatContextPostRefusal', () => {
     }, env)?.status).toBe(403);
     expect(chatContextPostRefusal({ ...same, contentType: 'text/plain', body: { workstream: 'main' } }, env)?.status).toBe(400);
     expect(chatContextPostRefusal({ ...same, contentType: 'application/json', body: ['main'] }, env)?.status).toBe(400);
+  });
+});
+
+describe('chatMembersPostRefusal', () => {
+  it('accepts same-origin JSON and rejects a form POST that would invite someone or let them in', () => {
+    const same = { secFetchSite: 'same-origin' as const, origin: app };
+    expect(chatMembersPostRefusal({ ...same, contentType: 'application/json', body: {} }, env)).toBeNull();
+    expect(chatMembersPostRefusal({
+      secFetchSite: 'same-site', origin: sibling, contentType: 'application/x-www-form-urlencoded', body: {},
+    }, env)?.status).toBe(403);
+    expect(chatMembersPostRefusal({ ...same, contentType: 'text/plain', body: {} }, env)?.status).toBe(400);
+    expect(chatMembersPostRefusal({ ...same, contentType: 'application/json', body: ['x@example.com'] }, env)?.status).toBe(400);
   });
 });
 

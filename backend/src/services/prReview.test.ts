@@ -389,7 +389,13 @@ describe('fetchPrHead', () => {
   const ref = { owner: 'example-org', name: 'termag', number: 359 };
   it('reads the branch, the head commit and whether it comes from a fork', async () => {
     const { fetchImpl } = fakeFetch(() => ({ body: { data: { repository: { pullRequest: { state: 'OPEN', headRefName: 'feat/pr-defer', headRefOid: 'c'.repeat(40), isCrossRepository: true } } } } }));
-    expect(await fetchPrHead('t', ref, fetchImpl)).toEqual({ state: 'OPEN', branch: 'feat/pr-defer', sameRepo: false, headOid: 'c'.repeat(40) });
+    expect(await fetchPrHead('t', ref, fetchImpl)).toEqual({ state: 'OPEN', branch: 'feat/pr-defer', sameRepo: false, headOid: 'c'.repeat(40), title: null, author: null });
+  });
+  it("reads the PR's title and author, for a review session's title", async () => {
+    const { fetchImpl } = fakeFetch(() => ({ body: { data: { repository: { pullRequest: {
+      state: 'OPEN', headRefName: 'feat/pr-defer', headRefOid: 'c'.repeat(40), isCrossRepository: false, title: 'Defer a PR', author: { login: 'peter' },
+    } } } } }));
+    expect(await fetchPrHead('t', ref, fetchImpl)).toMatchObject({ title: 'Defer a PR', author: 'peter' });
   });
   it('is a 404 when GitHub has no such PR', async () => {
     const { fetchImpl } = fakeFetch(() => ({ body: { data: { repository: { pullRequest: null } } } }));
@@ -454,7 +460,7 @@ describe('fetchPrScope', () => {
   });
 });
 
-describe('parseReviewInput: inline comments (docs/simple-ui-reviews.md)', () => {
+describe('parseReviewInput: inline comments', () => {
   const sha = 'a'.repeat(40);
   it('takes comments on the head commit, with the summary GitHub needs for COMMENT and REQUEST_CHANGES', () => {
     expect(parseReviewInput({ event: 'REQUEST_CHANGES', body: 'One cut.', commitId: sha, comments: [{ path: 'agent/tunnel-dial.js', line: 239, body: ' Cut here. ' }] })).toEqual({

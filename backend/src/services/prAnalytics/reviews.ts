@@ -13,6 +13,7 @@
 import { classifyAuthor, type ClassifyLists } from './classify';
 import { distribution, percentile, type Distribution } from './stats';
 import type { PrNode } from './sync';
+import { dayKey, weeklyWindows } from '../admin/range';
 
 /** Bot logins whose approvals are an approval agent's (compared without `[bot]`). */
 export const APPROVAL_AGENT_LOGINS = ['cursor'];
@@ -280,14 +281,13 @@ export function topReviewers(prs: RPr[], reviews: RReview[], since: Date, until:
 
 export interface ReviewWeek { week: string; reviews: number; reviewers: number; agentOnly: number; humanApproved: number; unapproved: number }
 
-/** Monday-UTC weeks from `start` (a Monday) to `now`, the last one partial. */
-export function reviewTrend(prs: RPr[], reviews: RReview[], start: Date, now: Date, agentRepos: Set<string>): ReviewWeek[] {
+/** Weeks beginning on `start` (a Monday date key), the last one partial. */
+export function reviewTrend(prs: RPr[], reviews: RReview[], start: Date, now: Date, agentRepos: Set<string>, timeZone?: string): ReviewWeek[] {
   const weeks: ReviewWeek[] = [];
-  for (let w = start.getTime(); w <= now.getTime(); w += 7 * 86_400_000) {
-    const until = new Date(Math.min(w + 7 * 86_400_000, now.getTime() + 1));
-    const r = reviewWindow(prs, reviews, new Date(w), until, agentRepos);
+  for (const { key, from, until } of weeklyWindows(dayKey(start), now, timeZone)) {
+    const r = reviewWindow(prs, reviews, from, until, agentRepos);
     weeks.push({
-      week: new Date(w).toISOString().slice(0, 10), reviews: r.reviews, reviewers: r.distribution.contributors,
+      week: key, reviews: r.reviews, reviewers: r.distribution.contributors,
       agentOnly: r.agent.agentOnly, humanApproved: r.agent.humanOnly + r.agent.humanAndAgent, unapproved: r.agent.none,
     });
   }
@@ -297,23 +297,21 @@ export function reviewTrend(prs: RPr[], reviews: RReview[], start: Date, now: Da
 export interface TeamReviewWeek { week: string; given: number; received: number; reviewersGiven: number; reviewersReceived: number }
 
 /**
- * Weekly (Monday UTC) reviews a team gave (by its members) and received (on PRs
+ * Weekly (Monday start) reviews a team gave (by its members) and received (on PRs
  * credited to them), from `start` to `now`, the last week partial. The roster
  * is resolved per week through `loginsIn`, so a week counts the team as it was
  * then. Received counts every reviewer class, as the received cards do.
  */
-export function teamReviewTrend(prs: RPr[], reviews: RReview[], loginsIn: (since: Date, until: Date) => string[], start: Date, now: Date): TeamReviewWeek[] {
+export function teamReviewTrend(prs: RPr[], reviews: RReview[], loginsIn: (since: Date, until: Date) => string[], start: Date, now: Date, timeZone?: string): TeamReviewWeek[] {
   const none = new Set<string>();
   const weeks: TeamReviewWeek[] = [];
-  for (let w = start.getTime(); w <= now.getTime(); w += 7 * 86_400_000) {
-    const from = new Date(w);
-    const until = new Date(Math.min(w + 7 * 86_400_000, now.getTime() + 1));
+  for (const { key, from, until } of weeklyWindows(dayKey(start), now, timeZone)) {
     const team = new Set(loginsIn(from, until));
     const teamPrIds = new Set(prs.filter(p => p.credited && team.has(p.credited)).map(p => p.id));
     const g = reviewWindow(prs, reviews.filter(r => team.has(r.login)), from, until, none);
     const r = reviewWindow(prs, reviews.filter(r => teamPrIds.has(r.prId)), from, until, none, ALL_REVIEWER_CLASSES);
     weeks.push({
-      week: from.toISOString().slice(0, 10),
+      week: key,
       given: g.reviews, received: r.reviews,
       reviewersGiven: g.distribution.contributors, reviewersReceived: r.distribution.contributors,
     });

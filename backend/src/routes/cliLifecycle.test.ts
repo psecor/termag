@@ -51,7 +51,8 @@ let calls: Array<[string, ...unknown[]]>;
 let next: RouteResult;
 const ok = (status = 200, body: unknown = { ok: true }): RouteResult => ({ status, body });
 
-const parents: Record<string, string | null> = { 'i-child': 'i-devbox', 'i-other': null };
+const parents: Record<string, string | null> = { 'i-devbox': null, 'i-child': 'i-devbox', 'i-other': null };
+const projectBoxes: Record<string, string> = { p1: 'i-devbox', 'p-own': 'i-devbox', 'p-child': 'i-child', 'p-other': 'i-other' };
 let sources: Record<string, { repoUrl: string } | RouteResult>;
 /** Live Claude Code cloud sessions per box id (liveCloudSessions). */
 let cloudSessions: Record<string, number>;
@@ -59,12 +60,14 @@ let cloudSessions: Record<string, number>;
 const lifecycle: CliLifecycle = {
   async createBox(user, input, parent, createdFor) { calls.push(['createBox', user.id, input, parent, ...(createdFor ? [createdFor] : [])]); return next; },
   async boxParent(_user, id) { return parents[id]; },
+  async projectBox(_user, id) { return projectBoxes[id] ?? null; },
   async liveCloudSessions(_user, id) { return cloudSessions[id] ?? 0; },
   async projectRepoUrl(user, box, project) {
     calls.push(['projectRepoUrl', user.id, box, project]);
     return sources[`${box}/${project}`] ?? { status: 404, body: { error: 'no such project', code: 'not_found' } };
   },
   async powerBox(user, id, action, opts) { calls.push(['powerBox', user.id, id, action, opts]); return next; },
+  async updateBox(user, id) { calls.push(['updateBox', user.id, id]); return next; },
   async setBoxLifecycle(user, id, settings) { calls.push(['setBoxLifecycle', user.id, id, settings]); return next; },
   async keepBoxRunning(user, id) { calls.push(['keepBoxRunning', user.id, id]); return next; },
   async boxCosts(user) { calls.push(['boxCosts', user.id]); return next; },
@@ -76,7 +79,7 @@ const lifecycle: CliLifecycle = {
   async boxSizes(user, repo) { calls.push(['boxSizes', user.id, repo]); return next; },
   async createProject(user, input) { calls.push(['createProject', user.id, input]); return next; },
   async renameProject(user, id, name) { calls.push(['renameProject', user.id, id, name]); return next; },
-  async archiveProject(user, id) { calls.push(['archiveProject', user.id, id]); return next; },
+  async archiveProject(user, id, boxScope) { calls.push(['archiveProject', user.id, id, boxScope]); return next; },
   async createWorkstream(user, id, input) { calls.push(['createWorkstream', user.id, id, input]); return next; },
   async removeWorkstream(user, id, name, opts) { calls.push(['removeWorkstream', user.id, id, name, opts]); return next; },
   async retryClone(user, id, opts) { calls.push(['retryClone', user.id, id, ...(opts && Object.keys(opts).length ? [opts] : [])]); return next; },
@@ -120,12 +123,14 @@ describe('lifecycle routes', () => {
 
     next = ok(202, { box: { id: 'i-devbox' } });
     expect((await call('POST', '/boxes/i-devbox/stop', DEVICE)).status).toBe(202);
-    expect((await call('POST', '/boxes/i-devbox/stop', BOX, { force: true })).status).toBe(202);
+    // A box's own credential stops only a box it created (i-child), and its force is passed on as a box's.
+    expect((await call('POST', '/boxes/i-child/stop', BOX, { force: true })).status).toBe(202);
     expect((await call('POST', '/boxes/i-devbox/stop', DEVICE_ON_BOX, { force: true })).status).toBe(202);
     expect((await call('POST', '/boxes/i-devbox/start', DEVICE)).status).toBe(202);
+    expect((await call('POST', '/boxes/i-devbox/update', BOX)).status).toBe(202);
     expect((await call('POST', '/boxes/i-devbox/hibernate', DEVICE)).status).toBe(202);
     next = ok();
-    await call('PATCH', '/boxes/i-devbox/lifecycle', BOX, { idleHibernateHours: 1 });
+    await call('PATCH', '/boxes/i-devbox/lifecycle', DEVICE, { idleHibernateHours: 1 });
     await call('POST', '/boxes/i-devbox/rename', DEVICE, { name: ' heavy ' });
     await call('DELETE', '/boxes/i-devbox', DEVICE, { confirmed: true });
     await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'fix', agent: 'claude' });
@@ -136,16 +141,17 @@ describe('lifecycle routes', () => {
     expect(calls).toEqual([
       ['createBox', 'alice', { name: 'devbox' }, null],
       ['powerBox', 'alice', 'i-devbox', 'stop', { force: false, boxCredential: false }],
-      ['powerBox', 'alice', 'i-devbox', 'stop', { force: true, boxCredential: true }],
+      ['powerBox', 'alice', 'i-child', 'stop', { force: true, boxCredential: true }],
       ['powerBox', 'alice', 'i-devbox', 'stop', { force: true, boxCredential: true }],
       ['powerBox', 'alice', 'i-devbox', 'start', { force: false, boxCredential: false }],
+      ['updateBox', 'alice', 'i-devbox'],
       ['powerBox', 'alice', 'i-devbox', 'hibernate', { force: false, boxCredential: false }],
       ['setBoxLifecycle', 'alice', 'i-devbox', { idleHibernateHours: 1 }],
       ['renameBox', 'alice', 'i-devbox', 'heavy'],
       ['removeBox', 'alice', 'i-devbox', true],
       ['createProject', 'alice', { boxId: 'i-devbox', name: 'fix', agent: 'claude' }],
       ['renameProject', 'alice', 'p1', 'fix2'],
-      ['archiveProject', 'alice', 'p1'],
+      ['archiveProject', 'alice', 'p1', null],
       ['retryClone', 'alice', 'p1'],
     ]);
   });
@@ -232,6 +238,41 @@ describe('lifecycle routes', () => {
     const codex = await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'm', agent: 'codex', model: 'opus' });
     expect(codex.status).toBe(400);
     expect(await codex.json()).toMatchObject({ error: 'model is a Claude model; codex is not Claude Code' });
+    expect(calls).toEqual([]);
+  });
+
+  it('pass `effort` through as a word, and refuse one that is not a string', async () => {
+    await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'e', agent: 'claude-chat', effort: 'high' });
+    expect(calls).toEqual([['createProject', 'alice', { boxId: 'i-devbox', name: 'e', agent: 'claude-chat', effort: 'high' }]]);
+    calls.length = 0;
+    expect((await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'e', agent: 'claude-chat', effort: 5 })).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('pass a Codex `model` through for the chat, and refuse it for an agent pane or a malformed id', async () => {
+    await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'gpt', agent: 'claude-chat', model: 'codex:gpt-6.2-sol' });
+    expect(calls).toEqual([['createProject', 'alice', { boxId: 'i-devbox', name: 'gpt', agent: 'claude-chat', model: 'codex:gpt-6.2-sol' }]]);
+    calls.length = 0;
+    const pane = await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'gpt', agent: 'claude', model: 'codex:gpt-6.2-sol' });
+    expect(pane.status).toBe(400);
+    expect(await pane.json()).toMatchObject({ error: expect.stringMatching(/^a Codex model runs in the chat; use --agent claude-chat/) });
+    expect((await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'gpt', agent: 'claude-chat', model: 'codex:' })).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it('pass a Fireworks `model` through for an agent that runs on Fireworks, and refuse it for one that does not', async () => {
+    await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'k', agent: 'claude-chat', model: 'fireworks:kimi-k3' });
+    await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'd', agent: 'pi', model: 'fireworks' });
+    expect(calls).toEqual([
+      ['createProject', 'alice', { boxId: 'i-devbox', name: 'k', agent: 'claude-chat', model: 'fireworks:kimi-k3' }],
+      ['createProject', 'alice', { boxId: 'i-devbox', name: 'd', agent: 'pi', model: 'fireworks' }],
+    ]);
+    calls.length = 0;
+    const cursor = await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'c', agent: 'cursor', model: 'fireworks:kimi-k3' });
+    expect(cursor.status).toBe(400);
+    expect(await cursor.json()).toMatchObject({ error: expect.stringMatching(/^cursor cannot run on Fireworks/) });
+    const malformed = await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'c', agent: 'claude', model: 'fireworks:' });
+    expect(malformed.status).toBe(400);
     expect(calls).toEqual([]);
   });
 
@@ -325,6 +366,23 @@ describe('workstream routes', () => {
       expect((await call('POST', '/projects/p1/workstreams', DEVICE, { name: 'fix', chatSpace })).status).toBe(400);
       expect((await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'fix', agent: 'claude', chatSpace })).status).toBe(400);
     }
+    expect(calls).toEqual([]);
+  });
+
+  it('pass the termag project a checkout is of through, and refuse anything but an id', async () => {
+    next = ok(201, { project: { id: 'p2' } });
+    await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'fix', agent: 'claude-chat', userProjectId: ' up-1 ' });
+    expect(calls).toEqual([
+      ['createProject', 'alice', { boxId: 'i-devbox', name: 'fix', agent: 'claude-chat', userProjectId: 'up-1' }],
+    ]);
+    calls.length = 0;
+    for (const userProjectId of [7, '', '  ', null]) {
+      expect((await call('POST', '/projects', DEVICE, { boxId: 'i-devbox', name: 'fix', agent: 'claude', userProjectId })).status).toBe(400);
+    }
+    // A box's own credential can't file a checkout in one of the person's projects, and so reach its files.
+    const fromBox = await call('POST', '/projects', BOX, { boxId: 'i-devbox', name: 'fix', agent: 'claude-chat', userProjectId: 'up-1' });
+    expect(fromBox.status).toBe(403);
+    expect(await fromBox.json()).toMatchObject({ code: 'box_credential' });
     expect(calls).toEqual([]);
   });
 
@@ -520,42 +578,79 @@ describe('box credentials', () => {
     expect(calls).toEqual([['keepBoxRunning', 'alice', 'i-devbox']]);
   });
 
-  it('may create, start, stop, rename, and manage projects and their workstreams', async () => {
+  it('may create, start, rename, and create projects and workstreams on any of the owner\'s boxes', async () => {
     for (const [method, path, body] of [
       ['POST', '/boxes', { name: 'other' }],
       ['POST', '/boxes/i-other/rename', { name: 'renamed' }],
       ['POST', '/boxes/i-other/start', undefined],
-      ['POST', '/boxes/i-other/stop', undefined],
       ['POST', '/projects', { boxId: 'i-devbox', name: 'fix', agent: 'claude' }],
       ['POST', '/projects/p1/rename', { name: 'fix2' }],
-      ['POST', '/projects/p1/archive', undefined],
       ['POST', '/projects/p1/workstreams', { name: 'fix' }],
-      ['DELETE', '/projects/p1/workstreams/fix', undefined],
     ] as const) {
       expect((await call(method, path, BOX, body)).status, `${method} ${path}`).toBe(200);
     }
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(6);
     expect(calls[0]).toEqual(['createBox', 'alice', { name: 'other' }, 'i-devbox']);
   });
 
-  it('may terminate a box they created', async () => {
-    expect((await call('DELETE', '/boxes/i-child', BOX, { confirmed: true })).status).toBe(200);
-    expect(calls).toEqual([['removeBox', 'alice', 'i-child', true]]);
+  // Each of these stops, changes or removes a box or what runs on it.
+  // p-child is on i-child (which i-devbox created), p-own on i-devbox itself,
+  // p-other on i-other (which a person created).
+  const destructive = (box: string, project: string) => [
+    ['POST', `/boxes/${box}/stop`, undefined],
+    ['POST', `/boxes/${box}/hibernate`, undefined],
+    ['PATCH', `/boxes/${box}/lifecycle`, { idleHibernateHours: 1 }],
+    ['POST', `/boxes/${box}/resize`, { size: 'medium' }],
+    ['POST', `/boxes/${box}/disk`, { sizeGb: 200 }],
+    ['DELETE', `/boxes/${box}`, { confirmed: true }],
+    ['POST', `/projects/${project}/archive`, undefined],
+    ['DELETE', `/projects/${project}/workstreams/fix`, undefined],
+    ['DELETE', `/projects/${project}/workstreams/fix`, { force: true }],
+  ] as const;
+
+  it('may stop, change or remove a box they created, and archive or remove what is on it', async () => {
+    for (const [method, path, body] of destructive('i-child', 'p-child')) {
+      expect((await call(method, path, BOX, body)).status, `${method} ${path}`).toBe(200);
+    }
+    expect(calls.map(c => c[0])).toEqual([
+      'powerBox', 'powerBox', 'setBoxLifecycle', 'resizeBox', 'growBoxDisk', 'removeBox',
+      'archiveProject', 'removeWorkstream', 'removeWorkstream',
+    ]);
   });
 
-  it('may not terminate any other box, their own included', async () => {
-    for (const id of ['i-devbox', 'i-other', 'i-unknown']) {
-      const res = await call('DELETE', `/boxes/${id}`, BOX, { confirmed: true });
-      expect(res.status).toBe(403);
-      expect(await res.json()).toMatchObject({ code: 'forbidden', error: expect.stringContaining('termag login') });
+  // An automation's archive also archives its run checkouts; one on another box is out of a box
+  // credential's reach, so the archive is scoped to the project's box (routes/projects.ts boxScope).
+  it('archive a project on a box they created scoped to that box, so no checkout elsewhere goes with it', async () => {
+    expect((await call('POST', '/projects/p-child/archive', BOX)).status).toBe(200);
+    expect((await call('POST', '/projects/p-child/archive', DEVICE)).status).toBe(200);
+    expect(calls).toEqual([['archiveProject', 'alice', 'p-child', 'i-child'], ['archiveProject', 'alice', 'p-child', null]]);
+  });
+
+  it('may not stop, change or remove any other box, their own included, nor archive or remove what is on it', async () => {
+    for (const [box, project] of [['i-devbox', 'p-own'], ['i-other', 'p-other'], ['i-unknown', 'p-unknown']]) {
+      for (const [method, path, body] of destructive(box, project)) {
+        const res = await call(method, path, BOX, body);
+        expect(res.status, `${method} ${path}`).toBe(403);
+        expect(await res.json()).toMatchObject({ code: 'forbidden', error: expect.stringContaining('termag login') });
+      }
     }
     expect(calls).toEqual([]);
   });
 
-  it('may not terminate a parentless box with a token bound to no box', async () => {
-    const res = await call('DELETE', '/boxes/i-other', USER_AGENT, { confirmed: true });
-    expect(res.status).toBe(403);
+  it('may not stop, change or remove a parentless box with a token bound to no box', async () => {
+    for (const [method, path, body] of destructive('i-other', 'p-other')) {
+      expect((await call(method, path, USER_AGENT, body)).status, `${method} ${path}`).toBe(403);
+    }
     expect(calls).toEqual([]);
+  });
+
+  it('do not limit a sign-in: it may stop, change or remove any of its owner\'s boxes', async () => {
+    for (const [box, project] of [['i-devbox', 'p-own'], ['i-other', 'p-other'], ['i-child', 'p-child']]) {
+      for (const [method, path, body] of destructive(box, project)) {
+        expect((await call(method, path, DEVICE, body)).status, `${method} ${path}`).toBe(200);
+      }
+    }
+    expect(calls).toHaveLength(27);
   });
 
   it('may not stop, hibernate or remove a box that runs Claude Code cloud sessions; the owner signed in may', async () => {
@@ -565,15 +660,13 @@ describe('box credentials', () => {
       ['POST', '/boxes/i-child/hibernate', 'hibernate'],
       ['DELETE', '/boxes/i-child', 'rm'],
     ] as const) {
-      for (const token of [BOX, USER_AGENT]) {
-        if (method === 'DELETE' && token === USER_AGENT) continue; // the parent check refuses that one first
-        const res = await call(method, path, token, method === 'DELETE' ? { confirmed: true } : undefined);
-        expect(res.status, `${method} ${path}`).toBe(409);
-        expect(await res.json()).toEqual({
-          code: 'cloud_sessions',
-          error: expect.stringMatching(new RegExp(`^The box runs 2 Claude Code cloud sessions, .* run \\\`termag box ${verb}\\\` where you've run \\\`termag login\\\`$`)),
-        });
-      }
+      // A token bound to no box never gets this far: the parent check refuses it first (403).
+      const res = await call(method, path, BOX, method === 'DELETE' ? { confirmed: true } : undefined);
+      expect(res.status, `${method} ${path}`).toBe(409);
+      expect(await res.json()).toEqual({
+        code: 'cloud_sessions',
+        error: expect.stringMatching(new RegExp(`^The box runs 2 Claude Code cloud sessions, .* run \\\`termag box ${verb}\\\` where you've run \\\`termag login\\\`$`)),
+      });
     }
     expect(calls).toEqual([]);
     // Starting is fine, and so is the owner's own sign-in.

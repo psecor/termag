@@ -13,13 +13,14 @@ import type { SpaceRole } from '../../services/spaces/spaceAccess';
 import { ClaudeRunStopped } from '../executor';
 import {
   threadKey, sessionTitle, setSessionStatus, AgentReplyStream, agentRuns, claimThread,
-  threadHistory, threadOwnerOf, agentRunsAccepted, type AgentRunEntry,
+  threadHistory, threadOwnerOf, agentRunsAccepted, SUSPENDED_NOTE, type AgentRunEntry,
   claimThreadRun, renewThreadRun, releaseThreadRun, RUN_BEAT_MS, threadBindingOf,
   ReplyTagGate, stripTags, reactionName, type ReplyTags,
   addReaction, removeReaction, ackEmoji, choiceBlocks, splitMarkdown, STATUS_KEEPALIVE_MS,
   type StreamRecipient, postableText,
 } from '../agentSession';
 import { createRunTempDir, offerAttachments } from '../agentAttachments';
+import { slackUserSuspended } from '../access';
 import { capFor, capRefusal } from './caps';
 import { countingGate, streamBudget } from '../streamBudget';
 import type { ThreadScope } from './scope';
@@ -125,6 +126,17 @@ export async function runTurn(turn: AgentTurn, driver: TurnDriver): Promise<void
   // sees the thread busy instead of claiming it alongside.
   const run: AgentRunEntry = { controller, userId, keepAlive, finished, ...(spaceId && { spaceId }) };
   agentRuns.set(key, run);
+  // A suspension that landed before the run was registered found nothing to abort. A failed check
+  // releases the thread's reservation: the turn has not started, and nothing else would clear it.
+  try {
+    if (await slackUserSuspended(userId, client as never)) { run.stopReason = 'suspended'; controller.abort(); }
+  } catch (err) {
+    console.error('[AGENT] suspension re-check failed:', (err as Error).message);
+    agentRuns.delete(key);
+    settle();
+    await say({ text: ACCESS_CHECK_FAILED, thread_ts: threadTs });
+    return;
+  }
   if (!(await claimThreadRun(key))) {
     agentRuns.delete(key);
     settle();
@@ -204,9 +216,14 @@ export async function runTurn(turn: AgentTurn, driver: TurnDriver): Promise<void
       gate.end();
       await stopKeepalive();
       if (!(error instanceof ClaudeRunStopped)) console.error('[AGENT] turn failed:', error);
+      const suspended = error instanceof ClaudeRunStopped && run.stopReason === 'suspended';
+      // The thread a channel turn ends in is shared: it gets a plain stop, and only the requester hears why.
       const note = !(error instanceof ClaudeRunStopped)
         ? `**Error:** ${(error as Error).message}`
-        : run.stopReason === 'restart' ? RESTARTED : '_Stopped._';
+        : run.stopReason === 'restart' ? RESTARTED : suspended && !inChannel ? SUSPENDED_NOTE : '_Stopped._';
+      if (suspended && inChannel) {
+        await client.chat.postEphemeral({ channel: channelId, user: userId, thread_ts: threadTs, text: SUSPENDED_NOTE }).catch(() => {});
+      }
       await deliver(turn, stream, null, note);
       return;
     }
@@ -246,6 +263,7 @@ export async function runTurn(turn: AgentTurn, driver: TurnDriver): Promise<void
 
 const PROJECT_CHANGED = "_Your active project changed since this thread began, so I'm starting fresh here._";
 const CONTEXT_GONE = "_I don't have this thread's earlier conversation any more, so I'm starting fresh._";
+const ACCESS_CHECK_FAILED = "termag couldn't check your access just now. Try again in a minute.";
 const RESTARTED = '_termag is restarting, so I stopped. Send your message again in a moment and I will pick it up._';
 const STILL_FINISHING = "_I'm still finishing your last message in this thread from before termag restarted. Try again in a moment._";
 

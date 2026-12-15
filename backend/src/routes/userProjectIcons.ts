@@ -20,6 +20,9 @@ import { lastBestIcon, refreshForPicker } from '../services/projectIconRefresh';
 import { isRepoKey } from '../services/projectIconDetect';
 import { userProjectsEnabled } from '../services/userProjects';
 import { notifyWorkspaceChange } from '../services/workspaceEvents';
+import { boolVariation } from '../services/featureFlags';
+import { projectEmoji } from '../services/projectEmoji';
+import { asyncHandler } from '../middleware/errors';
 
 const DISABLED = { error: 'Projects are not on for you', code: 'user_projects_disabled' } as const;
 
@@ -41,6 +44,26 @@ export function candidateRepoKeys(raw: unknown): string[] | null {
 }
 
 export function mountProjectIconRoutes(router: Router): void {
+  const emojiEnabled: RequestHandler = async (req, res, next) => {
+    try {
+      if (!await userProjectsEnabled(req.user!) || !await boolVariation('project-icon-emoji-enabled', req.user!, false)) {
+        res.status(404).json({ code: 'project_icon_emoji_disabled', error: 'Emoji icons are not enabled' }); return;
+      }
+      next();
+    } catch { res.status(500).json({ error: 'Could not read emoji' }); }
+  };
+  router.get('/emoji', requireAuth, asyncHandler(emojiEnabled), asyncHandler(async (_req, res) => { res.json(await projectEmoji.list()); }));
+  router.get('/emoji/:name', requireAuth, asyncHandler(emojiEnabled), asyncHandler(async (req, res) => {
+    try { res.json({ src: await projectEmoji.image(String(req.params.name)) }); }
+    catch (err) { res.status(400).json({ error: (err as Error).message }); }
+  }));
+  router.post('/emoji/:name/import', requireAuth, asyncHandler(emojiEnabled), asyncHandler(async (req, res) => {
+    try {
+      const saved = await saveUpload(req.user!.id, await projectEmoji.bytes(String(req.params.name)));
+      if (!saved.ok) { res.status(400).json({ error: saved.error }); return; }
+      res.status(201).json({ id: saved.id, mimeType: saved.mimeType, src: await projectEmoji.image(String(req.params.name)), path: null });
+    } catch (err) { res.status(400).json({ error: (err as Error).message }); }
+  }));
   // Ahead of the body parser, so with the flag off an upload of any size answers as every other route does.
   const enabled: RequestHandler = async (req, res, next) => {
     try {
@@ -70,8 +93,9 @@ export function mountProjectIconRoutes(router: Router): void {
   const candidates: RequestHandler = async (req, res) => {
     try {
       if (!await userProjectsEnabled(req.user!)) { res.status(404).json(DISABLED); return; }
-      const keys = await projectRepoKeys(req.user!.id, String(req.params.id));
-      if (!keys) { res.status(404).json(PROJECT_NOT_FOUND); return; }
+      const found = await projectRepoKeys(req.user!.id, String(req.params.id));
+      if (!found.ok) { res.status(found.status).json(found.body); return; }
+      const keys = found.keys;
       await refreshForPicker(req.user!.id, keys);
       const view = await projectIconsFor(req.user!.id, String(req.params.id));
       if (!view) { res.status(404).json(PROJECT_NOT_FOUND); return; }
@@ -103,6 +127,9 @@ export function mountProjectIconRoutes(router: Router): void {
       if (!await userProjectsEnabled(req.user!)) { res.status(404).json(DISABLED); return; }
       const plan = planIconChoice(req.body);
       if (!plan.ok) { res.status(400).json({ error: plan.error, code: 'project_icon_invalid' }); return; }
+      if (plan.iconChoice === 'emoji' && !await boolVariation('project-icon-emoji-enabled', req.user!, false)) {
+        res.status(404).json({ error: 'Emoji icons are not enabled', code: 'project_icon_emoji_disabled' }); return;
+      }
       const result = await setProjectIcon(req.user!.id, String(req.params.id), plan);
       if (result.status === 200) notifyWorkspaceChange(req.user!.id, 'projects');
       res.status(result.status).json(result.body);
@@ -113,8 +140,8 @@ export function mountProjectIconRoutes(router: Router): void {
   };
 
   // A little over the limit, so an image just over it gets checkIcon's sentence rather than a bare 413.
-  router.post('/icons', requireAuth, enabled, express.raw({ type: UPLOAD_TYPES, limit: ICON_MAX_BYTES * 2 }), upload);
-  router.get('/icon-candidates', requireAuth, forRepos);
-  router.get('/:id/icons', requireAuth, candidates);
-  router.put('/:id/icon', requireAuth, choose);
+  router.post('/icons', requireAuth, asyncHandler(enabled), express.raw({ type: UPLOAD_TYPES, limit: ICON_MAX_BYTES * 2 }), asyncHandler(upload));
+  router.get('/icon-candidates', requireAuth, asyncHandler(forRepos));
+  router.get('/:id/icons', requireAuth, asyncHandler(candidates));
+  router.put('/:id/icon', requireAuth, asyncHandler(choose));
 }

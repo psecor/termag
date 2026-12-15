@@ -44,6 +44,14 @@ export const MAX_PANE_TAILS = 8;
 
 /** Lanes where a PR or branch wants something from its author. */
 export const ATTENTION_LANES = new Set(['needs_pr', 'checks', 'needs_my_review', 'ready_to_merge']);
+/**
+ * Unread parts whose rows can land in an ATTENTION_LANES lane, so `prsNeedingAttention`
+ * is a floor while one is missing: authored (checks, ready_to_merge), review
+ * (needs_my_review), branches (needs_pr), and merged_heads (a pushed branch whose merged
+ * coverage could not be checked is left out of needs_pr, so the count may be short). A
+ * missed merged search alone only costs merged rows.
+ */
+const ATTENTION_PARTS = new Set(['authored', 'review', 'branches', 'merged_heads']);
 // team_review is listed but not attention: a request only to a team is not the user's own to act on.
 const LISTED_LANES = new Set(['in_progress', 'needs_pr', 'checks', 'needs_approval', 'needs_my_review', 'team_review', 'ready_to_merge', 'merged_not_deployed']);
 const LANE_LABEL = new Map<string, string>(LANES.map(l => [l.id, l.label]));
@@ -86,7 +94,8 @@ export interface LedgerDeps {
   cloud: (userId: string, since: Date, until: Date) => Promise<LedgerCloudSession[]>;
   /** Orphaned spawns nobody adopted, whatever the window: they wait until someone does. */
   spawnOrphans?: (userId: string) => Promise<LedgerSpawnOrphan[]>;
-  prs: (userId: string) => Promise<PrRow[] | null>;
+  /** The pipeline's PR rows, and the parts GitHub did not answer (routes/prs.ts `incomplete`); null when not connected. */
+  prs: (userId: string) => Promise<{ rows: PrRow[]; incomplete: string[] } | null>;
   connected: (host: ProjectHost) => boolean;
   digest: (host: ProjectHost, cwd: string, since: string, until: string) => Promise<DigestReply>;
   paneTail: (userId: string, projectId: string, workstream: string) => Promise<string | null>;
@@ -171,7 +180,7 @@ export async function buildLedger(
   const worktimeDays = dayKeysTouched(since, until, worktimeTz);
   const utcDays = dayKeysTouched(since, until, 'UTC');
 
-  const [live, owned, worktime, tokenRows, visitRows, cloud, prRows, spawnOrphans] = await Promise.all([
+  const [live, owned, worktime, tokenRows, visitRows, cloud, prRead, spawnOrphans] = await Promise.all([
     deps.liveRows(user.id),
     deps.ownedProjects(user.id),
     deps.worktime(user.unixUsername, worktimeDays),
@@ -181,6 +190,8 @@ export async function buildLedger(
     opts.light ? Promise.resolve(null) : deps.prs(user.id),
     deps.spawnOrphans ? deps.spawnOrphans(user.id).catch(() => { notes.push('Orphaned spawned agents could not be read.'); return []; }) : Promise.resolve(undefined),
   ]);
+  const prRows = prRead?.rows ?? null;
+  const prIncomplete = prRead?.incomplete ?? [];
   const ownedById = new Map(owned.map(p => [p.id, p]));
   const now = deps.now();
   const patternSince = new Date(until.getTime() - PATTERN_DAYS * 24 * 60 * 60 * 1000);
@@ -237,6 +248,9 @@ export async function buildLedger(
   const prsBySession = new Map<string, LedgerPr[]>();
   const otherPrs: LedgerPr[] = [];
   if (prRows === null && !opts.light) notes.push('GitHub is not connected (or did not answer), so PR state is missing.');
+  // A search or the branch read did not answer: the rows are a partial read, not the whole list.
+  // totals.prsIncomplete marks the count a floor when one of those parts feeds an attention lane.
+  else if (prIncomplete.length) notes.push('GitHub did not answer for some of your pull requests, so the PR lanes and counts may be short.');
   for (const r of prRows ?? []) {
     if (!LISTED_LANES.has(r.lane)) continue;
     const pr = toLedgerPr(r);
@@ -377,6 +391,8 @@ export async function buildLedger(
 
   const offlineBoxes = new Set(agentRows.filter(r => !r.connected && r.access === 'owner').map(r => r.instanceId ?? 'legacy')).size;
   const allPrs = [...sessions.flatMap(s => s.prs), ...otherPrs];
+  // Only a part that feeds an attention lane makes the count a floor; a missed merged search cannot.
+  const prsIncomplete = prIncomplete.filter(p => ATTENTION_PARTS.has(p));
   const totals: LedgerTotals = {
     agentMs,
     humanMs,
@@ -385,6 +401,8 @@ export async function buildLedger(
     switches,
     waitingNow: agentRows.filter(r => r.connected && r.status === 'waiting').length,
     prsNeedingAttention: allPrs.filter(needsAttention).length,
+    // Kept with the totals, so the saved result says the count is a floor rather than an exact total.
+    ...(prsIncomplete.length ? { prsIncomplete } : {}),
     keptCheckouts: cloud.filter(c => c.kept).length,
     offlineBoxes,
   };
@@ -505,7 +523,7 @@ export const defaultLedgerDeps: LedgerDeps = {
   },
   prs: async userId => {
     const p = await pipelineForUser(userId);
-    return p ? p.lanes.flatMap(l => l.rows) : null;
+    return p ? { rows: p.lanes.flatMap(l => l.rows), incomplete: p.incomplete } : null;
   },
   connected: host => isProjectAgentConnected(host),
   digest: (host, cwd, since, until) => sendForProject(host, 'briefing-digest', { cwd, since, until }, DIGEST_TIMEOUT_MS),

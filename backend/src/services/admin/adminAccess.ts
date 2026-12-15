@@ -73,6 +73,17 @@ export async function syncAdminBootstrap(): Promise<{ promoted: number; demoted:
 const LAST_SEEN_INTERVAL_MS = 5 * 60 * 1000;
 const lastSeenWritten = new Map<string, number>();
 
+/** users.lastOktaSignInAt, throttled the same way: the latest request the ALB verified as this user. */
+const lastOktaWritten = new Map<string, number>();
+export function touchLastOktaSignIn(userId: string): void {
+  const now = Date.now();
+  if (now - (lastOktaWritten.get(userId) ?? 0) < LAST_SEEN_INTERVAL_MS) return;
+  lastOktaWritten.set(userId, now);
+  prisma.user.update({ where: { id: userId }, data: { lastOktaSignInAt: new Date(now) } }).catch(() => {
+    lastOktaWritten.delete(userId);
+  });
+}
+
 export function touchLastSeen(userId: string): void {
   const now = Date.now();
   const prev = lastSeenWritten.get(userId) ?? 0;

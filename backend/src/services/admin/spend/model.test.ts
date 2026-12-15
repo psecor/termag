@@ -19,7 +19,7 @@ const SAMPLE_POOLS: Array<Omit<Pool, 'id'>> = [
 
 const days = (from: string, n: number) => Array.from({ length: n }, (_, i) => new Date(Date.parse(`${from}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10));
 const tok = (userId: string, provider: string, date: string, t: Partial<TokenDay> = {}): TokenDay =>
-  ({ userId, provider, date, estimated: false, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, ...t });
+  ({ userId, provider, date, estimated: false, model: '', backend: '', input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0, ...t });
 const pools = (): Pool[] => SAMPLE_POOLS.map((p, i) => ({ ...p, id: `pool${i}` }));
 const users = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `u${i}`, name: `user${i}` }));
 
@@ -177,10 +177,76 @@ describe('computeSpend', () => {
     expect(r.unpriced).toEqual(['codex']);
   });
 
-  it('prices claude-cloud rows as claude', () => {
+  it("prices claude-cloud rows as claude, collapsed into claude's provider row", () => {
     const r = computeSpend(inputs({ tokens: [tok('u0', 'claude-cloud', '2026-10-02', { output: 1e6 })], pools: [] }));
-    expect(r.providers[0]).toMatchObject({ provider: 'claude-cloud', pricing: 'metered' });
+    expect(r.providers).toHaveLength(1);
+    expect(r.providers[0]).toMatchObject({ provider: 'claude', pricing: 'metered' });
     expect(r.providers[0].costUsd).toBeCloseTo(26, 1);
+  });
+
+  it('prices a cloud run model-less: its posted model is the run majority, not a rate', () => {
+    // A run posting model claude-opus-5-5 whose tokens are (say) mostly haiku's:
+    // the whole run prices at the blend, not at the posted model's row.
+    const r = computeSpend(inputs({ tokens: [tok('u0', 'claude-cloud', '2026-10-02', { model: 'claude-opus-5-5', output: 1e6 })], pools: [] }));
+    expect(r.providers[0].costUsd).toBeCloseTo(26, 1); // the 80/20 blend, not opus's 20
+  });
+
+  it('prices a model-named row at its exact price row, and splits the report by backend', () => {
+    const r = computeSpend(inputs({
+      tokens: [
+        tok('u0', 'claude', '2026-10-02', { model: 'claude-opus-5-5', backend: 'bedrock', output: 1e6 }),
+        tok('u0', 'claude', '2026-10-02', { model: 'claude-sonnet-5-5', backend: 'anthropic', output: 1e6 }),
+        tok('u1', 'claude', '2026-10-02', { model: 'accounts/fireworks/models/glm-5p3-flash', backend: 'fireworks', output: 1e6 }),
+        // A Bedrock id with its regional prefix prices at the bare model's row.
+        tok('u2', 'claude', '2026-10-02', { model: 'us.anthropic.claude-opus-5-5', backend: 'bedrock', output: 1e6 }),
+        // A model no row names falls back to the blend, not to unpriced.
+        tok('u3', 'claude', '2026-10-02', { model: 'claude-unlisted-9', backend: 'bedrock', output: 1e6 }),
+        // Fireworks tokens ride on the pi harness too, and price as fireworks all the same.
+        tok('u1', 'pi', '2026-10-02', { model: 'accounts/fireworks/models/glm-5p3-flash', backend: 'fireworks', output: 1e6 }),
+      ],
+    }));
+    const byProvider = Object.fromEntries(r.providers.map(p => [p.provider, p]));
+    // claude: opus + sonnet + opus (bare id) + the 80/20 blend (26) = $76; fireworks: 2 × $0.50.
+    expect(byProvider['claude'].costUsd).toBeCloseTo(76, 1);
+    expect(byProvider['fireworks'].costUsd).toBeCloseTo(1.0, 3);
+    // priceUsed names the price the costliest share was priced at — for
+    // fireworks, the exact model row (it used to be null, the blend lookup).
+    expect(byProvider['fireworks'].priceUsed?.model).toBe('accounts/fireworks/models/glm-5p3-flash');
+    const byBackend = Object.fromEntries(r.backends.map(b => [b.backend, b]));
+    expect(byBackend['bedrock'].costUsd).toBeCloseTo(20 + 20 + 26, 1);
+    expect(byBackend['anthropic'].costUsd).toBeCloseTo(10, 1);
+    expect(byBackend['fireworks'].costUsd).toBeCloseTo(1.0, 3);
+    expect(r.unpriced).toEqual([]);
+  });
+
+  it('reports priceUsed at the rate that priced the dominant usage, not a later rate', () => {
+    const prices = [
+      { provider: 'claude', model: 'claude-opus-5-5', effectiveFrom: '2026-01-01', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      // An opus rate cut effective after the window's usage: it must not report itself.
+      { provider: 'claude', model: 'claude-opus-5-5', effectiveFrom: '2026-10-20', input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1 },
+    ];
+    // All usage on 2026-10-02, at the pre-cut row: $20/M out.
+    const r = computeSpend(inputs({ prices, tokens: [tok('u0', 'claude', '2026-10-02', { model: 'claude-opus-5-5', backend: 'bedrock', output: 1e6 })] }));
+    expect(r.providers[0].costUsd).toBeCloseTo(20, 1);
+    expect(r.providers[0].priceUsed?.output).toBe(20);
+  });
+
+  it('picks the price of the model-day that cost most across users, not one user row', () => {
+    const prices = [
+      { provider: 'claude', model: 'claude-opus-5-5', effectiveFrom: '2026-01-01', input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+      { provider: 'claude', model: 'claude-opus-5-5', effectiveFrom: '2026-10-20', input: 4, output: 10, cacheRead: 0.2, cacheWrite: 5 },
+    ];
+    // Oct 1: two users × $20 = $40 at the old rate. Oct 2: one user × $30 at
+    // the new rate. The costliest model-day is Oct 1: its rate is reported.
+    const r = computeSpend(inputs({
+      prices,
+      tokens: [
+        tok('u0', 'claude', '2026-10-01', { model: 'claude-opus-5-5', backend: 'bedrock', output: 1e6 }),
+        tok('u1', 'claude', '2026-10-01', { model: 'claude-opus-5-5', backend: 'bedrock', output: 1e6 }),
+        tok('u2', 'claude', '2026-10-21', { model: 'claude-opus-5-5', backend: 'bedrock', output: 3e6 }),
+      ],
+    }));
+    expect(r.providers[0].priceUsed?.output).toBe(20);
   });
 
   it('reports cache savings and $/M without cache reads', () => {
@@ -206,6 +272,26 @@ describe('spendTrend', () => {
     expect(w.map(x => [x.week, x.days])).toEqual([['2026-09-28', 4], ['2026-10-05', 7], ['2026-10-12', 3]]);
     expect(w[1].metered.claude).toBeCloseTo(26, 1);
     expect(w[1].pools['Inference box']).toBeCloseTo(50_000 * 7 / 365, 0);
+  });
+  it('carries each week\'s per-backend tokens and rate for the $/M trend', () => {
+    const tokens = [
+      { ...tok('u0', 'claude', '2026-10-06', { output: 1e6 }), model: 'claude-opus-5-5', backend: 'bedrock' },
+      { ...tok('u0', 'pi', '2026-10-06', { output: 2e6 }), model: 'accounts/fireworks/models/kimi-k3', backend: 'fireworks' },
+      { ...tok('u1', 'claude', '2026-10-06', { output: 3e6 }), model: '', backend: '' }, // no backend recorded
+    ];
+    const w = spendTrend({ days: days('2026-10-05', 7), tokens, prices: DEFAULT_PRICES, pools: pools(), config: DEFAULT_CONFIG, users: users(60) });
+    expect(Object.keys(w[0].backends).sort()).toEqual(['', 'bedrock', 'fireworks']);
+    expect(w[0].backends['bedrock']).toEqual({ tokens: 1e6, usdPerM: 20 });
+    expect(w[0].backends['fireworks'].usdPerM).toBeCloseTo(15, 0);
+    // The rate is the week's exact cost over tokens, not the 2-decimal report
+    // cost: 60 output tokens at Haiku's $0.50/M price $0.00003, which round2
+    // would call $0.00.
+    const wSmall = spendTrend({ days: days('2026-10-05', 7), tokens: [{ ...tok('u0', 'claude', '2026-10-06', { output: 60 }), model: 'claude-haiku-5-5', backend: 'bedrock' }], prices: DEFAULT_PRICES, pools: pools(), config: DEFAULT_CONFIG, users: users(60) });
+    expect(wSmall[0].backends['bedrock']!.usdPerM).toBeGreaterThan(0);
+    expect(wSmall[0].backends['bedrock']!.usdPerM).toBeCloseTo(0.5, 3);
+    // A week with no tokens for a backend omits it, so the line gaps.
+    const w2 = spendTrend({ days: days('2026-10-12', 7), tokens: [], prices: DEFAULT_PRICES, pools: pools(), config: DEFAULT_CONFIG, users: users(60) });
+    expect(w2[0].backends).toEqual({});
   });
 });
 

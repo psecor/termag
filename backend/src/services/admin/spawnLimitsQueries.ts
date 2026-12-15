@@ -45,7 +45,7 @@ export function limitOverrides(limits: SpawnLimits, defaults: SpawnLimits = DEFA
 
 export async function spawnLimitsReport(now: number = Date.now()): Promise<SpawnLimitsReport> {
   const users = await prisma.user.findMany({
-    select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+    select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
   });
   const since30d = new Date(now - ACTIVE_DAYS * 24 * HOUR_MS);
   const [last30d, lastHour, running] = await Promise.all([

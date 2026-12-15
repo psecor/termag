@@ -6,6 +6,7 @@ import { getAllStatuses } from '../services/status';
 import { statusKey } from '../services/statusKey';
 import { providerForSource } from '../providers/registry';
 import { LISTED_PROJECT_KINDS } from '../services/projectKind';
+import { asyncHandler } from '../middleware/errors';
 
 
 export function visitsRouter(): Router {
@@ -245,9 +246,9 @@ export function visitsRouter(): Router {
     });
   };
 
-  router.post('/', requireAuth, record);
-  router.get('/stats', requireAuth, stats);
-  router.get('/recent', requireAuth, recent);
+  router.post('/', requireAuth, asyncHandler(record));
+  router.get('/stats', requireAuth, asyncHandler(stats));
+  router.get('/recent', requireAuth, asyncHandler(recent));
 
   return router;
 }

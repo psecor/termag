@@ -30,6 +30,7 @@ import {
   type BrowserAttachOptions,
   type ProjectHost,
 } from '../services/agentRegistry';
+import { checkoutNameOf } from '../services/checkoutOf';
 import { projectDirUnder, resolveProjectRoot } from '../services/projectPaths';
 import {
   BROWSER_PANE_CHROMIUM_FLAG,
@@ -96,6 +97,8 @@ export interface BrowserWsDeps {
   closeStream(streamId: string): void;
   /** Which web apps listen on the box; `cwd` is the project's directory there, for a dev-stack hint. */
   suggest(host: ProjectHost, cwd: string | null): Promise<BrowserSuggestion[]>;
+  /** The checkout a session runs in (services/checkoutOf.ts): a Restart's continuation's is its source's. Absent: its own. */
+  checkoutOf?(projectId: string, workstream: string): Promise<string>;
   /** browser-pane-chromium-enabled for the project's owner and box. */
   chromiumEnabled(owner: User, box: Instance | null): Promise<boolean>;
   /**
@@ -125,6 +128,7 @@ export const defaultBrowserWsDeps: BrowserWsDeps = {
     return { id: p.id, name: p.name, userId: p.userId, ownerUnixUsername: p.user.unixUsername, instanceId: p.instanceId, setupStatus: p.setupStatus, instance };
   },
   findUser: (userId) => prisma.user.findUnique({ where: { id: userId } }),
+  checkoutOf: checkoutNameOf,
   async hasShare(projectId, userId) {
     const share = await prisma.projectShare.findUnique({ where: { projectId_userId: { projectId, userId } } });
     return share !== null;
@@ -264,7 +268,7 @@ export async function handleBrowserPaneSocket(
   const capabilities = deps.agentCapabilities(host);
   const keptProfiles = agentSupportsKeptProfiles(capabilities);
   // Where the project's files live on the box, for the suggestion scan's dev-stack hint.
-  const cwd = projectDirUnder(resolveProjectRoot({ ownerUnixUser: project.ownerUnixUsername, hostHome: project.instance?.hostHome }), project.name, request.workstream);
+  const cwd = projectDirUnder(resolveProjectRoot({ ownerUnixUser: project.ownerUnixUsername, hostHome: project.instance?.hostHome }), project.name, deps.checkoutOf ? await deps.checkoutOf(project.id, request.workstream) : request.workstream);
   const openShare = await ownSharePage(deps, url, project.id, request.workstream);
   // The share's app is resolved against the share's checkout (seam 1), which
   // for a 4d share isn't this workstream's directory; suggestions keep `cwd`.

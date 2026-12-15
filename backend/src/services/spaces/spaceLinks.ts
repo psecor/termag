@@ -25,7 +25,7 @@ export function spaceFileLinkPath(basePath: string, space: string, path: string)
  * link to a folder goes (routes/spaceFiles.ts).
  */
 export function spaceFolderPagePath(basePath: string, space: string, dir: string): string {
-  return `${basePath}/chat/files/${encodeURIComponent(space)}?dir=${encodeURIComponent(dir)}`;
+  return `${basePath}/files/${encodeURIComponent(space)}?dir=${encodeURIComponent(dir)}`;
 }
 
 /**

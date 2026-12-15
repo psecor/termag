@@ -102,6 +102,8 @@ describe('commitState, hooks and clients', () => {
     expect(clientFromHeaders('web/0123456789ab', undefined)).toEqual({ kind: 'web', version: '0123456789ab' });
     expect(clientFromHeaders('mobile/unknown', undefined)).toEqual({ kind: 'mobile', version: 'unknown' });
     expect(clientFromHeaders(undefined, 'termag-cli/0.1.0')).toEqual({ kind: 'cli', version: '0.1.0' });
+    // The Go build is its own kind: its count over cli/ and cli-go/ always runs ahead of Node's.
+    expect(clientFromHeaders(undefined, 'termag-cli-go/0.1.224+898c3796')).toEqual({ kind: 'cli-go', version: '0.1.224+898c3796' });
     expect(clientFromHeaders(undefined, 'termag-tui/0.1.0 node/24')).toEqual({ kind: 'tui', version: '0.1.0' });
     expect(clientFromHeaders(undefined, 'metaterm/0.2.0')).toEqual({ kind: 'metaterm', version: '0.2.0' });
     expect(clientFromHeaders('web/<script>', 'Mozilla/5.0')).toBeNull();

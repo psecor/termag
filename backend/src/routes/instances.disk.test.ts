@@ -25,7 +25,7 @@ vi.mock('../db', () => ({
   } },
 }));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
 vi.mock('../services/boxProvisioner', () => ({ provisionBox: vi.fn(), terminateBox: vi.fn(), isBoxProvisioningConfigured: () => true }));
 vi.mock('../services/warmPool', () => ({ poolSpecHashOrNull: vi.fn(), reconcileWarmPool: vi.fn() }));
 const agent = vi.hoisted(() => ({ capabilities: ['disk-grow-v1'] as string[] | null }));

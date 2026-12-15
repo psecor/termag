@@ -18,6 +18,8 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { boolVariation } from './featureFlags';
 import type { FlagUser } from './featureFlags';
+import { CREATOR_ROLE, syncCreatorMembers } from './projectMemberRows';
+import { lockProject, memberOf, nameFor, ownedProject, roleSelect } from './projectAccess';
 import { MULTI_REPO_MAX, suggestRepoName } from './projectRepos';
 import { parseRepoUrl, repoKey } from './projectTemplates';
 import { isBranchName } from './repoCreate';
@@ -224,10 +226,22 @@ export function findUserProjectForRepoSet<T extends UserProjectForLookup>(projec
   return oldest(live.filter(p => p.formerRepoSetKeys.includes(setKey)));
 }
 
+/**
+ * The project a person's checkout of a repo set joins when nothing names one
+ * (the team-projects design §3): their personal project for the set first,
+ * then a team project they're a member of with it (`team`), as
+ * `findUserProjectForRepoSet` picks within each.
+ */
+export function findProjectForCheckout<T extends UserProjectForLookup & { team?: boolean }>(projects: readonly T[], setKey: string): T | null {
+  return findUserProjectForRepoSet(projects.filter(p => !p.team), setKey) ?? findUserProjectForRepoSet(projects.filter(p => p.team), setKey);
+}
+
 /** What the plan reads of a project: the lookup's fields and its name. */
 export interface UserProjectForPlan extends UserProjectForLookup {
   name: string;
   nameKey: string;
+  /** A team project they're a member of, or one they don't own: found after their personal ones, and its name isn't theirs. */
+  team?: boolean;
 }
 
 /** What the backfill does with one group of checkouts. */
@@ -242,14 +256,18 @@ export interface PlanEntry {
 
 /**
  * What `ensureUserProjects` does with a person's checkouts that have no
- * project: each group joins the person's project for its set, or gets a new
+ * project: each group joins the person's project for its set (their personal
+ * one first, then a team project they're in: findProjectForCheckout), or gets a new
  * one, named from its repositories (" 2" on a clash with any of their names,
  * archived included). The dry run prints this; the backfill writes it.
  */
-export function planUserProjects(checkouts: readonly CheckoutForGrouping[], projects: readonly UserProjectForPlan[]): PlanEntry[] {
-  const taken = new Set(projects.map(p => p.nameKey));
+export function planUserProjects(
+  checkouts: readonly CheckoutForGrouping[], projects: readonly UserProjectForPlan[], memberNameKeys: Iterable<string> = [],
+): PlanEntry[] {
+  // Their names for team projects count too: a member row's (userId, nameKey) is unique with their own projects'.
+  const taken = new Set([...projects.filter(p => !p.team).map(p => p.nameKey), ...memberNameKeys]);
   return groupCheckouts(checkouts).map(group => {
-    const found = findUserProjectForRepoSet(projects, group.repoSetKey);
+    const found = findProjectForCheckout(projects, group.repoSetKey);
     if (found) return { ...group, existing: { id: found.id, name: found.name }, name: found.name };
     const name = uniqueProjectName(baseProjectName(group.repos.map(r => r.name)), taken);
     taken.add(projectNameKey(name));
@@ -372,6 +390,18 @@ export function grownRepoSetKeys(project: { repoSetKey: string; formerRepoSetKey
 }
 
 /**
+ * The project's keys once a repository is removed: its new set (possibly none), and the set it had kept among
+ * its former ones (never the empty set, and each once), so a checkout still on the old set finds it.
+ */
+export function shrunkRepoSetKeys(project: { repoSetKey: string; formerRepoSetKeys: readonly string[] }, removedKey: string): { repoSetKey: string; formerRepoSetKeys: string[] } {
+  const repoSetKey = repoSetKeyOf(project.repoSetKey.split(',').filter(k => k && k !== removedKey));
+  const former = project.repoSetKey === '' || project.formerRepoSetKeys.includes(project.repoSetKey)
+    ? [...project.formerRepoSetKeys]
+    : [...project.formerRepoSetKeys, project.repoSetKey];
+  return { repoSetKey, formerRepoSetKeys: former.filter(k => k !== repoSetKey) };
+}
+
+/**
  * The clone URLs a create asks for (POST /api/projects): `repos` for a
  * workspace, else `repoUrl`, else none. Null for a `repos` that isn't a list,
  * which the create refuses (400) rather than read.
@@ -395,16 +425,39 @@ export function userProjectsEnabled(user: FlagUser): Promise<boolean> {
   return boolVariation('user-projects-enabled', user, false);
 }
 
-type Tx = Prisma.TransactionClient;
+export type Tx = Prisma.TransactionClient;
 
-const CHECKOUT_SELECT = {
+export const CHECKOUT_SELECT = {
   id: true, kind: true, layout: true, repoUrl: true, repoDefaultBranch: true, lastActiveAt: true, createdAt: true,
   repos: { select: { url: true, defaultBranch: true, position: true } },
 } as const;
 
-const PROJECT_SELECT = {
+export const PROJECT_SELECT = {
   id: true, name: true, nameKey: true, repoSetKey: true, formerRepoSetKeys: true, archivedAt: true, createdAt: true,
 } as const;
+
+/**
+ * The projects a person's checkouts can join: every one they can reach
+ * (`memberOf`), each marked `team` unless it's their own personal project, with
+ * the person's name for it.
+ */
+export async function projectsForLookup(tx: Tx | typeof prisma, userId: string): Promise<Array<UserProjectForPlan & { createdAt: Date; team: boolean }>> {
+  const rows = await tx.userProject.findMany({ where: memberOf(userId), select: { ...PROJECT_SELECT, teamAt: true, ...roleSelect(userId) } });
+  return rows.map(r => ({
+    id: r.id, name: nameFor(r), nameKey: r.nameKey, repoSetKey: r.repoSetKey, formerRepoSetKeys: r.formerRepoSetKeys,
+    archivedAt: r.archivedAt, createdAt: r.createdAt, team: r.teamAt !== null || r.userId !== userId,
+  }));
+}
+
+/** Every project name a person holds: their names for the projects they're a member of, and every project they made, left ones included. */
+export async function memberNameKeysOf(tx: Tx, userId: string): Promise<string[]> {
+  const [members, made] = await Promise.all([
+    tx.userProjectMember.findMany({ where: { userId }, select: { nameKey: true } }),
+    // A project they made holds its name under them (`(userId, nameKey)`) even once they've left it, or call it something else.
+    tx.userProject.findMany({ where: { userId }, select: { nameKey: true } }),
+  ]);
+  return [...members, ...made].map(m => m.nameKey);
+}
 
 /** A person's checkouts that should have a project and don't. */
 function unattachedWhere(userId: string): Prisma.ProjectWhereInput {
@@ -415,11 +468,20 @@ async function lockUser(tx: Tx, userId: string): Promise<void> {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`user-projects:${userId}`}))`;
 }
 
-async function createUserProject(tx: Tx, userId: string, entry: { name: string; repoSetKey: string; repos: RepoSetEntry[] }, origin: 'backfill' | 'checkout' | 'person') {
+/**
+ * A new project, with its creator's owner member row (services/projectMembers.ts).
+ * Under the person's lock (every caller holds it): their creator rows are first
+ * brought back to their projects' names, so one an older process's rename left
+ * behind can't hold the name this one takes.
+ */
+export async function createUserProject(tx: Tx, userId: string, entry: { name: string; repoSetKey: string; repos: RepoSetEntry[] }, origin: 'backfill' | 'checkout' | 'person') {
+  const nameKey = projectNameKey(entry.name);
+  await syncCreatorMembers(tx, userId);
   return tx.userProject.create({
     data: {
-      userId, name: entry.name, nameKey: projectNameKey(entry.name), repoSetKey: entry.repoSetKey, origin,
+      userId, name: entry.name, nameKey, repoSetKey: entry.repoSetKey, origin,
       repos: { create: entry.repos.map((r, position) => ({ repoKey: r.repoKey, url: r.url, defaultBranch: r.defaultBranch, position })) },
+      members: { create: { userId, role: CREATOR_ROLE, name: entry.name, nameKey, addedById: userId } },
     },
     select: PROJECT_SELECT,
   });
@@ -431,7 +493,7 @@ async function createUserProject(tx: Tx, userId: string, entry: { name: string; 
  * archived-name answer and its rename-aside read it). `onlyUnattached` leaves a
  * checkout another write attached first alone.
  */
-async function setUserProject(tx: Tx, checkoutIds: string[], userProjectId: string, onlyUnattached: boolean): Promise<number> {
+export async function setUserProject(tx: Tx, checkoutIds: string[], userProjectId: string, onlyUnattached: boolean): Promise<number> {
   if (checkoutIds.length === 0) return 0;
   return onlyUnattached
     ? tx.$executeRaw`UPDATE "projects" SET "userProjectId" = ${userProjectId} WHERE "id" = ANY(${checkoutIds}) AND "userProjectId" IS NULL`
@@ -452,12 +514,13 @@ export async function ensureUserProjects(userId: string): Promise<{ attached: nu
   if (!await prisma.project.findFirst({ where: unattachedWhere(userId), select: { id: true } })) return none;
   return prisma.$transaction(async tx => {
     await lockUser(tx, userId);
+    await syncCreatorMembers(tx, userId);
     const checkouts = await tx.project.findMany({ where: unattachedWhere(userId), select: CHECKOUT_SELECT });
     if (checkouts.length === 0) return none;
-    const projects = await tx.userProject.findMany({ where: { userId }, select: PROJECT_SELECT });
+    const projects = await projectsForLookup(tx, userId);
     let attached = 0;
     let created = 0;
-    for (const entry of planUserProjects(checkouts, projects)) {
+    for (const entry of planUserProjects(checkouts, projects, await memberNameKeysOf(tx, userId))) {
       let id = entry.existing?.id;
       if (!id) {
         id = (await createUserProject(tx, userId, entry, 'backfill')).id;
@@ -471,7 +534,7 @@ export async function ensureUserProjects(userId: string): Promise<{ attached: nu
 
 /**
  * The project a create that names one may use (POST /api/projects with
- * `userProjectId`): the caller's own, unarchived, with exactly the repo set
+ * `userProjectId`): one the caller is a member of (any role), unarchived, with exactly the repo set
  * the create asks for. Answers the refusal otherwise (404, or 409
  * `user_project_archived` / `user_project_repos_mismatch`).
  */
@@ -481,8 +544,9 @@ export async function checkRequestedUserProject(
   if (typeof requested !== 'string' || requested === '') {
     return { ok: false, status: 400, code: 'user_project_invalid', error: 'userProjectId must be a project id' };
   }
-  const project = await prisma.userProject.findFirst({ where: { id: requested, userId }, select: { archivedAt: true, repoSetKey: true } });
-  const refusal = requestedProjectRefusal(project, repoSetKeyForUrls(repoUrls));
+  // Any member may: a viewer makes their own checkout of a team project.
+  const reach = await ownedProject(userId, requested, 'viewer');
+  const refusal = requestedProjectRefusal(reach.ok ? reach.project : null, repoSetKeyForUrls(repoUrls));
   return refusal ? { ok: false, ...refusal } : { ok: true, id: requested };
 }
 
@@ -496,11 +560,19 @@ export async function createPersonUserProject(
   userId: string, project: NewUserProject,
 ): Promise<{ ok: true; id: string } | { ok: false; taken: { id: string; name: string; archived: boolean } }> {
   const nameKey = projectNameKey(project.name);
-  const clash = (tx: Tx | typeof prisma) => tx.userProject.findFirst({ where: { userId, nameKey }, select: { id: true, name: true, archivedAt: true } });
+  // The person's own projects, and the team projects they're a member of under that name (their member row's).
+  const clash = async (tx: Tx | typeof prisma) => {
+    const own = await tx.userProject.findFirst({ where: { userId, nameKey }, select: { id: true, name: true, archivedAt: true } });
+    if (own) return own;
+    const member = await tx.userProjectMember.findFirst({ where: { userId, nameKey }, select: { name: true, userProject: { select: { id: true, archivedAt: true } } } });
+    return member ? { id: member.userProject.id, name: member.name, archivedAt: member.userProject.archivedAt } : null;
+  };
   const taken = (row: { id: string; name: string; archivedAt: Date | null }) => ({ ok: false as const, taken: { id: row.id, name: row.name, archived: row.archivedAt !== null } });
   try {
     return await prisma.$transaction(async tx => {
       await lockUser(tx, userId);
+      // A creator row an older orchestrator's rename left behind would hold a name its project no longer has.
+      await syncCreatorMembers(tx, userId);
       const existing = await clash(tx);
       if (existing) return taken(existing);
       return { ok: true as const, id: (await createUserProject(tx, userId, project, 'person')).id };
@@ -515,6 +587,22 @@ export async function createPersonUserProject(
 }
 
 /**
+ * A change to a project's repositories, by an editor or an owner: the
+ * project's lock, then its creator's and every member's, sorted (each one's
+ * checkouts find it by its sets under their own lock, attachCheckout). 404
+ * when the caller isn't a member, 403 for a viewer.
+ */
+async function lockForRepos(tx: Tx, userId: string, projectId: string): Promise<{ ok: true } | { ok: false; status: 403 | 404; code: string; error: string }> {
+  await lockProject(tx, projectId);
+  const project = await tx.userProject.findUnique({ where: { id: projectId }, select: { userId: true, members: { select: { userId: true } } } });
+  if (project) {
+    for (const person of [...new Set([project.userId, ...project.members.map(m => m.userId)])].sort()) await lockUser(tx, person);
+  }
+  const reach = await ownedProject(userId, projectId, 'editor', tx);
+  return reach.ok ? { ok: true } : reach;
+}
+
+/**
  * Add a repository to one of the person's projects (POST /api/user-projects/:id/repos),
  * under the record's lock: its new checkouts clone it; the ones it has keep
  * what they cloned, and a create on the old set still finds it (its former
@@ -522,14 +610,14 @@ export async function createPersonUserProject(
  */
 export async function addUserProjectRepo(
   userId: string, projectId: string, body: unknown, maxRepos = MULTI_REPO_MAX,
-): Promise<{ ok: true } | { ok: false; status: 400 | 404 | 409; code: string; error: string }> {
+): Promise<{ ok: true } | { ok: false; status: 400 | 403 | 404 | 409; code: string; error: string }> {
   return prisma.$transaction(async tx => {
-    await lockUser(tx, userId);
-    const project = await tx.userProject.findFirst({
-      where: { id: projectId, userId },
+    const reach = await lockForRepos(tx, userId, projectId);
+    if (!reach.ok) return reach;
+    const project = await tx.userProject.findUniqueOrThrow({
+      where: { id: projectId },
       select: { id: true, archivedAt: true, repoSetKey: true, formerRepoSetKeys: true, repos: { select: { repoKey: true, url: true, position: true } } },
     });
-    if (!project) return { ok: false as const, status: 404 as const, code: 'user_project_not_found', error: 'No such project' };
     if (project.archivedAt) return { ok: false as const, status: 409 as const, code: 'user_project_archived', error: 'That project is archived' };
     const plan = planAddedUserProjectRepo(project.repos, body, maxRepos);
     if (!plan.ok) return plan;
@@ -543,38 +631,74 @@ export async function addUserProjectRepo(
 }
 
 /**
+ * Remove a repository from one of the person's projects (DELETE /api/user-projects/:id/repos/:owner/:name),
+ * under the record's lock: its new checkouts don't clone it; the ones it has keep what they cloned, and a
+ * create on the old set still finds it (its former sets). The last one may go: the project then has none.
+ * 404 when it isn't theirs or hasn't that repository, 409 for an archived one.
+ */
+export async function removeUserProjectRepo(
+  userId: string, projectId: string, repoKey: string,
+): Promise<{ ok: true } | { ok: false; status: 403 | 404 | 409; code: string; error: string }> {
+  const key = repoKey.toLowerCase();
+  return prisma.$transaction(async tx => {
+    const reach = await lockForRepos(tx, userId, projectId);
+    if (!reach.ok) return reach;
+    const project = await tx.userProject.findUniqueOrThrow({
+      where: { id: projectId },
+      select: { id: true, archivedAt: true, repoSetKey: true, formerRepoSetKeys: true, repos: { select: { id: true, repoKey: true } } },
+    });
+    if (project.archivedAt) return { ok: false as const, status: 409 as const, code: 'user_project_archived', error: 'That project is archived' };
+    const repo = project.repos.find(r => r.repoKey === key);
+    if (!repo) return { ok: false as const, status: 404 as const, code: 'user_project_repo_not_found', error: `${repoKey} isn't in that project` };
+    await tx.userProjectRepo.delete({ where: { id: repo.id } });
+    await tx.userProject.update({ where: { id: project.id }, data: shrunkRepoSetKeys(project, key) });
+    return { ok: true as const };
+  }, TX_OPTIONS);
+}
+
+/**
  * A checkout just made (or un-archived) joins its project: the one the create
- * named, when it is still the caller's and on the checkout's set, or on the
+ * named, when the caller is still a member and it is on the checkout's set, or on the
  * set the create checked it against (`checkedSetKey`) when a repository was
  * added to it meanwhile; else the one it already has; else the person's
  * project for its set (the lookup), made now (`origin: checkout`) when there
- * is none. Answers the project's id, or null for a checkout of a kind that has none.
+ * is none (their personal project for the set first, then a team project
+ * they're in: findProjectForCheckout). Answers the project's id, or null for a
+ * checkout of a kind that has none.
  */
 export async function attachCheckout(userId: string, checkoutId: string, requestedId: string | null = null, checkedSetKey: string | null = null): Promise<string | null> {
   return prisma.$transaction(async tx => {
+    // A pick may bring an archived project back (below): under its lock, taken before the person's
+    // as everywhere, so a sweep archiving its members' checkouts (routes/userProjectWrites.ts) waits.
+    if (requestedId) await lockProject(tx, requestedId);
     await lockUser(tx, userId);
+    await syncCreatorMembers(tx, userId);
     const checkout = await tx.project.findFirst({
       where: { id: checkoutId, userId }, select: { ...CHECKOUT_SELECT, userProjectId: true },
     });
     if (!checkout || !qualifiesForUserProject(checkout)) return null;
     const setKey = checkoutRepoSetKey(checkout);
-    const projects = await tx.userProject.findMany({ where: { userId }, select: PROJECT_SELECT });
+    // Every project they can reach: an explicit pick (New session's project chip) wins, a team project's included.
+    const projects = await projectsForLookup(tx, userId);
     const requested = requestedId ? projects.find(p => p.id === requestedId) ?? null : null;
     // On the project's set, or on the set the create checked it against (`checkedSetKey`,
     // checkRequestedUserProject) when a repository was added to it since (addUserProjectRepo), the
     // empty set included: still the person's choice, never another project's that holds the old set.
     const fits = !!requested && (!requestedProjectRefusal({ ...requested, archivedAt: null }, setKey)
       || (checkedSetKey !== null && checkedSetKey === setKey));
-    if (requested && fits) {
-      // Archived since the create checked it (checkRequestedUserProject), by an archive that ran
-      // meanwhile (routes/userProjectWrites.ts): the session the person asked for there is live
-      // now, so the project is too, rather than its checkout joining another one.
-      if (requested.archivedAt) await tx.userProject.update({ where: { id: requested.id }, data: { archivedAt: null } });
+    // Archived since the create checked it (checkRequestedUserProject), by an archive that ran
+    // meanwhile (routes/userProjectWrites.ts): the session the person asked for there is live now,
+    // so the project is too, rather than its checkout joining another one. Only an owner's pick
+    // does that for a team project, as only an owner archives one; anyone else's checkout joins
+    // their project for its set (below) instead of an archived one that would archive it.
+    const revives = !!requested?.archivedAt && (!requested.team || (await ownedProject(userId, requested.id, 'owner', tx)).ok);
+    if (requested && fits && (!requested.archivedAt || revives)) {
+      if (revives) await tx.userProject.update({ where: { id: requested.id }, data: { archivedAt: null } });
       await setUserProject(tx, [checkout.id], requested.id, false);
       return requested.id;
     }
     if (checkout.userProjectId) return checkout.userProjectId;
-    const [entry] = planUserProjects([checkout], projects);
+    const [entry] = planUserProjects([checkout], projects, await memberNameKeysOf(tx, userId));
     const id = entry.existing?.id ?? (await createUserProject(tx, userId, entry, 'checkout')).id;
     await setUserProject(tx, [checkout.id], id, true);
     return id;

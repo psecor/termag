@@ -23,6 +23,13 @@ const hostRows = [
 ];
 // Runs requested or running: a run on otter-box, which is current, so the fleet's scope never takes it.
 const runRows: Array<Record<string, unknown>> = [{ id: 'r-on', hostKey: 'i-on', component: 'claude', status: 'running', requestedAt: new Date(), startedAt: new Date() }];
+// The CLI as two users last ran it: the same commit, from Node and from the Go build, whose count
+// over cli/ and cli-go/ always runs ahead of Node's over cli/.
+const clientRows = [
+  { userId: 'u1', kind: 'cli', version: '0.1.222+eb3bdfb2', lastSeenAt: at },
+  { userId: 'u2', kind: 'cli-go', version: '0.1.224+eb3bdfb2', lastSeenAt: at },
+  { userId: 'u3', kind: 'cli', version: '0.1.220+0aa11bb2', lastSeenAt: at },
+];
 const instances = [
   { id: 'i-on', name: 'otter-box', kind: 'ec2', status: 'ready', user: user('u1', 'river') },
   { id: 'i-old', name: 'heron-box', kind: 'ec2', status: 'ready', user: user('u2', 'marsh') },
@@ -36,6 +43,7 @@ vi.mock('../../db', () => ({
     instance: { findMany: vi.fn(async () => instances) },
     user: { findMany: vi.fn(async () => []) },
     softwareChange: { findMany: vi.fn(async () => []) },
+    clientVersion: { findMany: vi.fn(async () => clientRows) },
     // A Claude Code run in flight on otter-box.
     // As Postgres would: by hostKey (one, or `in` a list) and status.
     softwareUpdateRun: { findMany: vi.fn(async (q?: any) => runRows.filter(r => {
@@ -70,7 +78,7 @@ const policyFor = vi.fn((key: string, u: { unixUsername: string }) => {
   if (key === 'claude-code-update-policy') return { mode: u.unixUsername === 'moor' ? 'off' : 'auto', floor: '2.1.308', target: '2.1.314' };
   return { mode: 'auto', floor: '2.102.0', target: 'latest' };
 });
-vi.mock('../featureFlags', () => ({
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()),
   jsonVariation: vi.fn(async (key: string, u: { unixUsername: string }) => policyFor(key, u)),
   jsonVariationForContext: vi.fn(async (key: string) => (key === 'orchestrator-claude-update-policy' ? { mode: orchMode.value } : { mode: 'auto', floor: '2.1.308', target: '2.1.314' })),
 }));
@@ -302,5 +310,13 @@ describe('softwareMatrix: the orchestrator\'s own update in flight (Devin on #16
     const m = await softwareMatrix();
     expect(m.hosts.find(h => h.hostKey === 'orchestrator')!.cells.claude.inFlight).toBeUndefined();
     expect(m.hosts.find(h => h.hostKey === 'i-on')!.cells.claude.inFlight?.id).toBe('r-on');
+  });
+});
+
+describe('clientVersions: the Go CLI is graded against itself', () => {
+  it('a Node CLI at the newest Node version is current beside a Go CLI whose number is higher', async () => {
+    const { clientVersions } = await import('./queries');
+    const states = Object.fromEntries((await clientVersions()).clients.map(c => [`${c.userId}:${c.kind}`, c.state]));
+    expect(states).toEqual({ 'u1:cli': 'current', 'u2:cli-go': 'current', 'u3:cli': 'behind' });
   });
 });

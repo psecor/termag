@@ -40,6 +40,7 @@ import { CLAUDE_UPDATE_POLICY_FLAG, isClaudeVersion, parseClaudeUpdatePolicy, pa
 import { TOOL_REGISTRY, type ToolDescriptor, type ToolUpdatePolicy } from './components';
 import { modeAuto, modeEnabled } from './gate';
 import { isInFlight, isRunId, parseToolUpdateReport, reportCreate, reportUpdate, type RunTrigger } from './run';
+import { failRoot, traceSweep } from '../tracing/spans';
 
 export const ORCHESTRATOR_HOST = 'orchestrator';
 /** The orchestrator host's own policy: `{mode?, target: "x.y.z" | null}`, read for its fixed box context. */
@@ -388,6 +389,9 @@ export async function orchestratorNightlyTick(now: number = Date.now()): Promise
     const answer = await startRun('nightly', policy, null, now);
     return answer.status === 202 ? 'started' : 'refused';
   } catch (err) {
+    // The nightly tick's traceSweep root would otherwise end OK, and
+    // keepErrors would drop a failed run.
+    failRoot(err);
     console.error(`[TOOL-UPDATE] orchestrator nightly run failed: ${errMsg(err)}`);
     return 'refused';
   }
@@ -398,9 +402,10 @@ let firstTimer: NodeJS.Timeout | null = null;
 export function startOrchestratorClaudeSweep(): void {
   if (sweepTimer) return;
   // The boot run's record is there before this process starts: read it a minute in.
-  firstTimer = setTimeout(() => { void orchestratorNightlyTick(); }, 60_000);
+  const tick = traceSweep('orchestrator-nightly', () => orchestratorNightlyTick());
+  firstTimer = setTimeout(() => { void tick(); }, 60_000);
   firstTimer.unref?.();
-  sweepTimer = setInterval(() => { void orchestratorNightlyTick(); }, SWEEP_MS);
+  sweepTimer = setInterval(() => { void tick(); }, SWEEP_MS);
   sweepTimer.unref?.();
 }
 export function stopOrchestratorClaudeSweep(): void {

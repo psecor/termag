@@ -4,7 +4,7 @@ import { DEFAULT_CLAUDE_UPDATE_POLICY } from '../claudeUpdatePolicy';
 import { CURSOR_PINNED_LATEST } from '../cursorUpdatePolicy';
 import { PI_PINNED_LATEST } from '../piUpdatePolicy';
 import { hostRefusal, selectFleet, type HostFacts } from '../toolUpdate/fleet';
-import { cellPolicy, policyReferenceText, policyToolState, unownedToolState, type PolicyInput } from './toolGrade';
+import { cellPolicy, fleetReference, policyReferenceText, policyToolState, unownedToolState, type PolicyInput } from './toolGrade';
 
 const on = (v: string) => ({ version: v, ok: true });
 const auto = (floor: string, target = 'latest'): PolicyInput => ({ mode: 'auto', floor, target });
@@ -128,5 +128,20 @@ describe('unowned boxes and the summary', () => {
     expect(policyReferenceText(['1.5.0', '1.5.0', null])).toBe('1.5.0');
     expect(policyReferenceText(['2.1.314', '2.1.320', '2.1.314'])).toBe('2.1.314 · 2.1.320');
     expect(policyReferenceText([])).toBeNull();
+  });
+});
+
+describe('fleetReference', () => {
+  it('reads the fleet once per target and answers as cellPolicy over the versions does', () => {
+    const fleet = ['2.1.300', '2.1.314', null, '2.1.320'];
+    let reads = 0;
+    const tool = { isVersion: (v: unknown): v is string => { reads++; return TOOL_REGISTRY.claude.isVersion(v); } };
+    const ref = fleetReference(fleet, tool);
+    for (let i = 0; i < 500; i++) {
+      expect(cellPolicy(auto('2.1.308'), ref, tool)).toEqual(cellPolicy(auto('2.1.308'), fleet, TOOL_REGISTRY.claude));
+      expect(cellPolicy(auto('2.1.308', '2.1.314'), ref, tool).reference).toBe('2.1.314');
+    }
+    // behindReference asks isVersion(target) first: once per distinct target, not once per box.
+    expect(reads).toBe(2);
   });
 });

@@ -27,6 +27,11 @@ import { iamAuthEnabled, iamSigningRegion, pgConnectionFromEnv, pgSslConfig } fr
 
 let pool: Pool | null = null;
 
+/** The pool's connection cap: PG_POOL_MAX, default 20. */
+export function pgPoolMax(env: NodeJS.ProcessEnv): number {
+  return parseInt(env.PG_POOL_MAX ?? '20', 10);
+}
+
 export function iamPoolConfig(env: NodeJS.ProcessEnv): PoolConfig {
   const conn = pgConnectionFromEnv(env);
   if (!conn) {
@@ -57,8 +62,28 @@ export function iamPoolConfig(env: NodeJS.ProcessEnv): PoolConfig {
     // Proxy) and Aurora Serverless v2 at max_capacity 2 allows a few hundred
     // connections, so two orchestrators during an overlapping deploy, 40 in all,
     // leave plenty. services/dbPoolMetrics.ts reports how full it is.
-    max: parseInt(env.PG_POOL_MAX ?? '20', 10),
+    max: pgPoolMax(env),
     idleTimeoutMillis: 30_000,
+    // ...and none of them is closed for idleness. The start-up warm-up opens
+    // the whole pool (services/startupWarmup.ts), but a deploy's reconnect
+    // burst arrives only when blue closes its sockets, about two minutes
+    // later. In between only the pollers and the lease heartbeat (a few
+    // sequential queries every few seconds) use the pool, so a 30 s idle
+    // timeout closed most warmed connections and the burst opened them cold
+    // again (IAM token, TLS, auth):
+    // the 2.6–4 s Project.findUnique spans clustered ~110–124 s after
+    // "[WARM] database pool ready" (2026-11/12 chat-history traces). node-postgres
+    // hands a new connection to the request that asked for it, so every request
+    // beyond the ones already open waits a full connect; a floor below the
+    // burst's width leaves its tail as slow as no floor. `min` only stops
+    // eviction; it does not open connections itself. The budget above already
+    // counts the whole pool held during an overlap.
+    min: pgPoolMax(env),
+    // The floor keeps idle clients open for good, and an open socket keeps
+    // Node alive: a script on this pool (scripts/spaceSlackLink.ts) would never
+    // exit after its last query. Idle clients are unref'd instead; the server
+    // stays up on its listening socket, and a checked-out client is ref'd again.
+    allowExitOnIdle: true,
   };
 }
 

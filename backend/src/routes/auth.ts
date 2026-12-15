@@ -7,6 +7,7 @@ import { Strategy as GoogleStrategy, Profile } from 'passport-google-oauth20';
 import { prisma } from '../db';
 import { SELECTABLE_PROVIDER_IDS } from '../providers/registry';
 import { mergeStoredThemeKeys, normalizeTheme, validateTheme } from '../theme/schema';
+import { SCIM_ID_PREFIX } from './scim';
 import { parseAllowedUsers, resolveUnixUsername } from '../auth/allowedUsers';
 import { albVerifierConfigFromEnv, verifyAlbIdentity } from '../auth/albOidc';
 import {
@@ -18,15 +19,22 @@ import { noteUserTimeZone } from '../services/userTimeZone';
 import { loopbackRedirect, parseAuthorizeParams } from '../services/cliAuth';
 import { ensureHostSetup } from '../services/hostSetup';
 import { parseDotfilesRepoUrl } from '../services/dotfilesUrl';
-import { isAdminUser } from '../services/admin/adminAccess';
+import { isAdminUser, touchLastOktaSignIn } from '../services/admin/adminAccess';
 import { findUserByEmail, sameEmail } from '../services/userByEmail';
+import { SUSPENDED_PAGE_HTML, wantsHtml } from './suspendedPage';
+import { SUSPENDED_MESSAGE } from '../services/ownerAccess';
 import { ownerPlacementKey, serializeByKey } from '../services/claudeRunnerSpawn';
 import { boolVariation } from '../services/featureFlags';
+import { tryEarlyPayload } from '../services/featureFlags';
 import { BOX_PLACEMENT_FLAG, isPlacementPolicy } from '../services/boxPlacement';
 import { orgPlacementPolicy } from '../services/boxPlacementPolicy';
+import { idleCompactionAvailable, idleCompactionChosen, idleCompactionFullAccess } from '../services/idleCompactionSetting';
 import {
-  ensureMyFiles, grantMyFilesEverywhere, myFilesSpaceName, projectFilesEnabled, removeMyFilesGrants, useExistingSpace,
+  grantMyFilesEverywhere, myFilesSpaceName, projectFilesEnabled, removeMyFilesGrants, useExistingSpace,
 } from '../services/projectFiles';
+import { ensureMyFilesFor } from './myFiles';
+import { sendResult } from './routeResult';
+import { asyncHandler } from '../middleware/errors';
 
 
 export type AuthMode = 'google' | 'okta' | 'oidc' | 'local';
@@ -51,9 +59,20 @@ export async function upsertUserByEmail(
   update: Prisma.UserUpdateInput,
   create: Prisma.UserCreateInput,
 ) {
-  const adoptOrUpdate = (existing: User) => {
-    const adopt = typeof existing.googleId === 'string' && existing.googleId.startsWith(PLACEHOLDER_ID_PREFIX) && typeof create.googleId === 'string' ? { googleId: create.googleId } : {};
-    return prisma.user.update({ where: { id: existing.id }, data: { ...update, ...adopt } });
+  const adoptOrUpdate = async (existing: User) => {
+    // A SCIM-created row (routes/scim.ts) holds a synthetic id too, so its first sign-in takes the real subject.
+    const synthetic = typeof existing.googleId === 'string' && (existing.googleId.startsWith(PLACEHOLDER_ID_PREFIX) || existing.googleId.startsWith(SCIM_ID_PREFIX));
+    if (!synthetic || typeof create.googleId !== 'string') return prisma.user.update({ where: { id: existing.id }, data: update });
+    // The subject and the profile go in one write that matches only while the row is still the one read: the same synthetic id and not suspended.
+    // A suspension or a SCIM rename that committed since matches nothing, so no subject is bound to a row that is no longer this sign-in's.
+    const written = await prisma.user.updateMany({
+      where: { id: existing.id, googleId: existing.googleId, suspendedAt: null },
+      data: { ...(update as Prisma.UserUpdateManyMutationInput), googleId: create.googleId },
+    });
+    const row = await prisma.user.findUnique({ where: { id: existing.id } });
+    if (!row) throw new SignInRaceError();
+    if (written.count !== 1 && !row.suspendedAt) throw new SignInRaceError();
+    return row;
   };
   // Under the spawn route's per-email create lock: a first cloud session for
   // this address may be making its placeholder row at this moment. In this
@@ -73,6 +92,9 @@ export async function upsertUserByEmail(
     }
   });
 }
+
+/** A first sign-in's conditional write matched nothing because the row changed (a SCIM rename) since it was read: the sign-in fails closed. */
+class SignInRaceError extends Error {}
 
 /** The spawn route's lock for creating a user for an address (routes/claudeRunner.ts); sign-in's creates take it too. */
 const newUserKey = (email: string) => `claude-runner:new:${email.toLowerCase()}`;
@@ -148,16 +170,37 @@ export async function upsertAllowlistedUser(identity: OidcIdentity, idPrefix: 'o
     console.warn(`[auth] rejected sign-in for ${identity.email}: not in ALLOWED_USERS`);
     return null;
   }
-  const user = await upsertUserByEmail(
-    identity.email,
-    { displayName: identity.name ?? identity.email, unixUsername },
-    {
-      googleId: `${idPrefix}:${identity.sub}`,
-      googleEmail: identity.email,
-      unixUsername,
-      displayName: identity.name ?? identity.email,
-    },
-  );
+  // Refused before any write: a suspended user's sign-in must not adopt the provider id or touch the row (a SCIM row keeps its synthetic id until a sign-in that is let in).
+  if ((await findUserByEmail(identity.email))?.suspendedAt) {
+    console.warn(`[auth] rejected sign-in for ${identity.email}: suspended`);
+    return null;
+  }
+  let user: User;
+  try {
+    user = await upsertUserByEmail(
+      identity.email,
+      { displayName: identity.name ?? identity.email, unixUsername },
+      {
+        googleId: `${idPrefix}:${identity.sub}`,
+        googleEmail: identity.email,
+        unixUsername,
+        displayName: identity.name ?? identity.email,
+      },
+    );
+  } catch (err) {
+    if (!(err instanceof SignInRaceError)) throw err;
+    console.warn(`[auth] rejected sign-in for ${identity.email}: the account changed during sign-in`);
+    return null;
+  }
+  if (user.suspendedAt) {
+    console.warn(`[auth] rejected sign-in for ${identity.email}: suspended`);
+    return null;
+  }
+  // The session is for the row the verified address names; a row that now holds another address is not this sign-in's.
+  if (!sameEmail(user.googleEmail, identity.email)) {
+    console.warn(`[auth] rejected sign-in for ${identity.email}: the account holds another address`);
+    return null;
+  }
   return user as Express.User;
 }
 
@@ -203,11 +246,17 @@ export function configurePassport(): void {
             if (returning && placeholder) {
               user = await adoptPlaceholderAddress(returning, placeholder, email, profile.displayName);
             } else if (!returning && placeholder) {
-              user = await upsertUserByEmail(
-                email,
-                { displayName: profile.displayName, unixUsername },
-                { googleId: profile.id, googleEmail: email, unixUsername, displayName: profile.displayName },
-              );
+              try {
+                user = await upsertUserByEmail(
+                  email,
+                  { displayName: profile.displayName, unixUsername },
+                  { googleId: profile.id, googleEmail: email, unixUsername, displayName: profile.displayName },
+                );
+              } catch (err) {
+                if (!(err instanceof SignInRaceError)) throw err;
+                console.warn('[auth] rejected sign-in: the account changed during sign-in');
+                return done(null, false);
+              }
             } else {
               // Under the spawn route's per-email create lock, and recovering
               // from a lost race with it: a placeholder made for this address
@@ -235,6 +284,10 @@ export function configurePassport(): void {
               });
             }
 
+            if (user.suspendedAt) {
+              console.warn(`[auth] rejected sign-in for ${email}: suspended`);
+              return done(null, false);
+            }
             return done(null, user as Express.User);
           } catch (err) {
             return done(err as Error);
@@ -251,7 +304,8 @@ export function configurePassport(): void {
   passport.deserializeUser(async (id: string, done) => {
     try {
       const user = await prisma.user.findUnique({ where: { id } });
-      done(null, user ? (user as Express.User) : false);
+      // A suspended user's existing sessions stop here, on their next request.
+      done(null, user && !user.suspendedAt ? (user as Express.User) : false);
     } catch (err) {
       done(err);
     }
@@ -306,13 +360,18 @@ export const albSessionBridge: RequestHandler = async (req: Request, res: Respon
     req.user = undefined;
     return next();
   }
-  if (req.user && sameEmail(req.user.googleEmail, identity.email)) return next();
+  if (req.user && sameEmail(req.user.googleEmail, identity.email)) { touchLastOktaSignIn(req.user.id); return next(); }
 
   try {
     const user = await upsertAllowlistedUser(identity, 'okta');
     if (!user) {
       const refused = cliLoginRefusal(req);
       if (refused) { res.redirect(303, refused); return; }
+      if ((await findUserByEmail(identity.email))?.suspendedAt) {
+        if (wantsHtml(req.headers.accept)) res.status(403).type('html').send(SUSPENDED_PAGE_HTML);
+        else res.status(403).json({ error: SUSPENDED_MESSAGE, code: 'suspended' });
+        return;
+      }
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
@@ -323,6 +382,7 @@ export const albSessionBridge: RequestHandler = async (req: Request, res: Respon
     req.login(user, (err) => {
       if (err) return next(err);
       markSignedIn(req.session);
+      touchLastOktaSignIn(user.id);
       void ensureHostSetup(user);
       next();
     });
@@ -339,7 +399,10 @@ export const albSessionBridge: RequestHandler = async (req: Request, res: Respon
 export async function upgradeUserId(req: Request): Promise<string | null> {
   if (authMode() !== 'okta') {
     const sessionUser = (req.session as { passport?: { user?: unknown } } | undefined)?.passport?.user;
-    return typeof sessionUser === 'string' && sessionUser ? sessionUser : null;
+    if (typeof sessionUser !== 'string' || !sessionUser) return null;
+    // An upgrade never runs deserializeUser, so a suspended user's session is refused here.
+    const row = await prisma.user.findUnique({ where: { id: sessionUser }, select: { suspendedAt: true } });
+    return row?.suspendedAt ? null : sessionUser;
   }
   let identity;
   try {
@@ -351,7 +414,7 @@ export async function upgradeUserId(req: Request): Promise<string | null> {
   if (!identity) return null;
   if (!resolveUnixUsername(parseAllowedUsers(process.env.ALLOWED_USERS), identity.email)) return null;
   const user = await findUserByEmail(identity.email);
-  return user?.id ?? null;
+  return user && !user.suspendedAt ? user.id : null;
 }
 
 export function authRouter(): Router {
@@ -442,9 +505,9 @@ export function authRouter(): Router {
       }
     };
 
-    router.get('/login', start);
-    router.get('/oidc', start);
-    router.get('/oidc/callback', callback);
+    router.get('/login', asyncHandler(start));
+    router.get('/oidc', asyncHandler(start));
+    router.get('/oidc/callback', asyncHandler(callback));
   } else if (authMode() === 'google') {
     router.get('/login', passport.authenticate('google', { scope: ['profile', 'email'] }));
     router.get('/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
@@ -499,6 +562,11 @@ export function authRouter(): Router {
     // Effective role (users.role or an ADMIN_USERS match). Drives the admin
     // nav entry only; requireAdmin re-derives it on every admin request.
     role: isAdminUser(user) ? 'admin' : 'member',
+    // Try early: the opt-ins the browser's flag
+    // context carries, as the server's does (services/ldContext.ts), so
+    // browser-read flags follow them too. Empty for everyone until
+    // try-early-enabled lets a person switch one.
+    ...tryEarlyPayload(user),
   });
 
   // Where a person's later visits open, termag (`simple`) or Lab (`full`),
@@ -506,11 +574,8 @@ export function authRouter(): Router {
   // the browser keeps its own as before.
   const uiModeOn = (user: Express.User) => boolVariation('onboarding-refresh-enabled', user, false);
   const withUiMode = (on: boolean, user: { uiMode?: string | null }) => (on ? { uiMode: user.uiMode ?? null } : {});
-  // Whether this person has answered Lab's toast recommending termag's chat,
-  // under chat-ui-nudge-enabled ("The nudge toward the
-  // chat"). Off, /me leaves it out and a write is refused, so no toast shows.
-  const chatNudgeOn = (user: Express.User) => boolVariation('chat-ui-nudge-enabled', user, false);
-  const withChatNudge = (on: boolean, user: { chatNudgeDismissedAt?: Date | null }) => (on ? { chatNudgeDismissed: user.chatNudgeDismissedAt != null } : {});
+  // Whether this person has answered Lab's toast recommending termag's chat.
+  const withChatNudge = (user: { chatNudgeDismissedAt?: Date | null }) => ({ chatNudgeDismissed: user.chatNudgeDismissedAt != null });
   // Where this person's New sessions run when they don't pick a box, and the
   // org default it beats, under box-placement-enabled.
   // Off, /me leaves both out and a write is refused.
@@ -519,6 +584,24 @@ export function authRouter(): Router {
     boxPlacement: isPlacementPolicy(user.boxPlacement) ? user.boxPlacement : null,
     boxPlacementOrg: await orgPlacementPolicy(user),
   } : {});
+  // What Enter does in the chat composer while the agent works: steer (send
+  // now), the default, or queue.
+  const withChatSend = (user: { chatSendMode?: string | null }) => ({ chatSendMode: user.chatSendMode === 'queue' ? 'queue' : 'steer' });
+  // Idle compaction, under chat-idle-compaction-enabled: the person's
+  // choice, else chat-idle-compaction-default. Off, /me leaves it out and a write is refused. With it,
+  // idleCompactionFullAccess: chat-idle-compaction-full-access-enabled, whether their Full access chats are compacted too,
+  // so Settings says they're left out only when they are. idleCompactionChosen: whether that's the person's own choice
+  // (User.idleCompaction set) rather than the default, so a tip offering the setting asks only those who haven't
+  // answered.
+  const withIdleCompaction = async (on: boolean, user: Express.User) => (on ? {
+    idleCompaction: await idleCompactionChosen(user),
+    idleCompactionChosen: typeof user.idleCompaction === 'boolean',
+    idleCompactionFullAccess: await idleCompactionFullAccess(user),
+  } : {});
+  // Start in Lab, under start-in-lab-enabled: whether a page load at
+  // the bare address opens Lab rather than the chat. Off, /me leaves it out and a write is refused.
+  const startInLabOn = (user: Express.User) => boolVariation('start-in-lab-enabled', user, false);
+  const withStartInLab = (on: boolean, user: { startInLab?: boolean | null }) => (on ? { startInLab: user.startInLab === true } : {});
   // My files, under project-files-enabled: its space's name
   // (null until it's made or chosen) and Settings' "Put My files on my boxes". Off, /me leaves both out and a
   // write is refused.
@@ -548,28 +631,19 @@ export function authRouter(): Router {
     res.json({
       ...userPayload(req.user), needsOnboarding,
       ...withUiMode(await uiModeOn(req.user), req.user),
-      ...withChatNudge(await chatNudgeOn(req.user), req.user),
+      ...withChatNudge(req.user),
       ...await withPlacement(await placementOn(req.user), req.user),
       ...await withMyFiles(await myFilesOn(req.user), req.user),
+      ...withChatSend(req.user),
+      ...await withIdleCompaction(await idleCompactionAvailable(req.user), req.user),
+      ...withStartInLab(await startInLabOn(req.user), req.user),
     });
   };
 
-  // POST /auth/me/my-files: the person's My files, made now if they have none (the Files tab's My files, as it
-  // opens), and granted to every capable box they own while "Put My files on my boxes" is on: on every call, not
-  // only the one that made it, so a retry after a grant pass that failed still reaches the connected boxes.
+  // POST /auth/me/my-files: the person's My files, made now if they have none (routes/myFiles.ts).
   const ensureMine: RequestHandler = async (req, res) => {
     if (!req.user) { res.status(401).json({ error: 'Unauthorized' }); return; }
-    if (!await myFilesOn(req.user)) { res.status(404).json({ error: 'My files is not on for you', code: 'project_files_disabled' }); return; }
-    try {
-      const mine = await ensureMyFiles(req.user.id);
-      if (!mine) { res.status(404).json({ error: 'No such user' }); return; }
-      if (req.user.myFilesOnBoxes !== false) await grantMyFilesEverywhere(req.user);
-      req.user.myFilesSpaceId = mine.space.id;
-      res.json({ myFilesSpace: mine.space.name, myFilesOnBoxes: req.user.myFilesOnBoxes ?? true });
-    } catch (err) {
-      console.warn(`[PROJECT-FILES] ${req.user.id}: My files: ${(err as Error).message}`);
-      res.status(500).json({ error: 'Failed to set up My files' });
-    }
+    sendResult(res, await ensureMyFilesFor(req.user));
   };
 
   // PUT /auth/me/onboarding { done: boolean } — the first-run wizard was
@@ -584,9 +658,12 @@ export function authRouter(): Router {
     res.json({
       ...userPayload(req.user), needsOnboarding: false,
       ...withUiMode(await uiModeOn(req.user), req.user),
-      ...withChatNudge(await chatNudgeOn(req.user), req.user),
+      ...withChatNudge(req.user),
       ...await withPlacement(await placementOn(req.user), req.user),
       ...await withMyFiles(await myFilesOn(req.user), req.user),
+      ...withChatSend(req.user),
+      ...await withIdleCompaction(await idleCompactionAvailable(req.user), req.user),
+      ...withStartInLab(await startInLabOn(req.user), req.user),
     });
   };
 
@@ -601,12 +678,13 @@ export function authRouter(): Router {
       return;
     }
 
-    const body = (req.body ?? {}) as { defaultAgentProvider?: unknown; dotfilesRepoUrl?: unknown; theme?: unknown; pushMutesChat?: unknown; chatTurnNotify?: unknown; telemetryTitles?: unknown; boxIdleNotify?: unknown; uiMode?: unknown; chatNudgeDismissed?: unknown; boxPlacement?: unknown; myFilesOnBoxes?: unknown; myFilesSpace?: unknown };
-    const data: { defaultAgentProvider?: string; dotfilesRepoUrl?: string | null; theme?: Prisma.InputJsonValue; pushMutesChat?: boolean; chatTurnNotify?: boolean; telemetryTitles?: boolean; boxIdleNotify?: boolean; uiMode?: string | null; chatNudgeDismissedAt?: Date | null; boxPlacement?: string | null; myFilesOnBoxes?: boolean } = {};
+    const body = (req.body ?? {}) as { defaultAgentProvider?: unknown; dotfilesRepoUrl?: unknown; theme?: unknown; pushMutesChat?: unknown; chatTurnNotify?: unknown; telemetryTitles?: unknown; boxIdleNotify?: unknown; uiMode?: unknown; chatNudgeDismissed?: unknown; boxPlacement?: unknown; myFilesOnBoxes?: unknown; myFilesSpace?: unknown; chatSendMode?: unknown; idleCompaction?: unknown; startInLab?: unknown };
+    const data: { defaultAgentProvider?: string; dotfilesRepoUrl?: string | null; theme?: Prisma.InputJsonValue; pushMutesChat?: boolean; chatTurnNotify?: boolean; telemetryTitles?: boolean; boxIdleNotify?: boolean; uiMode?: string | null; chatNudgeDismissedAt?: Date | null; boxPlacement?: string | null; myFilesOnBoxes?: boolean; chatSendMode?: string; idleCompaction?: boolean; startInLab?: boolean } = {};
     const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key);
     const uiModeAllowed = await uiModeOn(req.user);
-    const chatNudgeAllowed = await chatNudgeOn(req.user);
     const placementAllowed = await placementOn(req.user);
+    const idleCompactionAllowed = await idleCompactionAvailable(req.user);
+    const startInLabAllowed = await startInLabOn(req.user);
     const myFilesAllowed = await myFilesOn(req.user);
 
     // Settings > My files: "Put My files on my boxes", and "Use an existing space as My files…" (a space they own).
@@ -628,6 +706,41 @@ export function authRouter(): Router {
       }
     }
 
+    // Settings > Chat: what Enter does while the agent works.
+    if (has('chatSendMode')) {
+      if (body.chatSendMode !== 'steer' && body.chatSendMode !== 'queue') {
+        res.status(400).json({ error: 'chatSendMode must be steer or queue' });
+        return;
+      }
+      data.chatSendMode = body.chatSendMode;
+    }
+
+    // Settings > Chat: Idle compaction.
+    if (has('idleCompaction')) {
+      if (!idleCompactionAllowed) {
+        res.status(403).json({ error: 'Idle compaction is not available yet', code: 'chat_idle_compaction_disabled' });
+        return;
+      }
+      if (typeof body.idleCompaction !== 'boolean') {
+        res.status(400).json({ error: 'idleCompaction must be a boolean' });
+        return;
+      }
+      data.idleCompaction = body.idleCompaction;
+    }
+
+    // Settings > Lab: Start in Lab.
+    if (has('startInLab')) {
+      if (!startInLabAllowed) {
+        res.status(403).json({ error: 'Start in Lab is not available yet', code: 'start_in_lab_disabled' });
+        return;
+      }
+      if (typeof body.startInLab !== 'boolean') {
+        res.status(400).json({ error: 'startInLab must be a boolean' });
+        return;
+      }
+      data.startInLab = body.startInLab;
+    }
+
     if (has('boxPlacement')) {
       if (!placementAllowed) {
         res.status(403).json({ error: 'Choosing where new sessions run is not available yet', code: 'box_placement_disabled' });
@@ -642,10 +755,6 @@ export function authRouter(): Router {
     }
 
     if (has('chatNudgeDismissed')) {
-      if (!chatNudgeAllowed) {
-        res.status(403).json({ error: 'The chat recommendation is not available yet', code: 'chat_nudge_disabled' });
-        return;
-      }
       if (typeof body.chatNudgeDismissed !== 'boolean') {
         res.status(400).json({ error: 'chatNudgeDismissed must be a boolean' });
         return;
@@ -756,10 +865,13 @@ export function authRouter(): Router {
     req.user.uiMode = user.uiMode;
     req.user.chatNudgeDismissedAt = user.chatNudgeDismissedAt;
     req.user.boxPlacement = user.boxPlacement;
+    req.user.chatSendMode = user.chatSendMode;
+    req.user.idleCompaction = user.idleCompaction;
+    req.user.startInLab = user.startInLab;
     req.user.myFilesSpaceId = user.myFilesSpaceId;
     req.user.myFilesOnBoxes = user.myFilesOnBoxes;
 
-    res.json({ ...userPayload(user), ...withUiMode(uiModeAllowed, user), ...withChatNudge(chatNudgeAllowed, user), ...await withPlacement(placementAllowed, req.user), ...await withMyFiles(myFilesAllowed, req.user) });
+    res.json({ ...userPayload(user), ...withUiMode(uiModeAllowed, user), ...withChatNudge(user), ...await withPlacement(placementAllowed, req.user), ...await withMyFiles(myFilesAllowed, req.user), ...withChatSend(user), ...await withIdleCompaction(idleCompactionAllowed, req.user), ...withStartInLab(startInLabAllowed, user) });
   };
 
   // Local mode: sign in as the first identity in ALLOWED_USERS without an
@@ -811,16 +923,21 @@ export function authRouter(): Router {
         res.redirect(returnTo);
       });
     } catch (err) {
+      if (err instanceof SignInRaceError) {
+        console.warn(`[auth] rejected sign-in for ${email}: the account changed during sign-in`);
+        res.status(409).json({ error: 'The account changed during sign-in; try again' });
+        return;
+      }
       next(err);
     }
   };
 
   router.post('/logout', logout);
-  router.get('/me', me);
-  router.post('/me/my-files', ensureMine);
-  router.put('/me/preferences', updatePreferences);
-  router.put('/me/onboarding', setOnboarding);
-  if (authMode() === 'local') router.get('/login', localLogin);
+  router.get('/me', asyncHandler(me));
+  router.post('/me/my-files', asyncHandler(ensureMine));
+  router.put('/me/preferences', asyncHandler(updatePreferences));
+  router.put('/me/onboarding', asyncHandler(setOnboarding));
+  if (authMode() === 'local') router.get('/login', asyncHandler(localLogin));
 
   return router;
 }

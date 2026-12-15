@@ -96,7 +96,7 @@ function parseRetryAfter(value: string, now: number): string | null {
 }
 
 /** Prefer retry-after (delta seconds or HTTP date), else x-ratelimit-reset as unix seconds. */
-function retryAfterIso(headers: Readonly<Record<string, string | undefined>>, now: number): string | null {
+export function retryAfterIso(headers: Readonly<Record<string, string | undefined>>, now: number): string | null {
   const retry = header(headers, 'retry-after');
   if (retry != null && retry.trim() !== '') {
     const parsed = parseRetryAfter(retry.trim(), now);
@@ -110,7 +110,7 @@ function retryAfterIso(headers: Readonly<Record<string, string | undefined>>, no
   return null;
 }
 
-function ssoUrlFrom(headerValue: string): string | null {
+export function ssoUrlFrom(headerValue: string): string | null {
   const idx = headerValue.indexOf('url=');
   if (idx < 0) return null;
   let url = headerValue.slice(idx + 'url='.length).trim();

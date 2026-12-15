@@ -30,11 +30,14 @@
  */
 
 import { Router, RequestHandler } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { randomBytes, createHash } from 'crypto';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
 import { provisionBox, terminateBox, isBoxProvisioningConfigured } from '../services/boxProvisioner';
+import { manualTeardownHint } from '../services/boxTeardownHint';
+import { parseSharedBoxRole } from '../services/boxSharedRole';
 import { liveCloudSessionRefusal, PowerAction, powerRequestError } from '../services/boxPowerPolicy';
 import { QUARANTINED, QUARANTINED_OWNER_ERROR, ownerBoxView } from '../services/boxQuarantinePolicy';
 import { boxInUseFields } from '../services/boxActivity';
@@ -42,6 +45,7 @@ import { recordProductEvent } from '../services/productEvents';
 import { boxEventDimensions } from '../services/boxPowerEvents';
 import { PowerRequestConflict, requestPower } from '../services/boxPower';
 import { lifecycleViewFor, liveRunnerSessions, recentAutoTerminations, setBoxLifecycle } from '../services/boxLifecycle';
+import { preStopScan } from '../services/boxStopScan';
 import { HIBERNATE_OFF_CODE, HIBERNATE_OFF_ERROR } from '../services/boxPowerPolicy';
 import { lifecycleSettingsError, parseLifecycleSettings } from '../services/boxLifecyclePolicy';
 import { boolVariation } from '../services/featureFlags';
@@ -143,7 +147,8 @@ async function retireFailedBox(box: { id: string }): Promise<boolean> {
 //
 // input.diskGiB: the root disk, a whole number of GiB from 50 to 300
 // (services/boxDiskSize.ts), for an ec2 box this orchestrator launches; absent,
-// the repo files' resources.diskGiB or the default (BOX_ROOT_VOLUME_GB, 120).
+// the repo files' resources.diskGiB or the configured default (BOX_ROOT_VOLUME_GB;
+// 120 when unset).
 // Not behind box-default-size. Any disk but the default launches cold: every
 // warm-pool box has the default. A disk under the image's snapshot is raised
 // to it (services/boxImageFloor.ts), and the 201's `disk` says so when it is
@@ -561,12 +566,18 @@ async function createBoxRow(
 //
 // If the box has live (non-archived) projects, returns 409 with the
 // list. The client must re-send with `confirmed`.
-export async function terminateOwnedBox(user: Express.User, id: string, confirmed: boolean): Promise<RouteResult> {
+//
+// `agentMayBeOffline`: the caller has cut the host's agent off for good (a
+// suspended owner's tokens are revoked, services/suspension.ts, so an external
+// box's agent cannot reconnect), so an offline agent does not hold back a host
+// this request will not destroy. The host's own chat processes keep running;
+// the caller tells the person to stop them there.
+export async function terminateOwnedBox(user: Express.User, id: string, confirmed: boolean, opts?: { agentMayBeOffline?: boolean }): Promise<RouteResult> {
   // Its live projects are archived with it, so both lists change.
-  return notifyOnSuccess(await terminateBoxRow(user, id, confirmed), user.id, ['boxes', 'projects']);
+  return notifyOnSuccess(await terminateBoxRow(user, id, confirmed, opts), user.id, ['boxes', 'projects']);
 }
 
-async function terminateBoxRow(user: Express.User, id: string, confirmed: boolean): Promise<RouteResult> {
+async function terminateBoxRow(user: Express.User, id: string, confirmed: boolean, opts?: { agentMayBeOffline?: boolean }): Promise<RouteResult> {
   const instance = await prisma.instance.findFirst({
     where: { id, userId: user.id },
     include: {
@@ -606,7 +617,7 @@ async function terminateBoxRow(user: Express.User, id: string, confirmed: boolea
         connected,
         project.id,
         project.workstreams,
-        { offlineBlocks: !destroysHost },
+        { offlineBlocks: !destroysHost && !opts?.agentMayBeOffline },
       );
       if (blocked) return { status: 409, body: { error: blocked } };
     }
@@ -640,20 +651,17 @@ async function terminateBoxRow(user: Express.User, id: string, confirmed: boolea
     };
   }
 
-  if (isBoxProvisioningConfigured()) {
+  const provisioningConfigured = isBoxProvisioningConfigured();
+  if (provisioningConfigured) {
     // Tear down the EC2 + SG + IAM. Fire-and-forget; cleanup is idempotent
     // and tolerates a partially-provisioned box.
     void terminateBox(instance);
-    return { status: 200, body: { ok: true, archivedProjects: instance.projects.length } };
   }
-
+  // A box the SDK did not launch, or one this orchestrator cannot tear down, leaves its EC2 to a person.
+  const hint = manualTeardownHint(instance, provisioningConfigured, parseSharedBoxRole(process.env));
   return {
     status: 200,
-    body: {
-      ok: true,
-      archivedProjects: instance.projects.length,
-      hint: 'Run `terraform destroy` in terraform/box/ to remove the EC2',
-    },
+    body: { ok: true, archivedProjects: instance.projects.length, ...(hint ? { manualTeardown: true, hint } : {}) },
   };
 }
 
@@ -663,21 +671,29 @@ async function terminateBoxRow(user: Express.User, id: string, confirmed: boolea
 // opts.force: stop a box even though it runs cloud sessions (a person who was
 // told so); opts.boxCredential: the CLI call came from a box (its agent token,
 // or a sign-in made on it), which never may (liveCloudSessionRefusal).
-const STOP_GUARD_FLAG = 'box-stop-cloud-session-guard-enabled';
 export interface PowerOptions { force?: boolean; boxCredential?: boolean }
 
 /**
- * Whether box-stop-cloud-session-guard-enabled refuses this person's stop of a ready box, because Claude Code cloud
+ * Whether this person's stop is refused of a ready box, because Claude Code cloud
  * sessions still run on it (services/boxPowerPolicy.ts liveCloudSessionRefusal), and how many; null when the stop
  * may go ahead. powerBoxRow refuses on it, and the chat archive's dry run (routes/chats.ts) predicts with it.
  */
 export async function cloudSessionStopRefusal(
-  user: Express.User, instance: { id: string; name: string; status: string }, opts: PowerOptions = {},
+  instance: { id: string; name: string; status: string }, opts: PowerOptions = {},
 ): Promise<{ busy: NonNullable<ReturnType<typeof liveCloudSessionRefusal>>; live: number } | null> {
-  if (instance.status !== 'ready' || !await boolVariation(STOP_GUARD_FLAG, user, false)) return null;
+  if (instance.status !== 'ready') return null;
   const live = (await liveRunnerSessions([instance.id])).get(instance.id) ?? 0;
   const busy = liveCloudSessionRefusal(instance, live, opts);
   return busy ? { busy, live } : null;
+}
+
+/** The code on a 502 whose start, stop or hibernate EC2 itself refused (powerBoxRow). */
+export const BOX_POWER_REFUSED = 'box-power-refused';
+
+/** Our own database failing (requestPower's guarded write, before EC2 is asked), not a refusal: left uncoded. */
+function isDatabaseError(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError || err instanceof Prisma.PrismaClientUnknownRequestError
+    || err instanceof Prisma.PrismaClientInitializationError || err instanceof Prisma.PrismaClientRustPanicError;
 }
 
 export async function powerOwnedBox(user: Express.User, id: string, action: PowerAction, opts: PowerOptions = {}): Promise<RouteResult> {
@@ -694,21 +710,33 @@ async function powerBoxRow(user: Express.User, id: string, action: PowerAction, 
     return { status: 409, body: { error: HIBERNATE_OFF_ERROR, code: HIBERNATE_OFF_CODE } };
   }
   if (action === 'stop') {
-    const refusal = await cloudSessionStopRefusal(user, instance!, opts);
-    if (refusal) {
+    const refuseBusy = (refusal: NonNullable<Awaited<ReturnType<typeof cloudSessionStopRefusal>>>): RouteResult => {
       console.log(`[BOX] ${instance!.name}: stop refused, ${refusal.live} cloud session(s) running${opts.boxCredential ? ' (box credential)' : ''}`);
       const { status, ...body } = refusal.busy;
       return { status, body };
+    };
+    // A stop the cloud sessions refuse is refused at once, without waiting on a scan (Bugbot on #2590).
+    const refusal = await cloudSessionStopRefusal(instance!, opts);
+    if (refusal) return refuseBusy(refusal);
+    // The last token-usage scan before the stop (services/boxStopScan.ts), then the same check again, so it sees
+    // what runs after the scan, right before requestPower claims the stop: a session placed on the box during the
+    // scan gets the busy refusal, with the same force rules (Devin on #2590). Null, and nothing awaited or checked
+    // twice, for a box whose agent isn't connected as its owner's.
+    const scan = preStopScan(instance!);
+    if (scan && await scan !== 'off') {
+      const after = await cloudSessionStopRefusal(instance!, opts);
+      if (after) return refuseBusy(after);
     }
   }
   try {
-    const status = await requestPower(instance!, action, { markInUse: action === 'start', byOwner: true });
+    const status = await requestPower(instance!, action, { markInUse: action === 'start', byOwner: true, ...(action === 'stop' ? { stopScanDone: true } : {}) });
     return { status: 202, body: { ok: true, status } };
   } catch (err) {
     if (err instanceof PowerRequestConflict) return { status: 409, body: { error: err.message } };
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[BOX] ${action} ${instance!.name} failed:`, message);
-    return { status: 502, body: { error: `EC2 refused the ${action}: ${message}` } };
+    // Coded, so a caller that retries a gateway's 5xx can tell EC2's own refusal from one (a reopen's wake).
+    return { status: 502, body: { error: `EC2 refused the ${action}: ${message}`, ...(isDatabaseError(err) ? {} : { code: BOX_POWER_REFUSED }) } };
   }
 }
 
@@ -976,8 +1004,8 @@ export function instancesRouter(): Router {
       managedProjects: managed.get(i.id) ?? [],
       // A New session's wake of it that failed (services/sessionBoxWake.ts), for the session to say so.
       ...wakeErrorOf(i.id),
-      // The engines beside Claude its connected agent can run in a chat (chatEnginesOf): Review with Devin is a chat only
-      // on a box that says devin. None while its agent isn't connected, since nothing is known then.
+      // The engines beside Claude its connected agent can run in a chat (chatEnginesOf): a Cursor or Devin review chat
+      // waits a while for an older agent's update before it opens. None while its agent isn't connected (nothing known).
       ...chatEnginesView(i.id),
     }))));
   };

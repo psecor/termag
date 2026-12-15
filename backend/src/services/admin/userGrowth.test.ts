@@ -72,6 +72,14 @@ describe('growthSeries', () => {
 });
 
 describe('growthSeries with a sign-up stamped after now', () => {
+  it('ends in the viewer’s current month and counts sign-ups through now', () => {
+    const g = growthSeries(
+      [at('2026-10-31T22:00:00Z'), at('2026-11-01T00:30:00Z'), at('2026-11-01T03:00:00Z')],
+      'month', at('2026-11-01T02:00:00Z'), undefined, 'America/Los_Angeles',
+    );
+    expect(g.rows).toEqual([{ key: '2026-10', new: 2, total: 2 }]);
+  });
+
   it('extends the window so the user is in a row and the line ends at the headcount', () => {
     // Clock skew across a day boundary: one row is dated tomorrow.
     const g = growthSeries([at('2026-10-13T08:00:00Z'), at('2026-10-15T00:10:00Z')], 'day', at('2026-10-14T23:59:00Z'));

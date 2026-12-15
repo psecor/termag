@@ -3,7 +3,7 @@ import type { FlagContext } from './featureFlags';
 
 const ld = vi.hoisted(() => ({ value: undefined as number | undefined, calls: [] as { key: string; context: FlagContext; fallback: number }[] }));
 
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   numberVariationForContext: vi.fn(async (key: string, context: FlagContext, fallback: number) => {
     ld.calls.push({ key, context, fallback });
     return ld.value ?? fallback;

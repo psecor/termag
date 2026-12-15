@@ -18,9 +18,8 @@ import { otlpDestinationFromEnv, type OtlpDestination } from '../config/env';
 import { connectedOwnedBoxIds, instanceAgentTransport, sendToInstanceAgent } from './agentRegistry';
 import { isManagedBox, type AgentConnection } from './instanceLifecycle';
 import { isSetupOff } from './boxSetup';
-import { autoCompactWindow, CLAUDE_CONTEXT_TOKENS_FLAG, DEFAULT_CLAUDE_CONTEXT_TOKENS, getClaudeGatewayConfig, gatewaySettings } from './claudeGateway';
-import { numberVariation } from './featureFlags';
-import type { FlagUser } from './featureFlags';
+import { autoCompactWindow, CLAUDE_CONTEXT_TOKENS_FLAG, CLAUDE_PROMPT_CACHE_TTL_FLAG, CLAUDE_SUBAGENT_PROMPT_CACHE_TTL_FLAG, codexAutoCompactTokens, CODEX_CONTEXT_TOKENS_FLAG, DEFAULT_CLAUDE_CONTEXT_TOKENS, getClaudeGatewayConfig, gatewaySettings, PromptCacheTtl, promptCacheTtl } from './claudeGateway';
+import { numberVariation, stringVariation, type FlagUser } from './featureFlags';
 import { FIREWORKS_CAPABILITY, fireworksDelivery, getFireworksGatewayConfig } from './fireworksGateway';
 import { getCredentialStoreConfig, githubStoreDeps } from './credentialStore';
 import { getGithubBrokerUrl } from './githubBroker';
@@ -31,6 +30,8 @@ import { getMcpBrokerUrl } from './mcpConnectors';
 import { QUARANTINED } from './boxQuarantinePolicy';
 import { BAZEL_CACHE_CAPABILITY } from './bazelCache';
 import { deliverBazelCache } from './bazelCacheDelivery';
+import { CLI_GO_CAPABILITY } from './cliGo';
+import { deliverCliGo } from './cliGoDelivery';
 import { mcpAgentTargets } from '../providers/registry';
 
 export const CREDENTIALS_CAPABILITY = 'credentials-v1';
@@ -67,7 +68,11 @@ export { FIREWORKS_CAPABILITY };
 // The step is sent by services/bazelCacheDelivery.ts, through its own queue
 // per box; an agent without it gets none. (-v1 was option A's, never shipped.)
 export { BAZEL_CACHE_CAPABILITY };
-export const PROVIDERS = ['claude-gateway', 'github', 'telemetry', 'agent-telemetry', 'mcp', 'fireworks', 'bazel-cache'] as const;
+// The box opts in to the prebuilt Go CLI behind its launcher (cli-go-v1), sent by
+// services/cliGoDelivery.ts after the rest, since the install it starts fetches through the
+// GitHub broker; an agent without it gets none.
+export { CLI_GO_CAPABILITY };
+export const PROVIDERS = ['claude-gateway', 'github', 'telemetry', 'agent-telemetry', 'mcp', 'fireworks', 'bazel-cache', 'cli-go'] as const;
 export type Provider = typeof PROVIDERS[number];
 
 const GATED: Partial<Record<Provider, string>> = {
@@ -76,6 +81,7 @@ const GATED: Partial<Record<Provider, string>> = {
   mcp: MCP_BROKER_CAPABILITY,
   fireworks: FIREWORKS_CAPABILITY,
   'bazel-cache': BAZEL_CACHE_CAPABILITY,
+  'cli-go': CLI_GO_CAPABILITY,
 };
 
 /** The providers an agent with these capabilities can be sent steps for. */
@@ -88,6 +94,13 @@ export function providersFor(capabilities: string[]): Provider[] {
 
 // User and box ids go into OTEL_RESOURCE_ATTRIBUTES unescaped, so ids only.
 const CONTEXT_KEY = /^[A-Za-z0-9_-]+$/;
+// The owner's unix username, also unescaped, so a query can group by a person
+// rather than a cuid: a unix name's characters only (services/hostUnixUsername.ts),
+// all of which the box's resource check allows (deploy/termag-credentials AGENT_RESOURCE).
+const USER_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+
+/** The resource keys of a box's owner: the user and box ids, and the owner's unix username. */
+export interface ResourceKeys { user: string; box: string; name?: string | null }
 
 // Settings env overrides only the variables it names, so whatever exporter
 // setup the owner's shell exports would ride on our endpoint: a collector
@@ -117,7 +130,7 @@ const BLANKED = Object.fromEntries([
  * the other agents' pieces add theirs), termag.session.kind, termag.project
  * and termag.workstream, so one query shape covers them all.
  */
-export function sessionTelemetrySettings(dest: OtlpDestination, keys: { user: string; box: string }): { env: Record<string, string> } {
+export function sessionTelemetrySettings(dest: OtlpDestination, keys: ResourceKeys): { env: Record<string, string> } {
   const attributes = interactiveResource(dest, keys, 'service.name=termag-claude-session,termag.agent=claude,');
   return {
     env: {
@@ -136,11 +149,14 @@ export function sessionTelemetrySettings(dest: OtlpDestination, keys: { user: st
 }
 
 // The interactive resource every agent on a box shares; the service name is
-// each agent's own.
-function interactiveResource(dest: OtlpDestination, keys: { user: string; box: string }, service = ''): string {
+// each agent's own. termag.user.name is the owner's unix username beside the
+// user's cuid, so a dashboard can group agent spans, metrics and cost by
+// person; never the email or display name.
+function interactiveResource(dest: OtlpDestination, keys: ResourceKeys, service = ''): string {
   let attributes = `telemetry.project_id=${dest.project},${service}termag.session.kind=interactive`;
   if (CONTEXT_KEY.test(keys.user) && CONTEXT_KEY.test(keys.box)) {
     attributes += `,termag.user.id=${keys.user},termag.box.id=${keys.box}`;
+    if (keys.name && USER_NAME.test(keys.name)) attributes += `,termag.user.name=${keys.name}`;
   }
   return attributes;
 }
@@ -152,7 +168,7 @@ function interactiveResource(dest: OtlpDestination, keys: { user: string; box: s
  * Only an origin and attributes, so there is no
  * header or content switch to deliver.
  */
-export function agentTelemetrySettings(dest: OtlpDestination, keys: { user: string; box: string }): { endpoint: string; resourceAttributes: string } {
+export function agentTelemetrySettings(dest: OtlpDestination, keys: ResourceKeys): { endpoint: string; resourceAttributes: string } {
   return { endpoint: dest.endpoint, resourceAttributes: interactiveResource(dest, keys) };
 }
 
@@ -210,9 +226,9 @@ export const REASONS = {
 /**
  * Every provider the agent supports (providersFor) gets exactly one step,
  * so a box converges on the stored state whatever it held before: what isn't
- * stored is removed. All but `bazel-cache`, which deliverToInstanceNow sends
- * through bazelCacheDelivery.ts's queue (it needs a seq, and is redelivered
- * on its own).
+ * stored is removed. All but `bazel-cache` and `cli-go`, which
+ * deliverToInstanceNow sends through bazelCacheDelivery.ts and cliGoDelivery.ts
+ * (they need a seq, and are redelivered on their own).
  */
 export function planDelivery(input: DeliveryInput, capabilities: string[]): DeliveryStep[] {
   const steps: DeliveryStep[] = [];
@@ -275,11 +291,11 @@ export function refusalFor(agent: RequestingAgent): string | null {
 async function deliveryInputFor(userId: string, instanceId: string): Promise<{ input: DeliveryInput; githubError: Error | null }> {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, claudeGatewayEnabled: true },
+    select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true, claudeGatewayEnabled: true },
   });
   const gateway = getClaudeGatewayConfig();
   const claudeSettings = gateway && user?.claudeGatewayEnabled
-    ? gatewaySettings(gateway, { compactWindow: await compactWindowFor(user, instanceId) })
+    ? gatewaySettings(gateway, await gatewayTuningFor(user, instanceId))
     : null;
   const store = getCredentialStoreConfig();
   const brokerUrl = getGithubBrokerUrl();
@@ -305,8 +321,8 @@ async function deliveryInputFor(userId: string, instanceId: string): Promise<{ i
       githubBroker,
       githubOffReason,
       githubUnknown: githubError !== null,
-      telemetry: telemetry && sessionTelemetrySettings(telemetry, { user: userId, box: instanceId }),
-      agentTelemetry: telemetry && agentTelemetrySettings(telemetry, { user: userId, box: instanceId }),
+      telemetry: telemetry && sessionTelemetrySettings(telemetry, { user: userId, box: instanceId, name: user?.unixUsername }),
+      agentTelemetry: telemetry && agentTelemetrySettings(telemetry, { user: userId, box: instanceId, name: user?.unixUsername }),
       ...mcp,
       ...fireworks,
     },
@@ -315,14 +331,23 @@ async function deliveryInputFor(userId: string, instanceId: string): Promise<{ i
 }
 
 /**
- * claude-context-tokens for the box's owner and the box, as the gateway
- * settings' auto-compact window (claudeGateway.ts autoCompactWindow); null is
- * the model's full window.
+ * The flag-driven parts of the gateway settings, each read for the box's owner
+ * and the box: claude-context-tokens as the auto-compact window
+ * (claudeGateway.ts autoCompactWindow; null is the model's full window) and
+ * claude-prompt-cache-ttl as the prompt cache TTL (promptCacheTtl; null leaves
+ * the variable out), claude-subagent-prompt-cache-ttl as the subagents'
+ * (the same values), and codex-context-tokens as where Codex chat turns
+ * compact (codexAutoCompactTokens; null is Codex's own).
  */
-async function compactWindowFor(user: FlagUser, instanceId: string): Promise<number | null> {
+async function gatewayTuningFor(user: FlagUser, instanceId: string): Promise<{ compactWindow: number | null; cacheTtl: PromptCacheTtl | null; subagentCacheTtl: PromptCacheTtl | null; codexCompact: number | null }> {
   const box = await prisma.instance.findUnique({ where: { id: instanceId }, select: { id: true, name: true, kind: true } });
   const ctx = box && { id: box.id, name: box.name, kind: box.kind };
-  return autoCompactWindow(await numberVariation(CLAUDE_CONTEXT_TOKENS_FLAG, user, DEFAULT_CLAUDE_CONTEXT_TOKENS, ctx));
+  return {
+    compactWindow: autoCompactWindow(await numberVariation(CLAUDE_CONTEXT_TOKENS_FLAG, user, DEFAULT_CLAUDE_CONTEXT_TOKENS, ctx)),
+    cacheTtl: promptCacheTtl(await stringVariation(CLAUDE_PROMPT_CACHE_TTL_FLAG, user, '', ctx)),
+    subagentCacheTtl: promptCacheTtl(await stringVariation(CLAUDE_SUBAGENT_PROMPT_CACHE_TTL_FLAG, user, '', ctx)),
+    codexCompact: codexAutoCompactTokens(await numberVariation(CODEX_CONTEXT_TOKENS_FLAG, user, 0, ctx)),
+  };
 }
 
 async function mcpInputFor(userId: string, instanceId: string): Promise<Pick<DeliveryInput, 'mcp' | 'mcpOffReason' | 'mcpUnknown'>> {
@@ -425,6 +450,11 @@ async function deliverToInstanceNow(instanceId: string, userId: string): Promise
     } catch (err) {
       firstError ??= err as Error;
     }
+  }
+  // After the loop: the github step above has signed the box's gh in to the broker, which the
+  // install the cli-go apply starts fetches through. A refused box's remove is among the steps.
+  if (!refusal && agent.capabilities.includes(CLI_GO_CAPABILITY)) {
+    await deliverCliGo(instanceId).catch((err: Error) => { firstError ??= err; });
   }
   await bazelCache;
   if (firstError) throw firstError;

@@ -2,6 +2,7 @@ import { Router, RequestHandler } from 'express';
 import { requireAuth } from '../middleware/auth';
 import { ensureMetaTerm, MetaTermUnavailableError } from '../services/metaterm';
 import { HostUnixUsernameError } from '../services/hostUnixUsername';
+import { asyncHandler } from '../middleware/errors';
 
 // POST /api/metaterm — the UI entry point. Idempotent: creates the caller's
 // pinned MetaTerm singleton on first use, otherwise just ensures it's up and
@@ -23,6 +24,6 @@ export function metatermRouter(): Router {
     }
   };
 
-  router.post('/metaterm', requireAuth, open);
+  router.post('/metaterm', requireAuth, asyncHandler(open));
   return router;
 }

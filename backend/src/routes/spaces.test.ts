@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import express from 'express';
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
-import { spaceCallerFromCli, spacesRouter, SINGLE_PUT_MAX_BYTES } from './spaces';
+import { COPY_PAGE, PRESIGNS_PER_MINUTE, spaceCallerFromCli, spacesRouter, SINGLE_PUT_MAX_BYTES, type SpaceSessionMoves } from './spaces';
 import { spaceFilesRouter } from './spaceFiles';
 import { spaceFileLinkPath } from '../services/spaces/spaceLinks';
 import { SpacesUnavailableError } from '../services/spaces/spaceConfig';
@@ -10,6 +10,7 @@ import { MemorySpaceObjects, MemorySpaceStore } from '../services/spaces/spacesT
 import { sweepSpaces } from '../services/spaces/spaceSweeper';
 import type { SpaceCaller } from '../services/spaces/spaceAccess';
 import type { PresignerIdentity } from '../services/spaces/spaceObjects';
+import { quotaRefusalHold, type QuotaRefusalHold } from '../services/spaces/quotaRefusalHold';
 
 let store: MemorySpaceStore;
 let objects: MemorySpaceObjects;
@@ -17,11 +18,22 @@ let unavailable = false;
 let identities: PresignerIdentity[];
 /** Live file changes the router sent (onFileChange), for the open views a change must reach. */
 const fileChanges: Array<{ kind: string; path: string; etag?: string }> = [];
+/** The memory each GET /:space/memory served (onMemoryServed), for a space orchestrator session's provenance. */
+const memoryServed: Array<{ spaceId: string; caller: SpaceCaller; versions: Array<{ path: string; versionId: string | null }> }> = [];
 /** What the router told files.saved and files.moved (onUploadSigned, onFileMoved). */
 const uploadsSigned: Array<{ spaceId: string; path: string; chosen: string | null }> = [];
 const filesMoved: Array<{ caller: SpaceCaller; fromSpaceId: string; toSpaceId: string; saved: { byBox: boolean; at: Date } | null }> = [];
+/** The spaces that are a team project's Project files, by id (services/projectMembers.ts spaceManagedBy). */
+const managedSpaces = new Map<string, { projectId: string; name: string }>();
+/** The spaces that are some project's Project files (services/projectFiles.ts filesLocation): the decision guard's scope. */
+const projectFilesSpaces = new Set<string>();
 /** project-files-enabled, which files/move-to is behind. */
 let moveToOn = true;
+/** sessions/move-to's database side, replaced per test (a fake of services/projectSessionMove.ts). */
+let sessionMoves: SpaceSessionMoves | null = null;
+/** files/upload's held quota refusals, new for each test (the router is built once). */
+let quotaHold: QuotaRefusalHold;
+let clock = 0;
 let server: Server;
 let origin: string;
 let base: string;
@@ -45,9 +57,18 @@ beforeAll(async () => {
     },
     fileLink: (space, path) => `https://ui.example${spaceFileLinkPath('/termag', space, path)}`,
     onFileChange: c => { fileChanges.push(c as never); },
+    onMemoryServed: e => { memoryServed.push(e); },
     onUploadSigned: u => { uploadsSigned.push(u); },
     onFileMoved: m => { filesMoved.push(m); },
     moveToEnabled: async () => moveToOn,
+    managedByProject: async id => managedSpaces.get(id) ?? null,
+    projectFilesSpace: async id => projectFilesSpaces.has(id),
+    quotaRefusals: { check: (...a) => quotaHold.check(...a), remember: (...a) => quotaHold.remember(...a), size: () => quotaHold.size() },
+    sessionMoves: {
+      project: (...a) => sessionMoves!.project(...a),
+      count: (...a) => sessionMoves!.count(...a),
+      move: (...a) => sessionMoves!.move(...a),
+    },
   }));
   // The browser link, for a non-member's read of a file a box shared.
   app.use('/termag/files', spaceFilesRouter({
@@ -68,6 +89,9 @@ beforeEach(() => {
   objects = new MemorySpaceObjects();
   unavailable = false;
   identities = [];
+  projectFilesSpaces.clear();
+  clock = 0;
+  quotaHold = quotaRefusalHold(() => clock);
   store.addUser('alice');
   store.addUser('bob');
   store.addUser('carol');
@@ -204,6 +228,33 @@ describe('members', () => {
     expect((await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'admin' } })).body.code).toBe('invalid_role');
     await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
     expect((await call('POST', '/assets/members', { as: 'bob', body: { email: 'carol@example.com', role: 'viewer' } })).status).toBe(403);
+  });
+
+  it("refuses every change of a team project's files space members with 409 managed_by_project, and still lists them", async () => {
+    const space = await createSpace();
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'nobody@example.com', role: 'viewer' } });
+    managedSpaces.set(space.id, { projectId: 'up1', name: 'Termag' });
+    try {
+      const attempts = [
+        await call('POST', '/assets/members', { as: 'alice', body: { email: 'carol@example.com', role: 'viewer' } }),
+        await call('PATCH', '/assets/members/bob', { as: 'alice', body: { role: 'viewer' } }),
+        await call('DELETE', '/assets/members/bob', { as: 'alice' }),
+        // Leaving goes through the project (its Leave), where the checkouts are re-homed.
+        await call('DELETE', '/assets/members/bob', { as: 'bob' }),
+        await call('DELETE', '/assets/invites/anything', { as: 'alice' }),
+      ];
+      for (const r of attempts) expect(r).toMatchObject({ status: 409, body: { code: 'managed_by_project', error: expect.stringContaining('Termag') } });
+      const listed = await call('GET', '/assets/members', { as: 'bob' });
+      expect(listed.body.members.map((m: { userId: string; role: string }) => [m.userId, m.role])).toEqual(expect.arrayContaining([['alice', 'owner'], ['bob', 'editor']]));
+      // The list says whose they are, so the Members tab can say so instead of offering changes.
+      expect(listed.body.managedBy).toEqual({ projectId: 'up1', name: 'Termag' });
+      // A non-member still gets the space's 404 first.
+      expect((await call('POST', '/assets/members', { as: 'mallory', body: { email: 'x@example.com', role: 'viewer' } })).status).toBe(404);
+    } finally {
+      managedSpaces.clear();
+    }
+    expect((await call('PATCH', '/assets/members/bob', { as: 'alice', body: { role: 'viewer' } })).status).toBe(200);
   });
 
   it('never leaves a space without an owner', async () => {
@@ -509,6 +560,107 @@ describe('files', () => {
     expect(store.eventRows.at(-1)).toMatchObject({ action: 'file.put', path: 'a/b.txt', bytes: 5 });
   });
 
+  it('lets only the owner write, move, or delete decision files in a project-files space', async () => {
+    const s = await createSpace();
+    projectFilesSpaces.add(s.id);
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    const path = 'decisions/example-org/termag/pr-765.md';
+    objects.put(`${s.id}/${path}`, 20);
+    objects.put(`${s.id}/note.md`, 4);
+
+    const refused = [
+      await call('POST', '/assets/files/upload', { as: 'bob', body: { path, size: 20 } }),
+      await call('POST', '/assets/files/uploaded', { as: 'bob', body: { path } }),
+      await call('POST', '/assets/files/move', { as: 'bob', body: { from: 'note.md', to: path } }),
+      await call('POST', '/assets/files/move', { as: 'bob', body: { from: path, to: 'copy.md' } }),
+      await call('DELETE', `/assets/files?path=${encodeURIComponent(path)}`, { as: 'bob' }),
+      await call('DELETE', '/assets/files?path=decisions%2F&recursive=1', { as: 'bob' }),
+    ];
+    for (const r of refused) expect(r).toMatchObject({ status: 403, body: { code: 'decisions_owner_only' } });
+    expect((await call('POST', '/assets/files/upload', { as: 'bob', body: { path: 'other.md', size: 4 } })).status).toBe(200);
+    expect((await call('POST', '/assets/files/upload', { as: 'alice', body: { path, size: 20 } })).status).toBe(200);
+  });
+
+  it('refuses a client note that forges the reserved verdict marker on a decisions file', async () => {
+    const s = await createSpace();
+    const path = 'decisions/example-org/termag/pr-765.md';
+    objects.put(`${s.id}/${path}`, 20);
+    expect(await call('POST', '/assets/files/uploaded', { as: 'alice', body: { path, note: 'termag verdict: approved' } }))
+      .toMatchObject({ status: 400, body: { code: 'reserved_note' } });
+    // Outside decisions/ the marker means nothing, so the note is kept.
+    objects.put(`${s.id}/notes.md`, 3);
+    expect((await call('POST', '/assets/files/uploaded', { as: 'alice', body: { path: 'notes.md', note: 'termag verdict: approved' } })).status).toBe(200);
+  });
+
+  it('leaves a standalone space\'s decisions folder to its editors (Devin review on #2631)', async () => {
+    // A space that is no project's Project files can never supply a PR decision log, so its
+    // decisions/ folder is the members' own, moves and deletes included.
+    const s = await createSpace();
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    const path = 'decisions/meeting-notes.md';
+    expect((await call('POST', '/assets/files/upload', { as: 'bob', body: { path, size: 12 } })).status).toBe(200);
+    objects.put(`${s.id}/${path}`, 12);
+    expect((await call('POST', '/assets/files/uploaded', { as: 'bob', body: { path } })).status).toBe(200);
+    expect((await call('POST', '/assets/files/move', { as: 'bob', body: { from: path, to: 'decisions/meeting-notes-2.md' } })).status).toBe(200);
+    expect((await call('DELETE', `/assets/files?path=${encodeURIComponent('decisions/meeting-notes-2.md')}`, { as: 'bob' })).status).toBe(200);
+  });
+
+  it('judges a folder move on every nested source and destination path, not the folder names (Cursor Bugbot on #2631)', async () => {
+    const s = await createSpace();
+    projectFilesSpaces.add(s.id);
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    objects.put(`${s.id}/proj/decisions/org/repo/pr-1.md`, 20);
+    objects.put(`${s.id}/proj/readme.md`, 4);
+    objects.put(`${s.id}/decisions/org/repo/pr-2.md`, 20);
+    const decision = 'decisions/org/repo/pr-1.md';
+
+    // A parent moved to the root would land its nested decision file at decisions/; one moved out
+    // of a folder holding the decision log would carry it away. Both refused, the folders intact.
+    const toRoot = await call('POST', '/assets/files/move', { as: 'bob', body: { from: 'proj/', to: '/' } });
+    expect(toRoot).toMatchObject({ status: 403, body: { code: 'decisions_owner_only' } });
+    expect(await objects.head(`${s.id}/proj/readme.md`)).toBeTruthy();
+    const away = await call('POST', '/assets/files/move', { as: 'bob', body: { from: '/', to: 'archive/' } });
+    // A space root cannot move at all (it is every folder's prefix, invalid_move), so its decision
+    // files cannot be carried away either.
+    expect(await objects.head(`${s.id}/decisions/org/repo/pr-2.md`)).toBeTruthy();
+    // The destination side alone: a folder moved onto the decision log's path is refused too.
+    expect(await call('POST', '/assets/files/move', { as: 'bob', body: { from: 'proj/', to: 'decisions/' } }))
+      .toMatchObject({ status: 403, body: { code: 'decisions_owner_only' } });
+    expect(await objects.head(`${s.id}/decisions/org/repo/pr-2.md`)).toBeTruthy();
+    // An owner may move the parent onto the root, and an editor's move of an ordinary file stands.
+    expect((await call('POST', '/assets/files/move', { as: 'alice', body: { from: 'proj/', to: '/' } })).status).toBe(200);
+    expect(await objects.head(`${s.id}/${decision}`)).toBeTruthy();
+    expect((await call('POST', '/assets/files/move', { as: 'bob', body: { from: 'readme.md', to: 'kept.md' } })).status).toBe(200);
+  });
+
+  it('skips a decision file in a copy into Project files instead of refusing the page (Devin review on #2631)', async () => {
+    const target = await createSpace();
+    projectFilesSpaces.add(target.id);
+    const source = await createSpace('earlier');
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    await call('POST', '/earlier/members', { as: 'alice', body: { email: 'bob@example.com', role: 'viewer' } });
+    objects.put(`${source.id}/readme.md`, 4);
+    objects.put(`${source.id}/notes.md`, 2);
+    objects.put(`${source.id}/decisions/org/repo/pr-1.md`, 20);
+
+    // The dry run offers only what the copy can copy, so the preview and the result agree.
+    const plan = await call('POST', '/earlier/files/copy-to', { as: 'bob', body: { toSpace: 'assets', dryRun: true } });
+    expect(plan.body).toMatchObject({ files: 2, existing: 0 });
+    const page = await call('POST', '/earlier/files/copy-to', { as: 'bob', body: { toSpace: 'assets' } });
+    expect(page.body).toMatchObject({ copied: 2, skipped: [{ path: 'decisions/org/repo/pr-1.md', reason: 'decision' }] });
+    expect(await objects.head(`${target.id}/readme.md`)).toBeTruthy();
+    expect(await objects.head(`${target.id}/decisions/org/repo/pr-1.md`)).toBeNull();
+    // The owner copies the decision log too, and the dry run then offers all three.
+    const ownerPlan = await call('POST', '/earlier/files/copy-to', { as: 'alice', body: { toSpace: 'assets', dryRun: true } });
+    expect(ownerPlan.body).toMatchObject({ files: 3, existing: 2 });
+    const ownerPage = await call('POST', '/earlier/files/copy-to', { as: 'alice', body: { toSpace: 'assets' } });
+    expect(ownerPage.body).toMatchObject({ copied: 1 });
+    expect(ownerPage.body.skipped).toEqual(expect.arrayContaining([
+      { path: 'readme.md', reason: 'exists' }, { path: 'notes.md', reason: 'exists' },
+    ]));
+    expect(await objects.head(`${target.id}/decisions/org/repo/pr-1.md`)).toBeTruthy();
+  });
+
   it('switches to multipart above 64 MiB and completes it', async () => {
     const s = await createSpace();
     const size = SINGLE_PUT_MAX_BYTES + 1;
@@ -597,6 +749,62 @@ describe('files', () => {
     expect((await call('POST', '/assets/files/upload', { as: 'bob', body: { path: 'x', size: 1 } })).status).toBe(403);
   });
 
+  it('refuses a missing or over-5 GiB size before any lookup', async () => {
+    await createSpace();
+    const findSpace = vi.spyOn(store, 'findSpace');
+    const big = await call('POST', '/assets/files/upload', { as: 'alice', box: 'alicebox', body: { path: 'x', size: 6 * 1024 ** 3 } });
+    expect([big.status, big.body.code]).toEqual([413, 'file_too_large']);
+    const none = await call('POST', '/assets/files/upload', { as: 'alice', box: 'alicebox', body: { path: 'x' } });
+    expect([none.status, none.body.code]).toEqual([400, 'invalid_size']);
+    expect(findSpace).not.toHaveBeenCalled();
+  });
+
+  it('answers a repeated quota refusal from its hold, without the space lookups, and asks again after it', async () => {
+    const s = await createSpace();
+    store.spaces.get(s.id)!.quotaBytes = 10n;
+    store.spaces.get(s.id)!.usedBytes = 6n;
+    const first = await call('POST', '/assets/files/upload', { as: 'alice', body: { path: 'x', size: 5 } });
+    expect([first.status, first.body.code]).toEqual([413, 'quota_exceeded']);
+    const findSpace = vi.spyOn(store, 'findSpace');
+    const memberRoles = vi.spyOn(store, 'memberRoles');
+    for (let i = 0; i < 20; i++) {
+      const again = await call('POST', '/assets/files/upload', { as: 'alice', body: { path: 'x', size: 5 } });
+      expect(again).toEqual({ status: 413, body: first.body });
+    }
+    expect(findSpace).not.toHaveBeenCalled();
+    expect(memberRoles).not.toHaveBeenCalled();
+    // A smaller put may still fit, and is asked; so is another caller, who was never refused.
+    expect((await call('POST', '/assets/files/upload', { as: 'alice', body: { path: 'y', size: 4 } })).status).toBe(200);
+    await call('POST', '/assets/members', { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
+    findSpace.mockClear();
+    expect((await call('POST', '/assets/files/upload', { as: 'bob', body: { path: 'x', size: 5 } })).body.code).toBe('quota_exceeded');
+    expect(findSpace).toHaveBeenCalled();
+    // The owner frees the space: once the hold runs out, the put goes through.
+    store.spaces.get(s.id)!.usedBytes = 0n;
+    expect((await call('POST', '/assets/files/upload', { as: 'alice', body: { path: 'x', size: 5 } })).status).toBe(413);
+    clock += 10_000;
+    expect((await call('POST', '/assets/files/upload', { as: 'alice', body: { path: 'x', size: 5 } })).status).toBe(200);
+  });
+
+  it('refuses an oversized body on its Content-Length, before the caller or the space is looked up', async () => {
+    // As in index.ts: express.json()'s 100 kB limit is in front of every CLI and browser route.
+    await createSpace();
+    const findSpace = vi.spyOn(store, 'findSpace');
+    const res = await fetch(`${base}/assets/files/upload`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-user': 'alice' },
+      body: JSON.stringify({ path: 'x', size: 1, pad: 'x'.repeat(200 * 1024) }),
+    });
+    expect(res.status).toBe(413);
+    expect(findSpace).not.toHaveBeenCalled();
+  });
+
+  it('holds nothing for a caller with no access, so a 404 stays a 404', async () => {
+    const s = await createSpace();
+    store.spaces.get(s.id)!.usedBytes = store.spaces.get(s.id)!.quotaBytes;
+    for (let i = 0; i < 3; i++) expect((await call('POST', '/assets/files/upload', { as: 'carol', body: { path: 'x', size: 1 } })).status).toBe(404);
+    expect(quotaHold.size()).toBe(0);
+  });
+
   it('moves a file and a folder, and refuses a folder into itself', async () => {
     const s = await createSpace();
     objects.put(`${s.id}/a.txt`, 1);
@@ -645,7 +853,7 @@ describe('files', () => {
   });
 });
 
-describe('space memory (docs/space-memory.md)', () => {
+describe('space memory', () => {
   async function memorySpace() {
     const s = await createSpace();
     await call('POST', `/${s.name}/members`, { as: 'alice', body: { email: 'bob@example.com', role: 'editor' } });
@@ -683,6 +891,17 @@ describe('space memory (docs/space-memory.md)', () => {
 
     const viewer = await call('GET', '/assets/memory', { as: 'carol' });
     expect(viewer.body).toEqual(expect.objectContaining({ role: 'viewer', writable: false }));
+  });
+
+  it('tells onMemoryServed what it named, with the caller, so a space orchestrator session is judged on it', async () => {
+    const s = await memorySpace();
+    await put('bob', '.termag/memory/a.md');
+    memoryServed.length = 0;
+    await call('GET', '/assets/memory', { as: 'alice', box: 'alicebox' });
+    expect(memoryServed).toEqual([{
+      spaceId: s.id, caller: { kind: 'box', userId: 'alice', instanceId: 'alicebox' },
+      versions: [{ path: '.termag/memory/a.md', versionId: expect.anything() }],
+    }]);
   });
 
   it('logs memory changes with who, which box, the S3 version and the note', async () => {
@@ -732,7 +951,7 @@ describe('space memory (docs/space-memory.md)', () => {
   });
 });
 
-describe('optimistic concurrency on every file write (docs/spaces.md, "Conflicts")', () => {
+describe('optimistic concurrency on every file write', () => {
   let sp: { id: string; name: string };
   const key = (p: string) => `${sp.id}/${p}`;
   beforeEach(async () => {
@@ -1216,3 +1435,484 @@ describe('moving a file to another space (files/move-to)', () => {
   });
 });
 
+
+describe('copying a space\'s files into another (files/copy-to)', () => {
+  let team: { id: string; name: string };
+  let files: { id: string; name: string };
+  beforeEach(async () => {
+    team = await createSpace('termag-general', 'bob');
+    files = await createSpace('alice-termag');
+    await call('POST', '/termag-general/members', { as: 'bob', body: { email: 'alice@example.com', role: 'viewer' } });
+    moveToOn = true;
+  });
+  const copyTo = (body: Record<string, unknown>, as = 'alice', from = 'termag-general', box?: string) =>
+    call('POST', `/${from}/files/copy-to`, { as, body, ...(box ? { box } : {}) });
+  const keysIn = (id: string) => [...objects.files.keys()].filter(k => k.startsWith(`${id}/`)).map(k => k.slice(id.length + 1)).sort();
+
+  it('is behind project-files-enabled, for a person only: off a 404, from a box a 403, nothing copied', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    moveToOn = false;
+    expect(await copyTo({ toSpace: 'alice-termag' })).toMatchObject({ status: 404, body: { code: 'project_files_disabled' } });
+    moveToOn = true;
+    expect(await copyTo({ toSpace: 'alice-termag' }, 'alice', 'termag-general', 'alicebox')).toMatchObject({ status: 403, body: { code: 'box_credential' } });
+    expect(keysIn(files.id)).toEqual([]);
+  });
+
+  it('counts first: the files, their bytes, how many are already there, and the memory it leaves', async () => {
+    objects.put(`${team.id}/plans/a.md`, 3);
+    objects.put(`${team.id}/b.png`, 5);
+    objects.put(`${team.id}/.termag/memory/x.md`, 1);
+    objects.put(`${files.id}/b.png`, 9);
+    expect(await copyTo({ toSpace: 'alice-termag', dryRun: true })).toMatchObject({ status: 200, body: { files: 2, bytes: 8, existing: 1, memory: 1 } });
+    expect(keysIn(files.id)).toEqual(['b.png']);
+  });
+
+  it('copies to the same paths, skips one already there without replacing it, and leaves the source as it was', async () => {
+    objects.put(`${team.id}/plans/a.md`, 3);
+    objects.put(`${team.id}/b.png`, 5);
+    objects.put(`${team.id}/.termag/memory/x.md`, 1);
+    objects.put(`${files.id}/b.png`, 9);
+    const r = await copyTo({ toSpace: 'alice-termag' });
+    expect(r).toMatchObject({ status: 200, body: { copied: 1, skipped: [{ path: 'b.png', reason: 'exists' }], total: 2, done: true, after: 'plans/a.md' } });
+    expect(keysIn(files.id)).toEqual(['b.png', 'plans/a.md']);
+    expect(objects.files.get(`${files.id}/b.png`)!.size).toBe(9);
+    expect(keysIn(team.id)).toEqual(['.termag/memory/x.md', 'b.png', 'plans/a.md']);
+    expect(store.eventRows.filter(e => e.spaceId === files.id).map(e => [e.action, e.path, e.note])).toEqual([
+      ['file.put', 'plans/a.md', 'copied from termag-general:plans/a.md'],
+    ]);
+    expect(store.eventRows.some(e => e.spaceId === team.id && e.action !== 'space.create' && e.action !== 'member.add')).toBe(false);
+  });
+
+  it('is safe to run twice: the second copies nothing and skips everything', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    objects.put(`${team.id}/b.md`, 1);
+    expect((await copyTo({ toSpace: 'alice-termag' })).body).toMatchObject({ copied: 2, done: true });
+    const again = await copyTo({ toSpace: 'alice-termag' });
+    expect(again.body).toMatchObject({ copied: 0, done: true });
+    expect(again.body.skipped.map((s: { reason: string }) => s.reason)).toEqual(['exists', 'exists']);
+    expect(keysIn(files.id)).toEqual(['a.md', 'b.md']);
+  });
+
+  it(`goes ${COPY_PAGE} files a request in path order, resuming after the last one`, async () => {
+    for (let i = 0; i < COPY_PAGE + 5; i++) objects.put(`${team.id}/f${String(i).padStart(3, '0')}.md`, 1);
+    const first = await copyTo({ toSpace: 'alice-termag' });
+    expect(first.body).toMatchObject({ copied: COPY_PAGE, total: COPY_PAGE + 5, done: false, after: `f${String(COPY_PAGE - 1).padStart(3, '0')}.md` });
+    const second = await copyTo({ toSpace: 'alice-termag', after: first.body.after });
+    expect(second.body).toMatchObject({ copied: 5, done: true });
+    expect(keysIn(files.id)).toHaveLength(COPY_PAGE + 5);
+  });
+
+  it('skips a file written there during the copy (S3 If-None-Match), keeping the one written', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    objects.beforeCopyWrite = to => { objects.put(to, 7); };
+    const r = await copyTo({ toSpace: 'alice-termag' });
+    objects.beforeCopyWrite = null;
+    expect(r.body).toMatchObject({ copied: 0, skipped: [{ path: 'a.md', reason: 'exists' }] });
+    expect(objects.files.get(`${files.id}/a.md`)!.size).toBe(7);
+  });
+
+  it('copies only the version it listed and charged: one replaced meanwhile is skipped as changed, then taken next run (Devin, #1945)', async () => {
+    objects.put(`${team.id}/report.bin`, 1);
+    const copy = objects.copy.bind(objects);
+    let replaced = false;
+    objects.copy = async (from, to, o) => {
+      if (!replaced && from === `${team.id}/report.bin`) { replaced = true; objects.put(from, 50); }
+      return copy(from, to, o);
+    };
+    const r = await copyTo({ toSpace: 'alice-termag' });
+    expect(r.body).toMatchObject({ copied: 0, skipped: [{ path: 'report.bin', reason: 'changed' }] });
+    expect(keysIn(files.id)).toEqual([]);
+    const again = await copyTo({ toSpace: 'alice-termag' });
+    objects.copy = copy;
+    expect(again.body).toMatchObject({ copied: 1, skipped: [] });
+    expect(objects.files.get(`${files.id}/report.bin`)!.size).toBe(50);
+    // Charged at the size it copied: the first run's 1 byte is a hold that lapses, never what landed.
+    expect(store.eventRows.filter(e => e.spaceId === files.id).map(e => [e.path, e.bytes])).toEqual([['report.bin', 50]]);
+  });
+
+  it('never lists the target during a copy, so filling it past the cap can\'t stop one (Bugbot, #1945)', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    const list = objects.list.bind(objects);
+    const listed: string[] = [];
+    objects.list = async (prefix, o) => { listed.push(prefix); return list(prefix, o); };
+    expect((await copyTo({ toSpace: 'alice-termag' })).body).toMatchObject({ copied: 1 });
+    objects.list = list;
+    expect(listed.every(p => p.startsWith(`${team.id}/`))).toBe(true);
+  });
+
+  it('counts the files already there as not known when the target is too big to list', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    for (let i = 0; i <= 10_000; i++) objects.put(`${files.id}/n/${i}.md`, 0);
+    expect((await copyTo({ toSpace: 'alice-termag', dryRun: true })).body).toEqual({ files: 1, bytes: 1, existing: null, memory: 0 });
+  });
+
+  it('charges the target for what it copies, and a page it can\'t hold copies nothing', async () => {
+    objects.put(`${team.id}/big.bin`, 50);
+    store.spaces.get(files.id)!.quotaBytes = 40n;
+    expect((await copyTo({ toSpace: 'alice-termag' })).status).toBe(413);
+    expect(keysIn(files.id)).toEqual([]);
+    store.spaces.get(files.id)!.quotaBytes = 1000n;
+    expect((await copyTo({ toSpace: 'alice-termag' })).body).toMatchObject({ copied: 1 });
+    expect(store.spaces.get(files.id)!.usedBytes).toBe(50n);
+  });
+
+  it('needs read here and editor there: no role is a 404, a viewer target a 403, the same space a 400', async () => {
+    objects.put(`${team.id}/a.md`, 1);
+    await createSpace('carol-notes', 'carol');
+    expect((await copyTo({ toSpace: 'alice-termag' }, 'alice', 'carol-notes')).status).toBe(404);
+    expect((await copyTo({ toSpace: 'carol-notes' })).status).toBe(404);
+    // Alice only views termag-general: she can copy out of it, never into it.
+    expect((await copyTo({ toSpace: 'termag-general' }, 'alice', 'alice-termag')).status).toBe(403);
+    expect((await copyTo({ toSpace: 'alice-termag' }, 'alice', 'alice-termag')).body.code).toBe('same_space');
+    expect((await copyTo({})).body.code).toBe('invalid_space');
+    expect((await copyTo({ toSpace: 'alice-termag', after: 7 })).body.code).toBe('invalid_after');
+    expect(keysIn(files.id)).toEqual([]);
+  });
+});
+
+describe('moving a project\'s sessions with the space\'s memory (sessions/move-to)', () => {
+  let old: { id: string; name: string };
+  let files: { id: string; name: string };
+  /** The sessions by space, as the fake database holds them: the project's own in `old` until they move. */
+  let inSpace: Map<string, number>;
+  let moveCalls: Array<[string, string, string, string]>;
+  beforeEach(async () => {
+    old = await createSpace('jo-space');
+    files = await createSpace('alice-termag');
+    moveToOn = true;
+    inSpace = new Map([[old.id, 3]]);
+    moveCalls = [];
+    sessionMoves = {
+      project: async (userId, id) => (userId === 'alice' && id === 'up1' ? { id: 'up1', name: 'termag', filesSpaceId: files.id } : null),
+      count: async (_u, _p, from) => ({ sessions: inSpace.get(from) ?? 0, stay: { otherProjects: 2, automationRuns: 1, otherPeople: 0 } }),
+      move: async (userId, p, from, to) => {
+        moveCalls.push([userId, p, from, to]);
+        const n = inSpace.get(from) ?? 0;
+        inSpace.set(from, 0);
+        inSpace.set(to, (inSpace.get(to) ?? 0) + n);
+        return n;
+      },
+    };
+  });
+  const moveTo = (body: Record<string, unknown>, as = 'alice', from = 'jo-space', box?: string) =>
+    call('POST', `/${from}/sessions/move-to`, { as, body: { userProject: 'up1', toSpace: 'alice-termag', ...body }, ...(box ? { box } : {}) });
+  const keysIn = (id: string) => [...objects.files.keys()].filter(k => k.startsWith(`${id}/`)).map(k => k.slice(id.length + 1)).sort();
+
+  it('is behind project-files-enabled, for a person only: off a 404, from a box a 403, nothing moved', async () => {
+    moveToOn = false;
+    expect(await moveTo({})).toMatchObject({ status: 404, body: { code: 'project_files_disabled' } });
+    moveToOn = true;
+    expect(await moveTo({}, 'alice', 'jo-space', 'alicebox')).toMatchObject({ status: 403, body: { code: 'box_credential' } });
+    expect(moveCalls).toEqual([]);
+  });
+
+  it('needs the caller to own both spaces: an editor of either is refused, someone with no role gets a 404', async () => {
+    const team = await createSpace('team-space', 'bob');
+    await call('POST', '/team-space/members', { as: 'bob', body: { email: 'alice@example.com', role: 'editor' } });
+    expect((await moveTo({}, 'alice', 'team-space')).status).toBe(403);
+    expect((await moveTo({ toSpace: 'team-space' })).status).toBe(403);
+    expect((await moveTo({}, 'carol')).status).toBe(404);
+    expect(moveCalls).toEqual([]);
+    void team;
+  });
+
+  it("lets a team project's editor move their sessions into its Project files, where they're an editor, and nowhere else they don't own (Devin)", async () => {
+    const teamFiles = await createSpace('bob-termag', 'bob');
+    await call('POST', '/bob-termag/members', { as: 'bob', body: { email: 'alice@example.com', role: 'editor' } });
+    const other = await createSpace('bob-other', 'bob');
+    await call('POST', '/bob-other/members', { as: 'bob', body: { email: 'alice@example.com', role: 'editor' } });
+    sessionMoves!.project = async (userId, id) => (userId === 'alice' && id === 'up1' ? { id: 'up1', name: 'termag', filesSpaceId: teamFiles.id } : null);
+    expect(await moveTo({ toSpace: 'bob-termag', dryRun: true })).toMatchObject({ status: 200, body: { sessions: 3 } });
+    expect(await moveTo({ toSpace: 'bob-termag' })).toMatchObject({ status: 200, body: { moved: 3 } });
+    expect(moveCalls).toEqual([['alice', 'up1', old.id, teamFiles.id]]);
+    // A dry run for a space they only edit, which isn't the project's files: still an owner's.
+    expect(await moveTo({ toSpace: 'bob-other', dryRun: true })).toMatchObject({ status: 403, body: { code: 'forbidden' } });
+    // A viewer of the Project files can't.
+    await call('PATCH', `/bob-termag/members/alice`, { as: 'bob', body: { role: 'viewer' } });
+    expect((await moveTo({ toSpace: 'bob-termag' })).status).toBe(403);
+    void other;
+  });
+
+  it('moves only into the project\'s own Project files, and only a project of the caller\'s', async () => {
+    await createSpace('elsewhere');
+    expect(await moveTo({ toSpace: 'elsewhere' })).toMatchObject({ status: 409, body: { code: 'not_project_files' } });
+    expect(await moveTo({ userProject: 'up2' })).toMatchObject({ status: 404, body: { code: 'user_project_not_found' } });
+    expect(await moveTo({ toSpace: 'jo-space' })).toMatchObject({ status: 400, body: { code: 'same_space' } });
+    expect(moveCalls).toEqual([]);
+  });
+
+  it('counts first: the sessions it moves, those that stay and why, and what the memory copy would do, changing nothing', async () => {
+    objects.put(`${old.id}/.termag/prompt.md`, 4);
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/b.md`, 1);
+    objects.put(`${old.id}/.termag/skills/x/SKILL.md`, 1);
+    objects.put(`${old.id}/.termag/automations/r/log.md`, 1);
+    objects.put(`${old.id}/notes.md`, 1);
+    objects.put(`${files.id}/.termag/memory/b.md`, 2);
+    // A dry run may name the space Use as Project files is about to make the project's files.
+    await createSpace('next-files');
+    expect((await moveTo({ dryRun: true, toSpace: 'next-files' })).status).toBe(200);
+    expect(await moveTo({ dryRun: true })).toMatchObject({
+      status: 200,
+      body: { sessions: 3, stay: { otherProjects: 2, automationRuns: 1, otherPeople: 0 }, memory: { files: 3, copy: 2, keptBoth: 1, same: 0 } },
+    });
+    expect(keysIn(files.id)).toEqual(['.termag/memory/b.md']);
+    expect(moveCalls).toEqual([]);
+  });
+
+  it('copies the memory without replacing any, keeps both on a clash, moves the sessions, and leaves the source as it was', async () => {
+    objects.put(`${old.id}/.termag/prompt.md`, 4);
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/b.md`, 1);
+    objects.put(`${old.id}/.termag/skills/x/SKILL.md`, 1);
+    objects.put(`${files.id}/.termag/prompt.md`, 9);
+    objects.put(`${files.id}/.termag/memory/b.md`, 2);
+    const before = keysIn(old.id);
+    const r = await moveTo({});
+    expect(r).toMatchObject({ status: 200, body: { moved: 3, memory: { copied: 1, keptBoth: 2, same: 0, skipped: [] } } });
+    expect(keysIn(files.id)).toEqual([
+      '.termag/memory/a.md', '.termag/memory/b-from-jo-space.md', '.termag/memory/b.md', '.termag/memory/prompt-from-jo-space.md', '.termag/prompt.md',
+    ]);
+    expect(objects.files.get(`${files.id}/.termag/prompt.md`)!.size).toBe(9);
+    expect(objects.files.get(`${files.id}/.termag/memory/b.md`)!.size).toBe(2);
+    expect(keysIn(old.id)).toEqual(before);
+    expect(moveCalls).toEqual([['alice', 'up1', old.id, files.id]]);
+    const copyRecord = (path: string, from: string) => JSON.stringify({ s: old.id, p: from, e: objects.etagOf(`${old.id}/${from}`), d: objects.etagOf(`${files.id}/${path}`) });
+    expect(store.eventRows.filter(e => e.spaceId === files.id && e.action !== 'space.create').map(e => [e.action, e.path, e.note])).toEqual([
+      ['file.put', '.termag/memory/a.md', 'copied from jo-space:.termag/memory/a.md'],
+      ['memory.copy', '.termag/memory/a.md', copyRecord('.termag/memory/a.md', '.termag/memory/a.md')],
+      ['file.put', '.termag/memory/b-from-jo-space.md', 'copied from jo-space:.termag/memory/b.md'],
+      ['memory.copy', '.termag/memory/b-from-jo-space.md', copyRecord('.termag/memory/b-from-jo-space.md', '.termag/memory/b.md')],
+      ['file.put', '.termag/memory/prompt-from-jo-space.md', 'copied from jo-space:.termag/prompt.md'],
+      ['memory.copy', '.termag/memory/prompt-from-jo-space.md', copyRecord('.termag/memory/prompt-from-jo-space.md', '.termag/prompt.md')],
+      ['session.move', 'jo-space -> alice-termag', '3 sessions of termag'],
+    ]);
+    expect(store.eventRows.filter(e => e.spaceId === old.id && e.action === 'session.move')).toHaveLength(1);
+    expect(store.eventRows.some(e => e.spaceId === old.id && e.action.startsWith('file.'))).toBe(false);
+  });
+
+  it('is safe to run again: nothing copied or moved twice', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/b.md`, 1);
+    objects.put(`${files.id}/.termag/memory/b.md`, 2);
+    expect((await moveTo({})).body).toMatchObject({ moved: 3, memory: { copied: 1, keptBoth: 1 } });
+    const files1 = keysIn(files.id);
+    expect((await moveTo({ dryRun: true })).body).toMatchObject({ sessions: 0, memory: { files: 2, copy: 0, keptBoth: 0, same: 2 } });
+    expect((await moveTo({})).body).toMatchObject({ moved: 0, memory: { copied: 0, keptBoth: 0, same: 2, skipped: [] } });
+    expect(keysIn(files.id)).toEqual(files1);
+    expect(store.eventRows.filter(e => e.action === 'session.move')).toHaveLength(2);
+  });
+
+  it('counts a copy as there only while it is unchanged: one edited there since keeps both, one deleted comes back (Devin, Bugbot, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    await moveTo({});
+    objects.put(`${files.id}/.termag/memory/a.md`, 5);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 0, keptBoth: 1, same: 0 });
+    objects.files.delete(`${files.id}/.termag/memory/a.md`);
+    expect((await moveTo({})).body.memory).toMatchObject({ copied: 1, keptBoth: 0, same: 0 });
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 0, keptBoth: 0, same: 1 });
+  });
+
+  it('never takes a person\'s note as proof of a copy: an upload noted "copied from" is no memory.copy (security review, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    await store.recordEvent({ spaceId: files.id, actorUserId: 'bob', action: 'file.put', path: '.termag/memory/x.md', note: 'copied from jo-space:.termag/memory/a.md' });
+    expect((await moveTo({})).body.memory).toMatchObject({ copied: 1, same: 0 });
+    expect(keysIn(files.id)).toEqual(['.termag/memory/a.md']);
+  });
+
+  it('never lands two memories on one path: a clashing prompt.md and memory/prompt.md, and a taken beside path, each get their own (Bugbot, Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/prompt.md`, 4);
+    objects.put(`${old.id}/.termag/memory/prompt.md`, 3);
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${files.id}/.termag/prompt.md`, 9);
+    objects.put(`${files.id}/.termag/memory/prompt.md`, 8);
+    objects.put(`${files.id}/.termag/memory/a.md`, 2);
+    // Someone's own memory already at the first beside path: kept, and the copy takes the next.
+    objects.put(`${files.id}/.termag/memory/a-from-jo-space.md`, 6);
+    expect((await moveTo({ dryRun: true })).body.memory).toEqual({ files: 3, copy: 0, keptBoth: 3, same: 0, notLoaded: 0, pushedOut: 0, skipped: [] });
+    expect((await moveTo({})).body.memory).toMatchObject({ copied: 0, keptBoth: 3, skipped: [] });
+    expect(keysIn(files.id)).toEqual([
+      '.termag/memory/a-from-jo-space-2.md', '.termag/memory/a-from-jo-space.md', '.termag/memory/a.md',
+      '.termag/memory/prompt-from-jo-space-2.md', '.termag/memory/prompt-from-jo-space.md', '.termag/memory/prompt.md', '.termag/prompt.md',
+    ]);
+    expect(objects.files.get(`${files.id}/.termag/memory/a-from-jo-space.md`)!.size).toBe(6);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 0, keptBoth: 0, same: 3 });
+  });
+
+  it('knows its copies over the whole history, past the memory log\'s window (Bugbot, Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    await moveTo({});
+    for (let i = 0; i < 2100; i++) await store.recordEvent({ spaceId: files.id, actorUserId: 'alice', action: 'file.put', path: `.termag/memory/n${i}.md` });
+    expect((await moveTo({})).body.memory).toMatchObject({ copied: 0, keptBoth: 0, same: 1 });
+    expect(keysIn(files.id)).toEqual(['.termag/memory/a.md']);
+  });
+
+  it('says when a clashing prompt is too big to load as a memory (Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/prompt.md`, 12 * 1024);
+    objects.put(`${files.id}/.termag/prompt.md`, 9);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ keptBoth: 1, notLoaded: 1 });
+    objects.put(`${old.id}/.termag/prompt.md`, 4 * 1024);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ keptBoth: 1, notLoaded: 0 });
+  });
+
+  it('never copies back a memory the source got from the target while both are unchanged, and does once the original is gone (Devin, Bugbot, #2047)', async () => {
+    objects.put(`${files.id}/.termag/memory/a.md`, 1);
+    // An earlier move the other way: alice-termag's a.md into jo-space, as Use as Project files and back would.
+    sessionMoves = { ...sessionMoves!, project: async () => ({ id: 'up1', name: 'termag', filesSpaceId: old.id }) };
+    await call('POST', '/alice-termag/sessions/move-to', { as: 'alice', body: { userProject: 'up1', toSpace: 'jo-space' } });
+    expect(keysIn(old.id)).toEqual(['.termag/memory/a.md']);
+    sessionMoves = { ...sessionMoves!, project: async () => ({ id: 'up1', name: 'termag', filesSpaceId: files.id }) };
+    objects.put(`${old.id}/.termag/memory/b.md`, 1);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 1, keptBoth: 0, same: 1 });
+    // The original deleted from alice-termag: jo-space's copy is the only one, so it goes back.
+    objects.files.delete(`${files.id}/.termag/memory/a.md`);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 2, keptBoth: 0, same: 0 });
+  });
+
+  it('records the version its copy made, so an edit landing right after it is not taken for the copy (Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.afterCopyWrite = to => { objects.put(to, 9); };
+    await moveTo({});
+    objects.afterCopyWrite = null;
+    expect(objects.files.get(`${files.id}/.termag/memory/a.md`)!.size).toBe(9);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 0, keptBoth: 1, same: 0 });
+  });
+
+  it('counts the target\'s own memories the copies would push out of what loads (Devin, #2047)', async () => {
+    const old_ = new Date('2026-01-01T00:00:00Z');
+    for (let i = 0; i < 199; i++) objects.put(`${files.id}/.termag/memory/own${String(i).padStart(3, '0')}.md`, 1, 'text/markdown', old_);
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/b.md`, 1);
+    objects.put(`${old.id}/.termag/memory/c.md`, 1);
+    // 199 + 3 copies is over the loader's 200: the two oldest of the target's own stop loading.
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ copy: 3, pushedOut: 2 });
+    expect((await moveTo({})).body.memory).toMatchObject({ copied: 3, pushedOut: 2 });
+  });
+
+  it('lists only loadable memory, so a target with a big folder under memory/ still takes a move (Devin, #2047)', async () => {
+    for (let i = 0; i < 1100; i++) objects.put(`${files.id}/.termag/memory/archive/n${i}.md`, 1);
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/notes/deep.md`, 1);
+    expect((await moveTo({ dryRun: true })).body.memory).toMatchObject({ files: 1, copy: 1 });
+  });
+
+  it('dry runs count what a run copies, and list what it would leave out (Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.put(`${old.id}/.termag/memory/huge.md`, 6 * 1024 * 1024 * 1024);
+    const dry = (await moveTo({ dryRun: true })).body.memory;
+    expect(dry).toMatchObject({ copy: 1, skipped: [{ path: '.termag/memory/huge.md', reason: 'too_large' }] });
+  });
+
+  it('refuses a real run for a project with no Project files yet, as Use as would before its save', async () => {
+    sessionMoves = { ...sessionMoves!, project: async () => ({ id: 'up1', name: 'termag', filesSpaceId: null }) };
+    expect(await moveTo({})).toMatchObject({ status: 409, body: { code: 'not_project_files' } });
+    expect(moveCalls).toEqual([]);
+  });
+
+  it('checks the target is still the Project files just before the move, after the copies (Devin, #2047)', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    let reads = 0;
+    const first = sessionMoves!;
+    sessionMoves = { ...first, project: async (...a) => (++reads === 1 ? first.project(...a) : { id: 'up1', name: 'termag', filesSpaceId: 'another' }) };
+    expect(await moveTo({})).toMatchObject({ status: 409, body: { code: 'not_project_files' } });
+    expect(moveCalls).toEqual([]);
+    // The copies stay, and a re-run (Project files back as they were) finishes the move.
+    sessionMoves = first;
+    expect((await moveTo({})).body).toMatchObject({ moved: 3, memory: { copied: 0, same: 1 } });
+  });
+
+  it('skips a memory written there during the copy (S3 If-None-Match), keeping the one written', async () => {
+    objects.put(`${old.id}/.termag/memory/a.md`, 1);
+    objects.beforeCopyWrite = to => { objects.put(to, 7); };
+    const r = await moveTo({});
+    objects.beforeCopyWrite = null;
+    expect(r.body).toMatchObject({ moved: 3, memory: { copied: 0, skipped: [{ path: '.termag/memory/a.md', reason: 'exists' }] } });
+    expect(objects.files.get(`${files.id}/.termag/memory/a.md`)!.size).toBe(7);
+  });
+});
+
+describe('the presign rate limit on an over-quota space (the space put storm, F4)', () => {
+  // A router of its own with a stopped clock, so the bucket only refills when the test says so
+  // and the shared router's callers keep their full rate.
+  let limited: Server;
+  let limitedBase: string;
+  let clock = 0;
+
+  beforeAll(async () => {
+    const app = express();
+    app.use(express.json());
+    const liveStore = new Proxy({}, { get: (_t, prop) => (store as unknown as Record<string | symbol, unknown>)[prop] && ((...args: unknown[]) => (store as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[prop](...args)) });
+    app.use('/api/spaces', spacesRouter({
+      store: liveStore as MemorySpaceStore,
+      objects: async () => objects,
+      caller: r => {
+        const user = r.get('x-user');
+        if (!user) return null;
+        const box = r.get('x-box');
+        return (box ? { kind: 'box', userId: user, instanceId: box } : { kind: 'user', userId: user }) satisfies SpaceCaller;
+      },
+      now: () => clock,
+    }));
+    await new Promise<void>(resolve => { limited = app.listen(0, '127.0.0.1', () => resolve()); });
+    limitedBase = `http://127.0.0.1:${(limited.address() as AddressInfo).port}/api/spaces`;
+  });
+
+  afterAll(() => new Promise<void>(resolve => limited.close(() => resolve())));
+
+  async function upload(box: string, path: string) {
+    const res = await fetch(`${limitedBase}/assets/files/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-user': 'alice', 'x-box': box },
+      body: JSON.stringify({ path, size: 1 }),
+    });
+    return { status: res.status, body: await res.json(), retryAfter: res.headers.get('retry-after') };
+  }
+
+  async function fullSpace() {
+    const s = await createSpace();
+    await call('POST', `/${s.name}/boxes`, { as: 'alice', body: { box: 'alice-box' } });
+    store.spaces.get(s.id)!.usedBytes = store.spaces.get(s.id)!.quotaBytes;
+    return s;
+  }
+
+  it('answers 413 quota_exceeded to an over-quota caller under the limit, and charges nothing', async () => {
+    const s = await fullSpace();
+    clock += 3_600_000;
+    const r = await upload('alicebox', 'a.txt');
+    expect(r).toMatchObject({ status: 413, body: { code: 'quota_exceeded', error: expect.stringMatching(/over its quota/) } });
+    expect(store.spaces.get(s.id)!.usedBytes).toBe(store.spaces.get(s.id)!.quotaBytes);
+  });
+
+  it('answers 429 rate_limited to an over-quota caller past the limit, then 413 again once it refills', async () => {
+    await fullSpace();
+    clock += 3_600_000;
+    const statuses: number[] = [];
+    for (let i = 0; i < PRESIGNS_PER_MINUTE; i++) statuses.push((await upload('alicebox', `f${i}`)).status);
+    expect(new Set(statuses)).toEqual(new Set([413]));
+    // With when to come back: the bucket refills PRESIGNS_PER_MINUTE / 60 a second.
+    expect(await upload('alicebox', 'one-more')).toMatchObject({ status: 429, body: { code: 'rate_limited' }, retryAfter: '1' });
+    clock += 1000;
+    expect((await upload('alicebox', 'after-a-second')).status).toBe(413);
+  });
+
+  it('advertises a wait that covers a whole multipart batch, not just its missing tokens', async () => {
+    const s = await createSpace();
+    await call('POST', `/${s.name}/boxes`, { as: 'alice', body: { box: 'alice-box' } });
+    clock += 3_600_000;
+    // 5 GiB is 80 parts of 64 MiB, the most one request can ask for (the file limit).
+    const size = SINGLE_PUT_MAX_BYTES * 80;
+    const parts = (n: number) => fetch(`${limitedBase}/${s.name}/uploads/up-x/parts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-user': 'alice', 'x-box': 'alicebox' },
+      body: JSON.stringify({ path: 'big.bin', size, partNumbers: Array.from({ length: n }, (_, i) => i + 1) }),
+    }).then(async res => ({ status: res.status, retryAfter: res.headers.get('retry-after') }));
+    // Spend 590 of the 600 tokens in batches, leaving 10.
+    for (let i = 0; i < 7; i++) expect((await parts(80)).status).toBe(200);
+    expect((await parts(30)).status).toBe(200);
+    // A 16-part batch takes the 10 left and is refused. The retry asks for all 16 and only 10 refill in
+    // a second, so the wait must be two: one second would earn the same 429 with no competing caller.
+    expect(await parts(16)).toMatchObject({ status: 429, retryAfter: '2' });
+    clock += 2000;
+    expect((await parts(16)).status).toBe(200);
+  });
+});

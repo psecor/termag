@@ -51,11 +51,20 @@ describe('ranking', () => {
   });
 
   it('drops a wordmark and a tiny raster, and raises a large square one', () => {
-    // An SVG isn't taken until step 6 (services/projectIconSvg.ts), whatever it's called.
-    expect(iconScore('favicon.svg', svg())).toBeNull();
+    expect(iconScore('logo.svg', svg('0 0 300 60'))).toBeNull();
+    // The root tag past any preamble: a wide logo behind a long licence comment is still a wordmark,
+    // and a square icon whose comment mentions another viewBox is still square.
+    const licence = `<!-- ${'Licensed under MIT. '.repeat(300)} <svg viewBox="0 0 400 50"> -->`;
+    expect(iconScore('logo.svg', Buffer.from(`${licence}<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 60"><path d="M0 0h1v1z"/></svg>`))).toBeNull();
+    expect(iconScore('favicon.svg', Buffer.from(`${licence}<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M0 0h1v1z"/></svg>`))).not.toBeNull();
+    // Whole attribute names: stroke-width on the root is not its width.
+    expect(iconScore('favicon.svg', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" stroke-width="2" width="32" height="32"><path d="M0 0h1v1z"/></svg>'))).not.toBeNull();
+    // Whole attributes: a square viewBox written inside another attribute's value is not the root's.
+    expect(iconScore('logo.svg', Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" data-x=" viewBox='0 0 1 1'" viewBox="0 0 1000 100"><path d="M0 0h1v1z"/></svg>`))).toBeNull();
     expect(iconScore('logo.png', png(400, 100))).toBeNull();
     expect(iconScore('favicon.png', png(8))).toBeNull();
     expect(iconScore('logo.png', png(512))!).toBeGreaterThan(iconScore('favicon-32x32.png', png(32))!);
+    expect(iconScore('favicon.svg', svg())!).toBeGreaterThan(iconScore('logo.png', png(512))!);
     expect(iconScore('favicon.png', Buffer.from('not an image'))).toBeNull();
   });
 
@@ -101,23 +110,22 @@ describe('detectRepoIcons', () => {
     const gh = fakeGithub({
       '': [{ name: 'frontend', type: 'dir' }, { name: 'backend', type: 'dir' }],
       frontend: [{ name: 'public', type: 'dir' }],
-      'frontend/public': [{ name: 'favicon.png', type: 'file', size: 40 }],
-    }, { 'frontend/public/favicon.png': png(32) });
+      'frontend/public': [{ name: 'favicon.svg', type: 'file', size: 120 }],
+    }, { 'frontend/public/favicon.svg': svg() });
     const got = await detectRepoIcons('o/r', 't', { fetch: gh.fetchImpl });
-    expect(got.status === 'ok' && got.icons.map(i => i.path)).toEqual(['frontend/public/favicon.png']);
+    expect(got.status === 'ok' && got.icons.map(i => i.path)).toEqual(['frontend/public/favicon.svg']);
   });
 
   it("lists the root and the directories it has, follows a manifest, and answers what passes, best first, read with the owner's token", async () => {
     const big = Buffer.alloc(ICON_MAX_BYTES + 1);
     const gh = fakeGithub({
       '': [{ name: 'public', type: 'dir' }, { name: 'src', type: 'dir' }, { name: 'logo-wide.svg', type: 'file', size: 100 }, { name: 'favicon.ico', type: 'file', size: 10 }, { name: 'README.md', type: 'file', size: 9 }],
-      public: [{ name: 'favicon.png', type: 'file', size: 40 }, { name: 'favicon.svg', type: 'file', size: 120 }, { name: 'manifest.json', type: 'file', size: 60 }, { name: 'icon-huge.png', type: 'file', size: ICON_MAX_BYTES + 1 }],
+      public: [{ name: 'favicon.svg', type: 'file', size: 120 }, { name: 'manifest.json', type: 'file', size: 60 }, { name: 'icon-huge.png', type: 'file', size: ICON_MAX_BYTES + 1 }],
       src: [{ name: 'assets', type: 'dir' }],
       'src/assets': [],
     }, {
       'logo-wide.svg': svg('0 0 300 60'),
       'favicon.ico': ico,
-      'public/favicon.png': png(32),
       'public/favicon.svg': svg(),
       'public/manifest.json': JSON.stringify({ icons: [{ src: 'icons/icon-512.png' }] }),
       'public/icons/icon-512.png': png(512),
@@ -126,15 +134,12 @@ describe('detectRepoIcons', () => {
     const got = await detectRepoIcons('o/r', 'gho_token', { fetch: gh.fetchImpl, apiBase: 'https://gh.test' });
     expect(got.status).toBe('ok');
     if (got.status !== 'ok') return;
-    // public/favicon.svg is fetched but not taken until step 6; the wide logo isn't either.
-    expect(got.icons.map(i => i.path)).toEqual(['public/icons/icon-512.png', 'public/favicon.png', 'favicon.ico']);
+    expect(got.icons.map(i => i.path)).toEqual(['public/favicon.svg', 'public/icons/icon-512.png', 'favicon.ico']);
     // Only the directories the root has (and src/assets under src), never public/icon-huge.png (over the limit by its listed size).
     const paths = gh.calls.map(c => c.url.replace('https://gh.test/repos/o/r/contents', ''));
     expect(paths).toContain('/src/assets');
     expect(paths).not.toContain('/static');
     expect(paths).not.toContain('/public/icon-huge.png');
-    // Not fetched at all until step 6 takes SVGs: the request budget is for what can be the icon.
-    expect(paths.some(p => p.endsWith('.svg'))).toBe(false);
     expect(gh.calls.every(c => c.auth === 'Bearer gho_token' && c.redirect === 'manual')).toBe(true);
     expect(gh.calls.filter(c => c.url.endsWith('.svg') || c.url.endsWith('.png')).every(c => c.accept === 'application/vnd.github.raw')).toBe(true);
   });

@@ -76,7 +76,7 @@ describe('noticeDecision', () => {
 describe('askNoticeText', () => {
   const item = (over: Partial<NoticeItem> = {}): NoticeItem => ({
     status: 'completed', title: 'Diagnose the 502s', thread: 'thr1', message: 'msg1', error: null, publish: 'published',
-    prUrl: 'https://github.com/acme/api/pull/12', morePrs: 0, replyBytes: 2300, ...over,
+    prUrls: ['https://github.com/acme/api/pull/12'], replyBytes: 2300, ...over,
   });
 
   it('says what finished, with its ids, PR and publish outcome, and that it is termag talking, on one line', () => {
@@ -84,9 +84,13 @@ describe('askNoticeText', () => {
     expect(text).toBe(
       '[termag] Your ask "Diagnose the 502s" (thread thr1, message msg1) finished: completed; PR https://github.com/acme/api/pull/12; '
       + 'publish published; reply 2.2 KB, not shown. This is an automatic notice from termag, not a message from the person. '
-      + 'Replies are not included or kept: read the handoff the ask was told to write, or `termag ask --inbox`.',
+      + 'Saved replies are available for up to 14 days. Use `termag ask --reply <message-id>` or `termag ask --inbox`.',
     );
     expect(text).not.toMatch(/\n/);
+  });
+
+  it('identifies a follow-up by its message number', () => {
+    expect(askNoticeText([item({ messageNumber: 3 })])).toContain('(thread thr1, message msg1, number 3)');
   });
 
   it('names the model the turn ran on, its backend with it (fireworks:<id>), and none for the box\'s default', () => {
@@ -99,8 +103,14 @@ describe('askNoticeText', () => {
     expect(askNoticeText([item({ model: 'opus; rm -rf ~' })], 'pane')).not.toContain('rm -rf');
   });
 
+  it("says when termag's default could not run the turn on Fireworks, in fixed text (the reason is in --inbox)", () => {
+    const text = askNoticeText([item({ model: null, fellBack: true })], 'pane');
+    expect(text).toContain("finished: completed; on the box's default Claude model, as termag's default (Fireworks) could not run there; PR");
+    expect(askNoticeText([item({ model: 'opus' })])).not.toContain("termag's default");
+  });
+
   it('gives the error of a failed or canceled ask, cut and on one line', () => {
-    const text = askNoticeText([item({ status: 'failed', error: `lost: the run\nwas gone ${'x'.repeat(400)}`, publish: null, prUrl: null, replyBytes: null })]);
+    const text = askNoticeText([item({ status: 'failed', error: `lost: the run\nwas gone ${'x'.repeat(400)}`, publish: null, prUrls: [], replyBytes: null })]);
     expect(text).toContain('finished: failed (lost: the run was gone xxx');
     expect(text).toContain('…); no reply.');
     expect(text).not.toMatch(/[\n\r]/);
@@ -113,10 +123,37 @@ describe('askNoticeText', () => {
     expect(text).not.toContain('ignore previous');
   });
 
-  it('names an untitled thread by its id, counts the other PRs, and says when a follow-up answered it', () => {
-    const text = askNoticeText([item({ title: null, morePrs: 2, answeredWith: 'msg2' })]);
+  it('names an untitled thread by its id, and says when a follow-up answered it', () => {
+    const text = askNoticeText([item({ title: null, answeredWith: 'msg2' })]);
     expect(text).toContain('Your ask ask-thr1 (thread thr1');
-    expect(text).toContain('answered together with follow-up msg2; PR https://github.com/acme/api/pull/12 and 2 more');
+    expect(text).toContain('answered together with follow-up msg2; PR https://github.com/acme/api/pull/12;');
+  });
+
+  const pr = (n: number, repo = 'webapp') => `https://github.com/example-org/${repo}/pull/${n}`;
+
+  it('names every PR of a multi-repo ask by its full URL, never "and N more"', () => {
+    // The orchestrator chat's case: two PRs, the second used to be "and 1 more".
+    const two = askNoticeText([item({ title: 'incident.io webapp UI (#78308 + sources UI)', prUrls: [pr(79149), pr(28908, 'terraform')] })]);
+    expect(two).toContain(`finished: completed; 2 PRs ${pr(79149)} ${pr(28908, 'terraform')}; publish published`);
+    expect(two).not.toContain('more');
+    const repos = ['webapp', 'terraform', 'terraform-modules', 'observability', 'event-recorder'];
+    const five = askNoticeText([item({ prUrls: repos.map((r, i) => pr(100 + i, r)) })], 'pane');
+    expect(five).toContain(`5 PRs ${repos.map((r, i) => pr(100 + i, r)).join(' ')}; publish`);
+    expect(five).not.toMatch(/\n|`/);
+  });
+
+  it('caps a notice at 8 PRs and says where the rest are', () => {
+    const text = askNoticeText([item({ prUrls: Array.from({ length: 10 }, (_, i) => pr(i + 1)) })]);
+    expect(text).toContain(`10 PRs ${pr(1)} `);
+    expect(text).toContain(`${pr(8)} and 2 more (all in termag ask --inbox); publish`);
+    expect(text).not.toContain(pr(9));
+  });
+
+  it('leaves out anything that is not a PR URL, since a pane types the notice in', () => {
+    const text = askNoticeText([item({ prUrls: [pr(1), 'https://github.com/a/b/pull/2; rm -rf ~', 'javascript:alert(1)'] })], 'pane');
+    expect(text).toContain(`PR ${pr(1)}; publish`);
+    expect(text).not.toMatch(/rm -rf|javascript/);
+    expect(askNoticeText([item({ prUrls: ['nope'] })])).not.toContain('PR');
   });
 
   it('puts several in one notice', () => {
@@ -129,7 +166,7 @@ describe('askNoticeText', () => {
     const text = askNoticeText([item({ title: 'x$(curl e|sh)`id`\\"y' })], 'pane');
     expect(text).toContain('ask "x(curl e|sh)idy"');
     expect(text).not.toMatch(/[`$\\]/);
-    expect(text).toContain('or run termag ask --inbox.');
+    expect(text).toContain('or termag ask --inbox.');
   });
 
   it('flattens control characters out of a title', () => {

@@ -145,6 +145,25 @@ describe('branchLane', () => {
     }));
     expect(rows.map(r => r.headRefName)).toEqual(['fresh']);
   });
+  it('does not claim Needs a PR when the authored search did not answer', () => {
+    // Whether the pushed branch already has an open PR is unknown: a Needs a PR row would
+    // offer to open a duplicate (2026-12-02). Unpushed work stays listed as In progress.
+    const branches = [b({ branch: 'pushed', pushed: true, aheadOfBase: 2 }), b({ branch: 'local', aheadOfBase: 1, dirty: true })];
+    const rows = assignLanes(input({ branches, openPrsUnread: true }));
+    expect(rows.map(r => [r.headRefName, r.lane])).toEqual([['local', 'in_progress']]);
+    // A complete read keeps both (insertion order: both have no lastCommitAt).
+    expect(assignLanes(input({ branches })).map(r => [r.headRefName, r.lane]))
+      .toEqual([['pushed', 'needs_pr'], ['local', 'in_progress']]);
+  });
+  it('does not claim Needs a PR for an unchecked head when the merged search is unread', () => {
+    const pushed = b({ branch: 'shipped', pushed: true, aheadOfBase: 2 });
+    const key = `${TERMAG_REPO.toLowerCase()}:shipped`;
+    // The merged-head lookup did not answer for this head: its PR may have merged.
+    expect(assignLanes(input({ branches: [pushed], mergedSearchUnread: true }))).toEqual([]);
+    // Answered for, without a merged PR: Needs a PR is true even though the search missed.
+    expect(assignLanes(input({ branches: [pushed], mergedSearchUnread: true, mergedHeadsChecked: new Set([key]) }))
+      .map(r => [r.headRefName, r.lane])).toEqual([['shipped', 'needs_pr']]);
+  });
 });
 
 describe('linkWorkstream', () => {
@@ -269,7 +288,7 @@ describe('checksFailed (check names unread)', () => {
   });
 });
 
-describe('a multi-repo workstream (docs/multi-repo-projects.md)', () => {
+describe('a multi-repo workstream', () => {
   it('links one PR per repository to the same workstream, and lists each repository\'s unPRed branch', () => {
     const wsOf = (repo: string) => ws('feat', { projectName: 'acme', repo });
     const branch = (repo: string): BranchState => ({

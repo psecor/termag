@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { metrics } from '@opentelemetry/api';
+import { logs } from '@opentelemetry/api-logs';
 import {
-  COLLECTOR_CONFIG, COLLECTOR_ENDPOINT, COLLECTOR_INSTALLED, collectorExpected, deploymentEnvironment, orchestratorResource,
-  otelConfigFromEnv, otelSetup, resetOtelSetupForTests,
+  COLLECTOR_CONFIG, COLLECTOR_ENDPOINT, COLLECTOR_INSTALLED, collectorExpected, deploymentEnvironment, initOtel, orchestratorResource,
+  otelConfigFromEnv, otelSetup, resetOtelSetupForTests, shutdownOtel,
 } from './otel';
 
 const none = () => false;
@@ -113,5 +115,61 @@ describe('orchestratorResource', () => {
     const attrs = await settled({ NODE_ENV: 'production' }, Promise.resolve(SHA));
     expect(attrs['deployment.environment']).toBe('staging');
     expect(attrs['service.version']).toBe('override');
+  });
+});
+
+describe('initOtel', () => {
+  // The registration sets the global meter and logger providers; this describe runs
+  // last, and its afterEach shuts them down and disables the globals, so nothing that
+  // runs after it — in this file or the process — sees a shut-down provider.
+  afterEach(async () => {
+    await shutdownOtel();
+    resetOtelSetupForTests();
+    metrics.disable();
+    logs.disable();
+  });
+
+  it('waits for the collector\'s config and registers when it appears, but not without a collector', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'initotel-'));
+    const out = join(dir, 'destination.yaml');
+    const env = { TERMAG_OTELCOL_OUT: out, TERMAG_OTELCOL_INSTALLED: join(dir, 'installed.yaml') };
+    writeFileSync(env.TERMAG_OTELCOL_INSTALLED, 'x');
+    const scheduled: Array<() => void> = [];
+    const schedule = (attempt: () => void) => { scheduled.push(attempt); };
+    const ready: string[] = [];
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((m: string) => { logs.push(m); });
+
+    // Nowhere to send yet, and a collector expected: nothing registers, a retry is
+    // scheduled, and the wait is said once.
+    expect(initOtel(env, c => ready.push(c.endpoint), schedule)).toBeNull();
+    expect(scheduled).toHaveLength(1);
+    expect(ready).toEqual([]);
+    expect(logs.filter(l => String(l).includes('has not rendered its config yet'))).toHaveLength(1);
+
+    // The config appears; the retry the timer would run registers, and onReady lands
+    // with it — the gauges index.ts hangs off initOtel are not lost to the wait.
+    writeFileSync(out, 'x');
+    scheduled[0]!();
+    expect(ready).toEqual([COLLECTOR_ENDPOINT]);
+    expect(logs.filter(l => String(l).includes('exporting metrics and logs'))).toHaveLength(1);
+    // Registered: a later call neither registers again nor calls onReady again.
+    expect(initOtel(env, c => ready.push(c.endpoint), schedule)).toBeNull();
+    expect(ready).toEqual([COLLECTOR_ENDPOINT]);
+    expect(scheduled).toHaveLength(1);
+
+    spy.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('does not wait where no collector is installed, or the telemetry is off', () => {
+    // TERMAG_OTELCOL_INSTALLED names a file that is not there: no collector on this
+    // host, whatever machine runs the test.
+    const env = { TERMAG_OTELCOL_OUT: '/tmp/nope-otel.yaml', TERMAG_OTELCOL_INSTALLED: '/tmp/nope-otel-installed.yaml' };
+    const scheduled: Array<() => void> = [];
+    expect(initOtel(env, () => { throw new Error('not ready'); }, a => scheduled.push(a))).toBeNull();
+    expect(scheduled).toEqual([]);
+    expect(initOtel({ TERMAG_OTEL: 'off' }, () => { throw new Error('not ready'); }, a => scheduled.push(a))).toBeNull();
+    expect(scheduled).toEqual([]);
   });
 });

@@ -1,5 +1,6 @@
 import { Router, RequestHandler, type Request, type Response } from 'express';
 import { prisma } from '../db';
+import { checkoutNameOf } from '../services/checkoutOf';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
 import { powerStateError } from '../services/boxPowerPolicy';
@@ -118,6 +119,8 @@ export interface ReviewRouteDeps {
   startBox: (user: Express.User, instanceId: string) => Promise<StartAnswer>;
   /** A box's status now, from the database; null when it's gone. */
   boxStatus: (instanceId: string) => Promise<string | null>;
+  /** The box owner's name, for "Only <owner> can start this box."; null when it can't be read. */
+  ownerName: (userId: string) => Promise<string | null>;
   /** Where starts wait for their box (services/reviewHeld.ts). */
   held: HeldReviewStarts;
 }
@@ -137,6 +140,7 @@ const defaultDeps: ReviewRouteDeps = {
   // Imported when first used: routes/instances.ts pulls in the provisioning stack.
   startBox: async (user, instanceId) => (await import('./instances')).powerOwnedBox(user, instanceId, 'start'),
   boxStatus: boxStatusOf,
+  ownerName: id => prisma.user.findUnique({ where: { id }, select: { displayName: true } }).then(u => u?.displayName || null),
   held: new HeldReviewStarts({ boxStatus: boxStatusOf, now: () => Date.now() }),
 };
 
@@ -187,7 +191,8 @@ async function workstreamPaths(access: SessionAccess): Promise<{ cwd: string; ho
   });
   if (!p) throw new SessionAccessError(404, 'Project not found');
   return {
-    cwd: projectDirFor(p, access.workstream),
+    // A Restart's continuation is reviewed in the checkout it runs in.
+    cwd: projectDirFor(p, await checkoutNameOf(access.project.id, access.workstream)),
     home: resolveProjectRoot({ ownerUnixUser: p.user.unixUsername, hostHome: p.instance?.hostHome }),
     repos: isWorkspace(p) ? p.repos : null,
   };
@@ -259,7 +264,9 @@ export function reviewRouter(overrides: Partial<ReviewRouteDeps> = {}): Router {
   ): Promise<StartAnswer | null> {
     if (!WAKEABLE.has(instance.status) || !(await deps.wakeOn(req.user!))) return null;
     if (instance.userId !== req.user!.id) {
-      return { status: 409, body: { error: `${instance.name} is ${instance.status}, and only its owner can start it. Ask them to, then Review again.` } };
+      // Said as every view says it for someone else's box (frontend chat/startBox.ts ownerOnlyText).
+      const owner = instance.userId ? await deps.ownerName(instance.userId).catch(() => null) : null;
+      return { status: 409, body: { error: `${instance.name} is ${instance.status}. Only ${owner ?? 'its owner'} can start this box.`, code: 'box-owner-only' } };
     }
     const asleep = instance.status === 'stopped' || instance.status === 'hibernated';
     const wake = () => deps.startBox(req.user!, instance.id);

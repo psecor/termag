@@ -13,6 +13,8 @@ const { prisma, resolveDiscordUser } = vi.hoisted(() => ({
 }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('./userMapping', () => ({ resolveDiscordUser }));
+const isUserSuspended = vi.hoisted(() => vi.fn(async () => false));
+vi.mock('../services/userSuspended', () => ({ isUserSuspended }));
 vi.mock('./formatting', () => ({ formatPaneForDiscord: () => ({ content: 'pane' }) }));
 vi.mock('../services/sessionAccess', () => {
   class SessionAccessError extends Error {}
@@ -60,11 +62,19 @@ describe('Discord /t project access', () => {
     vi.clearAllMocks();
     resetActiveTargetsForTests();
     resolveDiscordUser.mockResolvedValue(bob);
+    isUserSuspended.mockResolvedValue(false);
     vi.mocked(projectSessionAccess).mockImplementation(async (userId, projectId) => {
       if (userId === bob.id && projectId === bobProject.id) return (() => ({})) as never;
       throw new (SessionAccessError as unknown as new (s: number, m: string) => Error)(404, 'Project not found');
     });
     prisma.project.findUnique.mockImplementation(async ({ where }: any) => [aliceProject, bobProject].find(p => p.id === where.id) ?? null);
+  });
+
+  it('refuses a suspended user before any command, though the mapping still knows them', async () => {
+    isUserSuspended.mockResolvedValueOnce(true);
+    await run('list');
+    expect(replied()).toEqual(['Your termag access is suspended.']);
+    expect(sendKeys).not.toHaveBeenCalled();
   });
 
   it("treats someone else's session as missing to /t attach, without saving it", async () => {

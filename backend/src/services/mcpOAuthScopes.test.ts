@@ -1,8 +1,11 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { parse } from 'yaml';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DiscoveredOAuth, PreregisteredClient } from './mcpOAuth';
 import { GOOGLE_OAUTH } from './apiBroker';
 import { authorizeUrl } from './mcpOAuth';
-import { connectorScopes, grantedScopesFrom, isWithheld, offlineScope, parseScopeLabels, scopeChoice, scopeLabel, scopesToRequest } from './mcpOAuthScopes';
+import { ALLOWED_SCOPES, connectorScopes, grantedScopesFrom, isAllowed, isWithheld, offlineScope, parseScopeLabels, requestableScopes, scopeChoice, scopeLabel, scopesToRequest } from './mcpOAuthScopes';
 
 // What the flag serves while it doesn't exist: null, so the built-in Slack table.
 const BUILT_IN = parseScopeLabels(null);
@@ -151,6 +154,46 @@ describe('withheld scopes', () => {
   it("drops them from Change permissions on a grant that holds them, whose current scopes are posted back", () => {
     const granted = ['search:read.public', 'channels:write', 'mpim:write', 'chat:write', 'im:write'];
     expect(scopesToRequest(ALL, granted, null)).toEqual(['search:read.public', 'chat:write']);
+  });
+});
+
+describe('allowed scopes', () => {
+  // Slack's scopes_supported with todos:read and todos:write on it.
+  const TODOS = ['todos:read', 'todos:write'];
+  const WITH_TODOS: DiscoveredOAuth = { ...SLACK, scopes: [...SLACK_SCOPES, ...TODOS] };
+
+  it("equals the Slack app manifest's user scopes", () => {
+    const manifest = parse(readFileSync(join(__dirname, '../../../deploy/slack-app-manifest.yaml'), 'utf8'));
+    const user: string[] = manifest.oauth_config.scopes.user;
+    expect(user).toHaveLength(26);
+    expect([...ALLOWED_SCOPES[SLACK.issuer]].sort()).toEqual([...user].sort());
+  });
+
+  it('keeps todos:read and todos:write off the checklist, the registration and the default sign-in', () => {
+    expect(scopeChoice(WITH_TODOS, null, BUILT_IN)?.options.map(o => o.name)).toEqual(SLACK_SCOPES);
+    expect(requestableScopes(WITH_TODOS)).toEqual(SLACK_SCOPES);
+    expect(scopesToRequest(WITH_TODOS, undefined, null)).toEqual(SLACK_SCOPES);
+  });
+
+  it('drops a posted or pinned scope that is not allowed, and refuses a choice of only those', () => {
+    expect(scopesToRequest(WITH_TODOS, ['chat:write', ...TODOS], null)).toEqual(['chat:write']);
+    expect(() => scopesToRequest(WITH_TODOS, TODOS, null)).toThrow(/at least one scope that termag asks for/);
+    expect(scopesToRequest(WITH_TODOS, undefined, { ...PRE, scopes: ['chat:write', 'todos:read'] })).toEqual(['chat:write']);
+  });
+
+  it('does not add an advertised refresh-token scope that the allowlist lacks', () => {
+    const withOffline: DiscoveredOAuth = { ...SLACK, scopes: [...SLACK_SCOPES, 'offline_access'] };
+    expect(offlineScope(withOffline)).toBeNull();
+    expect(scopesToRequest(withOffline, undefined, null)).toEqual(SLACK_SCOPES);
+    expect(scopesToRequest(withOffline, undefined, { ...PRE, scopes: ['chat:write'] })).toEqual(['chat:write']);
+  });
+
+  it('lets withheld win, and leaves an issuer with no allowlist as it is', () => {
+    expect(isAllowed(SLACK.issuer, 'channels:write')).toBe(false);
+    expect(isAllowed(`${SLACK.issuer}/`, 'chat:write')).toBe(true);
+    expect(isAllowed('https://auth.example.test', 'todos:read')).toBe(true);
+    const other: DiscoveredOAuth = { ...SLACK, issuer: 'https://auth.example.test', scopes: ['a', 'todos:read'] };
+    expect(scopesToRequest(other, undefined, null)).toEqual(['a', 'todos:read']);
   });
 });
 

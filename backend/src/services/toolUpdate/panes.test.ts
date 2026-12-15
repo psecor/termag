@@ -9,7 +9,7 @@ const wf = (workstream: string, over: Partial<BoxProject['workflows'][number]> =
 // `web` and `web-api` are two projects; `web`'s workstream `api` would name the same pane as
 // project `web-api`'s main if names were parsed, so they are named forward and looked up.
 const projects: BoxProject[] = [
-  { id: 'p1', name: 'web', workflows: [wf('main'), wf('fix-login', { provider: null }), wf('ask', { workstream: { name: 'ask-1', askThread: { id: 't1' } } }), wf('data', { type: 'data' })] },
+  { id: 'p1', name: 'web', workflows: [wf('main'), wf('fix-login', { provider: null }), wf('ask', { workstream: { name: 'ask-1', askThread: { id: 't1' } } }), wf('thread-0123456789abcdef'), wf('data', { type: 'data' })] },
   { id: 'p2', name: 'web-api', workflows: [wf('main', { provider: 'pi', backend: 'pi', model: 'm' })] },
   { id: 'p3', name: 'notes.v2', workflows: [wf('main')] },
 ];
@@ -17,7 +17,7 @@ const index = agentPaneIndex(projects, 'ada', 'codex');
 const pane = (session: string, over: Partial<ReportedPane> = {}): ReportedPane => ({ session, role: 'agent', sessionId: null, hadConversation: true, ...over });
 
 describe('agentPaneIndex', () => {
-  it('names every agent pane forward, with its provider; an ask chat and a data workflow have none', () => {
+  it('names every agent pane forward, with its provider; an ask chat, a desktop thread\'s chat and a data workflow have none', () => {
     expect([...index.keys()].sort()).toEqual(['ada-notes_v2-agent', 'ada-web-agent', 'ada-web-api-agent', 'ada-web-fix-login-agent']);
     expect(index.get('ada-web-fix-login-agent')).toEqual({ projectId: 'p1', projectName: 'web', workstream: 'fix-login', provider: 'codex', backend: null, model: null });
     expect(index.get('ada-web-api-agent')).toMatchObject({ projectId: 'p2', workstream: 'main', provider: 'pi', backend: 'pi' });

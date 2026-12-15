@@ -6,6 +6,7 @@ const prisma = vi.hoisted(() => ({
     create: vi.fn(), update: vi.fn(), updateMany: vi.fn(),
   },
   project: { findFirst: vi.fn(), findMany: vi.fn() },
+  workstream: { findMany: vi.fn(async () => []) },
   instance: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
   spawnEvent: { groupBy: vi.fn(), findMany: vi.fn() },
   tokenUsageDay: { findMany: vi.fn() },
@@ -19,7 +20,7 @@ vi.mock('../services/sessionResolver', () => ({
   isAmbiguousSession: (v: unknown) => !!v && (v as { ambiguous?: boolean }).ambiguous === true,
 }));
 vi.mock('../services/agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn(async () => ({ ok: true })) }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('../services/status', () => ({ getStatus: vi.fn(() => ({ status: 'idle' })) }));
 vi.mock('./projects', () => ({ createProjectFor: vi.fn() }));
 vi.mock('../services/spawnEvents', () => ({ recordSpawnEvent: vi.fn(async () => {}) }));
@@ -318,10 +319,48 @@ describe('parentsFor', () => {
     expect(prisma.agentSpawn.findMany.mock.calls.at(-1)![0].where).toMatchObject({ userId: user.id, retiredAt: null });
   });
 
+  it('nests a spawn that recorded its child by id under that row only, nothing once it is gone (Devin, #2380)', async () => {
+    prisma.agentSpawn.findMany.mockResolvedValue([
+      { childProjectId: 'p1', childWorkstream: 'fix', childWorkstreamId: 'w-fix', parentProjectId: 'p1', parentWorkstream: 'main' },
+      // Its child was removed and a later session took the name: that one isn't this spawn's.
+      { childProjectId: 'p1', childWorkstream: 'review', childWorkstreamId: 'w-gone', parentProjectId: 'p1', parentWorkstream: 'main' },
+    ]);
+    prisma.workstream.findMany
+      .mockResolvedValueOnce([{ id: 'w-fix', name: 'fix' }])
+      .mockResolvedValueOnce([]);
+    const r = await parentsFor(user);
+    expect(r).toEqual({ status: 200, body: { links: [{ projectId: 'p1', workstream: 'fix', parentProjectId: 'p1', parentWorkstream: 'main' }] } });
+    expect(prisma.workstream.findMany.mock.calls.at(-2)![0].where).toEqual({ id: { in: ['w-fix', 'w-gone'] } });
+  });
+
+  it('keeps an older spawn whose child lives when a newer one of the same stored name lost its child (Devin, #2380)', async () => {
+    // fix was spawned, then review; review was removed with the flag off (its spawn unretired), and fix renamed to review.
+    prisma.agentSpawn.findMany.mockResolvedValue([
+      { childProjectId: 'p1', childWorkstream: 'review', childWorkstreamId: 'w-gone', parentProjectId: 'p1', parentWorkstream: 'main' },
+      { childProjectId: 'p1', childWorkstream: 'review', childWorkstreamId: 'w-fix', parentProjectId: 'p1', parentWorkstream: 'main' },
+    ]);
+    prisma.workstream.findMany
+      .mockResolvedValueOnce([{ id: 'w-fix', name: 'review' }])
+      .mockResolvedValueOnce([]);
+    const r = await parentsFor(user);
+    expect(r).toEqual({ status: 200, body: { links: [{ projectId: 'p1', workstream: 'review', parentProjectId: 'p1', parentWorkstream: 'main' }] } });
+  });
+
+  it('nests a handoff\'s continuation under the session it continues, once', async () => {
+    prisma.agentSpawn.findMany.mockResolvedValue([]);
+    prisma.workstream.findMany.mockResolvedValueOnce([
+      { projectId: 'p1', name: 'fix-2', handoffFrom: { name: 'fix' } },
+      { projectId: 'p1', name: 'gone-2', handoffFrom: null },
+    ]);
+    const r = await parentsFor(user);
+    expect(r).toEqual({ status: 200, body: { links: [{ projectId: 'p1', workstream: 'fix-2', parentProjectId: 'p1', parentWorkstream: 'fix' }] } });
+    expect(prisma.workstream.findMany.mock.calls.at(-1)![0].where).toMatchObject({ archived: false, project: { userId: user.id } });
+  });
+
   it('takes one row per child before the cap', async () => {
     prisma.agentSpawn.findMany.mockResolvedValue([]);
     await parentsFor(user);
-    expect(prisma.agentSpawn.findMany.mock.calls.at(-1)![0]).toMatchObject({ distinct: ['childProjectId', 'childWorkstream'], orderBy: { createdAt: 'desc' }, take: 1000 });
+    expect(prisma.agentSpawn.findMany.mock.calls.at(-1)![0]).toMatchObject({ distinct: ['childProjectId', 'childWorkstream', 'childWorkstreamId'], orderBy: { createdAt: 'desc' }, take: 1000 });
   });
 });
 
@@ -345,7 +384,7 @@ describe('usageFor', () => {
     prisma.tokenUsageDay.findMany.mockResolvedValue([
       { projectId: 'p1', workstream: 'ws1', date: created.toISOString().slice(0, 10), input: 10n, output: 4n, cacheRead: 100n, cacheCreate: 1n, reasoning: 0n },
     ]);
-    prisma.hostSample.findMany.mockResolvedValue([{ instanceId: BOX, at: new Date(), memUsedPct: 88, load1: 1, cores: 2, liveAgents: 1 }]);
+    prisma.hostSample.findMany.mockResolvedValue([{ instanceId: BOX, at: new Date(), memUsedPct: 88, diskUsedPct: 97, load1: 1, cores: 2, liveAgents: 1 }]);
 
     const r = await usageFor(user);
     expect(r.status).toBe(200);
@@ -374,6 +413,8 @@ describe('usageFor', () => {
     expect((r.body as { budget: Budget }).budget.hints[0]).toMatchObject({ kind: 'box_hot' });
     expect((r.body as { budget: Budget }).budget.hints[0].message).toMatch(/box-1 is running hot \(memory 88%/);
     expect(body.boxes[0].samples).toHaveLength(1);
+    expect(body.boxes[0].samples[0]).toMatchObject({ memUsedPct: 88, diskUsedPct: 97, loadPerCore: 0.5, liveAgents: 1 });
+    expect(prisma.hostSample.findMany.mock.calls[0][0].select).toMatchObject({ diskUsedPct: true });
     // The owner's own spawns only, and estimated token rows left out.
     expect(prisma.agentSpawn.findMany.mock.calls[0][0].where.userId).toBe('u1');
     expect(prisma.tokenUsageDay.findMany.mock.calls[0][0].where).toMatchObject({ userId: 'u1', estimated: false });

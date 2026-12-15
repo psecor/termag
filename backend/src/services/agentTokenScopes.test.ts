@@ -52,6 +52,7 @@ const GATEWAYS: Record<string, TokenSite> = {
   'routes/claudeAuthz.ts': 'claudeGateway',
   'routes/fireworksAuthz.ts': 'fireworksGateway',
   'routes/mcpAuthz.ts': 'mcpGateway',
+  'routes/vercelGateway.ts': 'vercelGateway',
 };
 
 /** The first argument of each `fn(` call in `text`, unquoted when it's a string literal. */
@@ -65,7 +66,7 @@ describe('agent token scopes', () => {
   it('accepts what each site accepted before the table existed', () => {
     expect(TOKEN_SITES).toEqual({
       agentSocket: ['agent'], agentRoutes: ['agent'], status: ['agent'], admin: ['admin'], cliBox: ['agent'], agentTunnel: ['agent'],
-      githubBroker: ['agent'], claudeGateway: ['agent'], fireworksGateway: ['agent'], mcpGateway: ['agent'],
+      githubBroker: ['agent'], claudeGateway: ['agent'], fireworksGateway: ['agent'], mcpGateway: ['agent'], vercelGateway: ['agent'],
     });
     expect(acceptsScope('agentRoutes', 'agent')).toBe(true);
     expect(acceptsScope('agentRoutes', 'admin')).toBe(false);
@@ -94,7 +95,7 @@ describe('agent token scopes', () => {
   });
 
   it('every validateAgentToken caller is known; a new one decides its scopes here first', () => {
-    const calling = files.filter((f) => /\bvalidateAgentToken\(/.test(f.text)).map((f) => f.path).sort();
+    const calling = files.filter((f) => /\b(validateAgentToken|checkAgentToken)\(/.test(f.text)).map((f) => f.path).sort();
     expect(calling).toEqual(Object.keys(CALLERS).sort());
   });
 

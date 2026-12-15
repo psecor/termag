@@ -31,6 +31,7 @@ import { prisma } from '../db';
 import { notifyWorkspaceChange } from './workspaceEvents';
 import type { RouteResult } from '../routes/routeResult';
 import { prismaAudienceOps, type AudienceOps } from './previewAudience';
+import { sessionSecret, sessionSecrets, verifiesWithAny } from './secrets';
 import {
   changeable, checkPublishable, declinePreviewLinkRequestFor, defaultPreviewLinkDeps, landingUrl, extendPreviewLinkFor, listenerRefusal, publishPreviewLinkFor,
   type PreviewLinkCaller, type PreviewLinkDeps,
@@ -78,6 +79,8 @@ export interface ConfirmationDeps {
   boxName(boxId: string): Promise<string | null>;
   /** The server secret the confirm form's CSRF token is made with (SESSION_SECRET). */
   secret(): string;
+  /** Every secret a CSRF token is accepted under, current first (a rotation's previous secret too); unset: just `secret()`. */
+  verifySecrets?(): string[];
   random?: (n: number) => Buffer;
   log?: (line: string) => void;
   /** Where events go (the audience core's ops); unset: prismaAudienceOps(prisma). */
@@ -149,11 +152,13 @@ export function confirmCsrf(secret: string, idHash: string, userId: string): str
   return createHmac('sha256', secret).update(`preview-confirm:${idHash}:${userId}`).digest('base64url');
 }
 
-export function confirmCsrfOk(secret: string, idHash: string, userId: string, token: unknown): boolean {
+export function confirmCsrfOk(secret: string | readonly string[], idHash: string, userId: string, token: unknown): boolean {
   if (typeof token !== 'string' || !token) return false;
-  const a = Buffer.from(confirmCsrf(secret, idHash, userId));
   const b = Buffer.from(token);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return verifiesWithAny(secret, s => {
+    const a = Buffer.from(confirmCsrf(s, idHash, userId));
+    return a.length === b.length && timingSafeEqual(a, b);
+  });
 }
 
 function audit(deps: ConfirmationDeps, state: string, row: Pick<ConfirmationRow, 'idHash' | 'userId' | 'projectId' | 'fromBoxId' | 'kind'>, extra = ''): void {
@@ -403,7 +408,7 @@ export async function decideConfirmationFor(
 ): Promise<{ ok: true; state: ConfirmationState } | { ok: false; status: 403 | 404 | 409; reason: string }> {
   const found = await rowFor(deps, id, caller.id);
   if (!found) return { ok: false, status: 404, reason: 'not_found' };
-  if (!confirmCsrfOk(deps.secret(), found.idHash, caller.id, csrf)) return { ok: false, status: 403, reason: 'csrf' };
+  if (!confirmCsrfOk(deps.verifySecrets?.() ?? deps.secret(), found.idHash, caller.id, csrf)) return { ok: false, status: 403, reason: 'csrf' };
   const row = await settleAnsweredAsk(deps, found);
   if (decision !== 'publish' && decision !== 'decline') return { ok: false, status: 409, reason: 'decision' };
   const now = deps.links.now();
@@ -485,5 +490,6 @@ export const defaultConfirmationDeps: ConfirmationDeps = {
   links: defaultPreviewLinkDeps,
   store: prismaConfirmationStore,
   boxName: async (boxId) => (await prisma.instance.findUnique({ where: { id: boxId }, select: { name: true } }))?.name ?? null,
-  secret: () => process.env.SESSION_SECRET ?? 'dev-secret',
+  secret: () => sessionSecret(),
+  verifySecrets: () => sessionSecrets(),
 };

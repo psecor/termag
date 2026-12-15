@@ -7,14 +7,19 @@
  * and owner, reads the rates and bill the Cost Explorer pull stored
  * (./bill.ts), and looks up names. Each day is priced at its own rates.
  */
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../db';
-import type { Range } from '../admin/range';
+import { calendarMidnight, dayKey, type Range } from '../admin/range';
+import { calendarTimestamp, utcTimestamp } from '../admin/calendarSql';
+import { addDaysToKey } from '../timeZone';
 import { DEFAULT_RATES, ratesByDay, usageCost, type BoxRates, type MeteredUsage, type UsageCost } from './rates';
 import { reconcile, type BilledDay, type MeteredDay, type Reconcile } from './reconcile';
 
 /** One day of one box under one owner and type, as summed from box_usage_hours. */
 export interface UsageDayRow extends MeteredUsage {
   day: string;
+  /** UTC day of the metered hours, for pricing and comparison with AWS. */
+  billingDay?: string;
   ec2InstanceId: string;
   instanceId: string | null;
   userId: string | null;
@@ -88,6 +93,8 @@ export function aggregateBoxCost(input: {
   meteredFrom: Date | null;
   /** Each day's rates (rates.ts ratesByDay); a day missing from it gets DEFAULT_RATES. */
   rates?: Map<string, BoxRates>;
+  /** UTC day of the final metered instant, for the displayed rates. */
+  billingUntil?: string;
   billed?: BilledDay[];
   /** The meter's first hour ever, which bounds what reconcile can compare. */
   meterStartedAt?: Date | null;
@@ -95,19 +102,20 @@ export function aggregateBoxCost(input: {
 }): BoxCostReport {
   const ratesFor = (day: string) => input.rates?.get(day) ?? DEFAULT_RATES;
   // What the window ends on: the rates shown, and what parked boxes are priced at.
-  const rates = ratesFor(input.range.untilKey);
+  const rates = ratesFor(input.billingUntil ?? input.range.untilKey);
   const meteredDays: MeteredDay[] = [];
   const days = new Map(input.range.keys.map(k => [k, { ...ZERO }]));
   const unrated = new Set<string>();
 
-  interface BoxAcc { box: BoxCostBox; activeSec: number; ownedSec: number; latestDay: string; lastHour: number }
+  interface BoxAcc { box: BoxCostBox; activeSec: number; ownedSec: number; latestDay: string; identityHour: number; lastHour: number }
   const boxes = new Map<string, BoxAcc>();
   interface PersonAcc { usd: Money; boxes: Set<string>; runningSec: number; activeSec: number; ownedSec: number }
   const people = new Map<string, PersonAcc>();
   let totals = { ...ZERO }, totalRunning = 0;
 
   for (const r of input.rows) {
-    const c = usageCost(r, ratesFor(r.day));
+    const billingDay = r.billingDay ?? r.day;
+    const c = usageCost(r, ratesFor(billingDay));
     if (!c.rated) unrated.add(r.instanceType);
     const money: Money = { ...c };
     delete (money as Partial<UsageCost>).rated;
@@ -117,23 +125,27 @@ export function aggregateBoxCost(input: {
     const d = days.get(r.day); if (d) days.set(r.day, add(d, money));
 
     const info = r.instanceId ? input.boxes.get(r.instanceId) : undefined;
-    meteredDays.push({ day: r.day, ec2InstanceId: r.ec2InstanceId, name: info?.name ?? null, instanceType: r.instanceType, runningSec: run, computeUsd: c.compute });
+    const hour = r.lastHour.getTime();
+    meteredDays.push({ day: billingDay, ec2InstanceId: r.ec2InstanceId, name: info?.name ?? null, instanceType: r.instanceType, runningSec: run, computeUsd: c.compute });
     let b = boxes.get(r.ec2InstanceId);
     if (!b) {
       b = { box: {
         ec2InstanceId: r.ec2InstanceId, instanceId: r.instanceId, name: info?.name ?? null, status: info?.status ?? null,
         owner: info?.ownerName ?? null, instanceType: r.instanceType, volumeGb: r.volumeGb, runningHours: 0, activeShare: null, teardownUnfinished: false, usd: { ...ZERO },
-      }, activeSec: 0, ownedSec: 0, latestDay: r.day, lastHour: 0 };
+      }, activeSec: 0, ownedSec: 0, latestDay: r.day, identityHour: hour, lastHour: 0 };
       boxes.set(r.ec2InstanceId, b);
     }
     b.box.usd = add(b.box.usd, money);
     b.box.runningHours += run / 3600;
     b.activeSec += r.activeSec; b.ownedSec += owned;
-    b.lastHour = Math.max(b.lastHour, r.lastHour.getTime());
-    // Identity follows the latest day, whatever order the rows came in; on the
-    // same day a row that points at a termag box beats one that doesn't.
-    if (r.day > b.latestDay || (r.day === b.latestDay && info && !b.box.name)) {
+    b.lastHour = Math.max(b.lastHour, hour);
+    // On the latest day, prefer a row linked to a termag box, then the latest hour.
+    const hasBox = Boolean(b.box.name);
+    const hasInfo = Boolean(info);
+    const preferOnSameDay = hasInfo === hasBox ? hour > b.identityHour : hasInfo;
+    if (r.day > b.latestDay || (r.day === b.latestDay && preferOnSameDay)) {
       b.latestDay = r.day;
+      b.identityHour = hour;
       Object.assign(b.box, {
         instanceId: r.instanceId, name: info?.name ?? null, status: info?.status ?? null, owner: info?.ownerName ?? null,
         instanceType: r.instanceType, volumeGb: r.volumeGb,
@@ -177,17 +189,24 @@ export function aggregateBoxCost(input: {
 }
 
 export async function boxCostReport(range: Range): Promise<BoxCostReport> {
+  const firstUtc = dayKey(range.sinceTs);
+  const lastUtc = dayKey(new Date(Math.max(range.sinceTs.getTime(), range.untilTs.getTime() - 1)));
+  const utcDays: string[] = [];
+  for (let key = firstUtc; key <= lastUtc; key = addDaysToKey(key, 1)) utcDays.push(key);
+  const firstWholeUtc = range.sinceTs > calendarMidnight(firstUtc) ? addDaysToKey(firstUtc, 1) : firstUtc;
+  const lastWholeUtc = addDaysToKey(dayKey(range.untilTs), -1);
   const raw = await prisma.$queryRaw<Array<{
-    day: string; ec2InstanceId: string; instanceId: string | null; userId: string | null; instanceType: string; volumeGb: number; lastHour: Date;
+    day: string; billingDay: string; ec2InstanceId: string; instanceId: string | null; userId: string | null; instanceType: string; volumeGb: number; lastHour: Date;
     activeSec: number; idleSec: number; poolSec: number; bootSec: number; orphanSec: number; storageGbSec: number;
   }>>`
-    SELECT to_char(h."hour" AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, h."ec2InstanceId", h."instanceId", h."userId", h."instanceType",
+    SELECT to_char(${calendarTimestamp(Prisma.sql`h."hour"`, range.timeZone)}, 'YYYY-MM-DD') AS day,
+           to_char(h."hour", 'YYYY-MM-DD') AS "billingDay", h."ec2InstanceId", h."instanceId", h."userId", h."instanceType",
            (array_agg(h."volumeGb" ORDER BY h."hour" DESC))[1] AS "volumeGb", MAX(h."hour") AS "lastHour",
            SUM(h."activeSec")::float8 AS "activeSec", SUM(h."idleSec")::float8 AS "idleSec", SUM(h."poolSec")::float8 AS "poolSec",
            SUM(h."bootSec")::float8 AS "bootSec", SUM(h."orphanSec")::float8 AS "orphanSec", SUM(h."storageGbSec")::float8 AS "storageGbSec"
     FROM box_usage_hours h
-    WHERE h."hour" >= ${range.sinceTs} AND h."hour" < ${range.untilTs}
-    GROUP BY 1, h."ec2InstanceId", h."instanceId", h."userId", h."instanceType"`;
+    WHERE h."hour" >= ${utcTimestamp(range.sinceTs)} AND h."hour" < ${utcTimestamp(range.untilTs)}
+    GROUP BY 1, 2, h."ec2InstanceId", h."instanceId", h."userId", h."instanceType"`;
   const rows: UsageDayRow[] = raw.map(r => ({
     ...r, volumeGb: Number(r.volumeGb), activeSec: Number(r.activeSec), idleSec: Number(r.idleSec), poolSec: Number(r.poolSec),
     bootSec: Number(r.bootSec), orphanSec: Number(r.orphanSec), storageGbSec: Number(r.storageGbSec),
@@ -200,9 +219,9 @@ export async function boxCostReport(range: Range): Promise<BoxCostReport> {
     prisma.boxUsageHour.findFirst({ where: { hour: { gte: range.sinceTs, lt: range.untilTs } }, orderBy: { hour: 'asc' }, select: { hour: true } }),
     prisma.boxUsageHour.findFirst({ orderBy: { hour: 'asc' }, select: { hour: true } }),
     // Every learned rate up to the window's end: the latest before it carries into the window.
-    prisma.boxRate.findMany({ where: { day: { lte: range.untilKey } }, select: { day: true, key: true, usd: true } }),
+    prisma.boxRate.findMany({ where: { day: { lte: lastUtc } }, select: { day: true, key: true, usd: true } }),
     prisma.boxBilledDay.findMany({
-      where: { day: { gte: range.sinceKey, lte: range.untilKey } },
+      where: { day: { gte: firstWholeUtc, lte: lastWholeUtc } },
       select: { day: true, ec2InstanceId: true, instanceType: true, hours: true, usd: true, estimated: true },
     }),
   ]);
@@ -211,7 +230,8 @@ export async function boxCostReport(range: Range): Promise<BoxCostReport> {
     boxes: new Map(instances.map(i => [i.id, { name: i.name, status: i.status, ownerName: i.user?.unixUsername ?? null, terminatedAt: i.terminatedAt }])),
     users: new Map(users.map(u => [u.id, u.unixUsername])),
     meteredFrom: first?.hour ?? null,
-    rates: ratesByDay(range.keys, learned),
+    rates: ratesByDay(utcDays, learned),
+    billingUntil: lastUtc,
     billed,
     meterStartedAt: started?.hour ?? null,
   });

@@ -39,12 +39,24 @@ describe('resolveFireworksAskModel', () => {
     expect(resolveFireworksAskModel('fireworks:minimax-m3', LISTED, 'devbox')).toEqual({ ok: false, error: 'minimax-m3 is not one of your Fireworks models on devbox: fireworks:kimi-k3, fireworks:glm-5p3' });
     expect(resolveFireworksAskModel('fireworks:kimi-k3', null, 'devbox')).toMatchObject({ ok: false, error: expect.stringContaining('fireworks-models lists no Fireworks models for you on devbox') });
   });
+  it('takes Nexus Auto by its canonical resource id and resolves the documented id', () => {
+    const auto = { models: [{ id: 'auto', label: 'Fireworks Auto', context: null }], defaultModel: 'auto', fastModel: 'auto' };
+    expect(resolveFireworksAskModel('fireworks:auto', auto, 'devbox')).toEqual({ ok: true, model: 'fireworks:auto', id: 'auto' });
+    expect(resolveFireworksAskModel('fireworks:accounts/fireworks/routers/auto', auto, 'devbox')).toEqual({ ok: true, model: 'fireworks:auto', id: 'auto' });
+  });
   it('matches a full id exactly: another account\'s model with the same last segment is not it', () => {
     const replacement = 'accounts/beta/models/kimi-k3';
     const replaced = { models: [{ id: replacement, label: 'Kimi K3', context: 262144 }], defaultModel: replacement, fastModel: replacement };
     // A short name still resolves to whatever ends that way; a full id the thread stored must be listed as itself.
     expect(resolveFireworksAskModel('fireworks:kimi-k3', replaced, 'devbox')).toEqual({ ok: true, model: `fireworks:${replacement}`, id: replacement });
     expect(resolveFireworksAskModel(`fireworks:${KIMI}`, replaced, 'devbox')).toEqual({ ok: false, error: `${KIMI} is not one of your Fireworks models on devbox: fireworks:kimi-k3` });
+  });
+  it('matches Auto\'s resource id exactly too, though it normalizes to the short `auto`', () => {
+    const other = 'accounts/beta/models/auto';
+    const replaced = { models: [{ id: other, label: 'Auto', context: null }], defaultModel: other, fastModel: other };
+    // The short name still resolves to whatever ends that way; the resource id must be listed as itself.
+    expect(resolveFireworksAskModel('fireworks:auto', replaced, 'devbox')).toEqual({ ok: true, model: `fireworks:${other}`, id: other });
+    expect(resolveFireworksAskModel('fireworks:accounts/fireworks/routers/auto', replaced, 'devbox')).toEqual({ ok: false, error: `accounts/fireworks/routers/auto is not one of your Fireworks models on devbox: fireworks:auto` });
   });
 });
 

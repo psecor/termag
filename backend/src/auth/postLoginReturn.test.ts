@@ -142,3 +142,15 @@ describe('previewLandingReturnPath (preview links: back to the landing page afte
     expect(s.postLoginReturnTo).toBe('/termag/previews/my-app?next=%2F');
   });
 });
+
+describe('demo voice approval sign-in return', () => {
+  it('returns only to an exact approval path on this server', () => {
+    const s = session();
+    const path = `/termag/auth/demo-voice/${'x'.repeat(32)}`;
+    expect(stashPostLoginReturn(s, '/termag', path)).toBe(true);
+    expect(takePostLoginRedirect(s, '/termag', 'https://ui.example')).toBe(`https://ui.example${path}`);
+    for (const invalid of [`//other.test${path}`, `${path}/`, `${path}?q=1`, '/termag/auth/demo-voice/../login']) {
+      expect(stashPostLoginReturn(s, '/termag', invalid)).toBe(false);
+    }
+  });
+});

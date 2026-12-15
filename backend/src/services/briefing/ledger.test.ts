@@ -41,7 +41,7 @@ function deps(over: Partial<LedgerDeps> = {}): LedgerDeps {
     visits: async () => [],
     contextPeaks: async () => [],
     cloud: async () => [],
-    prs: async () => [],
+    prs: async () => ({ rows: [], incomplete: [] }),
     connected: () => true,
     digest: async () => ({ transcript: null, commits: [], branch: 'main' }),
     paneTail: async () => null,
@@ -151,12 +151,15 @@ describe('buildLedger', () => {
     const l = await buildLedger(user, window, deps({
       liveRows: async () => [row({})],
       ownedProjects: async () => [project({})],
-      prs: async () => [
-        pr({ workstream: { projectId: 'p1', projectName: 'termag', workstream: 'main' } }),
-        pr({ number: 2, lane: 'needs_my_review', failingChecks: [] }),
-        pr({ number: 3, lane: 'deployed', failingChecks: [] }),
-        pr({ number: 4, lane: 'team_review', failingChecks: [] }),
-      ] as never,
+      prs: async () => ({
+        rows: [
+          pr({ workstream: { projectId: 'p1', projectName: 'termag', workstream: 'main' } }),
+          pr({ number: 2, lane: 'needs_my_review', failingChecks: [] }),
+          pr({ number: 3, lane: 'deployed', failingChecks: [] }),
+          pr({ number: 4, lane: 'team_review', failingChecks: [] }),
+        ] as never,
+        incomplete: [],
+      }),
     }));
     // The session had no other activity: an attention PR alone makes it touched.
     expect(l.sessions).toHaveLength(1);
@@ -173,7 +176,7 @@ describe('buildLedger', () => {
       mergeCommit: null, deploy: null, workstream: null, requestedAt: null, reviewTarget: null,
     });
     const l = await buildLedger(user, window, deps({
-      prs: async () => [pr(2), pr(3), pr(4)] as never,
+      prs: async () => ({ rows: [pr(2), pr(3), pr(4)] as never, incomplete: [] }),
       // Done long before this run: a PR has no activity rule, so it stays out.
       dismissals: async () => [
         { key: 'open:pr:o/r#2', kind: 'done', until: '2026-10-18T00:00:00.000Z', createdAt: '2026-10-01T00:00:00.000Z' },
@@ -183,6 +186,42 @@ describe('buildLedger', () => {
     expect(l.otherPrs.map(p => p.number)).toEqual([4]);
     expect(l.totals.prsNeedingAttention).toBe(3);
     expect(l.notes.join(' ')).toMatch(/2 PR\(s\) you marked Done or deferred are left out/);
+  });
+
+  it('says when GitHub did not answer for some PRs, keeping a floor only for attention lanes', async () => {
+    const l = await buildLedger(user, window, deps({
+      prs: async () => ({ rows: [], incomplete: ['review', 'branches'] }),
+    }));
+    // review (needs_my_review) and branches (needs_pr) can raise the attention count.
+    expect(l.totals.prsIncomplete).toEqual(['review', 'branches']);
+    expect(l.notes.join(' ')).toMatch(/some of your pull requests/);
+    // A missed merged search costs merged rows only: the attention count is still exact.
+    const merged = await buildLedger(user, window, deps({
+      prs: async () => ({ rows: [], incomplete: ['merged'] }),
+    }));
+    expect(merged.totals.prsIncomplete).toBeUndefined();
+    expect(merged.notes.join(' ')).toMatch(/some of your pull requests/);
+    // Everything read: no marker, no note, and older saved totals keep their shape.
+    const full = await buildLedger(user, window, deps());
+    expect(full.totals.prsIncomplete).toBeUndefined();
+    expect(full.notes.join(' ')).not.toMatch(/some of your pull requests/);
+  });
+
+  it("marks a pushed branch's attention count as a floor when its merged coverage was not checked", async () => {
+    // A pushed branch with no open PR (assignLanes' Needs a PR). The merged search missed a
+    // merge and the merged-head lookup did not answer for the head (routes/prs.ts merged_heads):
+    // the count is a floor, and it still counts the row that is there.
+    const branch = {
+      kind: 'branch', lane: 'needs_pr', repo: 'o/r', number: null, title: 'shipped', url: null, author: null,
+      headRefName: 'shipped', baseRefName: 'main', at: null, badges: [], failingChecks: [], pendingChecks: [], waitingOn: [],
+      blockedBy: null, mergedAt: null, mergeCommit: null, deploy: null, workstream: null, requestedAt: null, reviewTarget: null,
+    };
+    const l = await buildLedger(user, window, deps({
+      prs: async () => ({ rows: [branch] as never, incomplete: ['merged', 'merged_heads'] }),
+    }));
+    expect(l.totals.prsNeedingAttention).toBe(1);
+    expect(l.totals.prsIncomplete).toEqual(['merged_heads']);
+    expect(l.notes.join(' ')).toMatch(/some of your pull requests/);
   });
 
   it('carries orphaned spawns, and a note instead of failing when they cannot be read', async () => {

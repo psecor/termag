@@ -203,29 +203,80 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-const PAGE_STYLE =
-  'body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6e6e6;display:flex;' +
-  'justify-content:center;padding-top:12vh;margin:0}main{max-width:30rem;padding:2rem;' +
-  'border:1px solid #2a2f3a;border-radius:12px;background:#121722}h1{font-size:1.25rem;margin-top:0}' +
-  'code{background:#1d2330;padding:.1rem .35rem;border-radius:4px}.row{display:flex;gap:.75rem;margin-top:1.5rem}' +
-  'button{font:inherit;padding:.55rem 1.1rem;border-radius:8px;border:1px solid #3a4150;background:#1d2330;color:inherit;cursor:pointer}' +
-  'button.primary{background:#2f6fed;border-color:#2f6fed;color:#fff}p.muted{color:#9aa3b2;font-size:.9rem}';
+// Match cli/src/loginPage.ts and the desktop app's loginPage.ts.
+// Inline the production mark so approval never needs an asset request.
+const PAGE_ICON = `<svg viewBox="0 0 1024 1024" aria-hidden="true">
+  <defs><linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#161b22"/><stop offset="1" stop-color="#0d1117"/>
+  </linearGradient></defs>
+  <rect x="16" y="16" width="992" height="992" rx="224" fill="url(#tile)"/>
+  <rect x="24" y="24" width="976" height="976" rx="216" fill="none" stroke="#30363d" stroke-width="16"/>
+  <g transform="translate(80 73.25) scale(27)">
+    <path d="M8 10.5 L14 16 L8 21.5" fill="none" stroke="#58a6ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M16.5 22 H24" fill="none" stroke="#3fb950" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>`;
+
+const PAGE_STYLE = `
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; min-height: 100svh; padding: 24px;
+    display: flex; align-items: center; justify-content: center;
+    background: #0f0f10; color: #ededed;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    width: 100%; max-width: 440px; padding: 32px clamp(20px, 5vw, 36px);
+    background: #18181a; border: 1px solid #2a2a2e; border-radius: 16px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+  }
+  .brand {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin-bottom: 24px; color: #a1a1aa; font-size: 0.9375rem; font-weight: 600; letter-spacing: 0.02em;
+  }
+  .brand svg { width: 32px; height: 32px; }
+  h1 { margin: 0 0 10px; text-align: center; font-size: 1.375rem; font-weight: 600; line-height: 1.3; }
+  p { font-size: 0.875rem; line-height: 1.55; overflow-wrap: anywhere; }
+  .intro { margin: 0; color: #a1a1aa; text-align: center; font-size: 0.9375rem; }
+  .context { display: grid; gap: 14px; margin: 24px 0 18px; padding: 16px; border-radius: 10px; background: #222225; }
+  .context dt { margin: 0 0 4px; font-size: 0.75rem; font-weight: 500; color: #a1a1aa; }
+  .context dd { margin: 0; font-size: 0.875rem; line-height: 1.5; overflow-wrap: anywhere; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8125rem; color: #d4d4d8; }
+  .permissions { margin: 0 0 16px; color: #d4d4d8; }
+  .muted { margin: 0 0 14px; color: #a1a1aa; font-size: 0.8125rem; }
+  .row { display: flex; gap: 12px; margin-top: 24px; }
+  button {
+    flex: 1; min-width: 0; padding: 11px 16px; font: inherit; font-size: 0.9375rem; font-weight: 600; line-height: 1.3;
+    border-radius: 8px; border: 1px solid #3a3a40; background: #252528; color: #ededed; cursor: pointer;
+  }
+  button:hover { background: #303034; }
+  button.primary { background: #58a6ff; border-color: #58a6ff; color: #0f0f10; }
+  button.primary:hover { background: #79b8ff; border-color: #79b8ff; }
+  a { color: #58a6ff; }
+  button:focus-visible, a:focus-visible { outline: 2px solid #a5cfff; outline-offset: 3px; }
+  @media (max-width: 360px) { .row { flex-direction: column; } }
+`;
 
 function page(title: string, body: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>` +
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)} · termag</title>` +
     `<meta name="viewport" content="width=device-width,initial-scale=1"><style>${PAGE_STYLE}</style></head>` +
-    `<body><main>${body}</main></body></html>`;
+    `<body><main><div class="brand">${PAGE_ICON}termag</div>${body}</main></body></html>`;
 }
 
 export function renderApprovalPage(p: AuthorizeParams & { email: string; action: string }): string {
   const hidden = (name: string, value: string) =>
     `<input type="hidden" name="${name}" value="${escapeHtml(value)}">`;
-  return page('Authorize termag CLI', [
-    '<h1>Sign in the termag CLI?</h1>',
-    `<p>The <code>termag</code> command line on <strong>${escapeHtml(p.deviceName)}</strong> is asking to act as ` +
-      `<strong>${escapeHtml(p.email)}</strong>: list, create and manage your boxes and projects.</p>`,
-    '<p class="muted">Only approve this if you just ran <code>termag login</code> yourself. The sign-in lasts until ' +
-      'it goes unused for 7 days, or 30 days at most, and can be revoked from the web UI.</p>',
+  return page('Authorize', [
+    '<h1>Authorize termag?</h1>',
+    '<p class="intro">Allow termag on the device shown below to use your account.</p>',
+    '<dl class="context">',
+    `<div><dt>Account</dt><dd>${escapeHtml(p.email)}</dd></div>`,
+    `<div><dt>Device</dt><dd><code>${escapeHtml(p.deviceName)}</code></dd></div></dl>`,
+    '<p class="permissions">This allows termag to list, create, and manage your boxes and projects.</p>',
+    '<p class="muted">Only authorize if you just started this sign-in from the app or ran <code>termag login</code> yourself.</p>',
+    '<p class="muted">Access expires after 7 days of inactivity, or 30 days at most. You can revoke it from the web UI.</p>',
     `<form method="post" action="${escapeHtml(p.action)}">`,
     hidden('port', String(p.port)),
     hidden('state', p.state),
@@ -237,7 +288,20 @@ export function renderApprovalPage(p: AuthorizeParams & { email: string; action:
   ].join(''));
 }
 
+export function renderChatReadApproval(input: { action: string; email: string; box: string; chat: string; href: string; workstreamId: string; owner?: { name: string; email: string } }) {
+  const ownedBy = input.owner && input.owner.email.toLowerCase() !== input.email.toLowerCase()
+    ? `<p>This chat belongs to ${escapeHtml(input.owner.name)} (${escapeHtml(input.owner.email)}).</p>` : '';
+  return page('Approve chat read', [
+    '<h1>Allow this box to read the chat?</h1>',
+    `<p>Signed in as ${escapeHtml(input.email)}.</p>`,
+    ownedBy,
+    `<p>Allow <strong>${escapeHtml(input.box)}</strong> to read the text in <a href="${escapeHtml(input.href)}">${escapeHtml(input.chat)}</a> for five minutes.</p>`,
+    '<p>Approve only if you asked an agent on this box to read this chat.</p>',
+    `<form method="post" action="${escapeHtml(input.action)}"><input type="hidden" name="workstreamId" value="${escapeHtml(input.workstreamId)}"><button class="primary">Allow chat read</button></form>`,
+  ].join(''));
+}
+
 export function renderMessagePage(title: string, message: string, linkHref?: string, linkText?: string): string {
-  const link = linkHref ? `<p><a href="${escapeHtml(linkHref)}" style="color:#7aa7ff">${escapeHtml(linkText ?? linkHref)}</a></p>` : '';
+  const link = linkHref ? `<p><a href="${escapeHtml(linkHref)}">${escapeHtml(linkText ?? linkHref)}</a></p>` : '';
   return page(title, `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>${link}`);
 }

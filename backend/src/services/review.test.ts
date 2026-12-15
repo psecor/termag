@@ -371,7 +371,7 @@ describe('a review group\'s review', () => {
 });
 
 
-describe('chooseReviewSlot (docs/parallel-reviews.md)', () => {
+describe('chooseReviewSlot', () => {
   const T = 'https://github.com/example-org/termag/pull/';
   const slots = (...live: Array<[number, string | null] | null>) =>
     Array.from({ length: 8 }, (_, i) => {

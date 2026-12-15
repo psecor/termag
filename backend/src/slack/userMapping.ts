@@ -9,6 +9,7 @@
 import { User } from '@prisma/client';
 import { prisma } from '../db';
 import { findUserByEmail } from '../services/userByEmail';
+import { isUserSuspended } from '../services/userSuspended';
 import type { WebClient } from '@slack/web-api';
 
 
@@ -23,9 +24,16 @@ const MISS_TTL_MS = 5 * 60 * 1000;
 
 /**
  * Look up the termag user for a Slack user ID.
- * Returns null if no matching termag user exists.
+ * Returns null if no matching termag user exists, or the user is suspended
+ * (services/suspension.ts): a suspended person drives nothing from Slack.
  */
 export async function resolveTermagUser(slackUserId: string, slackClient?: WebClient, now: number = Date.now()): Promise<User | null> {
+  const user = await lookupTermagUser(slackUserId, slackClient, now);
+  return user && !(await isUserSuspended(user.id)) ? user : null;
+}
+
+/** The termag user for a Slack user ID, suspended or not; resolveTermagUser is the one that refuses a suspended one. */
+export async function lookupTermagUser(slackUserId: string, slackClient?: WebClient, now: number = Date.now()): Promise<User | null> {
   // Check in-memory cache
   const cached = cache.get(slackUserId);
   if (cached) return cached;

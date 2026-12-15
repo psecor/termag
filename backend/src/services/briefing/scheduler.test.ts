@@ -110,8 +110,8 @@ const view: BriefingView = {
 describe('Slack briefing', () => {
   it('escapes mrkdwn and builds session links', () => {
     expect(slackEscape('a <b> & c')).toBe('a &lt;b&gt; &amp; c');
-    expect(sessionLink('https://x/termag', 'p1', 'feat')).toBe('https://x/termag/?project=p1&ws=feat');
-    expect(sessionLink('https://x/termag', 'p1', 'main')).toBe('https://x/termag/?project=p1');
+    expect(sessionLink('https://x/termag', 'p1', 'feat')).toBe('https://x/termag/labs?project=p1&ws=feat');
+    expect(sessionLink('https://x/termag', 'p1', 'main')).toBe('https://x/termag/labs?project=p1');
     expect(sessionLink(null, 'p1', 'main')).toBeNull();
     expect(webBase({ FRONTEND_URL: 'https://x/', BASE_PATH: '/termag' } as NodeJS.ProcessEnv)).toBe('https://x/termag');
     expect(webBase({} as NodeJS.ProcessEnv)).toBeNull();
@@ -123,7 +123,7 @@ describe('Slack briefing', () => {
     expect(json.indexOf('Since your last briefing')).toBeLessThan(json.indexOf('You left'));
     expect(json).toContain('Fri 9 Oct 16:00 to Mon 12 Oct 07:00');
     expect(json).toContain('&lt;two&gt; things &amp; a PR');
-    expect(json).toContain('<https://x/termag/?project=p1&ws=feat|termag · feat>');
+    expect(json).toContain('<https://x/termag/labs?project=p1&ws=feat|termag · feat>');
     expect(json).toContain('Orphan');
     expect(json.indexOf('Worked on')).toBeLessThan(json.indexOf('Left open'));
     expect(json.indexOf('Left open')).toBeLessThan(json.indexOf('Work better'));
@@ -134,6 +134,15 @@ describe('Slack briefing', () => {
     expect(json).toContain('briefing_run_again');
     expect(json).toContain('https://x/termag/dashboard');
     expect(text).toMatch(/^Your termag briefing: /);
+  });
+
+  it('says the PR count is a floor, or unknown, when a partial read feeds it', () => {
+    const line = (stats: Partial<NonNullable<BriefingView['stats']>>) =>
+      JSON.stringify(briefingBlocks({ ...view, stats: { ...view.stats!, ...stats } }, null).blocks);
+    expect(line({ prsNeedingAttention: 2, prsIncomplete: ['review'] })).toContain('2+ PRs need you');
+    // Nothing counted, but the review search was unread: "none" would be a lie.
+    expect(line({ prsNeedingAttention: 0, prsIncomplete: ['review'] })).toContain('some PRs not read');
+    expect(line({ prsNeedingAttention: 2 })).toContain('2 PRs need you');
   });
 
   it('says why when the briefing did not finish', () => {

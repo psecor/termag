@@ -33,7 +33,7 @@ vi.mock('../db', () => ({
         user: { id: 'o', googleEmail: 'o@example.com', displayName: 'Pat', unixUsername: 'o', defaultAgentProvider: null },
       })),
     },
-    workstream: { findUnique: vi.fn(async () => ({ name: 'main', project: { name: 'chat', instanceId: 'box-new', user: { unixUsername: 'o' }, instance: { hostHome: null } } })) },
+    workstream: { findUnique: vi.fn(async () => ({ name: 'main', workflows: [{ provider: 'claude-chat' }], project: { name: 'chat', instanceId: 'box-new', user: { unixUsername: 'o' }, instance: { hostHome: null } } })) },
   },
 }));
 vi.mock('./agentRegistry', () => ({
@@ -47,6 +47,7 @@ vi.mock('./agentRegistry', () => ({
 vi.mock('./chatTranscriptStore', () => ({
   getTranscriptStoreConfig: () => ({ materials: null, rawCap: 64 << 20 }),
   storedRawOf: vi.fn(async () => ({ sessionId: SESSION, rawBytes: 8, complete: true, ranges: [{ byteStart: 0, byteEnd: 8 }] })),
+  storedRawCompleteOf: vi.fn(async () => true),
   storedRawChunks: async function* () { yield Buffer.from('{"a":1}\n'); },
 }));
 vi.mock('./chatHeld', () => ({
@@ -66,14 +67,15 @@ vi.mock('./chatRunner', () => ({
   onChatEvent: (l: (seen: unknown) => void) => { h.chatEvent = l; return () => {}; },
 }));
 vi.mock('./tmux', () => ({ projectDirFor: () => '/home/o/termag/projects/chat' }));
-vi.mock('./featureFlags', () => ({ boolVariation: async () => true }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: async () => true }));
 
+import { prisma } from '../db';
 import { CREDENTIALS_STALE_MS, continuationFacts, continuationPhase, continuationRefusal, recoverUnmarkedCredentials, sendPlanFor, startChatResumeRestores, type ContinuationFacts } from './chatNewBox';
 
 const base: ContinuationFacts = {
   isOwner: true, ownerName: 'Pat', excluded: false, box: { id: 'b', status: 'ready', kind: 'ec2' }, setupReady: true,
   connected: true, complete: true, lockHeld: false, pendingResume: null, hasHeld: false, credentialsPending: false, parkHold: false,
-  ask: false, ownsBox: true,
+  ask: false, selfhost: false, ownsBox: true,
 };
 const gone = { ...base, box: { id: 'b', status: 'terminated', kind: 'ec2' }, connected: false };
 
@@ -116,6 +118,39 @@ describe('sendPlanFor', () => {
     expect(sendPlanFor({ ...base, box: { id: 'b', status: 'stopped', kind: 'ec2' }, isOwner: false })).toMatchObject({ kind: 'refuse', code: 'owner-only' });
   });
 
+  // Waking the owner's box: a chat member's send.
+  it("a chat member's send starts a parked box (there is no Can wake); a share is still refused", () => {
+    const member = { ...base, isOwner: false, ownsBox: false, member: true as const };
+    for (const status of ['stopped', 'hibernated']) {
+      const parked = { box: { id: 'b', status, kind: 'ec2' }, connected: false };
+      expect(sendPlanFor({ ...member, ...parked }), status).toEqual({ kind: 'start-box', boxId: 'b' });
+      // A stored chat on another workstream, and one with messages already held.
+      expect(sendPlanFor({ ...member, ...parked, excluded: true, parkHold: true }), status).toEqual({ kind: 'start-box', boxId: 'b' });
+      expect(sendPlanFor({ ...member, ...parked, excluded: true, hasHeld: true }), status).toEqual({ kind: 'start-box', boxId: 'b' });
+      expect(sendPlanFor({ ...base, ...parked, isOwner: false, excluded: true, hasHeld: true }), status).toMatchObject({ kind: 'refuse', code: 'owner-only' });
+      // An empty worktree chat (nothing stored, nothing held): a member's send still starts it (Devin, #2683); the
+      // owner's and a share's are as before.
+      const empty = { ...parked, excluded: true, parkHold: false, hasHeld: false };
+      expect(sendPlanFor({ ...member, ...empty }), status).toEqual({ kind: 'start-box', boxId: 'b' });
+      expect(sendPlanFor({ ...member, ...empty, ask: true }), status).toEqual({ kind: 'normal' });
+      expect(sendPlanFor({ ...base, ...empty }), status).toEqual({ kind: 'normal' });
+      expect(sendPlanFor({ ...base, ...empty, isOwner: false }), status).toEqual({ kind: 'normal' });
+    }
+    expect(sendPlanFor({ ...member, box: { id: 'b', status: 'stopping', kind: 'ec2' }, connected: false, excluded: true, parkHold: false })).toEqual({ kind: 'hold' });
+    // An empty main chat (nothing stored) whose box is on its way: a member's send is held too (Bugbot, #2683).
+    for (const status of ['stopping', 'hibernating', 'starting']) {
+      const onTheWay = { box: { id: 'b', status, kind: 'ec2' }, connected: false, excluded: false, parkHold: false, hasHeld: false };
+      expect(sendPlanFor({ ...member, ...onTheWay }), status).toEqual({ kind: 'hold' });
+      expect(sendPlanFor({ ...base, ...onTheWay }), status).toEqual({ kind: 'normal' });
+    }
+    // On its way down, a member's send is held as the owner's; held delivery starts it once it is down.
+    const stopping = { box: { id: 'b', status: 'stopping', kind: 'ec2' }, connected: false, excluded: true, parkHold: true };
+    expect(sendPlanFor({ ...member, ...stopping })).toEqual({ kind: 'hold' });
+    expect(sendPlanFor({ ...base, ...stopping, isOwner: false })).toMatchObject({ kind: 'refuse', code: 'owner-only' });
+    // A box that's gone: only the owner continues it.
+    expect(sendPlanFor({ ...gone, isOwner: false, member: true })).toMatchObject({ kind: 'refuse', code: 'owner-only' });
+  });
+
   it('messages already held: the next one waits behind them', () => {
     expect(sendPlanFor({ ...base, hasHeld: true })).toEqual({ kind: 'hold' });
   });
@@ -123,6 +158,52 @@ describe('sendPlanFor', () => {
   it('an ask\'s chat, another workstream: as before', () => {
     expect(sendPlanFor({ ...gone, excluded: true })).toEqual({ kind: 'normal' });
     expect(sendPlanFor(base)).toEqual({ kind: 'normal' });
+  });
+
+  // routes/chat.ts turnTarget refuses a sharee's Self-hosted send whatever the box is doing; the history's refusal
+  // (this plan) must say the same, or their composer stays enabled until the 403.
+  it('a sharee in a Self-hosted chat is refused with the send\'s own reason, on any box and workstream; the owner is not', () => {
+    const shared = { ...base, isOwner: false, selfhost: true };
+    const refusal = { code: 'selfhost-unavailable', reason: 'Self-hosted runs in personal chats on your managed Termag box.' };
+    expect(sendPlanFor(shared)).toMatchObject({ kind: 'refuse', status: 403, ...refusal });
+    expect(continuationRefusal(shared)).toEqual(refusal);
+    // Before the box's own states: a stopped box would otherwise say "start this chat's box" to them.
+    expect(sendPlanFor({ ...shared, box: { id: 'b', status: 'stopped', kind: 'ec2' } })).toMatchObject(refusal);
+    // Another workstream is excluded from the rest of the plan, but turnTarget refuses a sharee there all the same.
+    expect(sendPlanFor({ ...shared, excluded: true })).toMatchObject(refusal);
+    // The owner sends, and a chat that isn't Self-hosted (or an ask) keeps its plan.
+    expect(sendPlanFor({ ...shared, isOwner: true })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...base, isOwner: false })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...shared, ask: true })).toEqual({ kind: 'normal' });
+  });
+
+  // a new worktree session's first message is held until its checkout is there; later sends wait behind it.
+  it('another workstream with a message held waits behind it while its box can take them; an ask\'s chat never does', () => {
+    const worktree = { ...base, excluded: true, hasHeld: true };
+    expect(sendPlanFor(worktree)).toEqual({ kind: 'hold' });
+    expect(sendPlanFor({ ...worktree, box: { id: 'b', status: 'provisioning', kind: 'ec2' }, connected: false, setupReady: false })).toEqual({ kind: 'hold' });
+    expect(sendPlanFor({ ...worktree, hasHeld: false })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...worktree, box: { id: 'b', status: 'failed', kind: 'ec2' } })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...worktree, box: { id: 'b', status: 'terminated', kind: 'ec2' } })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...worktree, box: { id: 'b', status: 'quarantined', kind: 'ec2' } })).toEqual({ kind: 'normal' });
+    expect(sendPlanFor({ ...worktree, ask: true })).toEqual({ kind: 'normal' });
+  });
+
+  // Devin on #1964: a held queue on a parked worktree chat must not stop the owner's send from waking the box.
+  it("another workstream's held queue on a parked box: the owner's send starts it; anyone else's is refused, as a stored chat's", () => {
+    for (const status of ['stopped', 'hibernated']) {
+      const parkedWorktree = { ...base, excluded: true, hasHeld: true, box: { id: 'b', status, kind: 'ec2' }, connected: false };
+      expect(sendPlanFor(parkedWorktree), status).toEqual({ kind: 'start-box', boxId: 'b' });
+      expect(sendPlanFor({ ...parkedWorktree, isOwner: false }), status).toMatchObject({ kind: 'refuse', status: 403, code: 'owner-only' });
+    }
+    // On its way down or up it waits: held delivery starts it once it has stopped.
+    expect(sendPlanFor({ ...base, excluded: true, hasHeld: true, box: { id: 'b', status: 'stopping', kind: 'ec2' }, connected: false })).toEqual({ kind: 'hold' });
+  });
+
+  it('a new session\'s main chat whose first message is held while its box provisions: the next waits behind it', () => {
+    const provisioning = { ...base, box: { id: 'b', status: 'provisioning', kind: 'ec2' }, connected: false, setupReady: false, hasHeld: true };
+    expect(sendPlanFor(provisioning)).toEqual({ kind: 'hold' });
+    expect(continuationPhase(provisioning)).toBe('starting');
   });
 });
 
@@ -208,6 +289,12 @@ describe('continuationPhase and the composer\'s refusal', () => {
     expect(continuationRefusal({ ...gone, isOwner: false })).toEqual({ code: 'owner-only', reason: 'Only Pat can continue this chat' });
     expect(continuationRefusal(gone)).toBeNull();
   });
+
+  it('continuationFacts carries a Self-hosted chat from its caller, so a sharee is refused on a ready box', async () => {
+    const f = await continuationFacts('p1', 'ws1', 'main', false, false, undefined, true);
+    expect(f.selfhost).toBe(true);
+    expect(continuationRefusal(f)).toEqual({ code: 'selfhost-unavailable', reason: 'Self-hosted runs in personal chats on your managed Termag box.' });
+  });
 });
 
 describe('restore on connect', () => {
@@ -216,7 +303,22 @@ describe('restore on connect', () => {
     h.hello!({ instance: { id: 'box-new', name: 'box-1' }, capabilities: ['chat-restore-v1'], settled: Promise.resolve() });
     for (let i = 0; i < 20 && !h.kicked.length; i++) await new Promise(r => setTimeout(r, 0));
     expect(h.sends.map(s => [s.type, s.payload.done])).toEqual([['chat-session-restore', true]]);
+    // The chat's engine goes with it: the box restores a Claude chat into Claude's store.
+    expect(h.sends[0].payload.engine).toBe('claude');
     expect(h.kicked).toEqual(['ws1']);
+  });
+
+  it('a Self-hosted chat\'s restore names pi, so the box writes it into pi\'s own session store', async () => {
+    h.sends.length = 0;
+    h.kicked.length = 0;
+    vi.mocked(prisma.workstream.findUnique).mockResolvedValueOnce({
+      name: 'main', workflows: [{ provider: 'pi-chat' }],
+      project: { name: 'chat', instanceId: 'box-new', user: { unixUsername: 'o' }, instance: { hostHome: null } },
+    } as never);
+    startChatResumeRestores();
+    h.hello!({ instance: { id: 'box-new', name: 'box-1' }, capabilities: ['chat-restore-v1'], settled: Promise.resolve() });
+    for (let i = 0; i < 20 && !h.kicked.length; i++) await new Promise(r => setTimeout(r, 0));
+    expect(h.sends.map(s => [s.type, s.payload.done, s.payload.engine])).toEqual([['chat-session-restore', true, 'pi']]);
   });
 });
 
@@ -272,6 +374,30 @@ describe('the credentials gate is in the database, not this process', () => {
     h.hello!({ instance: { id: 'box-new', name: 'box-1' }, capabilities: ['chat-restore-v1'], settled: Promise.resolve() });
     for (let i = 0; i < 20 && !h.credentialsMarked.length; i++) await new Promise(r => setTimeout(r, 0));
     expect(h.credentialsMarked).toEqual([{ where: { toInstanceId: 'box-new', credentialsReadyAt: null }, data: { credentialsReadyAt: expect.any(Date) } }]);
+  });
+});
+
+describe('a project the caller already read is not read again', () => {
+  const loaded = {
+    setupStatus: 'ready', instanceId: 'box-new',
+    instance: { id: 'box-new', status: 'ready', kind: 'ec2', userId: 'o' },
+    user: { id: 'o', displayName: 'Pat', unixUsername: 'o' },
+  };
+
+  it('builds the facts from a loaded project, querying nothing', async () => {
+    const { prisma } = await import('../db');
+    vi.mocked(prisma.project.findUnique).mockClear();
+    const f = await continuationFacts('p1', 'ws1', 'main', true, false, loaded);
+    expect(vi.mocked(prisma.project.findUnique)).not.toHaveBeenCalled();
+    expect(f).toMatchObject({ isOwner: true, ownerName: 'Pat', setupReady: true, box: { id: 'box-new' }, connected: true, ownsBox: true });
+  });
+
+  it('returns the base facts for a project the caller read as missing, still querying nothing', async () => {
+    const { prisma } = await import('../db');
+    vi.mocked(prisma.project.findUnique).mockClear();
+    const f = await continuationFacts('p1', 'ws1', 'main', true, false, null);
+    expect(vi.mocked(prisma.project.findUnique)).not.toHaveBeenCalled();
+    expect(f).toMatchObject({ isOwner: true, ownerName: 'its owner', box: null, setupReady: false, connected: false, ownsBox: false });
   });
 });
 

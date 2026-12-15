@@ -78,8 +78,11 @@ export function checkChatImages(raw: unknown): ChatImagesCheck {
  * Why this send's images cannot go, or null: images need a box whose runner
  * takes them; `pdfs` of them, a runner that takes PDFs too.
  */
-export function chatImagesRefusal(count: number, capabilities: readonly string[], pdfs = 0, backend: string | null = null): { status: number; error: string; code: string } | null {
+export function chatImagesRefusal(count: number, capabilities: readonly string[], pdfs = 0, backend: string | null = null, modelTakesImages = true): { status: number; error: string; code: string } | null {
   if (count === 0) return null;
+  if (!modelTakesImages) {
+    return { status: 409, error: 'This model only accepts text. Remove the attachments or choose a model with image support.', code: 'images-unsupported' };
+  }
   if (!capabilities.includes(CHAT_IMAGES_CAPABILITY)) {
     return { status: 409, error: "This box's chat runner cannot take images yet; it needs an update and a restart", code: 'images-unsupported' };
   }

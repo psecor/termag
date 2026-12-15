@@ -3,11 +3,13 @@ import { execFileSync } from 'child_process';
 import { existsSync, readlinkSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 
-// The orchestrator bake ships the CI checkout as it is (packer/orchestrator.pkr.hcl,
-// the file provisioner with source "../"), and packer follows every symlink it
-// meets. One whose target isn't there fails the whole bake ("lstat ../frontend/x:
-// no such file or directory"), so nothing deploys. A stray `frontend/y -> x`
-// did that on 2026-11-06. Every tracked symlink has to point at something.
+// The orchestrator bake ships the CI checkout as it is. It used to upload it with
+// packer's file provisioner (source "../"), which follows every symlink it meets,
+// so one whose target wasn't there failed the whole bake ("lstat ../frontend/x:
+// no such file or directory") and nothing deployed: a stray `frontend/y -> x`
+// did that on 2026-11-06. It now packs a tarball (packer/scripts/orchestrator-pack.sh),
+// which keeps a link as a link, so the same symlink would land in /opt/termag
+// pointing at nothing instead. Every tracked symlink has to point at something.
 
 const repo = resolve(__dirname, '../..');
 

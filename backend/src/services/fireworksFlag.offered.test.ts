@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ld = vi.hoisted(() => ({ json: vi.fn() }));
-vi.mock('./featureFlags', () => ({ jsonVariation: ld.json }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), jsonVariation: ld.json, boolVariation: vi.fn() }));
 vi.mock('../db', () => ({ prisma: {} }));
 
 import { fireworksOfferedTo } from './fireworksFlag';

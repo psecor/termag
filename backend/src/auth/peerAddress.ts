@@ -20,7 +20,7 @@
 // client-appendable chain, and reading its leftmost entry is exactly the
 // spoofable mistake this avoids.
 
-import { Request } from 'express';
+import type { IncomingMessage } from 'http';
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
@@ -40,7 +40,7 @@ export const PEER_HEADER = 'x-termag-peer-addr';
  * missing or blank header falls back to the socket peer, which is what keeps
  * the direct-bind deployment working unchanged.
  */
-export function peerAddress(req: Request): string {
+export function peerAddress(req: Pick<IncomingMessage, 'socket' | 'headers'>): string {
   const socketPeer = req.socket.remoteAddress ?? '';
   if (!LOOPBACK.has(socketPeer)) return socketPeer;
   const raw = req.headers[PEER_HEADER];
@@ -49,6 +49,31 @@ export function peerAddress(req: Request): string {
 }
 
 /** True when the caller is genuinely on this host. */
-export function isLocalPeer(req: Request): boolean {
+export function isLocalPeer(req: Pick<IncomingMessage, 'socket' | 'headers'>): boolean {
   return isLoopbackAddress(peerAddress(req));
+}
+
+/**
+ * Marks a request that came in on the boxes' listener (deploy/nginx/
+ * termag-boxes.conf, behind terraform's internal boxes ALB), and carries the
+ * address that ALB accepted the connection from. nginx sets both on every
+ * request it proxies (termag-proxy.conf), blank on every other listener, with
+ * `proxy_set_header`, which overwrites whatever a client sent. As with
+ * X-Termag-Peer-Addr, they are believed only from a loopback socket peer.
+ */
+export const BOX_ALB_HEADER = 'x-termag-box-alb';
+export const BOX_ALB_SOURCE_HEADER = 'x-termag-box-source-ip';
+
+const headerValue = (raw: string | string[] | undefined) => (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+
+/**
+ * Null for a request that did not come through the boxes' ALB. Otherwise the
+ * address that ALB saw the request come from: the last X-Forwarded-For entry,
+ * which the ALB appends after anything the sender wrote. `source` is null when
+ * nginx could read none, which no caller may be told apart from a forgery.
+ */
+export function boxAlbSource(req: Pick<IncomingMessage, 'socket' | 'headers'>): { source: string | null } | null {
+  if (!LOOPBACK.has(req.socket.remoteAddress ?? '')) return null;
+  if (headerValue(req.headers[BOX_ALB_HEADER]) !== '1') return null;
+  return { source: headerValue(req.headers[BOX_ALB_SOURCE_HEADER]) || null };
 }

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Prisma } from '@prisma/client';
 
 // The meter's tick state and the writes it would make, in memory.
 const db = {
@@ -39,7 +40,7 @@ vi.mock('../boxProvisioner', () => ({
   awsClientConfig: () => ({ region: 'us-east-2' }),
 }));
 
-const { classify, hourSlices, meterDeltas, meterIntervalMsFromEnv, meterSpan, sweepBoxMeter, ACTIVE_WINDOW_MS } = await import('./meter');
+const { classify, hourSlices, meterDeltas, meterIntervalMsFromEnv, meterSpan, sweepBoxMeter, tickFailureLine, ACTIVE_WINDOW_MS } = await import('./meter');
 type Ec2Box = import('./meter').Ec2Box;
 type MeterRow = import('./meter').MeterRow;
 
@@ -87,6 +88,17 @@ describe('hourSlices', () => {
       { hour: new Date(T - 60 * MIN), ms: 2 * MIN },
       { hour: new Date(T), ms: 3 * MIN },
     ]);
+  });
+});
+
+describe('tickFailureLine', () => {
+  const prismaError = (code: string) => new Prisma.PrismaClientKnownRequestError('Transaction API error', { code, clientVersion: 'test' });
+  it('warns on a transaction that timed out or conflicted, since the next tick meters the span', () => {
+    expect(tickFailureLine(prismaError('P2028'))).toMatchObject({ level: 'warn', line: expect.stringContaining('(P2028), the next tick meters its span') });
+    expect(tickFailureLine(prismaError('P2034')).level).toBe('warn');
+  });
+  it('is an error for anything else', () => {
+    expect(tickFailureLine(new Error('AWS down'))).toEqual({ level: 'error', line: '[BOX-METER] tick failed: AWS down' });
   });
 });
 

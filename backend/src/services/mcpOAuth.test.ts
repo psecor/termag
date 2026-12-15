@@ -4,7 +4,7 @@ import { McpConnectorError } from './mcpConnectors';
 import {
   authorizeUrl, callbackIssuerProblem, cimdClientId, clientIsStale, clientMetadataDocument, commitLink, discoverOAuth, exchangeCode, forgetOAuth, freshAccessToken,
   McpNeedsLinkError, OAuthGrantError, pkcePair, preregisteredClients, refreshTokens, registerClient, registeredRow, registrationPath, resourceCovers,
-  resourceMetadataFrom, revokeToken, signState, stateNonce, verifyState, wellKnown, type DiscoveredOAuth, type OAuthClient,
+  resourceMetadataFrom, revokeSlackToken, revokeToken, signState, stateNonce, verifyState, wellKnown, type DiscoveredOAuth, type OAuthClient,
   type OAuthLockIo, type OAuthTokens, type StoredOAuth,
 } from './mcpOAuth';
 import { checkOAuthUrl, type HttpRequest, type HttpResponse, type OAuthHttp } from './mcpOAuthHttp';
@@ -427,14 +427,30 @@ describe('unlink against a refresh in flight', () => {
     let finishRevoke!: () => void;
     const unlink = forgetOAuth({ withLock: s.withLock, revoke: () => new Promise<void>(r => { finishRevoke = r; }) });
     let refreshed = 0;
-    const request = freshAccessToken({ ...s, refresh: async () => { refreshed++; return { accessToken: 'new', expiresAt: null }; }, now: () => NOW });
+    const refused = expect(freshAccessToken({ ...s, refresh: async () => { refreshed++; return { accessToken: 'new', expiresAt: null }; }, now: () => NOW })).rejects.toThrow('not linked');
     await new Promise(r => setTimeout(r, 0));
     finishRevoke();
     await unlink;
-    await expect(request).rejects.toThrow('not linked');
+    await refused;
     expect(refreshed).toBe(0);
     expect(s.row).toBeNull();
     expect(s.linkCalls).toEqual([null]);
+  });
+
+  it('revokes outside the lock, after the row is gone, and unlinks even when the revoke throws', async () => {
+    const s = fakeStore(expiring());
+    let locked = false;
+    const withLock: typeof s.withLock = fn => s.withLock(async io => { locked = true; try { return await fn(io); } finally { locked = false; } });
+    const seen: Array<{ locked: boolean; row: StoredOAuth | null }> = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await forgetOAuth({ withLock, revoke: async () => { seen.push({ locked, row: s.row }); throw new Error('slow'); } });
+      expect(warn).toHaveBeenCalledWith('[MCP] revoking at the server failed: slow');
+    } finally {
+      warn.mockRestore();
+    }
+    expect(seen).toEqual([{ locked: false, row: null }]);
+    expect(s.row).toBeNull();
   });
 
   it('a sign-in that finishes after an unlink stores nothing', async () => {
@@ -670,17 +686,6 @@ describe('pre-registered clients (MCP_OAUTH_CLIENTS)', () => {
     expect(s.row).toEqual({ client, tokens });
   });
 
-  it('unlinks by deleting the row when the server advertises no revocation endpoint', async () => {
-    useEnv(ENV);
-    const meta = await discoverSlack();
-    const client = await registerClient(meta, { http: fakeHttp({}).http, cimdClientId: null, redirectUri: 'r' });
-    const { http, calls } = fakeHttp({});
-    const s = fakeStore({ client, tokens: { accessToken: 'xoxp-user', expiresAt: null } });
-    await forgetOAuth({ withLock: s.withLock, revoke: (c, t) => revokeToken(meta, c, t, http) });
-    expect(calls).toHaveLength(0);
-    expect(s.row).toBeNull();
-  });
-
   it('refuses token requests once the client is gone from the config, and unlink still works', async () => {
     useEnv(ENV);
     const meta = await discoverSlack();
@@ -688,8 +693,64 @@ describe('pre-registered clients (MCP_OAUTH_CLIENTS)', () => {
     vi.unstubAllEnvs();
     const { http, calls } = slack();
     await expect(refreshTokens(meta, client, 'rt', http)).rejects.toThrow(/no longer has the pre-registered client/);
-    expect(await revokeToken({ ...meta, revocationEndpoint: 'https://slack.com/revoke' }, client, { accessToken: 'a', expiresAt: null }, http)).toBe(false);
+    expect(await revokeToken({ ...meta, issuer: 'https://other.example', revocationEndpoint: 'https://slack.com/revoke' }, client, { accessToken: 'a', expiresAt: null }, http)).toBe(false);
     expect(calls).toHaveLength(0);
+  });
+
+  describe('revoking at Slack', () => {
+    const revoked = (body: unknown, code = 200) => ({ 'https://slack.com/api/auth.revoke': () => status(code, body) });
+    const tokens = { accessToken: 'xoxp-user', refreshToken: 'xoxe-1-rt', expiresAt: null };
+
+    it('unlink calls auth.revoke with the access token as a bearer, and no secret', async () => {
+      useEnv(ENV);
+      const meta = await discoverSlack();
+      const client = await registerClient(meta, { http: fakeHttp({}).http, cimdClientId: null, redirectUri: 'r' });
+      const { http, calls } = fakeHttp(revoked({ ok: true, revoked: true }));
+      const s = fakeStore({ client, tokens });
+      await forgetOAuth({ withLock: s.withLock, revoke: (c, t) => revokeToken(meta, c, t, http, { slackRevoke: true }) });
+      expect(calls).toHaveLength(2);
+      expect(calls.map(c => c.url)).toEqual(Array(2).fill('https://slack.com/api/auth.revoke'));
+      expect(calls[0].req.method).toBe('POST');
+      expect(calls[0].req.headers).toEqual({ authorization: 'Bearer xoxp-user' });
+      expect(calls[1].req.headers).toEqual({ authorization: 'Bearer xoxe-1-rt' });
+      expect(JSON.stringify(calls)).not.toContain(SECRET);
+      expect(s.row).toBeNull();
+    });
+
+    it('unlinks anyway, and logs, when Slack refuses, answers 5xx or cannot be reached', async () => {
+      useEnv(ENV);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const meta = await discoverSlack();
+      const client = await registerClient(meta, { http: fakeHttp({}).http, cimdClientId: null, redirectUri: 'r' });
+      const down: OAuthHttp = async () => { throw new Error('connect ETIMEDOUT'); };
+      for (const http of [fakeHttp(revoked({ ok: false, error: 'invalid_auth' })).http, fakeHttp(revoked({}, 503)).http, down]) {
+        const s = fakeStore({ client, tokens });
+        await forgetOAuth({ withLock: s.withLock, revoke: (c, t) => revokeToken(meta, c, t, http, { slackRevoke: true }) });
+        expect(s.row).toBeNull();
+      }
+      expect(warn.mock.calls.map(c => String(c[0]))).toEqual([
+        ...Array(2).fill('[MCP] Slack auth.revoke refused: invalid_auth'),
+        ...Array(2).fill('[MCP] Slack auth.revoke refused: HTTP 503'),
+        ...Array(2).fill('[MCP] Slack auth.revoke failed: connect ETIMEDOUT'),
+      ]);
+    });
+
+    it('makes no call for a Slack token unless the caller says Slack revocation is on', async () => {
+      const meta = await (async () => { useEnv(ENV); return discoverSlack(); })();
+      const client = await registerClient(meta, { http: fakeHttp({}).http, cimdClientId: null, redirectUri: 'r' });
+      const { http, calls } = fakeHttp(revoked({ ok: true, revoked: true }));
+      expect(await revokeToken(meta, client, tokens, http)).toBe(false);
+      expect(await revokeToken(meta, client, tokens, http, { slackRevoke: false })).toBe(false);
+      expect(calls).toHaveLength(0);
+      expect(await revokeToken(meta, client, tokens, http, { slackRevoke: true })).toBe(true);
+      expect(calls).toHaveLength(2);
+    });
+
+    it('revokeSlackToken is usable on its own, without a connector', async () => {
+      expect(await revokeSlackToken('xoxp-a', fakeHttp(revoked({ ok: true, revoked: true })).http)).toBe(true);
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      expect(await revokeSlackToken('xoxp-a', fakeHttp(revoked({ ok: true, revoked: false })).http)).toBe(false);
+    });
   });
 
   it('registers again when a pre-registered client is added, changed or removed', () => {

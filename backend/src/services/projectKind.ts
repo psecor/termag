@@ -10,7 +10,7 @@
  * The frontend mirrors this in frontend/src/utils/projectKind.ts.
  */
 
-export const PROJECT_KINDS = ['normal', 'metaterm', 'automation', 'space-orchestrator'] as const;
+export const PROJECT_KINDS = ['normal', 'metaterm', 'automation', 'automation-checkout', 'space-orchestrator'] as const;
 export type ProjectKind = typeof PROJECT_KINDS[number];
 
 export interface ProjectKindTraits {
@@ -69,6 +69,11 @@ const TRAITS: Record<ProjectKind, ProjectKindTraits> = {
     runsMainAgent: false, canBranchOff: false, canRenameProject: true, canArchive: true, canShare: true,
     canHandOff: false, canSwitchAgent: false, canEditWorkflows: false, listedAsWork: true, inProjectLists: true,
     creatableByHand: true, isAutomation: true,
+  },
+  'automation-checkout': {
+    runsMainAgent: false, canBranchOff: false, canRenameProject: false, canArchive: false, canShare: false,
+    canHandOff: false, canSwitchAgent: false, canEditWorkflows: false, listedAsWork: false, inProjectLists: false,
+    creatableByHand: false, isAutomation: true,
   },
   'space-orchestrator': {
     // Made and managed by termag for a space (services/spaceSlack): its main

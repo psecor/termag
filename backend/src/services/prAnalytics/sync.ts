@@ -202,3 +202,17 @@ export async function searchSync(maxPages: number, deps: SearchSyncDeps, start: 
 export function pauseBelow(reserveFraction: number) {
   return (rate: RateLimit) => rate.remaining < Math.max(50, rate.limit * reserveFraction);
 }
+
+/**
+ * pauseBelow for a pass that, before its own first request, heeds the rate an earlier request saw (the tick's other
+ * passes), but only while that rate's window is open: after its reset the numbers are stale, and a pass that paused on
+ * them would never read, each pause adding 15 minutes.
+ */
+export function pauseBelowCurrent(reserveFraction: number, last: () => RateLimit | null, now: () => number = Date.now) {
+  const below = pauseBelow(reserveFraction);
+  return (rate: RateLimit | null): boolean => {
+    const earlier = last();
+    const r = rate ?? (earlier && Date.parse(earlier.resetAt) > now() ? earlier : null);
+    return !!r && below(r);
+  };
+}

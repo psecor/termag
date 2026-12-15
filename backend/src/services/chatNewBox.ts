@@ -14,7 +14,10 @@
  *   - Restore: once the new box's agent is up, the session's raw JSONL goes
  *     from the store to the box in pieces (chat-session-restore,
  *     agent/chat-runner.js restoreSession), into Claude Code's session
- *     location there, so the next turn runs `claude --resume <id>`.
+ *     location there, so the next turn runs `claude --resume <id>`. The
+ *     chat's engine goes with it (the workflow's provider): a pi chat's copy
+ *     is written into pi's own session store as pi's format, so its next turn
+ *     resumes the conversation in pi (`--session-id`), not as a new Claude one.
  *   - Notice: the first turn there carries NEW_BOX_NOTICE and the old box's
  *     last git state (chatGitState.ts) in its message, once.
  *
@@ -24,13 +27,14 @@
  */
 
 import { prisma } from '../db';
-import { isChatRunnerProvider } from '../providers/registry';
+import { chatEngineOf, isChatRunnerProvider } from '../providers/registry';
 import { instanceAgentTransport, onBoxAgentHello, sendToInstanceAgent } from './agentRegistry';
-import { CHAT_BOX_NOTICE_CAPABILITY, chatKeyFor, onChatEvent } from './chatRunner';
+import { CHAT_BOX_NOTICE_CAPABILITY, chatKeyFor, onChatEvent, orchestratorChatRefusal } from './chatRunner';
 import { describeGitState, parseGitState } from './chatGitState';
-import { getTranscriptStoreConfig, storedRawChunks, storedRawOf, type TranscriptStoreConfig } from './chatTranscriptStore';
+import { getTranscriptStoreConfig, storedRawChunks, storedRawCompleteOf, storedRawOf, type TranscriptStoreConfig } from './chatTranscriptStore';
 import { projectDirFor } from './tmux';
 import { isValidBoxName } from './boxNames';
+import { QUARANTINED } from './boxQuarantinePolicy';
 import { acquireContinueLock, continueUnderWay, releaseContinueLock } from './chatContinueLock';
 import { claimUpdateRunning, claimUpdateSettled } from './claimUpdateGate';
 import { traceSweep } from './tracing/spans';
@@ -138,7 +142,7 @@ export function* restorePieces(chunks: Iterable<Buffer>, max = RESTORE_PIECE_BYT
   }
 }
 
-const OWNER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const OWNER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 type Result = { status: number; body: unknown };
 
@@ -163,7 +167,7 @@ export async function continueOnNewBoxFor(user: Express.User, projectId: string,
   const project = await prisma.project.findUnique({
     where: { id: projectId },
     select: {
-      id: true, name: true, userId: true, archived: true, instanceId: true,
+      id: true, name: true, userId: true, archived: true, instanceId: true, kind: true,
       instance: { select: { id: true, name: true, status: true, kind: true } },
       user: { select: OWNER_SELECT },
       workflows: { where: { type: 'agent' }, select: { provider: true, workstream: { select: { id: true, name: true, askThread: { select: { id: true } } } } } },
@@ -171,6 +175,9 @@ export async function continueOnNewBoxFor(user: Express.User, projectId: string,
   });
   // Owner only: a share or a space member may read the chat, not move it.
   if (!project || project.userId !== user.id) return { status: 404, body: { error: 'Chat not found' } };
+  // A space orchestrator moves only with its space's Slack settings, never from a chat (review 4498955128).
+  const orchestrator = orchestratorChatRefusal(project.kind);
+  if (orchestrator) return orchestrator;
   if (!cfg) return { status: 404, body: { error: 'Continuing a chat on a new box is not available', code: 'resume-off' } };
   if (project.archived) return { status: 409, body: { error: 'Reopen the chat first', code: 'archived' } };
   const workstream = typeof workstreamRaw === 'string' && workstreamRaw ? workstreamRaw : 'main';
@@ -229,24 +236,57 @@ async function continueLocked(
   }
   const sessions = [{ workstreamId: main.id, sessionId: raw.sessionId, gitState: mainRow?.gitState ?? null }];
   const fromInstanceId = project.instanceId ?? '';
-  const moved = await prisma.$transaction(async tx => {
-    // Only from the box this request saw: a second Continue loses here.
-    const m = await tx.project.updateMany({
-      where: { id: project.id, instanceId: project.instanceId },
-      data: { instanceId: fresh.id, setupStatus: 'pending', setupError: null, setupAttempt: { increment: 1 } },
-    });
-    if (m.count !== 1) return false;
-    for (const s of sessions) {
-      await tx.chatResume.create({
-        data: {
-          projectId: project.id, workstreamId: s.workstreamId, sessionId: s.sessionId, fromInstanceId, toInstanceId: fresh.id,
-          gitState: s.gitState ?? undefined, ...(lostWorkstreams.length ? { lostWorkstreams: lostWorkstreams as unknown as object } : {}),
-        },
+  let moved: boolean;
+  try {
+    moved = await prisma.$transaction(async tx => {
+      // Only from the box this request saw: a second Continue loses here.
+      const m = await tx.project.updateMany({
+        where: { id: project.id, instanceId: project.instanceId },
+        data: { instanceId: fresh.id, setupStatus: 'pending', setupError: null, setupAttempt: { increment: 1 } },
       });
+      if (m.count !== 1) return false;
+      for (const s of sessions) {
+        await tx.chatResume.create({
+          data: {
+            projectId: project.id, workstreamId: s.workstreamId, sessionId: s.sessionId, fromInstanceId, toInstanceId: fresh.id,
+            gitState: s.gitState ?? undefined, ...(lostWorkstreams.length ? { lostWorkstreams: lostWorkstreams as unknown as object } : {}),
+          },
+        });
+      }
+      return true;
+    });
+  } catch (err) {
+    // The box was made before the move. The error reaches the shared
+    // middleware as a retryable 503 ("Busy, try again"; middleware/errors.ts),
+    // so the box must not be left behind or a retry would make a second one.
+    // A P2028/P2034 rolls the move back, but an answer can also be lost after
+    // it committed: only retire the box when the chat is provably not on it.
+    let committed: boolean;
+    try {
+      const after = await prisma.project.findUnique({ where: { id: project.id }, select: { instanceId: true } });
+      committed = after?.instanceId === fresh.id;
+    } catch (checkErr) {
+      // Can't tell: leave the box alone (the sweep will age it out) and answer
+      // the original error rather than guessing.
+      console.error(`[RESUME] ${project.id}: could not check the move after it failed: ${(checkErr as Error).message}`);
+      throw err;
     }
-    return true;
-  });
-  if (!moved) return { status: 409, body: { error: 'The chat moved meanwhile; reload it', code: 'moved' } };
+    if (!committed) {
+      await retireUnusedBox(fresh).catch(retireErr => {
+        console.error(`[RESUME] ${project.id}: the box ${fresh.name} the failed move made was not retired: ${(retireErr as Error).message}`);
+      });
+      throw err;
+    }
+    moved = true;
+  }
+  if (!moved) {
+    // Another Continue moved the chat first: the box this request made has no
+    // chat on it, so it must not outlive the request.
+    await retireUnusedBox(fresh).catch(err => {
+      console.error(`[RESUME] ${project.id}: the box ${fresh.name} the lost move made was not retired: ${(err as Error).message}`);
+    });
+    return { status: 409, body: { error: 'The chat moved meanwhile; reload it', code: 'moved' } };
+  }
   // The move is made: a grant that fails is logged, and the chat goes on without that space.
   const granted = await copySpaceListings(project.id, fromInstanceId, fresh.id, user.id).catch(err => {
     console.error(`[RESUME] ${project.id}: space grants not copied: ${(err as Error).message}`);
@@ -285,6 +325,45 @@ async function continueLocked(
     }
   }
   return { status: 202, body: { instanceId: fresh.id, box: fresh.name, sessions: sessions.length, lostWorkstreams: lostWorkstreams.length } };
+}
+
+/**
+ * A box a Continue made that the chat never moved onto (its move timed out,
+ * or another Continue got there first): mark it terminated, revoke its agent
+ * token, and fire its teardown, as the terminate route does. Otherwise it
+ * would run with no chat on it while the failed move's "try again" makes a
+ * second box.
+ *
+ * Only a box nothing else is on, and in the statuses the terminate route may
+ * end:
+ *   - a live project on it means another request placed one there (New session
+ *     lists a provisioning box) before the move failed, and retiring it would
+ *     strand that project on a terminated box;
+ *   - a quarantined box is kept for an investigation (boxQuarantinePolicy),
+ *     and only an admin's terminate may destroy it.
+ * The updateMany's filter decides both with the same statement, so a box that
+ * becomes occupied or quarantined before it runs is left alone. Idempotent: a
+ * row already terminated is left to its teardown.
+ */
+async function retireUnusedBox(box: { id: string; name: string }): Promise<void> {
+  const now = new Date();
+  const { count } = await prisma.instance.updateMany({
+    where: {
+      id: box.id,
+      status: { notIn: ['terminated', QUARANTINED] },
+      projects: { none: { archived: false } },
+    },
+    data: { status: 'terminated', terminatedAt: now },
+  });
+  if (count === 0) return;
+  await prisma.agentToken.updateMany({ where: { instanceId: box.id, revokedAt: null }, data: { revokedAt: now } });
+  console.log(`[RESUME] box ${box.name} (${box.id}) retired: the chat did not move onto it`);
+  // The row is read again for what the launch recorded so far; teardown is
+  // fire-and-forget and idempotent (the provisioning sweep re-runs it).
+  const row = await prisma.instance.findUnique({ where: { id: box.id } });
+  if (!row) return;
+  const { isBoxProvisioningConfigured, terminateBox } = await import('./boxProvisioner');
+  if (isBoxProvisioningConfigured()) void terminateBox(row);
 }
 
 /**
@@ -412,13 +491,15 @@ export interface RestoreDeps {
 
 /** Send the session to the box in pieces; the last one puts it in place. Throws when the box refuses. */
 export async function restoreSession(
-  target: { instanceId: string; chatKey: string; sessionId: string; cwd: string; rawBytes: number },
+  target: { instanceId: string; chatKey: string; sessionId: string; cwd: string; rawBytes: number; engine?: string },
   chunks: AsyncIterable<Buffer>,
   send: RestoreDeps['send'],
 ): Promise<void> {
   let sent = 0;
   const ask = (from: number, data: Buffer, done: boolean) => send(target.instanceId, 'chat-session-restore', {
     chatKey: target.chatKey, sessionId: target.sessionId, cwd: target.cwd, from, data: data.toString('base64'), done,
+    // The chat's engine, so the box writes the copy where that engine resumes it (pi's own session store).
+    ...(target.engine && { engine: target.engine }),
   }) as Promise<{ restored?: boolean; size?: number; expected?: number }>;
   // A resume asked again once done answers done: a retry after a lost answer is safe.
   let pending: { from: number; data: Buffer } | null = null;
@@ -463,14 +544,21 @@ async function doRestore(resume: PendingResume, cfg: TranscriptStoreConfig | nul
   if (!transport.capabilities.includes(CHAT_RESTORE_CAPABILITY)) throw new Error("the new box's agent predates chat-restore-v1; it needs an update");
   const ws = await prisma.workstream.findUnique({
     where: { id: resume.workstreamId },
-    select: { name: true, project: { select: { name: true, instanceId: true, user: { select: { unixUsername: true } }, instance: { select: { hostHome: true } } } } },
+    select: {
+      name: true,
+      workflows: { where: { type: 'agent' }, select: { provider: true } },
+      project: { select: { name: true, instanceId: true, user: { select: { unixUsername: true } }, instance: { select: { hostHome: true } } } },
+    },
   });
   if (!ws || ws.project.instanceId !== resume.toInstanceId) throw new Error('the chat is no longer on that box');
   const raw = await storedRawOf(resume.projectId, resume.workstreamId);
   if (!raw || raw.sessionId !== resume.sessionId || !raw.complete) throw new Error('the stored session changed or is incomplete');
   const cwd = projectDirFor({ name: ws.project.name, user: ws.project.user, instance: { hostHome: ws.project.instance?.hostHome ?? null } }, ws.name);
+  // The engine the chat's turns run on (its workflow's provider): the box writes the stored copy where that
+  // engine resumes it. An older agent ignores it and restores into Claude's store as before.
+  const engine = chatEngineOf(ws.workflows[0]?.provider);
   await restoreSession(
-    { instanceId: resume.toInstanceId, chatKey: chatKeyFor(resume.projectId, resume.workstreamId), sessionId: resume.sessionId, cwd, rawBytes: raw.rawBytes },
+    { instanceId: resume.toInstanceId, chatKey: chatKeyFor(resume.projectId, resume.workstreamId), sessionId: resume.sessionId, cwd, rawBytes: raw.rawBytes, ...(engine && { engine }) },
     storedRawChunks(cfg, resume.projectId, resume.workstreamId, raw),
     (instanceId, type, payload) => sendToInstanceAgent(instanceId, type, payload, RESTORE_TIMEOUT_MS),
   );
@@ -568,11 +656,19 @@ export type ContinuationPhase = 'starting-box' | 'restoring' | 'starting';
 /** What a send or a history read needs to know about the chat, read once (continuationFacts). */
 export interface ContinuationFacts {
   isOwner: boolean;
+  /**
+   * The caller is a joined chat member: their send starts a parked
+   * box as the owner's does, started as the owner. Absent for the owner and a project share, whose rules are as before
+   * (a share's send never starts the box).
+   */
+  member?: true;
   ownerName: string;
   /** An ask's chat, or not the project's main one (v1): none of this applies. */
   excluded: boolean;
   box: { id: string; status: string; kind: string } | null;
   setupReady: boolean;
+  /** The project's setup failed for good: a message waiting on it would wait forever (routes/chat.ts neverUpReason). */
+  setupFailed?: boolean;
   connected: boolean;
   /** The stored session's raw copy is whole (storedRawOf). */
   complete: boolean;
@@ -589,13 +685,15 @@ export interface ContinuationFacts {
   parkHold: boolean;
   /** An ask thread's chat: writable only by the project's owner who also owns the box (askChatSendRefusal). */
   ask: boolean;
+  /** The chat's stored backend is Self-hosted: its turns run on the owner's own managed box, so only they may send. */
+  selfhost?: boolean;
   /** The caller owns the project and its box. */
   ownsBox: boolean;
 }
 
 export type SendPlan =
   | { kind: 'normal' }
-  | { kind: 'refuse'; status: number; code: 'owner-only' | 'incomplete' | 'self-managed'; reason: string }
+  | { kind: 'refuse'; status: number; code: 'owner-only' | 'incomplete' | 'self-managed' | 'selfhost-unavailable'; reason: string }
   /** Continue on a new box, then hold the message. */
   | { kind: 'continue' }
   /** Start the stopped box, then hold the message. */
@@ -603,11 +701,49 @@ export type SendPlan =
   /** The chat is coming up, or others wait: hold the message behind them. */
   | { kind: 'hold' };
 
+/** Whether this caller's send starts a parked box: the owner's, or a joined member's. */
+export const mayStartBox = (f: ContinuationFacts): boolean => f.isOwner || f.member === true;
+
+/** A parked box: started by the owner's or a member's send; anyone else's is refused. */
+const parkedFor = (f: ContinuationFacts, boxId: string): SendPlan =>
+  mayStartBox(f) ? { kind: 'start-box', boxId } : ownerOnlyStart(f);
+
 const ownerOnly = (f: ContinuationFacts) => ({ kind: 'refuse' as const, status: 403, code: 'owner-only' as const, reason: `Only ${f.ownerName} can continue this chat` });
+
+/** Why a sharee can't send in a Self-hosted chat: its turns run on the owner's own managed box (routes/chat.ts turnTarget). */
+export const SELFHOST_SHAREE_REFUSAL = { code: 'selfhost-unavailable', reason: 'Self-hosted runs in personal chats on your managed Termag box.' } as const;
+
+/** SELFHOST_SHAREE_REFUSAL for this viewer, or null: only where the chat's backend is Self-hosted, and never an ask's chat. */
+export function selfhostShareeRefusal(selfhost: boolean | undefined, isOwner: boolean, ask: boolean): { code: string; reason: string } | null {
+  return selfhost && !isOwner && !ask ? { ...SELFHOST_SHAREE_REFUSAL } : null;
+}
 
 /** What a send to this chat does. Pure: routes/chat.ts reads the facts. */
 export function sendPlanFor(f: ContinuationFacts): SendPlan {
-  if (f.excluded) return parkHoldPlan(f);
+  // Before everything else, a sharee in a Self-hosted chat (turnTarget refuses them too): a ready box would otherwise
+  // plan a normal send, and the history would leave their composer enabled on another workstream, where nothing else applies.
+  if (selfhostShareeRefusal(f.selfhost, f.isOwner, f.ask)) {
+    return { kind: 'refuse', status: 403, ...SELFHOST_SHAREE_REFUSAL };
+  }
+  if (f.excluded) {
+    // A new worktree session's first message waits held for its checkout (routes/chat.ts holdUntilReady):
+    // what's sent after it waits behind it, never ahead, while its box can still take them. Not an ask's chat.
+    if (f.hasHeld && !f.ask && f.box && TAKES_HELD.has(f.box.status)) {
+      // A parked box still starts on its owner's send, as a stored chat's does (parkHoldFor): held delivery starts it
+      // only for the owner's own oldest message, so a queue led by a collaborator's would never wake it.
+      // A member's starts it too.
+      if (PARKED.has(f.box.status) && f.box.kind === 'ec2') return parkedFor(f, f.box.id);
+      return { kind: 'hold' };
+    }
+    // A member's send to a parked or parking worktree chat with nothing stored or held yet: it starts the box, or waits
+    // for a box on its way down, as a stored chat's does, rather than an offline error (Devin, #2683). The owner wakes
+    // the box from the chat itself (box-wake-on-action); a member has no other way to.
+    if (f.member && !f.ask && f.box?.kind === 'ec2') {
+      if (PARKED.has(f.box.status)) return parkedFor(f, f.box.id);
+      if (ON_THE_WAY.has(f.box.status)) return { kind: 'hold' };
+    }
+    return parkHoldPlan(f);
+  }
   const status = f.box?.status ?? 'terminated';
   // A box that is gone: terminated, or one a continue made that failed to launch.
   // A resume left on it is stale: it can never be delivered, so it doesn't hold the send.
@@ -618,17 +754,23 @@ export function sendPlanFor(f: ContinuationFacts): SendPlan {
     return { kind: 'continue' };
   }
   if ((status === 'stopped' || status === 'hibernated') && f.box) {
-    return f.isOwner ? { kind: 'start-box', boxId: f.box.id } : ownerOnly(f);
+    return mayStartBox(f) ? { kind: 'start-box', boxId: f.box.id } : f.member ? { kind: 'hold' } : ownerOnly(f);
   }
   const ready = f.connected && f.setupReady && !f.credentialsPending && (!f.pendingResume || f.pendingResume.restored);
   if (f.lockHeld || !ready && (f.pendingResume || f.hasHeld)) return f.isOwner || !f.lockHeld ? { kind: 'hold' } : ownerOnly(f);
   if (f.hasHeld) return { kind: 'hold' };
+  // A member's send to an empty main chat (nothing stored, so no parkHold) whose box is on its way down or up: held,
+  // as a worktree chat's is above, rather than an offline error; held delivery starts the box once it has stopped
+  // (Bugbot, #2683). The owner's and a share's are as before.
+  if (f.member && !f.ask && !f.parkHold && f.box?.kind === 'ec2' && ON_THE_WAY.has(status)) return { kind: 'hold' };
   // Nothing of chat-resume's own: a stored chat's box on its way down or up still holds the send.
   return parkHoldPlan(f);
 }
 
 const PARKED = new Set(['stopped', 'hibernated']);
 const ON_THE_WAY = new Set(['stopping', 'hibernating', 'starting']);
+/** A box that can still take a chat's held messages: up, coming up for the first time, or parked or on its way. Never a quarantined, failed or gone one. */
+const TAKES_HELD = new Set(['ready', 'provisioning', 'awaiting-agent', ...PARKED, ...ON_THE_WAY]);
 const ownerOnlyStart = (f: ContinuationFacts) => ({ kind: 'refuse' as const, status: 403, code: 'owner-only' as const, reason: `Only ${f.ownerName} can start this chat's box` });
 
 /**
@@ -648,8 +790,10 @@ function parkHoldPlan(f: ContinuationFacts): SendPlan {
 }
 
 function parkHoldFor(f: ContinuationFacts, box: { id: string; status: string }): SendPlan {
-  if (PARKED.has(box.status)) return f.isOwner ? { kind: 'start-box', boxId: box.id } : ownerOnlyStart(f);
-  if (ON_THE_WAY.has(box.status)) return f.isOwner ? { kind: 'hold' } : ownerOnlyStart(f);
+  if (PARKED.has(box.status)) return parkedFor(f, box.id);
+  // On its way down or up, a member's send waits as the owner's does: held delivery starts it once it is down
+  // (routes/chat.ts deliverHeldMessage).
+  if (ON_THE_WAY.has(box.status)) return f.isOwner || f.member ? { kind: 'hold' } : ownerOnlyStart(f);
   // Behind messages already waiting, connected or not, so it never lands ahead of them (as chat-resume's path),
   // but only on a box that can still come back: a gone one never delivers them.
   if (f.hasHeld && (box.status === 'ready' || PARKED.has(box.status) || ON_THE_WAY.has(box.status))) return { kind: 'hold' };
@@ -660,6 +804,19 @@ function parkHoldFor(f: ContinuationFacts, box: { id: string; status: string }):
 function boxGone(f: ContinuationFacts): boolean {
   const status = f.box?.status ?? 'terminated';
   return status === 'terminated' || (status === 'failed' && f.pendingResume != null);
+}
+
+/** The box statuses a woken box passes through before its agent is back: started, then ready once the agent dials in. */
+const COMING_UP = new Set(['starting', 'ready']);
+
+/**
+ * Whether a member's wake (latestMemberWake) still says anything: the agent isn't back and a message waits for the box,
+ * or the box is on its way up. A box that stopped again after the wake, or is failed, quarantined or going away, with
+ * nothing held, is not waking, whatever the last wake's time (the UI builder, #2706; an allowlist: Bugbot, #2706).
+ */
+export function wakeStillShown(f: ContinuationFacts): boolean {
+  if (f.connected || boxGone(f)) return false;
+  return f.hasHeld || COMING_UP.has(f.box?.status ?? '');
 }
 
 /** The status the chat shows while it continues or its box starts, or null when it shows its own. */
@@ -687,9 +844,24 @@ export function continuationRefusal(f: ContinuationFacts): { code: string; reaso
   return plan.kind === 'refuse' ? { code: plan.code, reason: plan.reason } : null;
 }
 
-/** Read the facts for a chat. `isOwner` is the caller's, from session access. */
-export async function continuationFacts(projectId: string, workstreamId: string, workstreamName: string, isOwner: boolean, ask: boolean): Promise<ContinuationFacts> {
-  const project = await prisma.project.findUnique({
+/**
+ * The project fields continuationFacts reads. A caller that already loaded the
+ * project (a history read loads it once: routes/chat.ts) passes them so it is
+ * not queried again.
+ */
+export interface ContinuationProject {
+  setupStatus: string;
+  instanceId: string | null;
+  instance: { id: string; status: string; kind: string; userId: string | null } | null;
+  user: { id: string; displayName: string | null; unixUsername: string };
+}
+
+/** Read the facts for a chat. `isOwner` is the caller's, from session access; `loaded` the project, when the caller has it. */
+export async function continuationFacts(
+  projectId: string, workstreamId: string, workstreamName: string, isOwner: boolean, ask: boolean,
+  loaded?: ContinuationProject | null, selfhost = false, member?: object | null,
+): Promise<ContinuationFacts> {
+  const project = loaded !== undefined ? loaded : await prisma.project.findUnique({
     where: { id: projectId },
     select: {
       setupStatus: true, instanceId: true,
@@ -698,14 +870,15 @@ export async function continuationFacts(projectId: string, workstreamId: string,
     },
   });
   const base: ContinuationFacts = {
-    isOwner, ownerName: 'its owner', excluded: ask || workstreamName !== 'main', box: null, setupReady: false,
+    isOwner, ...(member ? { member: true as const } : {}), ownerName: 'its owner', excluded: ask || workstreamName !== 'main', box: null, setupReady: false,
     connected: false, complete: false, lockHeld: false, credentialsPending: false, pendingResume: null, hasHeld: false, parkHold: false,
-    ask, ownsBox: false,
+    ask, selfhost, ownsBox: false,
   };
   if (!project) return base;
   const { hasHeld } = await import('./chatHeld');
-  const [raw, lockHeld, pending, held, parkHold] = await Promise.all([
-    storedRawOf(projectId, workstreamId),
+  const [complete, lockHeld, pending, held, parkHold] = await Promise.all([
+    // Only whether it is whole: the chunk rows themselves are for a restore (storedRawOf).
+    storedRawCompleteOf(projectId, workstreamId),
     continueUnderWay(projectId),
     project.instanceId ? prisma.chatResume.findFirst({ where: { workstreamId, toInstanceId: project.instanceId, noticeSentAt: null }, select: { restoredAt: true, credentialsReadyAt: true, createdAt: true } }) : null,
     hasHeld(workstreamId),
@@ -721,8 +894,9 @@ export async function continuationFacts(projectId: string, workstreamId: string,
     ownerName: project.user.displayName || project.user.unixUsername,
     box: project.instance,
     setupReady: project.setupStatus === 'ready' || project.setupStatus === 'none',
+    setupFailed: project.setupStatus === 'failed',
     connected: Boolean(transport?.helloReceived),
-    complete: raw?.complete === true,
+    complete,
     lockHeld,
     credentialsPending,
     pendingResume: pending ? { restored: pending.restoredAt != null } : null,

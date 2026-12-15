@@ -207,6 +207,7 @@ export async function decideApiRequest(req: ApiBrokerRequest, deps: ApiBrokerDep
   if (!token) return deny(403, "The termag API broker needs this box's agent token (termag-mcp-headers)", 'no box token');
   const box = await deps.boxForToken(token);
   if (!box) return deny(403, 'Unknown or revoked box token', 'unknown box token');
+  if (box.ownerRefusal) return deny(403, box.ownerRefusal, `user=${box.userId} instance=${box.instanceId} owner refused`);
   if (!box.managed) return deny(403, 'Only a termag-managed box can use the API broker', `instance=${box.instanceId} not a managed box`);
   const who = `user=${box.userId} instance=${box.instanceId}`;
   if (!await deps.flagOn(box)) {

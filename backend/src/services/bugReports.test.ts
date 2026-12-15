@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LIMITS, fillCounts, parseBugFilter, parseBugReportInput, parseTriageChange, sortNewFirst, threadIdOf } from './bugReports';
 
-// docs/bug-reports.md. Secret-shaped fixtures are built at run time: the
+// Secret-shaped fixtures are built at run time: the
 // gitleaks hook and ask publish refuse them as literals.
 const ghToken = () => `ghp_${'q'.repeat(36)}`;
 const pemLines = ['MIIEvQIBADANBgkqhkiG9w0BAQEFAASC', 'BKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj'];

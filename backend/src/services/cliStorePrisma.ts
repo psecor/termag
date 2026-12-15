@@ -1,8 +1,9 @@
 import { isAdminUser } from './admin/adminAccess';
+import { diskGrowState } from './boxDisk';
 import { latestBoxEvents } from './boxEvents';
 import { prisma } from '../db';
 import { validateAgentToken } from '../routes/agentTokens';
-import { isInstanceAgentConnected } from './agentRegistry';
+import { instanceAgentTransport, isInstanceAgentConnected } from './agentRegistry';
 import { lifecycleViewFor } from './boxLifecycle';
 import { getAllStatuses } from './status';
 import { statusKey } from './statusKey';
@@ -12,7 +13,7 @@ import { shapeBox, shapeProject, type CliProject } from './cliViews';
 import { LISTED_PROJECT_KINDS } from './projectKind';
 import { withManagedLabels } from './spaceSlack/projectLabels';
 
-const userSelect = { id: true, googleEmail: true, unixUsername: true, displayName: true } as const;
+const userSelect = { id: true, googleEmail: true, unixUsername: true, displayName: true, suspendedAt: true } as const;
 
 function toCliUser(u: CliUser): CliUser {
   return { id: u.id, googleEmail: u.googleEmail, unixUsername: u.unixUsername, displayName: u.displayName };
@@ -73,8 +74,9 @@ export const prismaCliStore: CliStore = {
       prisma.user.findUnique({ where: { id: userId } }),
     ]);
     const ids = rows.map(r => r.id);
-    const [resizes, shares] = await Promise.all([
+    const [resizes, grows, shares] = await Promise.all([
       latestBoxEvents(ids, 'resize'),
+      latestBoxEvents(ids, 'disk-grow'),
       // A share of any project on the box, archived ones included (cliAdminBoxPrisma's boxHasSharedProject).
       ids.length
         ? prisma.projectShare.findMany({ where: { project: { instanceId: { in: ids } } }, select: { project: { select: { instanceId: true } } } })
@@ -85,6 +87,8 @@ export const prismaCliStore: CliStore = {
       ...r,
       projects: await withManagedLabels(r.projects),
       resizeEvent: resizes.get(r.id) ?? null,
+      diskGrow: diskGrowState(grows.get(r.id), r.diskGiB),
+      agentCommitAt: instanceAgentTransport(r.id)?.agentCommitAt ?? null,
       lifecycle: owner ? await lifecycleViewFor(owner, r) : null,
       shared: shared.has(r.id),
     }, isInstanceAgentConnected(r.id))));

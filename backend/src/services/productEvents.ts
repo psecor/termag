@@ -14,9 +14,15 @@
  * MAX_VALUE_LENGTH is cut, as a guard against a caller passing a message. The
  * one exception is `session.titled`, a chat's few-word title, which its owner
  * can turn off (services/sessionTitleEvent.ts).
+ *
+ * An event `product-event-spans` names is also one span, from a provider no
+ * request sampling reaches (services/productEventSpans.ts), and then its log
+ * record and its span carry the same `event.id`. Unnamed events are as before.
  */
 import { metrics, type Attributes, type Counter } from '@opentelemetry/api';
 import { logs, SeverityNumber } from '@opentelemetry/api-logs';
+import { onOtelReady } from './otel';
+import { emitProductEventSpan, EVENT_ID, newEventId, productEventSpansOn } from './productEventSpans';
 
 export const PRODUCT_EVENT_SCOPE = 'termag.product';
 export const PRODUCT_EVENT_COUNTER = 'termag.product.events';
@@ -58,6 +64,15 @@ export const PRODUCT_EVENTS = [
   'box.idle.notice',
   // A resize that ran (services/boxResize.ts): from, to, who asked, how long, how it ended.
   'box.resize',
+  // A root-disk grow that ended, and how many of its file-system tries found the root full
+  // (services/boxDisk.ts); a box update that found the disk low, and what it freed
+  // (routes/boxUpdatePolicy.ts, from deploy/termag-box-update's report).
+  'box.disk.grow',
+  'box.disk.low',
+  // One run of a box's disk hygiene (deploy/termag-bazel-hygiene: stale Bazel output
+  // bases, the unclaimed baked base, old repository contents), by tier and trigger
+  // (routes/boxUpdatePolicy.ts POST /disk-hygiene, services/boxDiskHygiene.ts).
+  'box.disk.hygiene',
   'environment.setup',
   // Preview links
   // (services/previewLinkTelemetry.ts). requested_by_agent: `termag preview
@@ -94,8 +109,13 @@ export const PRODUCT_EVENTS = [
   'files.saved',
   // A file moved between Project files and My files (routes/spaces.ts files/move-to).
   'files.moved',
+  'try_early.toggled',
   // A New session's start, create to first assistant text, by phase (services/sessionStartTiming.ts).
   'session.start.timed',
+  // A long Claude chat compacted for being idle, before its prompt cache went cold (services/idleCompaction.ts), at
+  // the compact turn's end: how it went, the context it had and how long it had sat, and whether it ran as Full access
+  // (chat-idle-compaction-full-access-enabled).
+  'chat.idle_compacted',
   // The desktop app in use, at most once every four hours per user
   // (services/software/clients.ts). The browser sends its own client.opened.
   'client.opened',
@@ -141,10 +161,24 @@ function eventsCounter(): Counter {
   return counter;
 }
 
+// The counter is looked up lazily and cached, and a usage report can record the first
+// event while initOtel still waits for the collector's config: the counter that binds
+// is then the global API's no-op, and without this it would stay one for the process's
+// life — the logs resume when the providers land, the counts would not. Re-bind then.
+onOtelReady(() => { counter = null; });
+
 /** Record one event. Never throws: telemetry must not fail the action it describes. */
 export function recordProductEvent(name: ProductEventName, ctx: ProductEventContext, detail: ProductEventDetail = {}): void {
   try {
     const record = productEventRecord(name, ctx, detail);
+    if (productEventSpansOn(name)) {
+      record.attributes[EVENT_ID] = newEventId();
+      try {
+        emitProductEventSpan(name, record.attributes);
+      } catch (err) {
+        console.warn(`[PRODUCT] could not record ${name}'s span:`, (err as Error).message);
+      }
+    }
     logs.getLogger(PRODUCT_EVENT_SCOPE).emit({
       severityNumber: SeverityNumber.INFO,
       severityText: 'INFO',

@@ -2,6 +2,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import express from 'express';
 import type { AddressInfo } from 'net';
 import type { Server } from 'http';
+import { mkdtempSync, writeFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { spaStatic } from '../middleware/spaStatic';
 import { sharedFileApiRouter, spaceFilesRouter } from './spaceFiles';
 import { SpacesUnavailableError } from '../services/spaces/spaceConfig';
 import { spaceFolderPagePath } from '../services/spaces/spaceLinks';
@@ -20,8 +24,13 @@ let apiBase: string;
 let disallowed: Set<string>;
 let sharesOff = false;
 let filesUi: Set<string>;
+/** People page comments are on for: their links to HTML pages open the file view. */
+let pagesOn: Set<string>;
+let dist: string;
 
 beforeAll(async () => {
+  dist = mkdtempSync(join(tmpdir(), 'space-files-spa-'));
+  writeFileSync(join(dist, 'index.html'), '<!doctype html><title>chat SPA</title>');
   const app = express();
   const liveStore = new Proxy({}, { get: (_t, prop) => (...args: unknown[]) => (store as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[prop](...args) });
   app.use('/termag/files', spaceFilesRouter({
@@ -41,6 +50,7 @@ beforeAll(async () => {
     viewerAllowed: email => !disallowed.has(email),
     sharingDisabled: () => sharesOff,
     folderPage: async (userId, space, dir) => (filesUi.has(userId) ? spaceFolderPagePath('/termag', space, dir) : null),
+    pageView: async (userId, space, path) => (pagesOn.has(userId) ? `/termag/f/${space}/${path}` : null),
   }));
   app.use('/termag/api/shared-files', express.json(), sharedFileApiRouter({
     store: liveStore as MemorySpaceStore,
@@ -49,13 +59,17 @@ beforeAll(async () => {
     viewerAllowed: email => !disallowed.has(email),
     sharingDisabled: () => sharesOff,
   }));
+  app.use('/termag', spaStatic(dist));
   await new Promise<void>(resolve => { server = app.listen(0, '127.0.0.1', () => resolve()); });
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   base = `${origin}/termag/files`;
   apiBase = `${origin}/termag/api/shared-files`;
 });
 
-afterAll(() => new Promise<void>(resolve => server.close(() => resolve())));
+afterAll(async () => {
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  rmSync(dist, { recursive: true, force: true });
+});
 
 let spaceId: string;
 
@@ -69,6 +83,7 @@ beforeEach(async () => {
   disallowed = new Set();
   sharesOff = false;
   filesUi = new Set(['alice', 'bob', 'carol', 'dave']);
+  pagesOn = new Set();
   for (const u of ['alice', 'bob', 'carol', 'dave']) store.addUser(u);
   const space = await store.createSpace({ name: 'assets', description: null, userId: 'alice' });
   spaceId = space.id;
@@ -91,6 +106,22 @@ function lastPresign() {
 }
 
 describe('space file links', () => {
+  it('serves index.html for browser explorer navigations, including folder redirects and unknown spaces', async () => {
+    objects.put(`${spaceId}/docs/deep/notes.md`, 5, 'text/markdown');
+    for (const path of ['/assets', '/assets?dir=docs%2F', '/assets/', '/assets/docs/deep/', '/unknown']) {
+      const response = await fetch(base + path, { headers: { accept: 'text/html', 'x-user': 'bob' } });
+      expect(response.status, path).toBe(200);
+      expect(await response.text(), path).toContain('<title>chat SPA</title>');
+    }
+    expect(objects.presigned).toHaveLength(0);
+  });
+
+  it('keeps browser file downloads and missing-file errors on the backend', async () => {
+    expect((await get('/assets/cat.png', 'bob', { accept: 'text/html' })).status).toBe(302);
+    expect((await get('/assets/missing.txt', 'bob', { accept: 'text/html' })).status).toBe(404);
+    expect((await get('/assets/cat.png', 'carol', { accept: 'text/html' })).status).toBe(404);
+  });
+
   it('redirects a viewer to a presigned GET and logs file.get', async () => {
     const r = await get('/assets/cat.png', 'bob');
     expect(r.status).toBe(302);
@@ -137,6 +168,36 @@ describe('space file links', () => {
     expect(store.eventRows.filter(e => e.action === 'file.get')).toMatchObject([{ actorUserId: 'bob', path: 'page.html', bytes: 11 }]);
   });
 
+  it('opens a member\'s HTML link in the file view, with its comments, under page-comments-enabled', async () => {
+    objects.bodies.set(`${spaceId}/page.html`, Buffer.from('<h1>hi</h1>'));
+    pagesOn.add('bob');
+    const r = await get('/assets/page.html', 'bob', { accept: 'text/html,application/xhtml+xml' });
+    expect(r.status).toBe(302);
+    expect(r.headers.get('location')).toBe('/termag/f/assets/page.html');
+    // Not a browser navigation (a script, curl): the page, as before.
+    expect((await get('/assets/page.html', 'bob')).status).toBe(200);
+    // Off for them: the page, as before.
+    pagesOn.delete('bob');
+    expect((await get('/assets/page.html', 'bob', { accept: 'text/html' })).status).toBe(200);
+  });
+
+  it('leaves a page over the inline cap the download it was, flag or not (Devin)', async () => {
+    objects.put(`${spaceId}/huge.html`, 10 * 1024 * 1024 + 1, 'text/html');
+    pagesOn.add('bob');
+    const r = await get('/assets/huge.html', 'bob', { accept: 'text/html' });
+    expect(r.status).toBe(302);
+    expect(r.headers.get('location')).not.toContain('/termag/f/');
+  });
+
+  it('serves a shared page to someone outside the space as before, never into a file view they can\'t open', async () => {
+    objects.bodies.set(`${spaceId}/page.html`, Buffer.from('<h1>hi</h1>'));
+    await store.addFileShare(spaceId, 'page.html', 'alice');
+    pagesOn.add('carol');
+    const r = await get('/assets/page.html', 'carol', { accept: 'text/html' });
+    expect(r.status).toBe(200);
+    expect(r.text).toBe('<h1>hi</h1>');
+  });
+
   it('keeps HTML an attachment over the size cap, and SVG always', async () => {
     objects.put(`${spaceId}/big.html`, 10 * 1024 * 1024 + 1, 'text/html');
     expect((await get('/assets/big.html', 'bob')).status).toBe(302);
@@ -181,7 +242,7 @@ describe('space file links', () => {
     objects.put(`${spaceId}/docs/deep/notes.md`, 5, 'text/markdown');
     for (const [path, dir] of [['/assets/docs/', 'docs/'], ['/assets/docs', 'docs/'], ['/assets/docs/deep/', 'docs/deep/'], ['/assets/', '']]) {
       const r = await get(path, 'bob');
-      expect({ path, status: r.status, location: r.location }).toEqual({ path, status: 302, location: `/termag/chat/files/assets?dir=${encodeURIComponent(dir)}` });
+      expect({ path, status: r.status, location: r.location }).toEqual({ path, status: 302, location: `/termag/files/assets?dir=${encodeURIComponent(dir)}` });
     }
     expect(objects.presigned).toHaveLength(0);
     expect(store.eventRows.filter(e => e.action === 'file.get')).toEqual([]);
@@ -197,7 +258,7 @@ describe('space file links', () => {
   it('encodes the space and the folder in the explorer\'s address', async () => {
     objects.put(`${spaceId}/My Docs/a.md`, 5, 'text/markdown');
     const r = await get('/assets/My%20Docs/', 'alice');
-    expect(r.location).toBe('/termag/chat/files/assets?dir=My%20Docs%2F');
+    expect(r.location).toBe('/termag/files/assets?dir=My%20Docs%2F');
   });
 
   it('answers 404 once the space is deleted', async () => {

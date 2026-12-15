@@ -26,7 +26,8 @@ async function child(s: AgentSpawn) {
     include: {
       user: true,
       instance: { select: { hostHome: true, status: true } },
-      workstreams: { where: { name: s.childWorkstream }, include: { workflows: true } },
+      // By id where the spawn's create recorded it: a later workstream that took the name isn't its child.
+      workstreams: { where: s.childWorkstreamId ? { id: s.childWorkstreamId } : { name: s.childWorkstream }, include: { workflows: true } },
     },
   });
   const ws = project?.workstreams[0];
@@ -156,9 +157,14 @@ export async function retireSpawn(s: AgentSpawn, by: ActionBy, check: RetireChec
       const fresh = await prisma.agentSpawn.findUnique({ where: { id: s.id }, select: { parkedAt: true, retiredAt: true } });
       if (!fresh || fresh.retiredAt) return { ok: true, detail: 'already retired' };
       if (by === 'sweep' && !fresh.parkedAt) return { ok: false, status: 409, error: 'it was launched again' };
+      // Kept as a session of its own since the sweep looked (its keep can land while the checkout check runs on the
+      // box): the owner wants it in the sidebar, so the sweep leaves it.
+      if (by === 'sweep' && await prisma.workstream.count({ where: { id: c.ws.id, keptAsSessionAt: { not: null } } })) {
+        return { ok: false, status: 409, error: 'it was kept as a session' };
+      }
       const result = c.ws.name === 'main'
         ? await archiveOwnedProject(user, c.project.id)
-        : await removeWorkstreamFor(user, c.project.id, c.ws.id, { force: false });
+        : await removeWorkstreamFor(user, c.project.id, c.ws.id, { force: false, leaveSpawns: true });
       if (result.status >= 300) {
         const error = (result.body as { error?: string } | undefined)?.error ?? `HTTP ${result.status}`;
         await prisma.agentSpawn.update({ where: { id: s.id }, data: { keptReason: error.slice(0, 200) } });

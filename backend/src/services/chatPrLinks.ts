@@ -154,7 +154,7 @@ export function chatPrLinkListener(deps: ChatPrLinkDeps = defaultDeps): (seen: C
     void (async () => {
       const userId = await deps.ownerOf(seen.projectId, seen.instanceId);
       if (!userId) return;
-      if (await deps.record({ userId, projectId: seen.projectId, workstream: seen.workstream, pr })) {
+      if (await deps.record({ userId, projectId: seen.projectId, workstream: seen.workstream, pr, via: 'chat' })) {
         console.log(`[CHAT] ${seen.projectId}/${seen.workstream} opened ${at}; linked to its workstream`);
       }
     })().catch(err => {

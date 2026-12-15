@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// These tests pin a box pane's launch, not the checkout guard: the keys are kept as an unmarked checkout runs them.
+import { unguardedSend } from './fixtures/unguardedLaunch';
 
 type Row = Record<string, any>;
 
@@ -12,6 +14,7 @@ const db = {
 
 function matches(row: Row, where: Row = {}): boolean {
   return Object.entries(where).every(([key, want]) => {
+    if (key === 'NOT') return !matches(row, want);
     if (want && typeof want === 'object' && 'in' in want) return want.in.includes(row[key]);
     if (want && typeof want === 'object' && 'not' in want) return row[key] !== want.not;
     return row[key] === want;
@@ -57,7 +60,7 @@ const prisma = {
     count: vi.fn(async ({ where }: Row) => db.projects.filter(r => matches(r, where)).length),
     create: vi.fn(async ({ data }: Row) => {
       const row = {
-        id: `p${db.projects.length + 1}`, archived: false, repoUrl: null, repoDefaultBranch: null,
+        id: `p${db.projects.length + 1}`, archived: false, kind: 'normal', repoUrl: null, repoDefaultBranch: null,
         setupStatus: 'none', setupError: null, setupAttempt: 0, ...data,
       };
       db.projects.push(row);
@@ -119,7 +122,7 @@ const state = {
 };
 
 const send = (type: string, payload: Record<string, unknown> = {}) => {
-  state.sent.push({ type, payload });
+  state.sent.push(unguardedSend({ type, payload }));
   if (type === 'project-clone') return state.cloneAnswer;
   if (type === 'tmux-foreground-cmd') {
     if (state.probeFails) throw new Error('Agent request timed out: tmux-foreground-cmd');
@@ -147,6 +150,7 @@ vi.mock('./projectEnvironment', () => ({
 vi.mock('./agentRegistry', () => ({
   isAgentConnected: vi.fn(() => state.agent !== null),
   isProjectAgentConnected: vi.fn(() => state.agent !== null),
+  projectAgentCapabilities: vi.fn(() => state.agent?.capabilities ?? []),
   instanceAgentTransport: vi.fn(() => state.agent && { conn: {}, agentCommit: null, ...state.agent }),
   sendForProject: vi.fn(async (_host: unknown, type: string, payload?: Record<string, unknown>) => send(type, payload)),
   sendToInstanceAgent: vi.fn(async (_id: string, type: string, payload?: Record<string, unknown>) => send(type, payload)),

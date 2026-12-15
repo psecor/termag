@@ -25,12 +25,27 @@ export const THINKING_KEEP = 2048;
 export const BLOCK_MAX = 64 * 1024;
 export const IMAGE_PLACEHOLDER = '[image]';
 
+/** A goal as the transcript carries it (agent/chat-goals.js goalOf), which the browser folds into its goal chip. */
+export interface ViewGoal { objective: string; status: string; reason?: string }
+
 export interface ViewEntry {
-  type: 'user' | 'assistant';
+  type: 'user' | 'assistant' | 'chat-goal';
   uuid?: string;
   timestamp?: string;
   isMeta?: true;
+  cliHidden?: true;
+  /** A prompt Claude took in while it worked (a `queued_command` attachment): never what started a turn. */
+  queued?: true;
+  /** The transcript line's own uuid, where `uuid` is the live source uuid the browser matches: what paging starts from. */
+  anchor?: string;
+  /** A user-role line Claude Code wrote itself (a background task's notification), never the person's bubble. */
+  origin?: { kind: string };
   sourceToolUseID?: string;
+  /**
+   * A `chat-goal` entry's goal (null: cleared), which the browser folds into its goal chip (frontend sdkChat.ts).
+   * The entry's `message` is empty, kept only so every entry has the same shape for `elideEntry`.
+   */
+  goal?: ViewGoal | null;
   message: { id?: string; role: unknown; model?: string; content: unknown };
 }
 
@@ -82,6 +97,22 @@ function elideBlock(block: unknown): unknown {
   }
 }
 
+/** The note `cut` appends when it kept only a text's head. */
+const ELIDED = /… \[\d+ bytes elided\]$/;
+
+/** Whether a user or assistant text block was cut by `cut`, so a text export is missing its tail. */
+export function entryTextElided(entry: ViewEntry): boolean {
+  if (entry.type !== 'user' && entry.type !== 'assistant') return false;
+  // The text export leaves out meta and hidden lines and non-human origins (services/cliChatText.ts).
+  if (entry.isMeta || entry.cliHidden || entry.origin || entry.message.model === '<synthetic>') return false;
+  const content = entry.message.content;
+  if (typeof content === 'string') return ELIDED.test(content);
+  if (!Array.isArray(content)) return false;
+  return content.some(part => part && typeof part === 'object'
+    && (part as { type?: unknown }).type === 'text' && typeof (part as { text?: unknown }).text === 'string'
+    && ELIDED.test((part as { text: string }).text));
+}
+
 /** One entry with its large parts cut down. */
 export function elideEntry(entry: ViewEntry): ViewEntry {
   const content = entry.message.content;
@@ -103,9 +134,58 @@ export function tooLargeEntry(bytes: number): ViewEntry {
   };
 }
 
+const GOAL_STATUSES = new Set(['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete']);
+
+/** A goal as a `chat-goal` entry carries it (agent/chat-goals.js goalOf); a malformed value reads as a clear. */
+export function viewGoal(value: unknown): ViewGoal | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.objective !== 'string' || !v.objective.trim() || !GOAL_STATUSES.has(String(v.status))) return null;
+  return { objective: v.objective, status: String(v.status), ...(typeof v.reason === 'string' && { reason: v.reason }) };
+}
+
+/** A `chat-goal` entry. The empty message keeps `elideEntry`'s shape; the browser folds `goal` into the chip. */
+function goalEntry(goal: unknown): ViewEntry {
+  return { type: 'chat-goal', goal: viewGoal(goal), message: { role: 'system', content: '' } };
+}
+
+/** Claude Code's own `/goal clear` line (agent/chat-goals.js goalFromEntry), which the stored view would otherwise lose. */
+function goalClear(e: Record<string, unknown>): boolean {
+  const run = e.commandRun as Record<string, unknown> | undefined;
+  return e.subtype === 'local_command' && run?.command === 'goal' && typeof run.args === 'string'
+    && /^(clear|stop|off)$/i.test(run.args.trim()) && typeof e.content === 'string'
+    && (e.content === '<local-command-stdout>No goal set</local-command-stdout>'
+      || e.content.startsWith('<local-command-stdout>Goal cleared: '));
+}
+
 function viewEntry(e: Record<string, unknown>, boxNotices: boolean): ViewEntry | null {
   const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  // A goal: Codex's own `chat-goal` line (agent/chat-turn.js writes it to the runner transcript), or Claude's
+  // `goal_status` attachment. A live chat gets the goal from the box's answer; a stored transcript has only these.
+  if (e.type === 'chat-goal') return goalEntry(e.goal);
+  if (e.type === 'attachment') {
+    const a = e.attachment as Record<string, unknown> | undefined;
+    // A message Claude took in while it worked: the transcript keeps no user line
+    // for it, only this attachment (agent/chat-runner.js queuedCommandEntry).
+    if (!e.isSidechain && a?.type === 'queued_command' && a.commandMode === 'prompt' && typeof a.prompt === 'string' && a.prompt) {
+      const anchor = str(e.uuid);
+      const uuid = typeof a.source_uuid === 'string' ? a.source_uuid : anchor;
+      return {
+        type: 'user',
+        uuid,
+        ...(anchor !== undefined && { anchor }),
+        timestamp: str(e.timestamp),
+        ...(/^\s*<task-notification>/.test(a.prompt) && { origin: { kind: 'task-notification' } }),
+        queued: true,
+        message: { role: 'user', content: a.prompt },
+      };
+    }
+    if (e.isSidechain || a?.type !== 'goal_status' || typeof a.met !== 'boolean' || typeof a.condition !== 'string') return null;
+    if (a.met && a.sentinel) return goalEntry(null);
+    return goalEntry({ objective: a.condition, status: a.failed ? 'blocked' : a.met ? 'complete' : 'active', ...(typeof a.reason === 'string' && { reason: a.reason }) });
+  }
   if (e.type === 'system') {
+    if (goalClear(e)) return goalEntry(null);
     if (e.subtype !== 'local_command' || typeof e.content !== 'string') return null;
     return { type: 'user', uuid: str(e.uuid), timestamp: str(e.timestamp), message: { role: 'user', content: e.content } };
   }
@@ -121,6 +201,7 @@ function viewEntry(e: Record<string, unknown>, boxNotices: boolean): ViewEntry |
     uuid: str(e.uuid),
     timestamp: str(e.timestamp),
     ...(toolMeta && { isMeta: true as const, sourceToolUseID: e.sourceToolUseID as string }),
+    ...(e.isSynthetic || e.isCompactSummary || e.isVisibleInTranscriptOnly || e.parent_tool_use_id || e.origin && (e.origin as { kind?: string }).kind !== 'human' ? { cliHidden: true as const } : {}),
     message: {
       id: str(message.id),
       role: message.role,

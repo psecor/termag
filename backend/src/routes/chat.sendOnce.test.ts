@@ -31,8 +31,8 @@ vi.mock('../services/sessionAccess', () => ({
     project: { ownerUsername: 'owner' },
   })),
 }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
-vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksOfferedTo: vi.fn(async () => null) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
+vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksToolSearchForBox: vi.fn(async () => false), fireworksOfferedTo: vi.fn(async () => null) }));
 vi.mock('../services/automations/chatGate', () => ({ runChatRefusalFor: vi.fn(async () => null), RUN_CHAT_REFUSAL_TEXT: {} }));
 vi.mock('../services/chatSpace', () => ({ turnMemorySpace: vi.fn(async () => undefined) }));
 // The chat's box is up and connected, with nothing held or continuing: a send goes the usual way.
@@ -48,12 +48,14 @@ vi.mock('../services/tmux', () => ({
   projectDirFor: vi.fn(() => '/home/owner/termag/projects/proj'),
   sessionName: vi.fn(() => 'owner_proj_agent'),
 }));
+vi.mock('../services/sessionActivity', () => ({ noteWorkstreamActivity: vi.fn(async () => true) }));
 
-import { chatSendFor } from './chat';
+import { chatInterruptFor, chatSendFor } from './chat';
 import { sendForProject } from '../services/agentRegistry';
 import { resetClaimUpdateGate, trackClaimUpdate } from '../services/claimUpdateGate';
-import { CHAT_SEND_TIMEOUT_MS, chatSendTimeoutMs } from '../services/chatRunner';
+import { CHAT_SEND_TIMEOUT_MS, chatSendTimeoutMs, onChatSendsDropped, onChatSendTaken, type ChatSendsDropped, type ChatSendTaken } from '../services/chatRunner';
 import { CHAT_IMAGE_SEND_TIMEOUT_MS } from '../services/chatImages';
+import { noteWorkstreamActivity } from '../services/sessionActivity';
 
 const chatSends = () => vi.mocked(sendForProject).mock.calls.filter(c => c[1] === 'chat-send');
 const viewer = { id: 'owner', googleEmail: 'o@example.com', displayName: 'O', unixUsername: 'owner', defaultAgentProvider: 'claude' } as never;
@@ -81,6 +83,31 @@ describe('a new conversation\'s first message', () => {
     expect(CHAT_SEND_TIMEOUT_MS).toBeGreaterThan(20_000);
   });
 
+  it('tells who sent it, its id and the box\'s answer naming the turn that took it (a comment batch\'s)', async () => {
+    const heard: ChatSendTaken[] = [];
+    const stop = onChatSendTaken(t => { heard.push(t); });
+    try {
+      expect((await chatSendFor('owner', 'p1', { workstream: 'main', text: 'Comments sent from the page …', sendId: SEND_ID }, viewer)).status).toBe(202);
+      expect((await chatSendFor('owner', 'p1', { workstream: 'main', text: 'held one', sendId: 'not a send id!' }, viewer, { delivering: true })).status).toBe(202);
+    } finally { stop(); }
+    expect(heard).toEqual([
+      { projectId: 'p1', workstream: 'main', senderId: 'owner', sendId: SEND_ID, text: 'Comments sent from the page …', answer: { queued: false, turnId: 't1' }, delivering: false },
+      { projectId: 'p1', workstream: 'main', senderId: 'owner', sendId: null, text: 'held one', answer: { queued: false, turnId: 't1' }, delivering: true },
+    ]);
+  });
+
+  it('tells what a Stop dropped from the queue, by text, so a queued comment batch goes back', async () => {
+    const heard: ChatSendsDropped[] = [];
+    const stop = onChatSendsDropped(d => { heard.push(d); });
+    vi.mocked(sendForProject).mockImplementationOnce(async () => ({ interrupted: true, dropped: ['Comments sent from the page …', 7] }));
+    try {
+      expect((await chatInterruptFor('owner', 'p1', { workstream: 'main' })).status).toBeLessThan(300);
+      vi.mocked(sendForProject).mockImplementationOnce(async () => ({ interrupted: false, dropped: [] }));
+      await chatInterruptFor('owner', 'p1', { workstream: 'main' });
+    } finally { stop(); }
+    expect(heard).toEqual([{ projectId: 'p1', workstream: 'main', texts: ['Comments sent from the page …'] }]);
+  });
+
   it('waits out the box\'s claim update, then goes once', async () => {
     let finish!: () => void;
     trackClaimUpdate('box1', new Promise<void>(resolve => { finish = resolve; }));
@@ -95,6 +122,15 @@ describe('a new conversation\'s first message', () => {
   it('a send with images also waits for the images to reach the box', () => {
     expect(chatSendTimeoutMs(0)).toBe(CHAT_SEND_TIMEOUT_MS);
     expect(chatSendTimeoutMs(2)).toBe(CHAT_SEND_TIMEOUT_MS + CHAT_IMAGE_SEND_TIMEOUT_MS);
+  });
+
+  // in chatSendFor itself, so the desktop app's sends (routes/cliChatsPrisma.ts) count as the web's do.
+  it("a message sent is the session's activity (Workstream.lastActivityAt); a refused one isn't", async () => {
+    await chatSendFor('owner', 'p1', { workstream: 'main', text: 'hello', sendId: SEND_ID }, viewer);
+    expect(noteWorkstreamActivity).toHaveBeenCalledWith('p1', 'main');
+    vi.mocked(noteWorkstreamActivity).mockClear();
+    expect((await chatSendFor('owner', 'p1', { workstream: 'main', text: '' }, viewer)).status).toBe(400);
+    expect(noteWorkstreamActivity).not.toHaveBeenCalled();
   });
 
   it('a send id that is not one is dropped, never handed to the box', async () => {

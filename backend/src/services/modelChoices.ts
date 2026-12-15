@@ -10,6 +10,8 @@
  *   same ids and labels as the simple UI's model picker.
  * - Claude Code or pi on fireworks: the fireworks-models flag for the viewer
  *   or box, the same list the gateway's check allows.
+ * - Codex as the simple UI chat (codex-chat): the GPT models on Bedrock this orchestrator's env offers
+ *   (services/codexChatModel.ts CODEX_BEDROCK_MODELS), none without it; no backend here (Codex isn't one Claude Code runs on).
  * - Anything else: the default only. pi's own model configuration lives in its
  *   broker, where the orchestrator cannot see it.
  *
@@ -18,8 +20,11 @@
 
 import { CHAT_PROVIDER_ID, MODEL_BACKENDS, SELECTABLE_PROVIDER_IDS, backendsFor } from '../providers/registry';
 import { CLAUDE_CHAT_TIERS } from './claudeChatModel';
+import { CODEX_CHAT_PROVIDER_ID, offeredCodexBedrockConfig } from './codexChatModel';
 import { getClaudeGatewayConfig } from './claudeGateway';
-import type { FireworksModels } from './fireworksGateway';
+import { normalizeFireworksModelId, type FireworksModelKind, type FireworksModels } from './fireworksGateway';
+import type { VercelModelDetails } from './vercelModels';
+import { SELFHOST_BACKEND, SELFHOST_CHAT_PROVIDER, SELFHOST_MODEL, SELFHOST_MODEL_LABEL, selfhostConfig } from './selfhost';
 
 export interface ModelChoice {
   // What `--model` gets.
@@ -27,6 +32,13 @@ export interface ModelChoice {
   label: string;
   // Context window in tokens, when known.
   context?: number;
+  // The chat's efforts the model takes, where they differ by model (Codex's GPT models).
+  efforts?: readonly string[];
+  imageInput?: boolean;
+  vercel?: VercelModelDetails;
+  // Nexus Auto, so a picker can explain that Fireworks chooses the model.
+  kind?: FireworksModelKind;
+  description?: string;
 }
 
 const TIER_NAMES: Record<string, string> = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
@@ -45,9 +57,25 @@ export function isClaudeCode(provider: string): boolean {
 
 export function modelChoicesFor(
   provider: string, backend: string | null | undefined, fireworks: FireworksModels | null, env: NodeJS.ProcessEnv = process.env,
+  vercel: readonly ModelChoice[] = [], astra = false,
 ): ModelChoice[] {
+  if (provider === SELFHOST_CHAT_PROVIDER && backend === SELFHOST_BACKEND && selfhostConfig(env)) {
+    // GLM is text-only: the picker reads imageInput (the send refuses images before it can be held).
+    return [{ id: SELFHOST_MODEL, label: SELFHOST_MODEL_LABEL, context: 1_048_576, imageInput: false }];
+  }
+  if (backend === 'vercel' && isClaudeCode(provider)) return vercel.map(({ id, label, context, vercel }) => ({ id, label, context, vercel }));
   if (backend === 'fireworks' && (isClaudeCode(provider) || provider === 'pi')) {
-    return (fireworks?.models ?? []).map(m => ({ id: m.id, label: m.label, ...(m.context ? { context: m.context } : {}) }));
+    return (fireworks?.models ?? []).map(m => ({
+      id: m.id,
+      label: m.label,
+      ...(m.context ? { context: m.context } : {}),
+      ...(m.imageInput === false && { imageInput: false }),
+      ...(m.kind ? { kind: m.kind } : {}),
+      ...(m.description ? { description: m.description } : {}),
+    }));
+  }
+  if (backend == null && provider === CODEX_CHAT_PROVIDER_ID) {
+    return (offeredCodexBedrockConfig(astra, env)?.models ?? []).map(m => ({ id: m.id, label: m.name, efforts: m.efforts, ...(m.imageInput === false && { imageInput: false }) }));
   }
   if (backend == null && isClaudeCode(provider)) {
     const pins = getClaudeGatewayConfig(env)?.models;
@@ -56,12 +84,24 @@ export function modelChoicesFor(
   return [];
 }
 
+/**
+ * The id a model choice is stored as. Nexus Auto's canonical resource id is
+ * accepted as an alias for the documented `auto` on Fireworks, so a flag, an
+ * API body or a stored row that names it launches and displays as Auto.
+ */
+export function normalizeModelChoice(backend: string | null | undefined, model: string | null): string | null {
+  return model !== null && backend === 'fireworks' ? normalizeFireworksModelId(model) : model;
+}
+
 /** Null (the backend's default) is valid everywhere; anything else must be one of modelChoicesFor. */
 export function isModelFor(
   provider: string, backend: string | null | undefined, model: string | null | undefined, fireworks: FireworksModels | null,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = process.env, vercel: readonly ModelChoice[] = [], astra = false,
 ): boolean {
-  return model == null || modelChoicesFor(provider, backend, fireworks, env).some(m => m.id === model);
+  const wanted = normalizeModelChoice(backend, model ?? null);
+  const listed = (id: string) => (backend === 'fireworks' ? normalizeFireworksModelId(id) : id);
+  return wanted == null || modelChoicesFor(provider, backend, fireworks, env, vercel, astra)
+    .some(m => listed(m.id) === wanted && !m.vercel?.unavailableReason);
 }
 
 export interface BackendChoice {
@@ -75,15 +115,18 @@ export interface BackendChoice {
  * What the pickers offer for each selectable harness that has a choice to
  * make (GET /api/providers/models): its default backend with that backend's
  * models, then each backend it can run on that offers this viewer a model. A
- * harness with only its default and no models is left out.
+ * harness with only its default and no models is left out. Codex's chat (codex-chat) only with `codex`, the viewer's
+ * chat-codex-enabled.
  */
-export function backendChoices(fireworks: FireworksModels | null, env: NodeJS.ProcessEnv = process.env): Record<string, BackendChoice[]> {
+export function backendChoices(fireworks: FireworksModels | null, env: NodeJS.ProcessEnv = process.env, codex = false, vercel: readonly ModelChoice[] = [], selfhost = false, astra = false): Record<string, BackendChoice[]> {
   const out: Record<string, BackendChoice[]> = {};
   // The chat's own too: the simple UI's model picker reads it.
-  for (const provider of [...SELECTABLE_PROVIDER_IDS, CHAT_PROVIDER_ID]) {
-    const choices: BackendChoice[] = [{ id: null, label: 'Default', models: modelChoicesFor(provider, null, fireworks, env) }];
+  for (const provider of [...SELECTABLE_PROVIDER_IDS, CHAT_PROVIDER_ID, ...(selfhost ? [SELFHOST_CHAT_PROVIDER] : []), ...(codex ? [CODEX_CHAT_PROVIDER_ID] : [])]) {
+    const choices: BackendChoice[] = [{ id: null, label: 'Default', models: modelChoicesFor(provider, null, fireworks, env, [], astra) }];
     for (const backend of backendsFor(provider)) {
-      const models = modelChoicesFor(provider, backend, fireworks, env);
+      // Chat uses the Codex Gateway catalog. Claude Code panes keep their own Vercel models.
+      if (provider === CHAT_PROVIDER_ID && backend === 'vercel') continue;
+      const models = modelChoicesFor(provider, backend, fireworks, env, vercel);
       if (models.length > 0) choices.push({ id: backend, label: MODEL_BACKENDS[backend]?.displayName ?? backend, models });
     }
     if (choices.length > 1 || choices[0].models.length > 0) out[provider] = choices;

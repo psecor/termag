@@ -30,7 +30,8 @@ import type { WebSocket } from 'ws';
 import { bearerToken } from '../auth/agentWsToken';
 import { cliSessionValidity } from '../services/cliAuth';
 import { isJwtShaped } from '../services/cliJwt';
-import { authenticateCliBearer, type CliAuth, type CliBearerDeps } from './cliApi';
+import { authenticateCliBearer, bindCliBox, type CliAuth, type CliBearerDeps } from './cliApi';
+import type { DirectRequest } from '../services/boxSourceBinding';
 
 export type CliWsRoute = 'status' | 'terminal';
 
@@ -45,7 +46,7 @@ export function cliWsRoute(pathname: string, basePath: string): CliWsRoute | nul
 }
 
 export interface CliUpgradeRefusal {
-  status: 400 | 401;
+  status: 400 | 401 | 403;
   error: string;
 }
 
@@ -56,14 +57,18 @@ export const MISSING_TOKEN_REFUSAL = 'Missing bearer token; run `termag login`';
 
 export async function authenticateCliUpgrade(
   deps: CliBearerDeps,
-  req: Pick<IncomingMessage, 'headers'>,
+  req: DirectRequest,
   url: URL,
 ): Promise<CliUpgradeResult> {
   if (url.searchParams.has('token')) return { status: 400, error: QUERY_TOKEN_REFUSAL };
   const raw = bearerToken(req.headers.authorization);
   if (!raw) return { status: 401, error: MISSING_TOKEN_REFUSAL };
   const result = await authenticateCliBearer(deps, raw);
-  return 'error' in result ? { status: 401, error: result.error } : { auth: result.auth, raw };
+  if ('error' in result) return { status: 401, error: result.error };
+  // The same source binding as the HTTP routes (cliApi.ts cliBearer): a box
+  // credential copied to another box keeps no terminal access.
+  const bound = await bindCliBox(req, result.auth);
+  return bound.ok ? { auth: result.auth, raw } : { status: 403, error: bound.message };
 }
 
 // ── after the upgrade ───────────────────────────────────────────────────────
@@ -200,8 +205,9 @@ function closeRevoked(ws: WebSocket, reason: string, code = CLI_WS_REVOKED_CLOSE
 
 /** The raw HTTP response that refuses an upgrade, in the CLI API's JSON shape. */
 export function refusalResponse(r: CliUpgradeRefusal): string {
-  const body = JSON.stringify({ error: r.error, code: r.status === 401 ? 'auth_required' : 'invalid_request' });
-  const reason = r.status === 401 ? 'Unauthorized' : 'Bad Request';
+  const code = r.status === 401 ? 'auth_required' : r.status === 403 ? 'box_token_elsewhere' : 'invalid_request';
+  const body = JSON.stringify({ error: r.error, code });
+  const reason = r.status === 401 ? 'Unauthorized' : r.status === 403 ? 'Forbidden' : 'Bad Request';
   return `HTTP/1.1 ${r.status} ${reason}\r\n`
     + (r.status === 401 ? 'WWW-Authenticate: Bearer\r\n' : '')
     + 'Content-Type: application/json\r\n'

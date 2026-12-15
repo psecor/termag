@@ -1,12 +1,12 @@
 /**
  * Where a browser goes after signing in, when the sign-in interrupted
- * `termag login`, a space file link or a preview share link:
- * /auth/cli/authorize, /files/<space>/<path> (routes/spaceFiles.ts) and
+ * `termag login`, demo voice approval, a space file link or a preview share link:
+ * /auth/cli/authorize, /auth/demo-voice/<id>, /files/<space>/<path> (routes/spaceFiles.ts) and
  * /p/<key> (routes/previewShares.ts) stash their own URL in the session and
  * send the browser to /auth/login; every sign-in success handler then
  * returns there instead of the app root.
  *
- * Only those three kinds of URL under this BASE_PATH are ever stashed or
+ * Only the allowlisted paths under this BASE_PATH are ever stashed or
  * followed, so the stash can't be turned into an open redirect. It is read
  * before req.login, because passport regenerates the session on login.
  */
@@ -19,6 +19,7 @@ declare module 'express-session' {
   }
 }
 
+export const DEMO_VOICE_APPROVAL_PATH = '/auth/demo-voice';
 const AUTHORIZE_PATH = '/auth/cli/authorize';
 const FILE_LINK_PATH = '/files/';
 const PREVIEW_LINK_PATH = '/p/';
@@ -83,8 +84,14 @@ export function previewLandingReturnPath(basePath: string, url: unknown): string
   return path === url ? path : null;
 }
 
+function demoVoiceReturnPath(basePath: string, url: unknown): string | null {
+  const prefix = `${basePath}${DEMO_VOICE_APPROVAL_PATH}/`;
+  if (typeof url !== 'string' || !url.startsWith(prefix)) return null;
+  return /^[A-Za-z0-9_-]{32}$/.test(url.slice(prefix.length)) ? url : null;
+}
+
 function returnPath(basePath: string, url: unknown): string | null {
-  return cliReturnPath(basePath, url) ?? fileLinkReturnPath(basePath, url) ?? previewLinkReturnPath(basePath, url) ?? previewLandingReturnPath(basePath, url);
+  return cliReturnPath(basePath, url) ?? demoVoiceReturnPath(basePath, url) ?? fileLinkReturnPath(basePath, url) ?? previewLinkReturnPath(basePath, url) ?? previewLandingReturnPath(basePath, url);
 }
 
 type MaybeSession = (Session & Partial<SessionData>) | undefined;

@@ -19,7 +19,6 @@ import {
   appBaseUrl, buildTestPayload, defaultSendDeps, parseEndpointBody, parseSubscriptionBody, sendToUser,
   type DeclarativePushPayload, type PushSubscriptionInput, type SendSummary, type VapidConfig,
 } from '../services/webPush';
-import { boolVariation } from '../services/featureFlags';
 import type { FlagUser } from '../services/featureFlags';
 
 export interface SubscriptionView {
@@ -43,8 +42,6 @@ export interface PushRouteDeps {
   vapid: () => VapidConfig | null;
   send: (userId: string, payload: DeclarativePushPayload) => Promise<SendSummary>;
   baseUrl: () => string;
-  /** chat-phone-home-enabled for the caller: the test notification opens the chat. */
-  phoneChat: (user: FlagUser) => Promise<boolean>;
 }
 
 /** Push is available: the server has VAPID keys. */
@@ -81,10 +78,9 @@ export async function removeSubscription(userId: string, body: unknown, deps: Pi
   return { status: 204, body: null };
 }
 
-export async function sendTest(user: FlagUser, deps: Pick<PushRouteDeps, 'vapid' | 'send' | 'baseUrl' | 'phoneChat'>): Promise<RouteResult> {
+export async function sendTest(user: FlagUser, deps: Pick<PushRouteDeps, 'vapid' | 'send' | 'baseUrl'>): Promise<RouteResult> {
   if (!deps.vapid()) return { status: 409, body: { error: 'push is not configured on this server' } };
-  const chat = await deps.phoneChat(user).catch(() => false);
-  const { sent, failed } = await deps.send(user.id, buildTestPayload(deps.baseUrl(), chat));
+  const { sent, failed } = await deps.send(user.id, buildTestPayload(deps.baseUrl()));
   return { status: 200, body: { sent, failed } };
 }
 
@@ -111,7 +107,6 @@ export function defaultPushRouteDeps(): PushRouteDeps {
     vapid: () => defaultSendDeps().vapid,
     send: (userId, payload) => sendToUser(userId, payload, defaultSendDeps()),
     baseUrl: () => appBaseUrl(),
-    phoneChat: user => boolVariation('chat-phone-home-enabled', user, false),
   };
 }
 

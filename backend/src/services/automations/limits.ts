@@ -17,14 +17,18 @@ export interface AutomationLimits {
   maxRunMinutes: number;
   /** Run-minutes one user may spend per UTC day across all automations. */
   dailyRunMinutes: number;
-  /** Runs live at once on one box. */
-  perBoxConcurrent: number;
   /** The most finished runs an automation may keep worktrees for. */
   keepRunsMax: number;
   /** Consecutive failed or timed-out runs that pause an automation. */
   pauseAfterFailures: number;
   /** A pending run waits this long for its box before it is skipped. */
   pendingMinutes: number;
+  /** Runs incoming webhook events may start per automation in any hour; past it, events wait (incomingWebhook.ts). */
+  webhookRunsPerHour: number;
+  /** Webhook events one automation may have waiting; past it, a call is refused with 429 and nothing is stored. */
+  webhookQueuedMax: number;
+  /** Process step runs (kind 'process') one box may have running at once, across the owner's automations; past it they wait. */
+  maxRunsPerBox: number;
 }
 
 export const DEFAULT_AUTOMATION_LIMITS: AutomationLimits = {
@@ -32,10 +36,12 @@ export const DEFAULT_AUTOMATION_LIMITS: AutomationLimits = {
   maxEnabledPerUser: 10,
   maxRunMinutes: 240,
   dailyRunMinutes: 480,
-  perBoxConcurrent: 2,
   keepRunsMax: 50,
   pauseAfterFailures: 3,
   pendingMinutes: 15,
+  webhookRunsPerHour: 6,
+  webhookQueuedMax: 200,
+  maxRunsPerBox: 3,
 };
 
 const posInt = (v: unknown, max: number): number | undefined =>
@@ -49,10 +55,12 @@ export function parseAutomationLimits(value: unknown, defaults: AutomationLimits
     maxEnabledPerUser: posInt(v.maxEnabledPerUser, 1000) ?? defaults.maxEnabledPerUser,
     maxRunMinutes: posInt(v.maxRunMinutes, 24 * 60) ?? defaults.maxRunMinutes,
     dailyRunMinutes: posInt(v.dailyRunMinutes, 24 * 60 * 100) ?? defaults.dailyRunMinutes,
-    perBoxConcurrent: posInt(v.perBoxConcurrent, 100) ?? defaults.perBoxConcurrent,
     keepRunsMax: posInt(v.keepRunsMax, 1000) ?? defaults.keepRunsMax,
     pauseAfterFailures: posInt(v.pauseAfterFailures, 100) ?? defaults.pauseAfterFailures,
     pendingMinutes: posInt(v.pendingMinutes, 24 * 60) ?? defaults.pendingMinutes,
+    webhookRunsPerHour: posInt(v.webhookRunsPerHour, 1000) ?? defaults.webhookRunsPerHour,
+    webhookQueuedMax: posInt(v.webhookQueuedMax, 100_000) ?? defaults.webhookQueuedMax,
+    maxRunsPerBox: posInt(v.maxRunsPerBox, 100) ?? defaults.maxRunsPerBox,
   };
 }
 

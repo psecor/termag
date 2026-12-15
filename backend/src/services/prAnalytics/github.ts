@@ -3,11 +3,13 @@
  * nominated admin's stored gh token. The token goes in the Authorization
  * header only; errors carry the HTTP status, never the request.
  */
-import { GithubApiError } from '../githubCredential';
+import { GithubApiError, githubGet } from '../githubCredential';
+import { BLAME_FILES, type BlameRange } from '../runLedger/blame';
 import { headers } from '../prPipelineGithub';
 import type { Page, PrNode, RateLimit, SearchNode, SearchPage } from './sync';
 import type { RepoInfo } from './groups';
 import { COMMENT_PAGE, REVIEW_PAGE } from './reviews';
+import type { OutcomeNode } from '../runLedger/outcomes';
 
 type Fetch = typeof fetch;
 const GRAPHQL = 'https://api.github.com/graphql';
@@ -81,6 +83,11 @@ const TOPIC_QUERY = `query TopicRepos($q: String!, $after: String) {
 }`;
 
 async function graphql<T>(token: string, query: string, variables: Record<string, unknown>, fetchImpl: Fetch): Promise<T & { rateLimit: RateLimit }> {
+  return (await graphqlWithErrors<T>(token, query, variables, fetchImpl)).data;
+}
+
+/** graphql, and whether GitHub said anything went wrong beside the data it did return (a partial response). */
+async function graphqlWithErrors<T>(token: string, query: string, variables: Record<string, unknown>, fetchImpl: Fetch): Promise<{ data: T & { rateLimit: RateLimit }; partial: boolean; why: string }> {
   const res = await fetchImpl(GRAPHQL, {
     method: 'POST',
     headers: { ...headers(token), 'Content-Type': 'application/json' },
@@ -93,7 +100,9 @@ async function graphql<T>(token: string, query: string, variables: Record<string
     const why = body.errors?.map(e => e.type ?? e.message).filter(Boolean).join('; ') || 'no data';
     throw new GithubApiError(`GitHub GraphQL failed: ${why}`, 502);
   }
-  return body.data;
+  // NOT_FOUND names a node that is gone (a deleted PR): the rest of the answer is whole.
+  const failed = (body.errors ?? []).filter(e => e.type !== 'NOT_FOUND');
+  return { data: body.data, partial: failed.length > 0, why: failed.map(e => e.type ?? e.message).filter(Boolean).join('; ') };
 }
 
 /**
@@ -131,6 +140,109 @@ export async function searchPrPage(token: string, owner: string, since: Date, af
     token, PR_SEARCH_QUERY, { q, after, first }, fetchImpl));
   const nodes = d.search.nodes.filter((n): n is SearchNode => typeof (n as SearchNode).id === 'string');
   return { issueCount: d.search.issueCount, nodes, hasNextPage: d.search.pageInfo.hasNextPage, endCursor: d.search.pageInfo.endCursor, rateLimit: d.rateLimit };
+}
+
+// The run ledger's outcome read (services/runLedger/outcomes.ts OutcomeNode), for PRs that merged or closed: its
+// title and body (for a PR the ingester read before the ledger was on, at no extra points), who
+// reviewed which head, who started each review thread, and each commit's GitHub Actions suites (app 15368) with every
+// attempt of their runs. Its cost is the commits' and suites' connections: about 2 points a PR at these sizes.
+export const OUTCOME_BATCH = 20;
+const OUTCOME_QUERY = `query PrOutcomes($ids: [ID!]!) {
+  ${RATE}
+  nodes(ids: $ids) { ... on PullRequest { id number title body createdAt mergedAt repository { nameWithOwner }
+    reviews(first: 60) { nodes { author { login __typename } state commit { oid } } }
+    reviewThreads(first: 60) { nodes { comments(first: 1) { nodes { author { login __typename } } } } }
+    commits(first: 30) { totalCount nodes { commit { oid message
+      checkSuites(first: 5, filterBy: { appId: 15368 }) { totalCount nodes { status conclusion
+        checkRuns(first: 30, filterBy: { checkType: ALL }) { nodes { name } } } } } } }
+  } }
+}`;
+
+/**
+ * The outcome read of up to OUTCOME_BATCH PRs by node id; a PR GitHub no longer has is left out. `complete` is false
+ * when GitHub also returned errors, so a PR left out may only have failed to load.
+ */
+export async function fetchPrOutcomes(token: string, ids: string[], fetchImpl: Fetch = fetch): Promise<{ nodes: OutcomeNode[]; rateLimit: RateLimit; complete: boolean }> {
+  const { data: d, partial } = await graphqlWithErrors<{ nodes: Array<OutcomeNode | null> }>(token, OUTCOME_QUERY, { ids: ids.slice(0, OUTCOME_BATCH) }, fetchImpl);
+  // A node with any connection missing (a nested timeout) is left out like a failed one, never read as zero findings.
+  const whole = (n: OutcomeNode | null): n is OutcomeNode => !!n && typeof n.id === 'string' && !!n.commits?.nodes && !!n.reviews?.nodes && !!n.reviewThreads?.nodes
+    && n.reviews.nodes.every(r => !!r)
+    && n.reviewThreads.nodes.every(t => !!t?.comments?.nodes)
+    && n.commits.nodes.every(c => !!c?.commit?.checkSuites?.nodes && c.commit.checkSuites.nodes.every(s => !!s?.checkRuns?.nodes && s.checkRuns.nodes.every(r => !!r)));
+  const nodes = d.nodes.filter(whole);
+  return { nodes, rateLimit: d.rateLimit, complete: !partial && nodes.length === d.nodes.filter(n => n !== null).length };
+}
+
+/** A merge commit's parent and changed files with their patches (REST, the core budget): what the blame pass blames. */
+export async function fetchCommitFiles(token: string, repo: string, sha: string, fetchImpl: Fetch = fetch): Promise<{ parent: string | null; files: Array<{ filename: string; status: string; patch?: string | null; previous_filename?: string | null }>; rateLimit: RateLimit | null }> {
+  const res = await githubGet(`https://api.github.com/repos/${repo}/commits/${encodeURIComponent(sha)}`, token, { fetchImpl });
+  const remaining = Number(res.headers['x-ratelimit-remaining']);
+  const reset = Number(res.headers['x-ratelimit-reset']);
+  // REST's own budget (5,000 an hour), for the caller's reserve; GitHub doesn't send the limit in every response.
+  const rateLimit: RateLimit | null = Number.isFinite(remaining) ? { remaining, limit: 5000, resetAt: new Date((Number.isFinite(reset) ? reset : Date.now() / 1000 + 3600) * 1000).toISOString() } : null;
+  // Every 429, and a 403 with no requests left, a Retry-After or a body that says so (the secondary limit), is REST's
+  // rate limit (isRateLimited reads "rate limit"); any other 403 is a refusal.
+  const message = res.body && typeof res.body === 'object' ? String((res.body as { message?: unknown }).message ?? '') : '';
+  if (res.status === 429 || (res.status === 403 && (remaining === 0 || res.headers['retry-after'] != null || /rate limit/i.test(message)))) {
+    throw new GithubApiError(`${REST_RATE_LIMIT} reading a commit (HTTP ${res.status})`, res.status);
+  }
+  if (res.status !== 200 || !res.body || typeof res.body !== 'object') throw new GithubApiError(`GitHub commit read failed (HTTP ${res.status})`, res.status);
+  const b = res.body as { parents?: Array<{ sha?: string }>; files?: Array<{ filename: string; status: string; patch?: string; previous_filename?: string }> };
+  return { parent: b.parents?.[0]?.sha ?? null, files: Array.isArray(b.files) ? b.files : [], rateLimit };
+}
+
+/**
+ * GitHub's blame of up to BLAME_FILES files at one commit, in one query (each file an alias). A file GitHub can't
+ * blame (gone at that commit, binary) comes back empty; any other error beside the data throws, so nothing is marked
+ * blamed on a partial answer.
+ */
+export async function fetchBlame(token: string, repo: string, rev: string, paths: string[], fetchImpl: Fetch = fetch): Promise<{ blame: Map<string, BlameRange[]>; rateLimit: RateLimit }> {
+  const [owner, name] = repo.split('/');
+  const list = paths.slice(0, BLAME_FILES);
+  const vars = list.map((_, i) => `$p${i}: String!`).join(', ');
+  const fields = list.map((_, i) => `f${i}: blame(path: $p${i}) { ranges { startingLine endingLine commit { oid } } }`).join('\n        ');
+  const query = `query Blame($owner: String!, $name: String!, $rev: String!${vars ? `, ${vars}` : ''}) {
+  ${RATE}
+  repository(owner: $owner, name: $name) { object(expression: $rev) { ... on Commit {
+        ${fields}
+  } } }
+}`;
+  const variables: Record<string, unknown> = { owner, name, rev };
+  list.forEach((p, i) => { variables[`p${i}`] = p; });
+  const { data: d, partial, why } = await graphqlWithErrors<{ repository: { object: Record<string, { ranges: BlameRange[] } | null> | null } | null }>(token, query, variables, fetchImpl);
+  // A file whose blame failed (a timeout, an error beside the data) isn't one with nothing to blame: the fix is tried
+  // again (outcomeStore.ts blamePass), never marked blamed on part of an answer. A RATE_LIMITED type stops the pass.
+  if (partial) throw new BlameIncompleteError(`GitHub GraphQL blame incomplete: ${why || 'errors beside the data'}`, d.rateLimit ?? null);
+  const obj = d.repository?.object ?? {};
+  return { blame: new Map(list.map((p, i) => [p, obj[`f${i}`]?.ranges ?? []])), rateLimit: d.rateLimit };
+}
+
+/** A blame answer with errors beside its data, and the rate limit it still reported, for the pass's reserve. */
+export class BlameIncompleteError extends GithubApiError {
+  constructor(message: string, readonly rateLimit: RateLimit | null) { super(message, 502); }
+}
+
+/**
+ * What the ingester makes of a blame pass that threw: REST's own limit ends only this pass (the ingester's other passes
+ * are GraphQL, which may have room left); a GraphQL limit pauses the ingester, by the reset a partial blame reported
+ * (BlameIncompleteError) when it carried one; anything else is logged by the caller and changes nothing.
+ */
+export function blamePassFailure(err: unknown): { blamed: 0; rate: RateLimit | null; paused: boolean } {
+  if (!isRateLimited(err) || isRestRateLimited(err)) return { blamed: 0, rate: null, paused: false };
+  return { blamed: 0, rate: (err as { rateLimit?: RateLimit | null }).rateLimit ?? null, paused: true };
+}
+
+/** The message of a REST rate-limit error (isRestRateLimited), which pauses only the pass that met it. */
+const REST_RATE_LIMIT = 'GitHub REST rate limit reached';
+
+/** A rate limit on REST's own budget: GraphQL's, which the ingester's other passes use, may have room left. */
+export function isRestRateLimited(err: unknown): boolean {
+  return err instanceof GithubApiError && err.message.startsWith(REST_RATE_LIMIT);
+}
+
+/** The commit read's definite answer that there is nothing to blame: GitHub has no such commit (404, 422). */
+export function isGoneCommit(err: unknown): boolean {
+  return err instanceof GithubApiError && (err.status === 404 || err.status === 422) && err.message.startsWith('GitHub commit read failed');
 }
 
 /** GitHub refused for the rate limit: wait for the reset rather than retry each repo. */

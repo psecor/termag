@@ -30,7 +30,7 @@ export interface OrphanRow {
 }
 
 /** Who gets this child's reports now: the foster, else the original parent, else nobody (spawned from the browser). */
-export function effectiveParent(r: OrphanRow): ParentRef | null {
+export function effectiveParent(r: Pick<OrphanRow, 'parentProjectId' | 'parentWorkstream' | 'parentRole' | 'fosterProjectId' | 'fosterWorkstream' | 'fosterRole'>): ParentRef | null {
   if (r.fosterProjectId) return { projectId: r.fosterProjectId, workstream: r.fosterWorkstream ?? 'main', role: r.fosterRole ?? 'agent' };
   if (r.parentProjectId) return { projectId: r.parentProjectId, workstream: r.parentWorkstream ?? 'main', role: r.parentRole ?? 'agent' };
   return null;

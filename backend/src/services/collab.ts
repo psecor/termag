@@ -176,7 +176,8 @@ export interface CardInput {
   origin: string;
   senderSlackId: string | null;
   senderName: string;
-  where: { label: string; link: string | null } | null;
+  /** `link` opens Lab; `chatLink` the session's chat, where it has one (slack/collab.ts whereOf). */
+  where: { label: string; link: string | null; chatLink?: string | null } | null;
   /** Slack ids to cc on a channel post. */
   cc: string[];
   resolvedBy?: string | null;
@@ -234,7 +235,9 @@ export function cardBlocks(c: CardInput, opts: { interactive: boolean }): { text
     const actions: unknown[] = [];
     if (c.state === 'open') actions.push({ type: 'button', action_id: ACTIONS.reply, text: { type: 'plain_text', text: 'Reply' }, value: c.id, style: 'primary' });
     actions.push({ type: 'button', action_id: ACTIONS.fullContext, text: { type: 'plain_text', text: 'Full context' }, value: c.id });
-    if (c.where?.link) actions.push({ type: 'button', action_id: 'collab_open_link', text: { type: 'plain_text', text: 'Open in termag' }, url: c.where.link });
+    // The chat view where the session has one; else Lab, named as Lab so it doesn't read as the desktop app.
+    if (c.where?.chatLink) actions.push({ type: 'button', action_id: 'collab_open_link', text: { type: 'plain_text', text: 'Open in the chat view' }, url: c.where.chatLink });
+    else if (c.where?.link) actions.push({ type: 'button', action_id: 'collab_open_link', text: { type: 'plain_text', text: 'Open in Lab' }, url: c.where.link });
     blocks.push({ type: 'actions', elements: actions });
   }
   const k = kindOf(c.kind);

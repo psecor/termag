@@ -3,6 +3,7 @@ import { ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, TraceFlags, type Context
 import { BasicTracerProvider, type ReadableSpan, type SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { decide, DECISION_CAP, ENTRY_CAP, rateFor, stripBasePath, TraceBufferProcessor, BUFFER_MAX_AGE_MS, type DecisionInput } from './buffer';
 import { DEFAULT_SAMPLING, parseSamplingConfig, type SamplingConfig } from './state';
+import { AGENT_TRACE_PROPAGATED } from './spans';
 
 // The tech spec's example config ("Sampling").
 const SAMPLED = parseSamplingConfig({
@@ -153,6 +154,34 @@ describe('TraceBufferProcessor', () => {
     r.child('pg.query').end();
     r.finish();
     expect(exported()).toEqual([]);
+  });
+
+  it('keeps the local chain when a recorded span hands off context to a remote agent', () => {
+    const { tracer, exporter } = setup(parseSamplingConfig({ default: 0, slowMs: 0 }));
+    const r = request(tracer, { method: 'POST', route: '/api/projects/:id/chat' });
+    const handoff = r.child('termag.box.rpc');
+    handoff.setAttribute(AGENT_TRACE_PROPAGATED, true);
+    handoff.end();
+    r.finish();
+    expect(exporter.getFinishedSpans().map(s => [s.name, s.attributes['termag.sampling.ratio']])).toEqual([
+      ['termag.box.rpc', 1], ['POST /termag/api/projects/:id/chat', 1],
+    ]);
+  });
+
+  it('keeps a handoff whose entry was already dropped, as a root (a deferred launch)', () => {
+    const { tracer, exporter } = setup(parseSamplingConfig({ default: 0, slowMs: 0 }));
+    const r = request(tracer, { method: 'POST', route: '/api/projects' });
+    // The response closes and the request is dropped; its launch runs on in the
+    // request's context once a claimed box's update settles (projectClone.ts).
+    r.finish();
+    expect(exporter.getFinishedSpans()).toEqual([]);
+    const handoff = r.child('termag.box.rpc');
+    handoff.setAttribute(AGENT_TRACE_PROPAGATED, true);
+    handoff.end();
+    const spans = exporter.getFinishedSpans();
+    expect(spans.map(s => [s.name, s.attributes['termag.sampling.ratio']])).toEqual([['termag.box.rpc', 1]]);
+    // The request will never be exported, so the handoff must not name it as a parent.
+    expect(spans[0].parentSpanContext).toBeUndefined();
   });
 
   it('marks kept spans with the ratio they were kept at', () => {

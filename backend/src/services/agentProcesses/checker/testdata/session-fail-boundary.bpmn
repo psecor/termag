@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: a non-interrupting hourly timer on build ("dev") starts status ("dev") while build runs, and again each hour. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_boundary" targetNamespace="https://termag/processes/session_boundary">
+  <bpmn:process id="session_boundary" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="build" />
+    <bpmn:serviceTask id="build" name="Agent: builder" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="build" targetRef="end" />
+    <bpmn:boundaryEvent id="every_hour" attachedToRef="build" cancelActivity="false"><bpmn:timerEventDefinition><bpmn:timeCycle>R/PT1H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f4" sourceRef="every_hour" targetRef="status" />
+    <bpmn:serviceTask id="status" name="Agent: reporter" operaton:type="external" operaton:topic="agent.reporter">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f5" sourceRef="status" targetRef="end_status" />
+    <bpmn:endEvent id="end" />
+    <bpmn:endEvent id="end_status" />
+  </bpmn:process>
+</bpmn:definitions>

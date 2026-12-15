@@ -75,7 +75,7 @@ const prisma = {
 
 const createBox = vi.fn();
 const powerOwnedBox = vi.hoisted(() => vi.fn(async (): Promise<{ status: number; body: unknown }> => ({ status: 202, body: { ok: true, status: 'starting' } })));
-const flags = vi.hoisted(() => ({ placement: true }));
+const flags = vi.hoisted(() => ({ placement: true, wakeOnAction: false }));
 const terminateBox = vi.fn(async () => true);
 
 // The product events the create records (services/productEvents.ts), read
@@ -93,7 +93,8 @@ const terminateOwnedBox = vi.hoisted(() => vi.fn(async () => ({ status: 200, bod
 vi.mock('./instances', () => ({ createBox, powerOwnedBox, terminateOwnedBox }));
 vi.mock('../services/featureFlags', async importOriginal => ({
   ...(await importOriginal<typeof import('../services/featureFlags')>()),
-  boolVariation: vi.fn(async (key: string, _u: unknown, fallback: boolean) => (key === 'box-placement-enabled' ? flags.placement : fallback)),
+  boolVariation: vi.fn(async (key: string, _u: unknown, fallback: boolean) => (
+    key === 'box-placement-enabled' ? flags.placement : key === 'box-wake-on-action-enabled' ? flags.wakeOnAction : fallback)),
 }));
 vi.mock('../services/chatSpace', async importOriginal => ({
   ...(await importOriginal<typeof import('../services/chatSpace')>()),
@@ -102,11 +103,20 @@ vi.mock('../services/chatSpace', async importOriginal => ({
   resolveChatSpaceChoice: vi.fn(async (name: string | null | undefined) => (name === null ? { spaceId: null } : name === 'design' ? { spaceId: 's-design' } : null)),
 }));
 vi.mock('../services/boxProvisioner', () => ({ isBoxProvisioningConfigured: () => true, terminateBox }));
+vi.mock('../services/vercelGateway', async importOriginal => ({
+  ...(await importOriginal<typeof import('../services/vercelGateway')>()),
+  vercelOfferedTo: vi.fn(async () => false),
+}));
+vi.mock('../services/vercelModels', async importOriginal => ({
+  ...(await importOriginal<typeof import('../services/vercelModels')>()),
+  vercelCatalog: vi.fn(async () => [{ id: 'meta/muse-ember', label: 'Muse Ember', claudeCodeId: 'claude-code/meta/muse-ember' }]),
+}));
 const applyAskBoxPolicy = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('../services/boxLifecycle', async importOriginal => ({ ...(await importOriginal<object>()), applyAskBoxPolicy }));
 vi.mock('../services/agentRegistry', () => ({
   isAgentConnected: vi.fn(() => state.connected),
   isProjectAgentConnected: vi.fn(() => state.connected),
+  projectAgentCapabilities: vi.fn(() => (state.connected ? ['project-clone-v1'] : [])),
   instanceAgentTransport: vi.fn(() => (state.connected
     ? { conn: {}, capabilities: ['project-clone-v1'], agentCommit: null, helloReceived: true }
     : null)),
@@ -163,6 +173,7 @@ beforeEach(() => {
   logExporter.reset();
   vi.clearAllMocks();
   flags.placement = true;
+  flags.wakeOnAction = false;
   sessionWakes.reset();
   powerOwnedBox.mockImplementation(async () => { if (state.box) state.box.status = 'starting'; return { status: 202, body: { ok: true, status: 'starting' } }; });
   prisma.project.findFirst.mockImplementation(async (args: { where: Record<string, unknown>; select?: Record<string, unknown> }) => {
@@ -186,6 +197,17 @@ beforeEach(() => {
 
 const repo = { name: 'web', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude' }, repoUrl: 'https://github.com/acme/web' };
 const empty = { name: 'notes', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude' } };
+
+it('creates an automation with its box-validated Vercel model when the user-only flag is off', async () => {
+  state.box = box('ready');
+  state.connected = true;
+  const input = { ...empty, initialAgent: { enabled: true, provider: 'claude-chat', backend: 'vercel', model: 'meta/muse-ember' } };
+  expect(await createProjectFor(user, input)).toMatchObject({ status: 403 });
+  expect(await createProjectFor(user, { ...input, kind: 'automation' })).toMatchObject({ status: 201 });
+  expect(prisma.workflow.create).toHaveBeenCalledWith(expect.objectContaining({
+    data: expect.objectContaining({ provider: 'claude-chat', backend: 'vercel', model: 'meta/muse-ember' }),
+  }));
+});
 
 describe('a session on a parked box', () => {
   it('is refused as before while box-placement-enabled is off', async () => {
@@ -263,10 +285,56 @@ describe('a session on a parked box', () => {
     expect(powerOwnedBox).not.toHaveBeenCalled();
   });
 
-  it("keeps refusing an automation's project on a parked box", async () => {
+  it("keeps refusing an automation's project on a parked box while box-wake-on-action-enabled is off", async () => {
     state.box = box('stopped');
     const result = await createProjectFor(user, { ...repo, kind: 'automation' });
     expect(result.status).toBe(409);
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+  });
+
+  it("makes a process's checkout on a parked box and wakes it, with box-wake-on-action-enabled off (wakesParkedBox)", async () => {
+    flags.placement = false;
+    state.box = box('hibernated');
+    const result = await createProjectFor(user, { ...repo, kind: 'automation' }, { wakesParkedBox: true });
+    expect(result.status).toBe(201);
+    expect(state.project?.setupStatus).toBe('pending');
+    expect(powerOwnedBox).toHaveBeenCalledTimes(1);
+  });
+
+  it('wakesParkedBox still never takes a quarantined box', async () => {
+    state.box = box('quarantined');
+    expect((await createProjectFor(user, { ...repo, kind: 'automation' }, { wakesParkedBox: true })).status).toBe(409);
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+  });
+
+  for (const asleep of ['stopped', 'hibernated']) {
+    it(`with box-wake-on-action-enabled, makes an automation's project on a ${asleep} box, pending, and wakes it once`, async () => {
+      flags.wakeOnAction = true;
+      state.box = box(asleep);
+      const result = await createProjectFor(user, { ...repo, kind: 'automation' });
+      expect(result.status).toBe(201);
+      expect(state.project?.setupStatus).toBe('pending');
+      expect((result.body as { wake?: unknown }).wake).toEqual({ state: 'waking' });
+      expect(powerOwnedBox).toHaveBeenCalledTimes(1);
+      expect(state.sent).toEqual([]);
+    });
+  }
+
+  it("with box-wake-on-action-enabled, takes an automation's project on a parked box even with box-placement-enabled off", async () => {
+    flags.wakeOnAction = true;
+    flags.placement = false;
+    state.box = box('stopped');
+    const result = await createProjectFor(user, { ...repo, kind: 'automation' });
+    expect(result.status).toBe(201);
+    expect(powerOwnedBox).toHaveBeenCalledTimes(1);
+  });
+
+  it('box-wake-on-action-enabled alone takes no session or spawn on a parked box', async () => {
+    flags.wakeOnAction = true;
+    flags.placement = false;
+    state.box = box('stopped');
+    expect((await createProjectFor(user, repo)).status).toBe(409);
+    expect((await createProjectFor(user, { ...repo, kind: 'automation', spawnId: 's1' })).status).toBe(409);
     expect(powerOwnedBox).not.toHaveBeenCalled();
   });
 

@@ -9,7 +9,7 @@ const paneSend = vi.hoisted(() => async (_host: unknown, cmd: string) => (cmd ==
 vi.mock('./agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn(paneSend) }));
 vi.mock('./status', () => ({ getStatus: vi.fn(() => ({ status: 'idle' })) }));
 vi.mock('./humanActivity', () => ({ lastHumanHeartbeat: vi.fn(() => null) }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('./tmux', () => ({
   sessionName: vi.fn((u: string, p: string, r: string, w = 'main') => (w === 'main' ? `${u}-${p}-${r}` : `${u}-${p}-${w}-${r}`)),
 }));
@@ -58,12 +58,13 @@ describe('runAskNoticeTick', () => {
   });
 
   it("claims, then sends the notice as a turn of the asking chat, with the thread's metadata and no reply", async () => {
+    prisma.agentMessage.findMany.mockResolvedValue([row({ hop: 3 })]);
     expect(await runAskNoticeTick(now)).toBe(1);
     expect(updates()[0]).toEqual({ where: { id: { in: ['msg1'] }, notifiedAt: null }, data: { notifiedAt: new Date(now), notice: 'chat' } });
     expect(chat).toHaveBeenCalledTimes(1);
     const sent = chat.mock.calls[0][0];
     expect(sent).toMatchObject({ userId: 'u-ada', projectId: 'p-orch', workstream: 'main' });
-    expect(sent.text).toMatch(/^\[termag\] Your ask "Diagnose the 502s" \(thread thr1, message msg1\) finished: completed; PR https:\/\/github.com\/acme\/api\/pull\/12; publish published/);
+    expect(sent.text).toMatch(/^\[termag\] Your ask "Diagnose the 502s" \(thread thr1, message msg1, number 3\) finished: completed; PR https:\/\/github.com\/acme\/api\/pull\/12; publish published/);
     expect(vi.mocked(boolVariation).mock.calls[0][0]).toBe('ask-completion-notify-enabled');
     expect(prisma.project.findFirst.mock.calls[0][0].where).toEqual({ id: 'p-orch', userId: 'u-ada' });
   });
@@ -74,7 +75,18 @@ describe('runAskNoticeTick', () => {
       prs: [{ key: 'pr/docs', branch: 'docs', prNumber: 13, prUrl: 'https://github.com/acme/api/pull/13' }],
     } })]);
     expect(await runAskNoticeTick(now)).toBe(1);
-    expect(chat.mock.calls[0][0].text).toContain('PR https://github.com/acme/api/pull/12 and 1 more');
+    expect(chat.mock.calls[0][0].text).toContain('2 PRs https://github.com/acme/api/pull/12 https://github.com/acme/api/pull/13;');
+  });
+
+  it("says a turn termag's default could not run on Fireworks ran on Claude; a Fireworks one it ran says its model", async () => {
+    prisma.agentMessage.findMany.mockResolvedValue([row({ model: 'fireworks:accounts/fireworks/models/kimi-k3', modelIgnored: 'did not run on Fireworks', modelDefaulted: true })]);
+    expect(await runAskNoticeTick(now)).toBe(1);
+    expect(chat.mock.calls[0][0].text).toContain("finished: completed; on the box's default Claude model, as termag's default (Fireworks) could not run there;");
+    chat.mockClear();
+    prisma.agentMessage.findMany.mockResolvedValue([row({ model: 'fireworks:accounts/fireworks/models/kimi-k3', modelIgnored: null, modelDefaulted: true })]);
+    expect(await runAskNoticeTick(now)).toBe(1);
+    expect(chat.mock.calls[0][0].text).toContain('finished: completed; on fireworks:accounts/fireworks/models/kimi-k3;');
+    expect(chat.mock.calls[0][0].text).not.toContain('could not run');
   });
 
   it("keeps an automation run's notice in the inbox only", async () => {

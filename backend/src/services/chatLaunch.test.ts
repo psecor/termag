@@ -12,7 +12,17 @@ vi.mock('../db', () => ({
   },
 }));
 
+// The Fireworks path's flags and the owner's key, as the gateway's check would read them.
+const fw = vi.hoisted(() => ({ refusal: null as string | null }));
+vi.mock('./fireworksFlag', async () => {
+  const { parseFireworksModels } = await import('./fireworksGateway');
+  const models = parseFireworksModels({ default: 'accounts/fireworks/models/kimi-k3', fast: 'accounts/fireworks/models/kimi-k3', models: [{ id: 'accounts/fireworks/models/kimi-k3', label: 'Kimi K3' }] });
+  return { fireworksModelsForBox: vi.fn(async () => models), fireworksToolSearchForBox: vi.fn(async () => false) };
+});
+vi.mock('./fireworksKeyRefusal', () => ({ FIREWORKS_KEY_CODE: 'fireworks-key', fireworksKeyRefusal: vi.fn(async () => fw.refusal) }));
+
 import { chatLaunchFor } from './chatLaunch';
+import { fireworksKeyRefusal } from './fireworksKeyRefusal';
 
 const box = { ownerId: 'u1', instanceId: 'box1', capabilities: [] as string[] };
 const PINS = {
@@ -22,7 +32,7 @@ const PINS = {
   CLAUDE_DEFAULT_MODEL: 'opus',
 };
 
-beforeEach(() => { state.gatewayEnabled = true; state.asked = []; });
+beforeEach(() => { state.gatewayEnabled = true; state.asked = []; fw.refusal = null; vi.mocked(fireworksKeyRefusal).mockClear(); });
 
 describe('chatLaunchFor on the default backend', () => {
   it('launches a stored tier as itself, and no tier (or the retired "auto") on Sonnet, never without a model', async () => {
@@ -54,5 +64,33 @@ describe('chatLaunchFor on the default backend', () => {
       state.gatewayEnabled = null;
       expect(await chatLaunchFor({ backend: null, model: 'opus' }, box)).toEqual({ ok: true, launch: { model: 'opus' } });
     });
+  });
+});
+
+describe('chatLaunchFor on Fireworks', () => {
+  const fwBox = { ownerId: 'u1', instanceId: 'box1', capabilities: ['chat-backend-v1', 'fireworks-v1'] };
+  const KIMI = { backend: 'fireworks', model: 'accounts/fireworks/models/kimi-k3' } as const;
+  const NO_KEY = 'Add your Fireworks API key in termag Settings (Credentials on your boxes) to use Fireworks through the termag gateway.';
+
+  it("refuses the turn with the gateway's reason when the owner's key would be refused, so it never starts to retry", async () => {
+    fw.refusal = NO_KEY;
+    expect(await chatLaunchFor(KIMI, fwBox)).toEqual({ ok: false, status: 403, body: { error: NO_KEY, code: 'fireworks-key' } });
+    expect(fireworksKeyRefusal).toHaveBeenCalledWith('u1', 'box1');
+  });
+
+  it('launches as before when the key is fine', async () => {
+    expect(await chatLaunchFor(KIMI, fwBox)).toMatchObject({ ok: true, launch: { backend: 'fireworks', model: 'accounts/fireworks/models/kimi-k3' } });
+  });
+
+  it('never reads the key where no model call follows (a Lab resume, the model a history reports)', async () => {
+    fw.refusal = NO_KEY;
+    expect(await chatLaunchFor(KIMI, fwBox, { checkKey: false })).toMatchObject({ ok: true, launch: { backend: 'fireworks' } });
+    expect(fireworksKeyRefusal).not.toHaveBeenCalled();
+  });
+
+  it('never reads the key for another backend', async () => {
+    fw.refusal = NO_KEY;
+    expect(await chatLaunchFor({ backend: null, model: 'opus' }, fwBox)).toEqual({ ok: true, launch: { model: 'opus' } });
+    expect(fireworksKeyRefusal).not.toHaveBeenCalled();
   });
 });

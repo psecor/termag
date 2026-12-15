@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../db', () => ({
   prisma: {
     project: { findFirst: vi.fn() },
-    workstream: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(async () => []), create: vi.fn(), update: vi.fn(async () => ({})), delete: vi.fn(async () => ({})) },
+    workstream: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(async () => []), count: vi.fn(async () => 0), create: vi.fn(), update: vi.fn(async () => ({})), delete: vi.fn(async () => ({})) },
     workflow: { findMany: vi.fn(), create: vi.fn(async () => ({})) },
     automationRun: { updateMany: vi.fn(async () => ({ count: 0 })) },
   },
@@ -17,12 +17,17 @@ vi.mock('../services/agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => true),
   projectAgentCapabilities: vi.fn(() => []),
   sendForProject: vi.fn(async () => ({})),
+  // routes/workstreams.ts classifies a failed removal with `instanceof AgentTransportError`.
+  AgentTransportError: class AgentTransportError extends Error {
+    constructor(message: string) { super(message); this.name = 'AgentTransportError'; }
+  },
 }));
 vi.mock('../services/agentRuntime', () => ({
   ensureAgentSessionsAndLaunch: vi.fn(async () => 'launched'),
   stopAgentSessions: vi.fn(async () => {}),
   stopTerminalSlots: vi.fn(async () => {}),
   stopAgentPane: vi.fn(async () => {}),
+  forgetCodexPaneThread: vi.fn(async () => {}),
   resolveAgentProvider: (provider: string | null) => provider ?? 'claude',
 }));
 vi.mock('../services/chatRevoke', () => ({ revokeChats: vi.fn(async () => null) }));
@@ -62,8 +67,8 @@ describe('a workstream the desktop makes', () => {
     expect(send).toHaveBeenCalledWith({ userId: 'u1', instanceId: 'box1' }, 'git-worktree-add',
       expect.objectContaining({ worktreeName: 't3-0a1b2c3d', branch: 't3-0a1b2c3d', baseRef: 'main' }), 10_000);
     expect(vi.mocked(prisma.workflow.create).mock.calls.map(([arg]) => arg.data)).toEqual([
-      { projectId: 'p1', workstreamId: 'w1', type: 'agent', provider: 'claude-chat', backend: null, model: null },
-      { projectId: 'p1', workstreamId: 'w1', type: 'data', provider: null, backend: null, model: null },
+      { projectId: 'p1', workstreamId: 'w1', type: 'agent', provider: 'claude-chat', backend: null, model: null, effort: null },
+      { projectId: 'p1', workstreamId: 'w1', type: 'data', provider: null, backend: null, model: null, effort: null },
     ]);
     // The pair is started in the worktree: claude-chat creates the sessions and types nothing.
     expect(launch).toHaveBeenCalledTimes(1);
@@ -74,7 +79,7 @@ describe('a workstream the desktop makes', () => {
     vi.mocked(prisma.workflow.findMany).mockResolvedValue([] as never);
     await createWorkstreamFor(USER, 'p1', { name: 'fix', provider: 'claude-chat' });
     expect(vi.mocked(prisma.workflow.create).mock.calls.map(([arg]) => arg.data)).toEqual([
-      { projectId: 'p1', workstreamId: 'w1', type: 'agent', provider: 'claude-chat', backend: null, model: null },
+      { projectId: 'p1', workstreamId: 'w1', type: 'agent', provider: 'claude-chat', backend: null, model: null, effort: null },
     ]);
     expect(launch.mock.calls[0][0]).toMatchObject({ provider: 'claude-chat', workstream: 'fix' });
   });
@@ -92,5 +97,75 @@ describe('a workstream the desktop makes', () => {
     send.mockClear();
     await removeWorkstreamFor(USER, 'p1', 'w1', { force: true });
     expect(send).toHaveBeenCalledWith(expect.anything(), 'git-worktree-remove', expect.objectContaining({ branch: 't3-0a1b2c3d' }));
+  });
+
+  it('is kept while a Restart\'s continuation runs in its checkout (Bugbot and Devin, #2339)', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue({
+      id: 'w1', name: 'fix-login', branch: 'fix-login', slackChannelId: null,
+      project: PROJECT, workflows: [{ type: 'agent', provider: 'claude-chat' }],
+    } as never);
+    vi.mocked(prisma.workstream.count).mockResolvedValueOnce(1);
+    const r = await removeWorkstreamFor(USER, 'p1', 'w1', { force: true });
+    expect(r.status).toBe(409);
+    expect((r.body as { code: string }).code).toBe('has-continuation');
+    // Remove, not archive: hiding it from Files keeps it running here (Devin, #2339).
+    expect((r.body as { error: string }).error).toMatch(/remove that one first/);
+    expect(send).not.toHaveBeenCalledWith(expect.anything(), 'git-worktree-remove', expect.anything());
+    expect(prisma.workstream.delete).not.toHaveBeenCalled();
+  });
+
+  it('removes a continuation without touching git: its checkout is its source\'s', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue({
+      id: 'w3', name: 'fix-login-2', branch: 'fix-login', slackChannelId: null, askThread: null, handoffFromWorkstreamId: 'w1',
+      project: PROJECT, workflows: [{ type: 'agent', provider: 'claude-chat' }],
+    } as never);
+    vi.mocked(prisma.workstream.count).mockResolvedValueOnce(0);
+    expect((await removeWorkstreamFor(USER, 'p1', 'w3', { force: true })).status).toBe(200);
+    expect(send).not.toHaveBeenCalledWith(expect.anything(), 'git-worktree-remove', expect.anything());
+  });
+});
+
+describe('a desktop thread\'s chat in the project\'s checkout (services/threadChat.ts)', () => {
+  it('is removed without touching git: its checkout and branch are main\'s', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue({
+      id: 'w2', name: 'thread-0123456789abcdef', branch: 'main', slackChannelId: null, askThread: null,
+      project: PROJECT, workflows: [{ type: 'agent', provider: 'claude-chat' }],
+    } as never);
+    expect((await removeWorkstreamFor(USER, 'p1', 'w2', { force: true })).status).toBe(200);
+    expect(send.mock.calls.some(c => c[1] === 'git-worktree-remove')).toBe(false);
+    expect(prisma.workstream.delete).toHaveBeenCalledWith({ where: { id: 'w2' } });
+  });
+
+  it('has a name no worktree may take, termag\'s own callers included', async () => {
+    for (const system of [false, true]) {
+      const got = await createWorkstreamFor(USER, 'p1', { name: 'thread-0123456789abcdef', system });
+      expect(got.status).toBe(400);
+      expect((got.body as { error: string }).error).toMatch(/desktop threads/);
+    }
+    expect(prisma.workstream.create).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+// Devin on #2465: a Codex pane's thread record goes only once the removal went
+// through; a removal git refuses (a dirty checkout) keeps it for the next relaunch.
+describe('a Codex workstream\'s thread record on removal', () => {
+  const ROW = { id: 'w1', name: 'fix', branch: 'fix', slackChannelId: null, project: PROJECT, workflows: [{ type: 'agent', provider: 'codex' }] };
+
+  it('is forgotten after the workstream is deleted', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue(ROW as never);
+    expect((await removeWorkstreamFor(USER, 'p1', 'w1', { force: true })).status).toBe(200);
+    expect(runtime.forgetCodexPaneThread).toHaveBeenCalledWith(expect.objectContaining({ provider: 'codex', workstream: 'fix', projectName: 'sample' }));
+    expect(vi.mocked(prisma.workstream.delete).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(runtime.forgetCodexPaneThread).mock.invocationCallOrder[0]);
+  });
+
+  it('is kept when git refuses the removal', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue(ROW as never);
+    send.mockImplementation((async (_h: unknown, type: string) => { if (type === 'git-worktree-remove') throw new Error('contains modified or untracked files'); return {}; }) as never);
+    expect((await removeWorkstreamFor(USER, 'p1', 'w1', {})).status).toBe(409);
+    expect(runtime.forgetCodexPaneThread).not.toHaveBeenCalled();
+    expect(prisma.workstream.delete).not.toHaveBeenCalled();
+    send.mockImplementation((async () => ({})) as never);
   });
 });

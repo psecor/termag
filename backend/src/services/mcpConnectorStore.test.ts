@@ -28,7 +28,9 @@ const tx = {
 let updateFails = false;
 let inTransaction = false;
 // Like Postgres: a transaction whose callback throws leaves nothing behind.
+const userReads: boolean[] = [];
 const prismaMock = {
+  user: { findUnique: vi.fn(async () => { userReads.push(inTransaction); return { id: 'u1', googleEmail: 'a@b', displayName: 'A', unixUsername: 'a', defaultAgentProvider: null }; }) },
   $transaction: vi.fn(async (fn: (t: typeof tx) => unknown) => {
     inTransaction = true;
     const before = credential;
@@ -56,7 +58,7 @@ vi.mock('./mcpOAuth', async (importOriginal) => ({
   refreshTokens: (...args: unknown[]) => refreshTokens(...args),
 }));
 
-const { oauthAccessToken, updateConnectorDroppingOAuth, withOAuthLock } = await import('./mcpConnectorStore');
+const { forgetConnectorOAuth, oauthAccessToken, updateConnectorDroppingOAuth, withOAuthLock } = await import('./mcpConnectorStore');
 const { OAuthGrantError } = await import('./mcpOAuth');
 
 const CLIENT = { clientId: 'cid', issuer: 'https://as.example', registeredRedirectUri: 'https://t/cb', tokenEndpointAuthMethod: 'none' };
@@ -67,6 +69,7 @@ beforeEach(() => {
   updateFails = false;
   linkWrites.length = 0;
   lockSql.length = 0;
+  userReads.length = 0;
   vi.clearAllMocks();
 });
 
@@ -136,5 +139,14 @@ describe('updateConnectorDroppingOAuth', () => {
     updateFails = true;
     await expect(updateConnectorDroppingOAuth('u1', 'c1', { name: 'taken' })).rejects.toMatchObject({ code: 'P2002' });
     expect(credential).toBe(stored);
+  });
+});
+
+describe('forgetConnectorOAuth', () => {
+  it('reads the owner for the Slack revoke flag before taking the lock, not on a second connection inside it', async () => {
+    credential = { ciphertext: seal({ oauth: { client: CLIENT, tokens: { accessToken: 'xoxp-a', expiresAt: null } } }) };
+    await forgetConnectorOAuth({ id: 'c1', userId: 'uncached', oauthMetadata: { issuer: 'https://mcp.slack.com' } });
+    expect(userReads).toEqual([false]);
+    expect(credential).toBeNull();
   });
 });

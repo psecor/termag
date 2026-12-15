@@ -747,7 +747,7 @@ export async function usageFor(user: Express.User): Promise<RouteResult> {
     ? await prisma.hostSample.findMany({
       where: { instanceId: { in: boxRows.map(b => b.id) }, at: { gte: new Date(now - SAMPLE_HOURS * HOUR_MS) } },
       orderBy: { at: 'asc' },
-      select: { instanceId: true, at: true, memUsedPct: true, load1: true, cores: true, liveAgents: true },
+      select: { instanceId: true, at: true, memUsedPct: true, diskUsedPct: true, load1: true, cores: true, liveAgents: true },
     })
     : [];
   // The user-level budget has no box, so each ready box adds its own hints,
@@ -770,7 +770,8 @@ export async function usageFor(user: Express.User): Promise<RouteResult> {
       heat: heat.unknown ? 'unknown' : heat.hot.length ? 'hot' : heat.warm.length ? 'warm' : 'ok',
       heatReasons: [...heat.hot, ...heat.warm],
       samples: samples.filter(s => s.instanceId === b.id).map(s => ({
-        at: s.at, memUsedPct: s.memUsedPct, liveAgents: s.liveAgents,
+        // diskUsedPct too, so a box that fills its root is a line here, not only today's reading.
+        at: s.at, memUsedPct: s.memUsedPct, diskUsedPct: s.diskUsedPct, liveAgents: s.liveAgents,
         loadPerCore: s.load1 !== null && s.cores ? Math.round((s.load1 / s.cores) * 100) / 100 : null,
       })),
     } };
@@ -816,19 +817,41 @@ export async function budgetFor(user: Express.User, callerInstanceId: string | n
 export async function parentsFor(user: Express.User): Promise<RouteResult> {
   const rows = await prisma.agentSpawn.findMany({
     where: { userId: user.id, retiredAt: null, childProjectId: { not: null }, parentProjectId: { not: null }, parentWorkstream: { not: null } },
-    select: { childProjectId: true, childWorkstream: true, parentProjectId: true, parentWorkstream: true },
+    select: { childProjectId: true, childWorkstream: true, childWorkstreamId: true, parentProjectId: true, parentWorkstream: true },
     orderBy: { createdAt: 'desc' },
-    // Before the cap, so a child's respawns can't crowd older children out.
-    distinct: ['childProjectId', 'childWorkstream'],
+    // Before the cap, so a child's respawns can't crowd older children out. By the recorded id too: a newer
+    // spawn whose child was removed, sharing a stored name with an older one whose child lives, mustn't hide it.
+    distinct: ['childProjectId', 'childWorkstream', 'childWorkstreamId'],
     take: 1000,
   });
+  // A spawn that recorded its child by id nests that row only, as the Agents panel reads it (chatAgents.ts
+  // childOf): one whose child is gone nests nothing, never a later session that took the name.
+  const ids = rows.flatMap(r => r.childWorkstreamId ? [r.childWorkstreamId] : []);
+  const live = ids.length
+    ? new Map((await prisma.workstream.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })).map(w => [w.id, w.name]))
+    : new Map<string, string>();
   const seen = new Set<string>();
   const links = [];
   for (const r of rows) {
-    const key = `${r.childProjectId}|${r.childWorkstream}`;
+    const workstream = r.childWorkstreamId ? live.get(r.childWorkstreamId) : r.childWorkstream;
+    if (!workstream) continue;
+    const key = `${r.childProjectId}|${workstream}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    links.push({ projectId: r.childProjectId!, workstream: r.childWorkstream, parentProjectId: r.parentProjectId!, parentWorkstream: r.parentWorkstream! });
+    links.push({ projectId: r.childProjectId!, workstream, parentProjectId: r.parentProjectId!, parentWorkstream: r.parentWorkstream! });
+  }
+  // A Restart's continuation (Workstream.handoffFrom) nests under the session it continues, in the same project.
+  const continued = await prisma.workstream.findMany({
+    where: { archived: false, handoffFromWorkstreamId: { not: null }, project: { userId: user.id } },
+    select: { projectId: true, name: true, handoffFrom: { select: { name: true } } },
+    orderBy: { createdAt: 'desc' },
+    take: 1000,
+  });
+  for (const w of continued) {
+    const key = `${w.projectId}|${w.name}`;
+    if (!w.handoffFrom || seen.has(key)) continue;
+    seen.add(key);
+    links.push({ projectId: w.projectId, workstream: w.name, parentProjectId: w.projectId, parentWorkstream: w.handoffFrom.name });
   }
   return { status: 200, body: { links } };
 }

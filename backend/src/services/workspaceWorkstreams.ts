@@ -8,7 +8,7 @@
  * only once the tree exists, and removed only once it is gone.
  */
 
-import { sendForProject } from './agentRegistry';
+import { AgentTransportError, sendForProject } from './agentRegistry';
 import { repoSlug } from './projectRepos';
 import { workspaceRoot, writeGuide } from './workspaceSetup';
 
@@ -127,8 +127,15 @@ export async function buildWorkstreamTree(
       const added = repo.name === pr?.repoName
         ? await sendForProject(host, 'git-worktree-add-pr', {
           ...common, number: pr.number, sameRepo: pr.sameRepo, headOid: pr.headOid,
-        }, PR_CHECKOUT_TIMEOUT_MS) as { existing?: unknown } | undefined
-        : await sendForProject(host, 'git-worktree-add', { ...common, baseRef, initRepo: false }, 30_000) as { existing?: unknown } | undefined;
+        }, PR_CHECKOUT_TIMEOUT_MS) as { existing?: unknown; recovered?: unknown } | undefined
+        : await sendForProject(host, 'git-worktree-add', { ...common, baseRef, initRepo: false }, 30_000) as { existing?: unknown; recovered?: unknown } | undefined;
+      // A stale registration or a leftover branch was cleared, or a killed
+      // add's partial checkout removed, before this repository's add went
+      // through (agent/git-worktree-add.js). The box logs it; keep it beside
+      // the request too. The reply's shape is unchanged.
+      if (added && Array.isArray(added.recovered) && added.recovered.length > 0) {
+        console.log(`[WORKSPACES] ${project.name}/${wsName}/${repo.name}: git worktree add recovered (${added.recovered.join(', ')})`);
+      }
       if (added?.existing !== true) made.push(repo.name);
     } catch (err) {
       await undoWorkstreamTree(project, made, wsName, branch, keep);
@@ -152,14 +159,16 @@ export async function buildWorkstreamTree(
  * a worktree whose directory is not there counts as gone. Files at the root
  * outside every repository refuse too, since removing the root deletes them.
  */
-async function removalRefusal(project: WorkspaceProject, wsName: string, repos: ReadonlyArray<WorkspaceRepo>): Promise<string | null> {
+async function removalRefusal(project: WorkspaceProject, wsName: string, repos: ReadonlyArray<WorkspaceRepo>): Promise<{ error: string; transient?: boolean } | null> {
   const host = hostOf(project);
   const wsRoot = workspaceRoot(project, wsName);
   let state: { exists?: boolean; present?: unknown; leftovers?: unknown };
   try {
     state = await sendForProject(host, 'workspace-root-state', { wsRoot, repos: repos.map(r => r.name) }, 10_000) as typeof state;
   } catch (err) {
-    return `The workstream could not be checked: ${(err as Error).message}. Try again, or remove with force.`;
+    // A box that did not answer is retried, not counted (runRetire.ts); one that answered with an error will not clear
+    // by itself and is counted.
+    return { error: `The workstream could not be checked: ${(err as Error).message}. Try again, or remove with force.`, transient: err instanceof AgentTransportError };
   }
   if (state?.exists !== true) return null;
   const present = new Set(Array.isArray(state.present) ? state.present : []);
@@ -178,7 +187,7 @@ async function removalRefusal(project: WorkspaceProject, wsName: string, repos: 
   if (dirty.length > 0) reasons.push(`These repositories have uncommitted changes: ${dirty.join(', ')}.`);
   if (unknown.length > 0) reasons.push(`These repositories could not be checked: ${unknown.join(', ')}.`);
   if (leftovers.length > 0) reasons.push(`The workstream folder also holds ${leftovers.join(', ')}, which removing it would delete.`);
-  return reasons.length > 0 ? `${reasons.join(' ')} Commit or move them, or remove with force.` : null;
+  return reasons.length > 0 ? { error: `${reasons.join(' ')} Commit or move them, or remove with force.` } : null;
 }
 
 /**
@@ -192,10 +201,10 @@ export async function removeWorkstreamTree(
   repos: ReadonlyArray<WorkspaceRepo>,
   ws: { name: string; branch: string },
   opts: { force: boolean; keepBranch?: boolean },
-): Promise<{ ok: true; warnings: string[] } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; warnings: string[] } | { ok: false; status: number; error: string; transient?: boolean }> {
   if (!opts.force) {
     const refusal = await removalRefusal(project, ws.name, repos);
-    if (refusal) return { ok: false, status: 409, error: refusal };
+    if (refusal) return { ok: false, status: 409, error: refusal.error, transient: refusal.transient };
   }
   const host = hostOf(project);
   const root = workspaceRoot(project);
@@ -209,13 +218,16 @@ export async function removeWorkstreamTree(
       // A repository added since, still cloning or failed, may have no checkout to ask; the root's removal
       // below still refuses, without force, to delete a worktree of it that is there.
       if (repo.setupStatus && repo.setupStatus !== 'ready') continue;
-      return { ok: false, status: 409, error: `${repo.name}: git worktree remove failed: ${(err as Error).message}` };
+      // A transport failure may not have touched the tree: retried, not counted; git's refusal of a repo is counted.
+      return { ok: false, status: 409, error: `${repo.name}: git worktree remove failed: ${(err as Error).message}`, transient: err instanceof AgentTransportError };
     }
   }
   try {
     await sendForProject(host, 'workspace-root-remove', { wsRoot, force: opts.force });
   } catch (err) {
-    return { ok: false, status: 409, error: `the workstream root could not be removed: ${(err as Error).message}` };
+    // A box that did not answer is retried, not counted (runRetire.ts). The agent's own refusal ("still holds …", a
+    // permission error) will not clear by itself: counting it is what stops the sweep asking every tick (Bugbot, #2622).
+    return { ok: false, status: 409, error: `the workstream root could not be removed: ${(err as Error).message}`, transient: err instanceof AgentTransportError };
   }
   return { ok: true, warnings };
 }

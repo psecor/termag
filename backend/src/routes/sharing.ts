@@ -6,6 +6,7 @@ import { requireAuth } from '../middleware/auth';
 import { boxSharingEnabled, SHARING_DISABLED_CODE } from '../services/boxSharingFlag';
 import { recordProductEvent } from '../services/productEvents';
 import { notifyShareChange } from '../services/statusAudience';
+import { asyncHandler } from '../middleware/errors';
 
 /**
  * The 403 for a new share while box-sharing-enabled is off for the caller.
@@ -207,13 +208,13 @@ export function sharingRouter(): Router {
   };
 
   // Mount routes
-  router.post('/projects/:id/invite', requireAuth, invite);
-  router.get('/invites', requireAuth, listInvites);
-  router.post('/invites/:id/accept', requireAuth, acceptInvite);
-  router.post('/invites/:id/decline', requireAuth, declineInvite);
-  router.get('/projects/:id/shares', requireAuth, listShares);
-  router.delete('/projects/:id/shares/:shareId', requireAuth, revokeShare);
-  router.delete('/projects/:id/leave', requireAuth, leaveProject);
+  router.post('/projects/:id/invite', requireAuth, asyncHandler(invite));
+  router.get('/invites', requireAuth, asyncHandler(listInvites));
+  router.post('/invites/:id/accept', requireAuth, asyncHandler(acceptInvite));
+  router.post('/invites/:id/decline', requireAuth, asyncHandler(declineInvite));
+  router.get('/projects/:id/shares', requireAuth, asyncHandler(listShares));
+  router.delete('/projects/:id/shares/:shareId', requireAuth, asyncHandler(revokeShare));
+  router.delete('/projects/:id/leave', requireAuth, asyncHandler(leaveProject));
 
   return router;
 }

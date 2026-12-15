@@ -10,10 +10,25 @@ const state = vi.hoisted(() => ({
   enabled: true,
   configured: true,
   callerOk: true,
+  optedIn: false,
 }));
 
-vi.mock('./agentTokens', () => ({ validateAgentToken: async (t: string) => state.tokens.get(t) ?? null }));
-vi.mock('../db', () => ({ prisma: { user: { findUnique: async () => ({ claudeGatewayEnabled: state.enabled }) } } }));
+// The source binding has its own tests (services/boxSourceBinding.test.ts, routes/gatewayCheck.test.ts).
+vi.mock('../services/boxSourceBinding', () => ({ bindGatewayAllow: async () => ({ ok: true }) }));
+vi.mock('./agentTokens', () => ({
+  checkAgentToken: async (t: string) => { const v = state.tokens.get(t); return v ? { ok: true, value: v } : { ok: false, cause: 'unknown-token' }; },
+}));
+vi.mock('../db', () => ({
+  prisma: { user: {
+    async findUnique({ where }: { where: { id: string } }) {
+      if (where.id !== 'owner1') return null;
+      return { claudeGatewayEnabled: state.enabled, earlyAccess: state.optedIn ? ['chat-codex-enabled'] : [], earlyAccessOff: [] };
+    },
+  } },
+}));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
+  boolVariation: async (key: string, user: { earlyAccess?: string[] }) => user.earlyAccess?.includes(key) ?? false,
+}));
 vi.mock('../services/claudeGateway', () => ({ getClaudeGatewayConfig: () => (state.configured ? {} : null) }));
 vi.mock('../services/callerIdentity', () => ({
   verifyCallerProof: async (h: Record<string, string>) => (state.callerOk && h['x-termag-caller-authorization'] ? 'arn:gateway' : null),
@@ -50,20 +65,32 @@ beforeEach(() => {
   state.enabled = true;
   state.configured = true;
   state.callerOk = true;
+  state.optedIn = false;
   logs.length = 0;
 });
 
 // What Envoy's ext_authz sends for a Bedrock call: its path and Authorization,
 // and the caller proof (the Lua filter).
-function check(opts: { auth?: string; proof?: boolean } = {}) {
+function check(opts: { auth?: string; proof?: boolean; path?: string } = {}) {
   const headers: Record<string, string> = {};
   if (opts.proof !== false) headers['x-termag-caller-authorization'] = 'AWS4-HMAC-SHA256 Credential=x';
   if (opts.auth) headers.authorization = opts.auth;
-  return fetch(`${base}${MODEL}`, { method: 'POST', headers });
+  return fetch(`${base}${opts.path ?? MODEL}`, { method: 'POST', headers });
 }
 const bearer = (t: string) => `Bearer ${t}`;
 
 describe('the Claude gateway check (ext_authz)', () => {
+  it('uses the latest Codex preview choice even while the box token has a cached allow', async () => {
+    const auth = bearer(BOX_TOKEN);
+    expect((await check({ auth })).status).toBe(200);
+    const request = { auth, path: '/openai/v1/responses' };
+    expect((await check(request)).status).toBe(403);
+    state.optedIn = true;
+    expect((await check(request)).status).toBe(200);
+    state.optedIn = false;
+    expect((await check(request)).status).toBe(403);
+  });
+
   it("answers 200 with the box's identity for a managed box with the gateway on", async () => {
     const res = await check({ auth: bearer(BOX_TOKEN) });
     expect(res.status).toBe(200);

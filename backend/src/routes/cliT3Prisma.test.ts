@@ -22,7 +22,7 @@ vi.mock('../db', () => ({
 const listProjects = vi.fn();
 vi.mock('../services/cliStorePrisma', () => ({ prismaCliStore: { listProjects: (id: string) => listProjects(id) } }));
 vi.mock('../services/agentRegistry', () => ({ instanceAgentTransport: () => null, sendToInstanceAgent: async () => null }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: async () => false }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: async () => false }));
 
 const { createPrismaCliT3 } = await import('./cliT3Prisma');
 const { TunnelError } = await import('../services/agentTunnels');

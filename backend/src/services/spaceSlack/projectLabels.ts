@@ -5,7 +5,7 @@
  * (projectKind.ts, inProjectLists). "space orchestrator for <space>".
  */
 import { prisma } from '../../db';
-import { LISTED_PROJECT_KINDS, projectKindTraits } from '../projectKind';
+import { LISTED_PROJECT_KINDS } from '../projectKind';
 
 export function orchestratorLabel(spaceName: string | null | undefined): string {
   return spaceName ? `space orchestrator for ${spaceName}` : 'space orchestrator';
@@ -13,14 +13,16 @@ export function orchestratorLabel(spaceName: string | null | undefined): string 
 
 /** Each managed project's label, by project id; normal projects have none. */
 export async function managedProjectLabels(projects: ReadonlyArray<{ id: string; kind?: string | null }>): Promise<Map<string, string>> {
-  const managed = projects.filter(p => !projectKindTraits(p.kind).inProjectLists).map(p => p.id);
-  if (managed.length === 0) return new Map();
+  const labels = new Map(projects.filter(p => p.kind === 'automation-checkout').map(p => [p.id, 'automation run checkout']));
+  const managed = projects.filter(p => p.kind === 'space-orchestrator').map(p => p.id);
+  if (managed.length === 0) return labels;
   const rows = await prisma.spaceSlack.findMany({
     where: { projectId: { in: managed } },
     select: { projectId: true, space: { select: { name: true } } },
   });
   const spaceOf = new Map(rows.map(r => [r.projectId, r.space.name]));
-  return new Map(managed.map(id => [id, orchestratorLabel(spaceOf.get(id))]));
+  for (const id of managed) labels.set(id, orchestratorLabel(spaceOf.get(id)));
+  return labels;
 }
 
 /**

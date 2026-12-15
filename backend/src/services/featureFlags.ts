@@ -17,7 +17,7 @@
 //
 // Functional singleton like the other services: module state, plain exports.
 
-import type { BoolFlagKey, JsonFlagKey, NumberFlagKey, StringFlagKey } from '../flags';
+import { FLAG_REGISTRY, isOptInFlag, type BoolFlagKey, type JsonFlagKey, type NumberFlagKey, type StringFlagKey } from '../flags';
 import { currentSurface } from './requestSurface';
 
 export type FlagValues = Record<string, unknown>;
@@ -31,6 +31,11 @@ export interface FlagUser {
   displayName: string;
   unixUsername: string;
   defaultAgentProvider: string;
+  // Try early: the opt-in flags this person switched on, and off, for
+  // themselves (users.earlyAccess / earlyAccessOff). Absent on a user loaded
+  // without them, which carries no opt-ins.
+  earlyAccess?: readonly string[] | null;
+  earlyAccessOff?: readonly string[] | null;
 }
 
 export interface FlagBox {
@@ -91,15 +96,13 @@ export async function closeFeatureFlags(): Promise<void> {
  * key to a boolean, which is why every caller passes the safe value rather
  * than the wanted one.
  */
-export async function boolVariation(key: BoolFlagKey, _user: FlagUser, fallback: boolean, _box?: FlagBox | null): Promise<boolean> {
-  const v = values[key];
-  return typeof v === 'boolean' ? v : fallback;
+export async function boolVariation(key: BoolFlagKey, user: FlagUser, fallback: boolean, _box?: FlagBox | null): Promise<boolean> {
+  return served(key, earlyAccessAttributes(user), fallback).value;
 }
 
 /** boolVariation for a context no user is behind (the warm pool's), same fallback rules. */
-export async function boolVariationForContext(key: BoolFlagKey, _context: FlagContext, fallback: boolean): Promise<boolean> {
-  const v = values[key];
-  return typeof v === 'boolean' ? v : fallback;
+export async function boolVariationForContext(key: BoolFlagKey, context: FlagContext, fallback: boolean): Promise<boolean> {
+  return served(key, contextOptIns(context), fallback).value;
 }
 
 /** A number flag for a context no user is behind (or one buildFlagContext made): a configured number, else the fallback. */
@@ -135,9 +138,10 @@ export function buildFlagContext(user: FlagUser, box?: FlagBox | null, repo?: st
   // targeting source can tell the browser, the phone, the CLI and Slack apart.
   const surface = currentSurface();
   const key = [user.id, box?.id, repo].filter(Boolean).join(':');
+  const optIns = earlyAccessAttributes(user);
   return box || repo
-    ? { kind: 'multi', key, user: user.id, ...(surface && { surface }), ...(box && { box: box.id }), ...(repo && { repo }) }
-    : { kind: 'user', key: user.id, ...(surface && { surface }) };
+    ? { kind: 'multi', key, user: user.id, ...(surface && { surface }), ...optIns, ...(box && { box: box.id }), ...(repo && { repo }) }
+    : { kind: 'user', key: user.id, ...(surface && { surface }), ...optIns };
 }
 
 /** A JSON flag: any configured value is returned; the caller validates the shape. */
@@ -151,9 +155,19 @@ export async function stringVariation(key: StringFlagKey, _user: FlagUser, fallb
   return typeof v === 'string' ? v : fallback;
 }
 
-/** The configured values, for GET /api/flags. */
-export function flagsForBrowser(): FlagValues {
-  return { ...values };
+/**
+ * The values GET /api/flags serves: the configured ones, and each opt-in flag
+ * as this person's Try early lists serve it (on or off for them), so a switch
+ * reaches the browser's flag reads the same way it reaches the server's.
+ */
+export function flagsForBrowser(user?: Pick<FlagUser, 'earlyAccess' | 'earlyAccessOff'> | null): FlagValues {
+  const out: FlagValues = { ...values };
+  if (!user) return out;
+  const optIns = earlyAccessAttributes(user);
+  for (const key of [...(optIns.earlyAccess ?? []), ...(optIns.earlyAccessOff ?? [])]) {
+    out[key] = served(key as BoolFlagKey, optIns, FLAG_REGISTRY[key as BoolFlagKey].fallback as boolean).value;
+  }
+  return out;
 }
 
 /**
@@ -175,6 +189,15 @@ export async function jsonVariationOrUnknown(key: JsonFlagKey, user: FlagUser, f
  * has its values from the start, so always true.
  */
 export function flagsInitialized(): boolean {
+  return true;
+}
+
+/**
+ * Whether a flag source is wired in at all, so a flag that must be loaded
+ * before it is trusted (mcp-tool-policy) can be. TERMAG_FLAGS is read at
+ * startup, so always true: an unset key is its fallback, as everywhere.
+ */
+export function flagSourceEnabled(): boolean {
   return true;
 }
 
@@ -221,4 +244,62 @@ export function serviceSlackFlagContext(version: string | null, environment: str
     ...(teamId && { 'slack-workspace': { key: teamId, ...(workspace?.name && { name: workspace.name }), ...(orgId && { enterpriseId: orgId }) } }),
     ...(orgId && { 'slack-org': { key: orgId } }),
   } as unknown as FlagContext;
+}
+
+/** The context for a flag read on behalf of the orchestrator itself, no user behind it. The env-backed source ignores it. */
+export function serviceFlagContext(version: string | null, environment: string): FlagContext {
+  return { kind: 'service', key: 'termag-orchestrator', ...(version && { version }), environment };
+}
+
+// ── Try early ────────────────────────────────────────────────────────────────
+//
+// A flag marked optIn in src/flags.ts may be switched on, or off, by a person
+// for themselves (routes/tryEarly.ts, users.earlyAccess / earlyAccessOff). This
+// source applies their choice itself: an opt-in flag a person switched off is
+// off for them, one they switched on is on, and otherwise TERMAG_FLAGS (or the
+// fallback) decides, as for every flag. A flag not marked optIn ignores the lists.
+
+type OptIns = { earlyAccess?: string[]; earlyAccessOff?: string[] };
+
+/**
+ * A person's opt-ins as a flag read carries them: `earlyAccess` and
+ * `earlyAccessOff`, each only the flags marked optIn in src/flags.ts, once
+ * each, and left out when empty.
+ */
+export function earlyAccessAttributes(user: Pick<FlagUser, 'earlyAccess' | 'earlyAccessOff'>): OptIns {
+  const keep = (list: readonly string[] | null | undefined) => [...new Set((list ?? []).filter(isOptInFlag))];
+  const on = keep(user.earlyAccess);
+  const off = keep(user.earlyAccessOff);
+  return { ...(on.length && { earlyAccess: on }), ...(off.length && { earlyAccessOff: off }) };
+}
+
+/** The same two lists for /auth/me, always present (empty when there are none). */
+export function tryEarlyPayload(user: Pick<FlagUser, 'earlyAccess' | 'earlyAccessOff'>): { earlyAccess: string[]; earlyAccessOff: string[] } {
+  const a = earlyAccessAttributes(user);
+  return { earlyAccess: a.earlyAccess ?? [], earlyAccessOff: a.earlyAccessOff ?? [] };
+}
+
+function contextOptIns(context: FlagContext): OptIns {
+  const list = (v: unknown) => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+  return earlyAccessAttributes({ earlyAccess: list(context.earlyAccess), earlyAccessOff: list(context.earlyAccessOff) });
+}
+
+/**
+ * A boolean flag's value and why, in the reasons a targeting source gives:
+ * RULE_MATCH when the person's opt-in decided it, FALLTHROUGH when
+ * TERMAG_FLAGS (or the fallback) did.
+ */
+function served(key: BoolFlagKey, optIns: OptIns, fallback: boolean): { value: boolean; reason: string } {
+  if (isOptInFlag(key)) {
+    if (optIns.earlyAccessOff?.includes(key)) return { value: false, reason: 'RULE_MATCH' };
+    if (optIns.earlyAccess?.includes(key)) return { value: true, reason: 'RULE_MATCH' };
+  }
+  const v = values[key];
+  return { value: typeof v === 'boolean' ? v : fallback, reason: 'FALLTHROUGH' };
+}
+
+/** Each of `keys` as it is served in `context` (buildFlagContext with the lists to try), with its reason. Never null here. */
+export async function boolFlagStates(context: FlagContext, keys: readonly BoolFlagKey[]): Promise<Map<BoolFlagKey, { value: boolean; reason: string }> | null> {
+  const optIns = contextOptIns(context);
+  return new Map(keys.map(key => [key, served(key, optIns, FLAG_REGISTRY[key].fallback as boolean)]));
 }

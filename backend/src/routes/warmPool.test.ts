@@ -9,7 +9,7 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
  */
 
 const flag = vi.hoisted(() => ({ defaultSize: 'medium', poolSize: 5, poolSizes: null as unknown }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   numberVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: number) => flag.poolSize ?? fallback),
   stringVariationForContext: vi.fn(async (key: string, _ctx: unknown, fallback: string) => (key === 'box-default-size' ? flag.defaultSize : fallback)),
   jsonVariationForContext: vi.fn(async (key: string, _ctx: unknown, fallback: unknown) => (key === 'box-warm-pool-sizes' ? flag.poolSizes : fallback)),

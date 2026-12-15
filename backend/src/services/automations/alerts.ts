@@ -20,9 +20,10 @@
  * is behind automation-alerts-enabled, read for the owner and the box; off,
  * the pause itself still happens and nothing is sent.
  */
+import { runTimezone } from './triggerStore';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../db';
-import { sessionLink, slackEscape, webBase } from '../briefing/slack';
+import { chatSessionLink, sessionLink, slackEscape, webBase } from '../briefing/slack';
 import { occurrenceLabel } from './brief';
 import { ALERT_SETTINGS_SELECT, enqueueNotices, eventData, startDelivery, type AlertSettingsSnapshot, type NewNotice } from './notices';
 import { boundedRegexTest } from './boundedRegex';
@@ -139,7 +140,7 @@ const ALERT_INCLUDE = {
   project: {
     select: {
       name: true, instanceId: true,
-      user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } },
+      user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } },
       instance: { select: { id: true, name: true, kind: true } },
     },
   },
@@ -153,14 +154,20 @@ function loadAutomation(id: string) {
 
 interface RunForAlert {
   id: string; state: string; reason: string | null; summary: string | null; trigger: string; scheduledFor: Date;
-  startedAt: Date | null; finishedAt: Date | null; prUrl: string | null; workstream: { name: string } | null;
+  startedAt: Date | null; finishedAt: Date | null; prUrl: string | null; executionProjectId: string | null;
+  workstream: { name: string } | null;
 }
 
 function links(a: AlertRow, run: RunForAlert | null): { run: string | null; automation: string | null } {
   const base = webBase();
   return {
-    run: run?.workstream ? sessionLink(base, a.projectId, run.workstream.name) : null,
-    automation: base ? `${base}/automations/${encodeURIComponent(a.projectId)}` : null,
+    // A remote run's conversation is the checkout's chat (as the run report links it), not its Lab panes.
+    run: run?.workstream
+      ? run.executionProjectId
+        ? chatSessionLink(base, run.executionProjectId, run.workstream.name)
+        : sessionLink(base, a.projectId, run.workstream.name)
+      : null,
+    automation: base ? `${base}/labs/automations/${encodeURIComponent(a.projectId)}` : null,
   };
 }
 
@@ -215,6 +222,7 @@ function webhookNotice(a: AlertRow, event: WebhookEvent, dedupeKey: string, at: 
 
 const RUN_SELECT = {
   id: true, state: true, reason: true, summary: true, trigger: true, scheduledFor: true, startedAt: true, finishedAt: true, prUrl: true,
+  executionProjectId: true,
   workstream: { select: { name: true } },
 } as const;
 
@@ -380,7 +388,7 @@ async function runSends(a: AlertRow, runId: string): Promise<NewNotice[]> {
   if (matched) {
     notices.push({
       automationId: a.id, runId: run.id, channel: 'slack', kind: 'keyword', dedupeKey: `${run.id}:keyword`,
-      payload: { target: a.alertTarget, text: keywordAlertText({ name: a.project.name, occurrence: occurrenceLabel(run.scheduledFor, a.timezone), matched, run, links: links(a, run) }) },
+      payload: { target: a.alertTarget, text: keywordAlertText({ name: a.project.name, occurrence: occurrenceLabel(run.scheduledFor, await runTimezone(a.id, run, a.timezone)), matched, run, links: links(a, run) }) },
     });
   }
   if (a.webhookHost) {
@@ -428,7 +436,7 @@ async function boxUnavailableSends(a: AlertRow, runId: string): Promise<NewNotic
     payload: {
       target: a.alertTarget,
       text: boxUnavailableText({
-        name: a.project.name, occurrence: occurrenceLabel(run.scheduledFor, a.timezone), box: a.project.instance?.name ?? null,
+        name: a.project.name, occurrence: occurrenceLabel(run.scheduledFor, await runTimezone(a.id, run, a.timezone)), box: a.project.instance?.name ?? null,
         detail: a.boxStartError, runId, wakeBox: a.wakeBox, links: links(a, null),
       }),
     },

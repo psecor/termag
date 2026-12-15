@@ -24,6 +24,7 @@ import {
 import { prisma } from '../../db';
 import { dayKey } from '../admin/range';
 import { getBoxConfig } from '../boxProvisioner';
+import { failRoot, traceSweep } from '../tracing/spans';
 
 export const RESOURCE_WINDOW_DAYS = 14;
 const REFRESH_DAYS = 3;
@@ -226,7 +227,8 @@ let firstTick: NodeJS.Timeout | null = null;
 
 export function startBillPull(intervalMs = 60 * 60 * 1000): void {
   if (billTimer) return;
-  const tick = () => billTick().catch(err => console.error('[BOX-BILL] tick failed:', err instanceof Error ? err.message : String(err)));
+  const tick = traceSweep('box-bill', () => billTick()
+    .catch(err => { failRoot(err); console.error('[BOX-BILL] tick failed:', err instanceof Error ? err.message : String(err)); }));
   // First look shortly after a leader starts, then hourly.
   firstTick = setTimeout(tick, 60_000);
   firstTick.unref?.();

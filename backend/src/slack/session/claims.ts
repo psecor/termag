@@ -217,6 +217,20 @@ export function claimThread(key: string, userId: string): string {
  * and in a DM so is the conversation a new thread would carry over. In a channel
  * thread only its owner may do that; returns the owner who may otherwise.
  */
+/** `landed`: settles once the reset's own write to the thread's row has landed (a listener that reads the row waits for it). */
+type ConversationResetListener = (key: string, landed: Promise<void>) => void | Promise<unknown>;
+const resetListeners = new Set<ConversationResetListener>();
+
+/**
+ * Hear every Clear (resetAgentConversation): a fresh session, whose space orchestrator provenance starts over
+ * (services/spaceSlack/provenancePrisma.ts). A listener's failure is logged, never the reset's. Returns the
+ * unsubscribe.
+ */
+export function onConversationReset(listener: ConversationResetListener): () => void {
+  resetListeners.add(listener);
+  return () => { resetListeners.delete(listener); };
+}
+
 export function resetAgentConversation(args: {
   channel: string; threadTs: string; userId: string; inDM: boolean;
 }): { reset: true } | { reset: false; owner: string } {
@@ -229,6 +243,16 @@ export function resetAgentConversation(args: {
   resetThreads.add(key);
   trim(resetThreads);
   store?.saveThread(args.channel, args.threadTs, { claudeSessionId: null, workingDir: null, resetAt: new Date() });
+  // Told at once, so a listener can mark the thread busy before any next message (clear.ts clearSettled), with
+  // `landed` for this reset's own write, which a listener that reads the row must wait for rather than race.
+  const landed = Promise.resolve(store?.flush(args.channel, args.threadTs)).then(() => undefined, () => undefined);
+  for (const listener of resetListeners) {
+    try {
+      Promise.resolve(listener(key, landed)).catch(err => console.warn(`[SLACK] ${key}: a reset listener failed: ${(err as Error).message}`));
+    } catch (err) {
+      console.warn(`[SLACK] ${key}: a reset listener failed: ${(err as Error).message}`);
+    }
+  }
   if (args.inDM) {
     lastInChannel.delete(args.channel);
     store?.deleteDmLast(args.channel);
@@ -299,14 +323,57 @@ export type AgentRunEntry = {
   /** Puts the thread back on "Working…", unless the turn is already finishing. */
   keepAlive: () => void;
   /** Set before an abort that is not the user's Stop, so the turn can say why. */
-  stopReason?: 'restart';
+  stopReason?: 'restart' | 'suspended';
   /** Settles once the turn has said its last word. */
   finished: Promise<void>;
   /** The space a space thread's run is for, counted against its per-space cap (session/caps.ts). */
   spaceId?: string;
 };
 
+/** The abort reason a suspension gives a plain executor turn's signal. */
+export const SUSPENDED_REASON = 'suspended';
+
+/** What a Slack turn says when a suspension ends it. */
+export const SUSPENDED_NOTE = 'Your termag access is suspended.';
+
 export const agentRuns = new Map<string, AgentRunEntry>();
+
+/**
+ * Plain executor turns (a DM or @mention without the agent path), by Slack
+ * user: each holds the controller that ends its `claude` child. Not in
+ * agentRuns, which are threads' agent sessions.
+ */
+const plainRuns = new Map<string, Set<AbortController>>();
+
+/** Records a plain executor turn for the Slack user until the returned function is called. */
+export function trackPlainRun(slackUserId: string, controller: AbortController): () => void {
+  let set = plainRuns.get(slackUserId);
+  if (!set) plainRuns.set(slackUserId, set = new Set());
+  set.add(controller);
+  return () => {
+    set.delete(controller);
+    if (set.size === 0 && plainRuns.get(slackUserId) === set) plainRuns.delete(slackUserId);
+  };
+}
+
+/** The Slack users with a run in flight here, agent session or plain. */
+export function activeSlackRunUsers(): string[] {
+  return [...new Set([...[...agentRuns.values()].map(r => r.userId), ...plainRuns.keys()])];
+}
+
+/** Ends every run in flight here for these Slack users (a suspension, services/suspendListener.ts); returns how many. */
+export function abortSlackRunsFor(slackUserIds: readonly string[]): number {
+  const ids = new Set(slackUserIds);
+  let n = 0;
+  for (const run of agentRuns.values()) {
+    if (!ids.has(run.userId)) continue;
+    run.stopReason = 'suspended';
+    run.controller.abort();
+    n++;
+  }
+  for (const id of ids) for (const c of plainRuns.get(id) ?? []) { c.abort(SUSPENDED_REASON); n++; }
+  return n;
+}
 
 /**
  * False from the moment this process starts letting go of the Slack connection

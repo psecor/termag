@@ -38,6 +38,15 @@ describe('boolVariation', () => {
     expect(await boolVariation('box-auto-update-enabled', user, false)).toBe(false);
     expect(flagsForBrowser()).toEqual({ 'warm-pool-enabled': true, 'box-auto-update-enabled': 'yes' });
   });
+
+  it('serves the browser each opt-in flag as the person\'s Try early lists set it, over TERMAG_FLAGS', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await initFeatureFlags({ TERMAG_FLAGS: '{"warm-pool-enabled": true, "chat-file-attachments-enabled": true}' });
+    const lists = { earlyAccess: ['chat-codex-enabled', 'warm-pool-enabled'], earlyAccessOff: ['chat-file-attachments-enabled'] };
+    // warm-pool-enabled is no opt-in flag, so the list can't turn it on or off: TERMAG_FLAGS's value stands.
+    expect(flagsForBrowser(lists)).toEqual({ 'warm-pool-enabled': true, 'chat-codex-enabled': true, 'chat-file-attachments-enabled': false });
+    expect(flagsForBrowser(null)).toEqual({ 'warm-pool-enabled': true, 'chat-file-attachments-enabled': true });
+  });
 });
 
 describe('the other variations', () => {

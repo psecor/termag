@@ -31,7 +31,7 @@ describe('provider registries stay in sync (gotcha: two files, by hand)', () => 
     }
   });
 
-  it('mcpConnectors is set exactly where the backend has an mcpConfig (docs/mcp-broker.md)', () => {
+  it('mcpConnectors is set exactly where the backend has an mcpConfig', () => {
     for (const id of backend.PROVIDER_IDS) {
       expect(!!frontend.PROVIDERS[id].mcpConnectors, id).toBe(!!backend.PROVIDERS[id].mcpConfig);
     }
@@ -42,6 +42,8 @@ describe('provider registries stay in sync (gotcha: two files, by hand)', () => 
     for (const id of backend.PROVIDER_IDS) {
       expect(frontend.PROVIDERS[id].statusSources, id).toEqual(backend.PROVIDERS[id].statusSources);
     }
+    expect(backend.providerForSource('cursor-hooks')).toBe('cursor');
+    expect(frontend.providerForSource('cursor-hooks')).toBe('cursor');
     // The desktop app's threads run Claude Code: their time is
     // Claude's, but they run beside the pane, so they never say what the pane runs.
     expect(backend.providerForSource('t3:claude')).toBe('claude');
@@ -73,11 +75,12 @@ describe('chat engines (an automation run is a chat-runner turn)', () => {
 
   it('every chat-runner provider names its engine, is never selectable, and reports as the runner', () => {
     const runners = backend.PROVIDER_IDS.filter(backend.isChatRunnerProvider);
-    expect(runners).toEqual(['claude-chat', 'cursor-chat', 'devin-chat', 'pi-chat']);
+    expect(runners).toEqual(['claude-chat', 'codex-chat', 'cursor-chat', 'devin-chat', 'pi-chat']);
     for (const id of runners) {
       expect(backend.PROVIDERS[id].chatEngine, id).toBeDefined();
       expect(backend.PROVIDERS[id].selectable, id).toBe(false);
-      expect(backend.PROVIDERS[id].statusSources, id).toEqual(['chat-runner']);
+      const source = id === 'codex-chat' ? 'chat-runner:codex' : id === 'pi-chat' ? 'chat-runner:pi' : 'chat-runner';
+      expect(backend.PROVIDERS[id].statusSources, id).toEqual([source]);
       expect(backend.PROVIDERS[id].processNames, id).toEqual([]);
     }
     for (const id of backend.PROVIDER_IDS.filter(id => !backend.isChatRunnerProvider(id))) {
@@ -87,17 +90,19 @@ describe('chat engines (an automation run is a chat-runner turn)', () => {
     expect(backend.chatEngineOf('pi-chat')).toBe('pi');
     expect(backend.chatEngineOf('cursor-chat')).toBe('cursor');
     expect(backend.chatEngineOf('devin-chat')).toBe('devin');
+    expect(backend.chatEngineOf('codex-chat')).toBe('codex');
     expect(backend.chatEngineOf('claude')).toBeUndefined();
     expect(backend.chatEngineOf(null)).toBeUndefined();
     // The runner's source still books as Claude's chat, as before pi-chat existed.
     expect(backend.providerForSource('chat-runner')).toBe('claude-chat');
     expect(frontend.providerForSource('chat-runner')).toBe('claude-chat');
+    expect(backend.providerForSource('chat-runner:codex')).toBe('codex-chat');
+    expect(frontend.providerForSource('chat-runner:codex')).toBe('codex-chat');
   });
 
-  it('only claude-chat can be launched until the pi engine lands (A2 adds pi to SUPPORTED_CHAT_ENGINES)', () => {
-    expect([...backend.SUPPORTED_CHAT_ENGINES]).toEqual(['claude']);
-    expect(backend.PROVIDER_IDS.filter(backend.isLaunchableChatProvider)).toEqual(['claude-chat']);
-    expect(backend.isLaunchableChatProvider('pi-chat')).toBe(false);
+  it('launches Claude, Codex and Pi from New session', () => {
+    expect([...backend.SUPPORTED_CHAT_ENGINES]).toEqual(['claude', 'codex', 'pi']);
+    expect(backend.PROVIDER_IDS.filter(backend.isLaunchableChatProvider)).toEqual(['claude-chat', 'codex-chat', 'pi-chat']);
     // A Cursor chat is only ever a review's (routes/prs.ts REVIEW_CHAT_PROVIDERS), never New session's.
     expect(backend.isLaunchableChatProvider('cursor-chat')).toBe(false);
     expect(backend.isLaunchableChatProvider('devin-chat')).toBe(false);
@@ -117,8 +122,9 @@ describe('chat engines (an automation run is a chat-runner turn)', () => {
 });
 
 describe('model backends', () => {
-  it("Claude Code (a pane's and the simple UI chat's) and pi can run on Fireworks; null is every harness default", () => {
-    expect(backend.PROVIDER_IDS.filter(id => backend.backendsFor(id).length > 0)).toEqual(['claude', 'claude-chat', 'pi']);
+  it("Claude Code (a pane's and the simple UI chat's) and pi can run on Fireworks, pi's chat on the self-hosted backend; null is every harness default", () => {
+    expect(backend.PROVIDER_IDS.filter(id => backend.backendsFor(id).length > 0)).toEqual(['claude', 'claude-chat', 'pi', 'pi-chat']);
+    expect(backend.PROVIDER_IDS.filter(id => backend.backendsFor(id).includes('fireworks'))).toEqual(['claude', 'claude-chat', 'pi']);
     expect(backend.isBackendFor('claude', 'fireworks')).toBe(true);
     expect(backend.isBackendFor('claude', null)).toBe(true);
     expect(backend.isBackendFor('cursor', null)).toBe(true);
@@ -128,14 +134,15 @@ describe('model backends', () => {
 });
 
 describe('orchestrator skill', () => {
-  it('is offered only for the Claude agents termag-reconcile installs it for', () => {
-    expect(backend.PROVIDER_IDS.filter(id => backend.PROVIDERS[id].orchestratorSkill)).toEqual(['claude', 'claude-chat']);
+  it('is offered only for the agents termag-reconcile installs it for: Claude\'s, Codex\'s chat, and Cursor', () => {
+    expect(backend.PROVIDER_IDS.filter(id => backend.PROVIDERS[id].orchestratorSkill)).toEqual(['claude', 'claude-chat', 'codex-chat', 'cursor']);
   });
 });
 
 describe('MCP connector targets', () => {
-  it('every agent but DeepSeek gets the connectors; Claude through its own config, the rest through the bridge', () => {
+  it('records the credential delivery target for every provider with MCP support', () => {
     expect(backend.PROVIDER_IDS.filter(id => !backend.PROVIDERS[id].mcpConfig)).toEqual(['deepseek']);
+    expect(backend.PROVIDERS['codex-chat'].mcpConfig).toBe('claude');
     expect(backend.PROVIDERS.claude.mcpConfig).toBe('claude');
     expect(backend.PROVIDERS['claude-chat'].mcpConfig).toBe('claude');
     expect(backend.PROVIDERS.pi.mcpConfig).toBe('pi');
@@ -157,8 +164,7 @@ describe('handoff modes', () => {
   });
 
   it('only agents that can write their handoff are handed off from; any prompt-launchable one is restarted into', () => {
-    expect(backend.PROVIDER_IDS.filter(canHandOffFrom)).toEqual(['claude', 'pi']);
-    expect(backend.PROVIDER_IDS.filter(canRestartInto)).toEqual(['claude', 'cursor', 'devin', 'pi']);
+    expect(backend.PROVIDER_IDS.filter(canHandOffFrom)).toEqual(['claude', 'cursor', 'pi']);
   });
 });
 

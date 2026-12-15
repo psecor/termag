@@ -16,6 +16,7 @@
  * checks; a 404 from the backend cannot. Denials are 404 (no existence leak),
  * matching the capture route.
  */
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { MAX_REVIEW_SLOTS, MAX_TERMINAL_SLOTS, reviewSessionName, reviewSessionNames, sessionName, terminalSessionName, terminalSessionNames } from './tmux';
 import type { ProjectHost } from './agentRegistry';
@@ -74,7 +75,18 @@ export interface SessionAccess {
   /** The workstream is an ask thread's chat (services/askChat.ts): its turns run in the chat runner, so it has no pane. */
   askChat: boolean;
   project: { id: string; name: string; userId: string; instanceId: string | null; ownerUsername: string; setupStatus: string };
+  /**
+   * Set only on a chat member's access (chatSessionAccess): the joined ChatMember row
+   * that let them in, and the owner's switches on it. Absent for the owner and for a project share.
+   */
+  chatMember?: ChatMemberGrant;
 }
+
+/**
+ * A joined chat member's grant: their row, the chat it is for (by id: a rename moves the name), and the owner's Can
+ * approve. A joined member's message always wakes the owner's box (2026-12-08).
+ */
+export interface ChatMemberGrant { memberId: string; workstreamId: string; canApprove: boolean }
 
 /**
  * The answer for a route that reads or drives a pane (capture, send-keys, paste, history)
@@ -129,31 +141,59 @@ export function roleSlotMax(role: string): number {
 }
 
 /**
+ * The project fields the project half reads, so a caller that has already
+ * loaded a project can pass it in and one query serves both (routes/chat.ts
+ * chatRowsFor). `workstreams` is the non-archived set, as the check reads it.
+ */
+export const ACCESS_PROJECT_SELECT = {
+  id: true, archived: true, userId: true, name: true, instanceId: true, setupStatus: true, automationHomeProjectId: true,
+  user: { select: { unixUsername: true } },
+  workstreams: { where: { archived: false }, select: { name: true, askThread: { select: { id: true } } } },
+} satisfies Prisma.ProjectSelect;
+export type AccessProjectRow = Prisma.ProjectGetPayload<{ select: typeof ACCESS_PROJECT_SELECT }>;
+
+/**
  * The project half of assertSessionAccess: owner-or-share, checked once.
  * Resolves to a function that applies the session half (role and workstream
  * allowlist, rebuilt session name) per pane, so a caller touching many panes
  * of one project (pane search) does the database lookups once. Throws the
  * same 404s; the returned function throws the same 400 / 404s.
+ *
+ * `loaded` is the project a caller already read with ACCESS_PROJECT_SELECT;
+ * passing it (including `null` for one that is not there) skips the read here.
+ * Leave it undefined to have this read the project itself.
  */
 export async function projectSessionAccess(
   requesterId: string,
   projectId: string,
+  loaded?: AccessProjectRow | null,
 ): Promise<(role: string, workstream?: string, slot?: number) => SessionAccess> {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
-    include: {
-      user: { select: { id: true, unixUsername: true } },
-      workstreams: { where: { archived: false }, select: { name: true, askThread: { select: { id: true } } } },
-    },
-  });
+  const project = loaded === undefined
+    ? await prisma.project.findUnique({
+      where: { id: projectId },
+      include: {
+        user: { select: { id: true, unixUsername: true } },
+        workstreams: { where: { archived: false }, select: { name: true, askThread: { select: { id: true } } } },
+      },
+    })
+    : loaded;
   if (!project || project.archived) throw new SessionAccessError(404, 'Project not found');
 
+  const homeId = project.automationHomeProjectId;
+  const home = homeId
+    ? await prisma.project.findFirst({ where: { id: homeId, archived: false, userId: project.userId, kind: 'automation' }, select: { id: true, instanceId: true } })
+    : null;
+  if (homeId && !home) throw new SessionAccessError(404, 'Project not found');
   const isOwner = project.userId === requesterId;
   if (!isOwner) {
     const share = await prisma.projectShare.findUnique({
-      where: { projectId_userId: { projectId: project.id, userId: requesterId } },
+      where: { projectId_userId: { projectId: homeId ?? project.id, userId: requesterId } },
     });
     if (!share) throw new SessionAccessError(404, 'Project not found');
+    // A home-project share reaches only a checkout on the home project's own box. Placement can put a run on any
+    // other box the owner owns, whose ctrl and agent panes are ordinary shells running as that owner and holding
+    // its credentials, so a sharee must not be handed them (Cursor Security on #2432).
+    if (home && home.instanceId !== project.instanceId) throw new SessionAccessError(404, 'Project not found');
   }
 
   const known = project.workstreams.length ? project.workstreams.map(w => w.name) : ['main'];
@@ -233,3 +273,4 @@ export async function terminalSessionAccess(
     throw err;
   }
 }
+

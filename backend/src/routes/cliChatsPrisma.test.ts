@@ -10,6 +10,8 @@ const db = vi.hoisted(() => ({
   boxes: [] as Array<{ id: string; userId: string; name: string; status: string; hostHome: string | null }>,
   transcripts: [] as Array<{ workstreamId: string; sessionId: string; current: boolean; createdAt: Date }>,
   projects: [] as Array<Record<string, unknown> & { id: string; userId: string }>,
+  /** Sessions as the checkout lookups read them (services/checkoutOf.ts): a Restart's continuation names its source. */
+  workstreams: [] as Array<{ id: string; projectId: string; name: string; handoffFromWorkstreamId: string | null }>,
 }));
 vi.mock('../db', () => ({
   prisma: {
@@ -27,14 +29,19 @@ vi.mock('../db', () => ({
         db.projects.filter(p => where.id.in.includes(p.id) && p.userId === where.userId),
     },
     workstream: {
+      findMany: async ({ where }: { where: { id: { in: string[] }; handoffFromWorkstreamId: { not: null } } }) =>
+        db.workstreams.filter(w => where.id.in.includes(w.id) && w.handoffFromWorkstreamId !== null),
+      findUnique: async ({ where }: { where: { id?: string; projectId_name?: { projectId: string; name: string } } }) =>
+        db.workstreams.find(w => (where.projectId_name ? w.projectId === where.projectId_name.projectId && w.name === where.projectId_name.name : w.id === where.id)) ?? null,
       // The owner's chat only: a collaborator's rename finds nothing.
       findFirst: async ({ where }: { where: { name: string; project: { id: string; userId: string } } }) =>
         where.project.userId === 'alice' && where.project.id === 'p-app' && where.name === 'main' ? { id: 'w-main' } : null,
     },
   },
 }));
+const sender = vi.hoisted(() => ({ chatSendMode: null as string | null }));
 vi.mock('./cliLifecyclePrisma', () => ({
-  fullUser: async (u: CliUser) => ({ ...u, defaultAgentProvider: 'claude' }),
+  fullUser: async (u: CliUser) => ({ ...u, defaultAgentProvider: 'claude', ...(sender.chatSendMode === null ? {} : { chatSendMode: sender.chatSendMode }) }),
 }));
 const listed = vi.hoisted(() => ({ projects: [] as unknown[], archived: [] as unknown[] }));
 vi.mock('./projects', () => ({ listProjectsFor: async () => listed.projects }));
@@ -48,15 +55,9 @@ vi.mock('./spawns', () => ({
   parentsFor: async () => ({ status: 200, body: { links: [{ projectId: 'p-app', workstream: 'feature', parentProjectId: 'p-app', parentWorkstream: 'main' }] } }),
 }));
 const history = vi.hoisted(() => ({ answer: { status: 200, body: {} as unknown }, calls: [] as unknown[][] }));
-const turns = vi.hoisted(() => ({ calls: [] as unknown[][], owner: 'alice' }));
+const turns = vi.hoisted(() => ({ calls: [] as unknown[][] }));
 vi.mock('./chat', () => ({
   chatHistoryFor: async (...args: unknown[]) => { history.calls.push(args); return history.answer; },
-  // The owner check's answer for p-app; any other project isn't the person's to see.
-  chatOwnerRefusal: async (userId: string, projectId: string) => {
-    turns.calls.push(['owner?', userId, projectId]);
-    if (projectId !== 'p-app') return { status: 404, body: { error: 'Project not found' } };
-    return userId === turns.owner ? null : { status: 403, body: { error: "Only the project's owner can continue this chat", code: 'not-owner' } };
-  },
   chatSendFor: async (...args: unknown[]) => { turns.calls.push(['send', ...args]); return { status: 202, body: { queued: 0 } }; },
   chatInterruptFor: async (...args: unknown[]) => { turns.calls.push(['interrupt', ...args]); return { status: 200, body: { interrupted: true } }; },
 }));
@@ -104,6 +105,7 @@ beforeEach(() => {
   ];
   listed.archived = [];
   db.projects = [];
+  db.workstreams = [];
   history.calls = [];
 });
 
@@ -128,6 +130,17 @@ describe('GET /api/cli/v1/chats rows', () => {
     expect(pick('p-asked|ask-1234abcdef').directory).toBe('/home/ubuntu/termag/projects/svc');
     expect(pick('p-app|main')).not.toHaveProperty('checkout');
     expect(pick('p-bob|main')).toMatchObject({ shared: true, boxId: 'box-b', box: null, directory: null, sessionId: 'sess-bob' });
+  });
+
+  it('gives a Restart\'s continuation its source\'s directory, where its turns run (Bugbot #2339)', async () => {
+    (listed.projects[0].workstreams as unknown[]).push(ws('w-feat-2', 'feature-2'));
+    db.workstreams = [
+      { id: 'w-feat', projectId: 'p-app', name: 'feature', handoffFromWorkstreamId: null },
+      { id: 'w-feat-2', projectId: 'p-app', name: 'feature-2', handoffFromWorkstreamId: 'w-feat' },
+    ];
+    const rows = await chats.list(alice, { archived: false });
+    expect(rows.find(r => r.key === 'p-app|feature-2')?.directory).toBe('/home/ubuntu/termag/projects/app/.worktrees/feature');
+    expect(rows.find(r => r.key === 'p-app|feature')?.directory).toBe('/home/ubuntu/termag/projects/app/.worktrees/feature');
   });
 
   it('leads with Claude\'s title for the session', async () => {
@@ -155,7 +168,7 @@ describe('GET /api/cli/v1/projects/:id/chat', () => {
   it('answers web\'s history for the person, with its cap', async () => {
     history.answer = { status: 200, body: { entries: [{ type: 'user' }], stored: true } };
     expect(await chats.history(alice, 'p-app', 'feature')).toEqual({ status: 200, body: { entries: [{ type: 'user' }], stored: true, entriesMax: 600 } });
-    expect(history.calls).toEqual([['alice', 'p-app', { workstream: 'feature' }]]);
+    expect(history.calls).toEqual([['alice', 'p-app', { workstream: 'feature' }, { ...alice, defaultAgentProvider: 'claude' }]]);
   });
 
   it('passes a refusal through as it is', async () => {
@@ -198,7 +211,7 @@ describe('the desktop archives, reopens and renames a chat (H2d)', () => {
 });
 
 describe("the desktop's live chat: a turn on the chat's runner (desktop-live-chat-enabled)", () => {
-  beforeEach(() => { turns.calls = []; turns.owner = 'alice'; liveChatFlag.on = false; });
+  beforeEach(() => { turns.calls = []; liveChatFlag.on = false; sender.chatSendMode = null; });
 
   it('follows the flag for the person', async () => {
     expect(await chats.liveChatEnabled(alice)).toBe(false);
@@ -206,31 +219,53 @@ describe("the desktop's live chat: a turn on the chat's runner (desktop-live-cha
     expect(await chats.liveChatEnabled(alice)).toBe(true);
   });
 
-  it("sends the owner's turn as web's send does, with the full user for the turn's flags", async () => {
+  it("sends the turn as web's send does, nothing asked first, with the full user for the turn's flags", async () => {
     const body = { workstream: 'main', text: 'hi', model: 'opus', effort: 'high' };
     expect(await chats.send(alice, 'p-app', body)).toEqual({ status: 202, body: { queued: 0 } });
     expect(turns.calls).toEqual([
-      ['owner?', 'alice', 'p-app'],
       ['send', 'alice', 'p-app', body, expect.objectContaining({ id: 'alice', defaultAgentProvider: 'claude' })],
     ]);
   });
 
-  it("stops the owner's turn as web's interrupt does", async () => {
-    expect(await chats.interrupt(alice, 'p-app', { workstream: 'main', scope: 'all' })).toEqual({ status: 200, body: { interrupted: true } });
-    expect(turns.calls).toEqual([['owner?', 'alice', 'p-app'], ['interrupt', 'alice', 'p-app', { workstream: 'main', scope: 'all' }]]);
+  it('steers or queues as the desktop says, and a steer is a steer whatever delivery is named beside it', async () => {
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'now', mode: 'steer' });
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'later', mode: 'queue' });
+    // A steer is a steer, whatever delivery a client names beside it.
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'now', mode: 'steer', delivery: 'queue' });
+    expect(turns.calls.map(c => [c[3], c[5]])).toEqual([
+      [{ workstream: 'main', text: 'now' }, undefined],
+      [{ workstream: 'main', text: 'later' }, { queue: true }],
+      [{ workstream: 'main', text: 'now' }, undefined],
+    ]);
   });
 
-  it("refuses a collaborator and another's project before anything is sent or held", async () => {
-    turns.owner = 'bob';
-    expect(await chats.send(alice, 'p-app', { text: 'hi' })).toMatchObject({ status: 403, body: { code: 'not-owner' } });
-    expect(await chats.interrupt(alice, 'p-app', {})).toMatchObject({ status: 403, body: { code: 'not-owner' } });
-    expect((await chats.send(alice, 'p-x', { text: 'hi' })).status).toBe(404);
-    expect(turns.calls.filter(c => c[0] !== 'owner?')).toEqual([]);
+  it("without a mode, follows the sender's chat-steer setting, as termag send does", async () => {
+    sender.chatSendMode = 'queue';
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'hi' });
+    sender.chatSendMode = 'steer';
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'hi' });
+    sender.chatSendMode = null;
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'hi' });
+    // A desktop that says steer steers, whatever the setting.
+    sender.chatSendMode = 'queue';
+    await chats.send(alice, 'p-app', { workstream: 'main', text: 'hi', mode: 'steer' });
+    expect(turns.calls.map(c => c[5])).toEqual([{ queue: true }, undefined, undefined, undefined]);
+  });
+
+  it('refuses a mode it does not know, and sends nothing', async () => {
+    expect(await chats.send(alice, 'p-app', { workstream: 'main', text: 'hi', mode: 'later' }))
+      .toEqual({ status: 400, body: { error: 'mode must be steer or queue', code: 'bad_mode' } });
+    expect(turns.calls).toEqual([]);
+  });
+
+  it("stops the turn as web's interrupt does", async () => {
+    expect(await chats.interrupt(alice, 'p-app', { workstream: 'main', scope: 'all' })).toEqual({ status: 200, body: { interrupted: true } });
+    expect(turns.calls).toEqual([['interrupt', 'alice', 'p-app', { workstream: 'main', scope: 'all' }]]);
   });
 
   it('reads a body that is not an object as an empty one', async () => {
     await chats.send(alice, 'p-app', ['hi']);
     await chats.interrupt(alice, 'p-app', null);
-    expect(turns.calls.filter(c => c[0] !== 'owner?').map(c => c[3])).toEqual([{}, {}]);
+    expect(turns.calls.map(c => c[3])).toEqual([{}, {}]);
   });
 });

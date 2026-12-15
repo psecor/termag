@@ -49,7 +49,10 @@ import {
 } from './agentRegistry';
 import { awsClientConfig, discoverLatestAmi, getBoxConfig, resolveBoxImage } from './boxProvisioner';
 import { type BoxImageSelection, boxImageSelectionFor, isPublished, selectionKey } from './boxImage';
-import { BOX_AUTO_UPDATE_FLAG } from './boxUpdatePolicy';
+import { BOX_AUTO_UPDATE_FLAG, BOX_ORCHESTRATOR_URL_FLAG, deliverableAgentWsUrl } from './boxUpdatePolicy';
+import { diskFullHint, diskFullText, type DiskFullInput } from './boxDiskFull';
+import { diskGrowState } from './boxDisk';
+import { latestBoxEvents } from './boxEvents';
 import { isManagedBox } from './instanceLifecycle';
 import { boolVariation } from './featureFlags';
 import { ttlMemo } from './ttlMemo';
@@ -59,6 +62,8 @@ import { traceSweep } from './tracing/spans';
 export { BOX_AUTO_UPDATE_FLAG };
 /** Announced by an agent whose `box-update` RPC starts termag-box-update.service (agent/box-update.js). */
 export const BOX_UPDATE_CAPABILITY = 'box-update-v1';
+/** Announced by an agent whose box-update RPC takes `migrate`: the run reconciles but does not pull (agent/box-update.js). */
+export const BOX_UPDATE_MIGRATE_CAPABILITY = 'box-update-migrate-v1';
 /** Between hellos, connected boxes are compared against the target this often. */
 export const BOX_UPDATE_SWEEP_MS = 30 * 60 * 1000;
 /**
@@ -178,6 +183,7 @@ export function resetBoxUpdateCache(target?: () => Promise<string | null>, selec
   lastTarget = NO_TARGET;
   pushed.clear();
   claimUpdated.clear();
+  migrationAsked.clear();
   lastSweepAt = null;
 }
 
@@ -200,6 +206,8 @@ const pushed = new Map<string, string>();
  * pushed as usual.
  */
 const claimUpdated = new Set<string>();
+/** Boxes already asked to run the URL migration by this process. */
+const migrationAsked = new Set<string>();
 
 /** A claim's update has run on this box (claimUpdate.ts). */
 export function noteClaimUpdated(instanceId: string): void {
@@ -229,22 +237,30 @@ export async function considerBoxUpdate(c: BoxUpdateCandidate, trigger: 'hello' 
     flagOn, managed, capabilities: c.capabilities, agentCommit: c.agentCommit, targetCommit,
     lastPushedTarget: pushed.get(c.instance.id) ?? null,
   });
-  if (!decision.push || !targetCommit) return decision;
+  // A box already on the target is asked once per process while the URL
+  // migration is on for it, with `migrate`: the run reconciles the checkout as
+  // it is and pulls nothing, so the box stays on the image's commit and reconcile
+  // moves a legacy termag_url. Only an agent that announces the capability is
+  // asked: an older one would run the full update and pull main.
+  const migrate = !decision.push && decision.reason === 'current' && !!targetCommit && c.capabilities.includes(BOX_UPDATE_MIGRATE_CAPABILITY) && !migrationAsked.has(c.instance.id)
+    && deliverableAgentWsUrl() !== null && await boolVariation(BOX_ORCHESTRATOR_URL_FLAG, c.user, false, box);
+  if (migrate) migrationAsked.add(c.instance.id);
+  if ((!decision.push && !migrate) || !targetCommit) return decision;
 
   pushed.set(c.instance.id, targetCommit);
-  console.log(`[BOX-UPDATE] ${c.instance.name} (${c.user.unixUsername}) runs ${short(c.agentCommit)}, a current box runs ${short(targetCommit)}; asking it to update (${trigger})`);
+  console.log(`[BOX-UPDATE] ${c.instance.name} (${c.user.unixUsername}) runs ${short(c.agentCommit)}, a current box runs ${short(targetCommit)}; asking it to ${migrate ? 'reconcile for the URL migration, without a pull' : 'update'} (${trigger})`);
   // The lifecycle sweep leaves the box up until it reports this run
   // (boxLifecycle.ts, `box-update`). Best effort: the push goes out regardless.
   await Promise.resolve()
     .then(() => prisma.instance.updateMany({ where: { id: c.instance.id }, data: { updatePushedAt: new Date() } }))
     .catch(err => console.warn(`[BOX-UPDATE] ${c.instance.name}: could not record the push: ${errMsg(err)}`));
   try {
-    const reply = await sendToInstanceAgent(c.instance.id, 'box-update', { target: targetCommit }, 15_000);
+    const reply = await sendToInstanceAgent(c.instance.id, 'box-update', migrate ? { target: targetCommit, migrate: true } : { target: targetCommit }, 15_000);
     console.log(`[BOX-UPDATE] ${c.instance.name}: ${reply?.unit ?? 'the update unit'} started`);
   } catch (err) {
     console.error(`[BOX-UPDATE] ${c.instance.name}: box-update failed; not retried before the target changes: ${errMsg(err)}`);
   }
-  return decision;
+  return migrate ? { push: true } : decision;
 }
 
 /** One pass over every connected owned box. Never throws. */
@@ -335,4 +351,128 @@ export async function boxUpdateStatus() {
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+// ── the owner's ask ───────────────────────────────────────────────────────────
+
+/**
+ * What the owner's ask adds when the box's disk is full and its agent predates
+ * the low-disk fixes (boxDiskFull.ts): that run's fetch will fail at 100%
+ * (`pull=fetch-failed`), so the answer says how to free space first. The run
+ * is still asked: the sample is up to five minutes old, and the owner may have
+ * freed some since. Empty otherwise, a current agent included (its update
+ * trims before it pulls).
+ */
+export function fullDiskWarning(
+  instance: Pick<Instance, 'name'> & Partial<Pick<Instance, 'diskUsedPct' | 'diskGiB' | 'lastUpdateOutcome' | 'lastUpdateDetail'>>,
+  agentCommitAt: Date | null,
+  diskGrow: DiskFullInput['diskGrow'] = null,
+): string {
+  const hint = diskFullHint({ ...instance, agentCommitAt, diskGrow });
+  if (!hint || hint.selfHeals) return '';
+  return `This run will likely fail: ${diskFullText(hint)}`;
+}
+
+/**
+ * fullDiskWarning with the box's grow state, as `termag box list` has it (cliStorePrisma.ts): an unfinished
+ * grow is finished at its own size, and the steps say so. Read only when there is a warning to give, and
+ * best effort: without the box_events row the warning is the one without it (Devin).
+ */
+async function fullDiskWarningFor(
+  instance: Pick<Instance, 'id' | 'name'> & Partial<Pick<Instance, 'diskUsedPct' | 'diskGiB' | 'lastUpdateOutcome' | 'lastUpdateDetail'>>,
+  agentCommitAt: Date | null,
+): Promise<string> {
+  if (!fullDiskWarning(instance, agentCommitAt)) return '';
+  let diskGrow: DiskFullInput['diskGrow'] = null;
+  try {
+    diskGrow = diskGrowState((await latestBoxEvents([instance.id], 'disk-grow')).get(instance.id), instance.diskGiB ?? null);
+  } catch (err) {
+    console.error(`[BOX-UPDATE] ${instance.name}: could not read its disk grow for the warning: ${errMsg(err)}`);
+  }
+  return fullDiskWarning(instance, agentCommitAt, diskGrow);
+}
+
+/** What `termag box update` ends in. `outdated` is 501 to the CLI, `failed` 502 (routes/cliLifecycle.ts). */
+export type OwnerUpdateStatus = 'asked' | 'current' | 'outdated' | 'skipped' | 'failed';
+export interface OwnerUpdateResult {
+  status: OwnerUpdateStatus;
+  detail: string;
+  /**
+   * On an `asked` answer for a full box whose agent predates the low-disk fixes: that the run will likely fail,
+   * and the commands that free space first (fullDiskWarning). Its own field, because `termag box update` prints
+   * its own line for `asked`, not `detail`; the CLI prints this under it (Bugbot, Devin).
+   */
+  warning?: string;
+}
+
+/**
+ * Whether the owner's ask does anything. Pure, so the table is a unit test.
+ * Like the automatic decision (boxUpdateDecision) an agent that announces the
+ * capability but no commit is asked anyway: it cannot be told from a stale
+ * one, and the script on the box is the one that knows whether there is
+ * anything to pull.
+ */
+export function ownerUpdateDecision(f: {
+  managed: boolean;
+  capabilities: readonly string[];
+  agentCommit: string | null;
+  targetCommit: string | null;
+}): { ask: true } | { ask: false; status: 'current' | 'outdated' | 'skipped'; reason: string } {
+  if (!f.managed) return { ask: false, status: 'skipped', reason: 'an external box (your own machine) updates itself' };
+  if (!f.capabilities.includes(BOX_UPDATE_CAPABILITY)) return { ask: false, status: 'outdated', reason: `the agent predates ${BOX_UPDATE_CAPABILITY}, so nothing can ask this box to update; a new box (termag box rm, then termag box create) is the way on` };
+  if (!f.targetCommit) return { ask: false, status: 'skipped', reason: 'the orchestrator does not know what a current box runs' };
+  if (f.agentCommit === f.targetCommit) return { ask: false, status: 'current', reason: `runs ${short(f.targetCommit)}, as a current box does` };
+  return { ask: true };
+}
+
+/**
+ * The owner asked for this box to update now (`termag box update`,
+ * routes/cliLifecycle.ts): whatever box-auto-update-enabled says, like a
+ * claim's update (claimUpdate.ts) — the ask is the owner's own go-ahead. The
+ * box's agent must be connected: a stopped box is started first
+ * (`termag box start`) and asked again, which the answer says. The ask is
+ * recorded on the row (ownerUpdateRequestedAt) before the RPC, so the box's
+ * own policy check (boxUpdatePolicy.ts, ownerUpdateOpensPolicy) says yes for
+ * this run whatever the flag says; the box's report clears it, unless the run
+ * deferred (boxUpdateReport.ts). Never throws.
+ */
+export async function requestOwnerBoxUpdate(
+  user: User,
+  instance: Pick<Instance, 'id' | 'name' | 'kind' | 'userId'> & Partial<Pick<Instance, 'diskUsedPct' | 'diskGiB' | 'lastUpdateOutcome' | 'lastUpdateDetail'>>,
+): Promise<OwnerUpdateResult> {
+  const agent = instanceAgentTransport(instance.id);
+  if (!agent) return { status: 'skipped', detail: `the box is not connected here; start it (\`termag box start ${instance.name}\`) and ask again` };
+  const targetCommit = await targetCommitFor(await boxImageSelectionFor(user, { id: instance.id, name: instance.name, kind: instance.kind }));
+  const decision = ownerUpdateDecision({
+    managed: isManagedBox(instance), capabilities: agent.capabilities, agentCommit: agent.agentCommit, targetCommit,
+  });
+  if (!decision.ask) return { status: decision.status, detail: decision.reason };
+  // ownerUpdateDecision asks only with a target; the guard is for the type, like considerBoxUpdate's.
+  if (!targetCommit) return { status: 'skipped', detail: 'the orchestrator does not know what a current box runs' };
+  const from = short(agent.agentCommit);
+  try {
+    // Before the RPC, and a failure fails the ask: the box's own policy check
+    // reads this stamp (boxUpdatePolicy.ts ownerUpdateOpensPolicy), so an ask
+    // that was not recorded would run into a closed gate while the owner is
+    // told it went out (Bugbot).
+    await prisma.instance.updateMany({ where: { id: instance.id }, data: { ownerUpdateRequestedAt: new Date(), updatePushedAt: new Date() } });
+  } catch (err) {
+    console.error(`[BOX-UPDATE] ${instance.name}: could not record the owner's ask: ${errMsg(err)}`);
+    return { status: 'failed', detail: `could not record the ask on the orchestrator (${errMsg(err)}); without it the box would refuse the run while ${BOX_AUTO_UPDATE_FLAG} is off. Try again` };
+  }
+  pushed.set(instance.id, targetCommit);
+  console.log(`[BOX-UPDATE] ${instance.name} (${user.unixUsername}) asked by its owner: runs ${from}, a current box runs ${short(targetCommit)}; asking it to update`);
+  try {
+    const reply = await sendToInstanceAgent(instance.id, 'box-update', { target: targetCommit }, 15_000);
+    console.log(`[BOX-UPDATE] ${instance.name}: ${reply?.unit ?? 'the update unit'} started (the owner's ask)`);
+    const warning = await fullDiskWarningFor(instance, agent.agentCommitAt);
+    return {
+      status: 'asked',
+      detail: `runs ${from}, a current box runs ${short(targetCommit)}; termag-box-update is running there now, and its tmux panes keep running${warning ? `\n\n${warning}` : ''}`,
+      ...(warning ? { warning } : {}),
+    };
+  } catch (err) {
+    console.error(`[BOX-UPDATE] ${instance.name}: the owner's box-update failed: ${errMsg(err)}`);
+    return { status: 'failed', detail: `could not start the update on the box: ${errMsg(err)}` };
+  }
 }

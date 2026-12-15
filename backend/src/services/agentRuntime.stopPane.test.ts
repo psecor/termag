@@ -7,8 +7,8 @@ const connected = { value: true };
 vi.mock('../db', () => ({ prisma: {} }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => connected.value),
-  sendForProject: vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}) => {
-    sent.push({ type, payload });
+  sendForProject: vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}, timeoutMs?: number) => {
+    sent.push({ type, payload, ...(timeoutMs ? { timeoutMs } : {}) });
     events.push(`rpc:${type}`);
     return {};
   }),
@@ -51,6 +51,7 @@ describe('stopAgentPane', () => {
   it('stops a Codex bridge before the kill', async () => {
     await stopAgentPane({ ...ctx, provider: 'codex' });
     expect(sent.map(s => s.type)).toEqual(['codex-session-stop', 'tmux-kill']);
+    expect((sent[0] as { timeoutMs?: number }).timeoutMs).toBe(15_000);
   });
 
   it('throws for a box whose agent is offline, so the caller can undo', async () => {
@@ -81,5 +82,25 @@ describe('stopAgentSessions: every review pane, every terminal slot', () => {
     await stopAgentSessions({ ...ctx, instanceId: null, provider: 'claude' });
     expect(killSession.mock.calls.map(c => (c as unknown[])[0])).toContain('ada-termag-feature-x-review-8');
     expect(killSession.mock.calls.map(c => (c as unknown[])[0])).toContain('ada-termag-feature-x-ctrl-8');
+  });
+});
+
+// Devin on #2465: the record is dropped only once a removal went through, and a park keeps it.
+describe('the Codex thread record on a stop', () => {
+  beforeEach(() => { sent.length = 0; events.length = 0; connected.value = true; });
+
+  it('stays across every stop, and goes only when the caller says the removal went through', async () => {
+    const { forgetCodexPaneThread } = await import('./agentRuntime');
+    await stopAgentSessions({ ...ctx, provider: 'codex' });
+    expect(sent.find(s => s.type === 'codex-session-stop')?.payload).toEqual({ sessionName: 'ada-termag-feature-x-agent' });
+    sent.length = 0;
+    await stopAgentPane({ ...ctx, provider: 'codex' });
+    expect(sent.find(s => s.type === 'codex-session-stop')?.payload).toEqual({ sessionName: 'ada-termag-feature-x-agent' });
+    sent.length = 0;
+    await forgetCodexPaneThread({ ...ctx, provider: 'codex' });
+    expect(sent).toEqual([{ type: 'codex-session-stop', payload: { sessionName: 'ada-termag-feature-x-agent', forgetThread: true }, timeoutMs: 15_000 }]);
+    sent.length = 0;
+    await forgetCodexPaneThread({ ...ctx, provider: 'claude' });
+    expect(sent).toEqual([]);
   });
 });

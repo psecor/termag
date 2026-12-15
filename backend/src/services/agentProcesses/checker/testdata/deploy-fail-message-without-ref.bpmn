@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: a message catch event names no message.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       attribute 'messageRef' is required
+       Invalid 'messageRef': no message with id 'null' found.
+       Cannot have a message event subscription with an empty or missing name -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_message_without_ref" targetNamespace="https://termag/processes/deploy_fail_message_without_ref">
+  <bpmn:process id="deploy_fail_message_without_ref" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" />
+    <bpmn:sequenceFlow id="f2" sourceRef="race" targetRef="got" />
+    <bpmn:sequenceFlow id="f3" sourceRef="race" targetRef="late" />
+    <bpmn:intermediateCatchEvent id="got"><bpmn:messageEventDefinition /></bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="late" name="4h"><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f4" sourceRef="got" targetRef="end" />
+    <bpmn:sequenceFlow id="f5" sourceRef="late" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

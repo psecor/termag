@@ -24,7 +24,7 @@
 import { SETUP_DISABLED_CODE, isSetupOff } from './boxSetup';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../db';
-import { WORK_PROJECT_KINDS } from './projectKind';
+import { WORK_PROJECT_KINDS, projectKindTraits } from './projectKind';
 import type { CliUser } from './cliStore';
 import type { RouteResult } from '../routes/routeResult';
 import type { CliAsk } from '../routes/cliAsk';
@@ -40,25 +40,33 @@ import { PowerRequestConflict, requestPower } from './boxPower';
 import { powerRequestError } from './boxPowerPolicy';
 import { isBoxProvisioningConfigured } from './boxProvisioner';
 import { githubTokenSource } from './credentialStore';
-import { publishBundle, publishConfigFromEnv, publishSummary, resolveTargetPr, type PublishOutcome } from './askPublish';
+import { publishBundle, publishConfigFromEnv, publishSummary, prWriteCheck, resolveTargetPr, type PublishOutcome } from './askPublish';
 import { confirmPushes, githubConfigFromEnv, pushSummary, unpushedParts } from './askPushes';
 import { repoKey } from './projectTemplates';
 import { REPLY_CHANNEL, ReplyHandoff, chunkReply } from './askReplyBus';
 import { startReplyListener, stopReplyListener } from './askReplyListener';
 import { readReply, sealReply, storeReply, sweepReplies, type SealedReply } from './askReplyStore';
 import { getTranscriptStoreConfig } from './chatTranscriptStore';
-import { askChatStoredModel, askTurnChoice, ensureAskChat, type AskChat } from './askChat';
-import { askChoiceOf, askFireworksRefusal, askModelOf, FIREWORKS_UNAVAILABLE_CODE, isFireworksAskModel, parseAskModel, resolveFireworksAskModel } from './askModel';
+import { askChatEffort, askChatStoredModel, askTurnChoice, ensureAskChat, parentChatModel, projectAskModel, type AskChat, type ParentChatModel } from './askChat';
+import { askChatDefaultBackend, askDefaultBoxFallbackNote, askDefaultFallbackNote, askDefaultLaunch, saveAskDefault, type AskDefaultFallback } from './askDefault';
+import { EFFORT_NOT_OFFERED_CODE, EFFORT_OFF_REASON, effortChoiceOn, effortsFor } from './effortChoice';
+import { askChoiceOf, askCodexRefusal, type AskModel, askFireworksRefusal, askModelOf, askVercelRefusal, CODEX_UNAVAILABLE_CODE, FIREWORKS_UNAVAILABLE_CODE, isCodexAskModel, isFireworksAskModel, isVercelAskModel, parseAskModel, resolveCodexAskModel, resolveFireworksAskModel, VERCEL_UNAVAILABLE_CODE } from './askModel';
+import { CODEX_CHAT_BACKEND, CODEX_CHAT_PROVIDER_ID, type CodexBedrockConfig } from './codexChatModel';
+import { offeredCodexBedrockFor } from './codexModelFlag';
 import { chatLaunchFor } from './chatLaunch';
-import { parseClaudeChatModel } from './claudeChatModel';
-import { ASK_MODEL_OFF_REASON, askFireworksOn, askModelChoiceOn } from './askModelFlag';
+import { parseClaudeChatModel, type ChatChoice } from './claudeChatModel';
+import { ASK_MODEL_OFF_REASON, askCodexOn, askDefaultModel, askFireworksKeyRefusal, askFireworksOn, askModelChoiceOn } from './askModelFlag';
 import { fireworksModelsForBox } from './fireworksFlag';
-import { getFireworksGatewayConfig } from './fireworksGateway';
+import { getFireworksGatewayConfig, type FireworksModels } from './fireworksGateway';
+import { vercelSelectionFor } from './vercelGateway';
 import { turnMemorySpace } from './chatSpace';
 import { askTelemetryFor } from './askTelemetry';
 import { recordProductEvent } from './productEvents';
 import { backendFields, CHAT_AUTO_CAPABILITY, SPACE_MEMORY_CAPABILITY, type ChatBackend } from './chatRunner';
 import { RUN_FOLLOW_UP_MODE, UNTRUSTED_MODE } from './chatTrust';
+import { spaceObjects } from './spaces/spacesRuntime';
+import { objectKey, pathOfKey } from './spaces/spacePaths';
+import { DECISIONS_PR_PATH, VERDICT_NOTE_PREFIX, decisionsPathOf } from './decisionsPath';
 import { isWorkspace } from './projectRepos';
 import { multiRepoEnabled } from './multiRepoFlag';
 import {
@@ -74,7 +82,8 @@ import {
   INBOX_WINDOW_MS,
   LOST_RUN_GRACE_MS,
   askBranch,
-  senderParentAllowed,
+  senderParentRefusal,
+  soleSenderChat,
   type AskSender,
   askCwd,
   askPrBranch,
@@ -99,6 +108,7 @@ import {
   runSystemPrompt,
   setupRefusal,
   steerDecision,
+  type SteerDecision,
   steerRefusalText,
   supersededReplyMode,
   answeredTogether,
@@ -121,6 +131,7 @@ import {
   type RunResult,
 } from './agentMessages';
 import { traceSweep } from './tracing/spans';
+import { linkAskPrs } from './runLedger/store';
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fail = (status: number, error: string, code: string): RouteResult => ({ status, body: { error, code } });
@@ -270,7 +281,7 @@ export const TARGET_PR_REFUSED_CODE = 'target_pr_refused';
  * matched at publish, against the origin the box reports.
  */
 async function targetForAsk(
-  user: CliUser, req: AskRequest, checkoutUrl: string | null,
+  user: CliUser, req: Pick<AskRequest, 'targetPr' | 'threadId' | 'messageId'>, checkoutUrl: string | null,
 ): Promise<{ number: number; repo: string; branch: string } | RouteResult> {
   const pr = req.targetPr!;
   const checkout = checkoutUrl ? repoKey(checkoutUrl) : null;
@@ -285,8 +296,33 @@ async function targetForAsk(
     repo, token, number: pr.number, askerUnix: user.unixUsername,
   });
   if ('refused' in t) return rejection(409, t.refused, TARGET_PR_REFUSED_CODE, req);
-  if ('failed' in t) return fail(502, t.failed, 'github_error');
+  if ('failed' in t) {
+    // A credential GitHub refuses blocks the ask; a throttle (a 403 that is a
+    // rate limit, any 429) or an outage stays on the retryable path.
+    const refused = t.status === 401 || (t.status === 403 && !t.limited);
+    return refused
+      ? rejection(409, t.failed, TARGET_PR_REFUSED_CODE, req)
+      : fail(502, t.failed, 'github_error');
+  }
   return { number: t.number, repo, branch: t.branch };
+}
+
+/**
+ * Whether this user's follow-up may update the PR, checked before a verdict
+ * writes its file. The PR targeting is the same check the ask service makes
+ * when the follow-up starts; then an empty PATCH verifies the credential the
+ * follow-up will use can write, which a successful read does not prove (a
+ * fine-grained token may grant PR reads without writes).
+ * 'refused' blocks the verdict; 'failed' (GitHub unreachable or throttling)
+ * does not — the verdict saves and the delivery path reports what broke.
+ */
+export async function prUpdateCheck(user: CliUser, targetPr: { number: number; repo: string }): Promise<'allowed' | 'refused' | 'failed'> {
+  const checked = await targetForAsk(user, { targetPr, threadId: null, messageId: null }, null);
+  if (!('number' in checked)) return (checked as { status: number }).status >= 500 ? 'failed' : 'refused';
+  const token = await githubTokenSource(user.id).catch(() => null);
+  if (!token) return 'failed';
+  const write = await prWriteCheck(publishConfigFromEnv(), { token, repo: checked.repo, number: checked.number });
+  return write === 'ok' ? 'allowed' : write;
 }
 
 
@@ -399,6 +435,8 @@ async function publishFor(messageId: string, r: RunResult): Promise<{ publish: s
         });
       }
     }
+    // The run ledger: the PRs this run published, linked to the ask chat's attempts (services/runLedger/store.ts).
+    void linkAskPrs(t.id, outcome.prs.flatMap(p => (p.kind === 'published' ? [p.prNumber] : [])));
   }
   return { ...publishSummary(outcome), outcome };
 }
@@ -430,7 +468,7 @@ async function recordPushes(messageId: string, pushes: NonNullable<RunResult['pu
   if (!token) {
     return { publish: 'failed', detail: `${t.originUser.unixUsername} has no GitHub token stored in termag, so the run's pushes can't be looked up; connect GitHub in Settings${left}` };
   }
-  const rows = await prisma.agentThreadPr.findMany({ where: { threadId: t.id }, select: { key: true, branch: true, headSha: true } });
+  const rows = await prisma.agentThreadPr.findMany({ where: { threadId: t.id }, select: { key: true, branch: true, headSha: true, prNumber: true } });
   const outcomes = await confirmPushes(githubConfigFromEnv(), {
     repo: t.repo, token, pushes, ownBranch, prefix, rows,
   });
@@ -445,11 +483,38 @@ async function recordPushes(messageId: string, pushes: NonNullable<RunResult['pu
       await prisma.agentThread.update({ where: { id: t.id }, data: { branch: o.branch, prNumber: o.prNumber, prUrl: o.prUrl } });
     }
   }
+  // The run ledger: the PRs this run moved (a new head; the box reports every branch it ever pushed), linked to the
+  // ask chat's attempts (services/runLedger/store.ts).
+  // A replacement PR at the same head (a new number) counts as moved too.
+  const before = new Map(rows.map(r => [r.key, `${r.prNumber}@${r.headSha}`]));
+  void linkAskPrs(t.id, outcomes.flatMap(o => (o.kind === 'recorded' && before.get(o.key) !== `${o.prNumber}@${o.headSha}` ? [o.prNumber] : [])));
   const total = await prisma.agentThreadPr.count({ where: { threadId: t.id } });
   return pushSummary(outcomes, total, unpushed, ownBranch);
 }
 
+/**
+ * A turn termag's default for asks sent to Fireworks that the box ran on Claude instead (RunResult.fellBack): Fireworks
+ * isn't set up there, or its owner turned it off (`termag-credentials skip fireworks`). The note it keeps as
+ * modelIgnored, so the inbox and the finish notice say so, and the thread's chat, which then stays on Claude
+ * (Workflow.defaultBackend), so its follow-ups don't try Fireworks again on that box. Null for any other turn: only
+ * one the orchestrator defaulted, and that still says it ran on Fireworks, is taken from the box's word.
+ */
+async function boxFallback(messageId: string, r: RunResult): Promise<{ note: string; chat: string | null } | null> {
+  if (!r.fellBack) return null;
+  const m = await prisma.agentMessage.findUnique({
+    where: { id: messageId },
+    select: { model: true, modelDefaulted: true, modelIgnored: true, thread: { select: { chatWorkstreamId: true, project: { select: { instance: { select: { name: true } } } } } } },
+  });
+  if (!m?.modelDefaulted || m.modelIgnored) return null;
+  const box = m.thread.project.instance?.name ?? 'the box';
+  return { note: askDefaultBoxFallbackNote(isFireworksAskModel(m.model) ? m.model : null, r.fallbackReason, box), chat: m.thread.chatWorkstreamId };
+}
+
 async function finishRun(messageId: string, r: RunResult): Promise<void> {
+  const fellBack = await boxFallback(messageId, r).catch((e: unknown) => {
+    console.warn(`[ASK] message ${messageId}: could not read its default's fallback: ${errMsg(e)}`);
+    return null;
+  });
   let pub: Awaited<ReturnType<typeof publishFor>>;
   try {
     pub = await publishFor(messageId, r);
@@ -477,6 +542,7 @@ async function finishRun(messageId: string, r: RunResult): Promise<void> {
         completedAt: new Date(),
         publish: pub.publish,
         publishDetail: pub.detail?.slice(0, 1000) ?? null,
+        ...(fellBack ? { modelIgnored: fellBack.note } : {}),
       },
       include: messageInclude,
     }),
@@ -484,6 +550,11 @@ async function finishRun(messageId: string, r: RunResult): Promise<void> {
     ...chunkReply(messageId, r.result).map(p => prisma.$executeRaw`SELECT pg_notify(${REPLY_CHANNEL}, ${p})`),
   ]);
   holdReply(messageId, r.result);
+  // Only while the chat still follows the default: a pick made there since is the person's, and stays.
+  if (fellBack?.chat) {
+    await saveAskDefault(fellBack.chat, 'claude', 'fireworks')
+      .catch((e: unknown) => console.warn(`[ASK] message ${messageId}: could not keep its thread on Claude: ${errMsg(e)}`));
+  }
   // The thread is free: a follow-up held behind this run goes now.
   kickQueue();
   await prisma.agentBundle.deleteMany({ where: { messageId } });
@@ -550,7 +621,12 @@ async function replayAsk(m: MessageWithThread, branchOwner: string, notify: Noti
   if (status === 'submitted' && !stillStarting(m, Date.now())) {
     const state = await runState(m.instanceId, m.id);
     const live = state === 'running';
-    const r = state === 'unknown' ? { count: 0 } : live
+    if (live && m.modelInheritancePending) {
+      // The queue may have recorded its decision while the status RPC was in flight.
+      m = await loadMessage(m.id) ?? m;
+      status = m.status;
+    }
+    const r = state === 'unknown' || (live && m.modelInheritancePending) ? { count: 0 } : live
       ? await prisma.agentMessage.updateMany({ where: { id: m.id, status: 'submitted' }, data: { status: 'working', startedAt: new Date() } })
       : await prisma.agentMessage.updateMany({
         where: { id: m.id, status: 'submitted' },
@@ -571,8 +647,15 @@ async function replayAsk(m: MessageWithThread, branchOwner: string, notify: Noti
       ...(notify ? { notify } : {}),
       // As the first 202 said: what it asked for, or ran on (null: the box's default), and why an asked-for one was
       // ignored. `model` is always there, so a CLI never takes a replay for an orchestrator without --model.
-      model: m.model ?? null,
-      ...(m.model && m.modelIgnored ? { modelIgnored: m.modelIgnored } : {}),
+      model: m.modelInheritancePending ? null : m.model ?? null,
+      // Also for an inherited preference that fell back to the box's default (model null): a retried submission
+      // must say why the chat's model was not applied, not look like an ordinary default run.
+      ...(m.modelIgnored ? { modelIgnored: m.modelIgnored } : {}),
+      ...(status === 'submitted' && m.modelInheritancePending && m.model ? { modelNote: deferredModelNote(m.model) } : {}),
+      // Likewise its effort: always there, so a CLI never takes a replay for an orchestrator without --effort.
+      effort: m.effort ?? null,
+      // Why an asked one was ignored, even once the start recorded none (the turn ran at the default).
+      ...(m.effortIgnored ? { effortIgnored: m.effortIgnored } : {}),
     },
   };
 }
@@ -587,12 +670,19 @@ async function replayAsk(m: MessageWithThread, branchOwner: string, notify: Noti
  * flag, the agent or the chat as they are now.
  */
 async function adoptRecordedModel(m: MessageWithThread): Promise<void> {
-  if (!m.model || m.modelIgnored) return;
-  const choice = askChoiceOf(m.model);
-  if (!choice) return;
   const thread = await prisma.agentThread.findUnique({ where: { id: m.threadId }, select: { chatWorkstreamId: true } });
   if (!thread?.chatWorkstreamId) return;
-  await (await askTurnChoice(thread.chatWorkstreamId, choice)).save();
+  // A turn termag's default for asks decided is kept as a default, never as a pick (services/askDefault.ts).
+  if (m.modelDefaulted) await saveAskDefault(thread.chatWorkstreamId, m.modelIgnored ? 'claude' : 'fireworks');
+  const choice = !m.modelDefaulted && m.model && !m.modelIgnored ? askChoiceOf(m.model) : null;
+  if (choice) await (await askTurnChoice(thread.chatWorkstreamId, choice)).save();
+  // The effort it ran at (startRun recorded it), kept on the thread's chat as startRun's save would have.
+  // `default` (the ask cleared the thread's) clears it, as startRun's save would have.
+  if (m.effort && !m.effortIgnored) {
+    const want = m.effort === 'default' ? null : m.effort;
+    const row = await askChatEffort(thread.chatWorkstreamId);
+    if (row && (row.effort ?? null) !== want) await prisma.workflow.update({ where: { id: row.id }, data: { effort: want } });
+  }
 }
 
 /** The last message of a superseded message's chain (each points at the follow-up that joined its turn). */
@@ -610,15 +700,17 @@ const isUniqueViolation = (e: unknown) => e instanceof Prisma.PrismaClientKnownR
 
 /**
  * Whether an ask's prompt names `termag-env up` (runSystemPrompt `trusted`): only on a project its owner
- * trusted that nothing caps. Not an automation's, and not a project made from a shared environment, whose
- * asks are capped so checkout commands never run as the box user outside the classifier (Security Agent, #998).
+ * trusted that nothing caps. Not an automation's (the home project or a run's fresh checkout), and not a
+ * project made from a shared environment, whose asks are capped so checkout commands never run as the box
+ * user outside the classifier (Security Agent, #998).
  */
 export function askOffersEnvironmentSteps(project: { chatTrustedAt: Date | null; kind: string; environmentId: string | null }): boolean {
-  return !!project.chatTrustedAt && project.kind !== 'automation' && !project.environmentId;
+  return !!project.chatTrustedAt && !projectKindTraits(project.kind).isAutomation && !project.environmentId;
 }
 
 const runProjectSelect = {
   name: true, userId: true, setupStatus: true, setupError: true, layout: true, repoUrl: true, chatTrustedAt: true, kind: true, environmentId: true, user: { select: { unixUsername: true } },
+  userProject: { select: { filesSpaceId: true } },
   // A repository still cloning (one added since) has no checkout to ask yet.
   repos: { where: { setupStatus: 'ready' }, select: { name: true, url: true }, orderBy: { position: 'asc' } },
   instance: { select: { id: true, name: true, hostHome: true, status: true, userId: true, kind: true, createdFor: true, setupEnabled: true } },
@@ -630,12 +722,17 @@ type RunProject = Prisma.ProjectGetPayload<{ select: typeof runProjectSelect }>;
  * The mode an ask of `project` is capped at, below its own bypassPermissions,
  * or null for none (agent/ask-run.js CAPPED_MODES). A project made from a
  * shared environment holds checkouts anyone signed in
- * may have set, so its asks run as auto (every tool, the classifier) on a box
- * that has it, else dontAsk: neither loads the checkout's settings
- * (apiKeyHelper), hooks or MCP servers, as an unattended run's worktree
- * doesn't (agent/chat-runner.js turnModeFor).
+ * may have set, and a managed automation-checkout is a fresh default-branch
+ * clone on a box the run was placed on: like an unattended run, neither may
+ * start bypassPermissions, the one mode that loads the checkout's settings
+ * (apiKeyHelper), hooks and MCP servers at process start
+ * (agent/chat-runner.js turnModeFor). So its asks run as auto (every tool, the
+ * classifier) on a box that has it, else dontAsk.
  */
-export function askModeFor(project: { environmentId: string | null; chatTrustedAt: Date | null }, capabilities: readonly string[]): typeof RUN_FOLLOW_UP_MODE | typeof UNTRUSTED_MODE | null {
+export function askModeFor(project: { environmentId: string | null; chatTrustedAt: Date | null; kind?: string | null }, capabilities: readonly string[]): typeof RUN_FOLLOW_UP_MODE | typeof UNTRUSTED_MODE | null {
+  // A managed run checkout is the automation's, never the asker's own tree: capped whatever its trust tick says
+  // (Cursor Security on #2432).
+  if (project.kind === 'automation-checkout') return capabilities.includes(CHAT_AUTO_CAPABILITY) ? RUN_FOLLOW_UP_MODE : UNTRUSTED_MODE;
   if (!project.environmentId) return null;
   // Auto keeps a shell: only once the owner has trusted the project, as for its main chat and automations;
   // until then dontAsk, which has none (Security Agent, #998).
@@ -649,15 +746,164 @@ export function askModeFor(project: { environmentId: string | null; chatTrustedA
  * would run it as bypassPermissions. Nothing is sent; the asker is told to
  * update the box.
  */
-export function askCapRefusal(project: { name: string; environmentId: string | null }, boxName: string, capabilities: readonly string[]): string | null {
-  if (!project.environmentId || capabilities.includes(ASK_MODE_CAP_CAPABILITY)) return null;
-  return `${boxName}'s agent can't keep it from loading ${project.name}'s checkout config (its repositories came from a shared environment): `
-    + `update the box's agent, then ask again`;
+export function askCapRefusal(project: { name: string; environmentId: string | null; kind?: string | null }, boxName: string, capabilities: readonly string[]): string | null {
+  if (capabilities.includes(ASK_MODE_CAP_CAPABILITY)) return null;
+  const why = project.kind === 'automation-checkout' ? 'it is an automation’s fresh checkout'
+    : project.environmentId ? 'its repositories came from a shared environment' : null;
+  if (!why) return null;
+  return `${boxName}'s agent can't keep it from loading ${project.name}'s checkout config (${why}): `
+    + `update the box (\`termag box update ${boxName}\`), then ask again`;
 }
 
 const ownerFacts = (p: RunProject) => ({
   project: p.name, projectOwnerId: p.userId, box: p.instance?.name ?? null, boxOwnerId: p.instance?.userId ?? null,
 });
+
+/** A landed `file.put` on a decisions path, as the provenance checks read it. */
+interface DecisionsPut { path: string; actorUserId: string; note: string | null; at: Date }
+
+/** A move or copy lands bytes written somewhere else: its actor is not the prose's author. */
+function movedOrCopied(note: string | null): boolean {
+  return typeof note === 'string' && (note.startsWith('moved from ') || note.startsWith('copied from '));
+}
+
+/**
+ * A verdict, and the thread-link rewrite it may trigger, keeps the file's prose and changes only fields
+ * (routes/decisions.ts VERDICT_NOTE_PREFIX): it does not author the prose it lands.
+ */
+function statusRewrite(note: string | null): boolean {
+  return note?.startsWith(VERDICT_NOTE_PREFIX) ?? false;
+}
+
+/** Whether a landed put names the author of the prose it wrote, rather than preserving or importing it. */
+function authorsProse(put: DecisionsPut): boolean {
+  return !statusRewrite(put.note) && !movedOrCopied(put.note);
+}
+
+/** Whether a landed put leaves prose on the path that `userId` did not author. */
+function foreignPut(put: DecisionsPut, userId: string): boolean {
+  return movedOrCopied(put.note) || (!statusRewrite(put.note) && put.actorUserId !== userId);
+}
+
+/**
+ * Whether the prose in the target PR's decisions file may have been written by someone other than
+ * `userId`. routes/decisions.ts lets every editor of the project's files write it, and a run's publish
+ * keeps its table on the PR (runSystemPrompt's decisions line), so a teammate's prose there would be
+ * mandatory input to the run. A box records its owner as the writer (spaceFileOps), so the asker's own
+ * runs' writes read as their own.
+ *
+ * Authorship is sticky: a later put by the asker does not clear an earlier foreign one, because the
+ * decision-log skill appends to the file and keeps the prose it finds. A verdict rewrite records the
+ * reviewer but keeps the prose, and a move or copy imports bytes written elsewhere; neither authors the
+ * prose. Only a landed file.put counts (a presign writes no bytes); a stored object newer than the newest
+ * landed put was replaced by an upload nobody confirmed, and a stored log with no authoring put at all
+ * (only verdicts, or a move) is someone's we cannot name. A missing or deleted log is nobody's input.
+ * A store or bucket that cannot be asked keeps the downgrade (the safe side).
+ */
+async function decisionsFileForeign(spaceId: string | null, targetPr: { number: number; repo: string }, userId: string): Promise<boolean> {
+  if (!spaceId) return false;
+  const path = decisionsPathOf(targetPr.repo.toLowerCase(), targetPr.number);
+  const puts = await prisma.$queryRaw<DecisionsPut[]>(
+    Prisma.sql`SELECT path, "actorUserId", note, at FROM space_events WHERE "spaceId" = ${spaceId} AND action = 'file.put' AND path = ${path} ORDER BY at DESC`,
+  ).catch(() => null);
+  if (puts === null) return true;
+  const objects = await spaceObjects({ kind: 'system', task: 'ask' }).catch(() => null);
+  if (!objects) return true;
+  const head = await objects.head(objectKey(spaceId, path)).catch(() => undefined);
+  if (head === undefined) return true;
+  if (!head) return false;
+  if (puts.length === 0) return true;
+  // An upload URL's bytes reach S3 before its confirm records file.put, so the stored object can be newer
+  // than the newest landed put: its writer is then not the one the history names (the confirm's `at` is
+  // never before the object it records). Compare with the newest put of any kind, a verdict included: a
+  // verdict save updates the object and is not an unconfirmed upload.
+  if (head.lastModified && head.lastModified > puts[0].at) return true;
+  if (!puts.some(authorsProse)) return true;
+  return puts.some(put => foreignPut(put, userId));
+}
+
+/**
+ * Whether any decisions file in the space may hold prose written by someone other than `userId`:
+ * the check for a publish that cannot name its PR yet (a new thread's run finds the PR when it
+ * publishes), which must not read a foreign-written log uncapped either. The same sides as
+ * decisionsFileForeign: sticky authorship, only a landed put counts, a missing file is nobody's input,
+ * an unreadable history or bucket fails closed. A log with no authoring put of its own (an upload whose
+ * confirm has not run, a file moved into decisions/, or a history left with only verdicts) caps.
+ */
+async function anyDecisionsFileForeign(spaceId: string | null, userId: string): Promise<boolean> {
+  if (!spaceId) return false;
+  // Canonical PR logs only (decisionsPath DECISIONS_PR_PATH, routes/decisions.ts pathOf): an ordinary
+  // upload under decisions/ is not input to any publish. Verdicts and moves are kept: neither authors.
+  const written = await prisma.$queryRaw<DecisionsPut[]>(
+    Prisma.sql`SELECT path, "actorUserId", note, at FROM space_events WHERE "spaceId" = ${spaceId} AND action = 'file.put' AND path ~ ${DECISIONS_PR_PATH.source} ORDER BY at DESC`,
+  ).catch(() => null);
+  if (written === null) return true;
+  const objects = await spaceObjects({ kind: 'system', task: 'ask' }).catch(() => null);
+  if (!objects) return true;
+  // What is stored under decisions/ is the ground truth; the event scan alone misses a path with no
+  // landed put (an unconfirmed presign, a move into decisions/). A stored canonical log the scan does
+  // not name is someone's we cannot name, so it caps.
+  const onDisk = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: { files: ReadonlyArray<{ key: string }>; nextCursor: string | null } | null =
+      await objects.list(objectKey(spaceId, 'decisions/'), { cursor, delimiter: false, max: 1000 }).catch(() => null);
+    if (!page) return true;
+    for (const f of page.files) {
+      const path = pathOfKey(spaceId, f.key);
+      if (path !== null && DECISIONS_PR_PATH.test(path)) onDisk.add(path);
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  const byPath = new Map<string, DecisionsPut[]>();
+  for (const put of written) {
+    if (!DECISIONS_PR_PATH.test(put.path)) continue;
+    const list = byPath.get(put.path);
+    if (list) list.push(put); else byPath.set(put.path, [put]);
+  }
+  // A space with more than a thousand logs the asker wrote must not cap for its size alone: the
+  // listing has no count cap, and each stored path is judged by its own history below.
+  for (const path of new Set([...onDisk, ...byPath.keys()])) {
+    const head = await objects.head(objectKey(spaceId, path)).catch(() => undefined);
+    if (head === undefined) return true;
+    if (!head) continue;
+    const puts = byPath.get(path);
+    if (!puts) return true;
+    const newest = puts.reduce((a, b) => (b.at > a.at ? b : a));
+    if (head.lastModified && head.lastModified > newest.at) return true;
+    if (!puts.some(authorsProse)) return true;
+    if (puts.some(put => foreignPut(put, userId))) return true;
+  }
+  return false;
+}
+
+/** The decisions file's bytes and ETag, read once for the run's prompt instead of the live object. */
+interface DecisionsSnapshot { path: string; etag: string | null; markdown: string }
+
+/** Larger files cannot be embedded; their publish runs capped instead of reading live bytes without one. */
+const DECISIONS_SNAPSHOT_MAX_BYTES = 64 * 1024;
+
+/**
+ * The decisions file as the run starts, so the publish prompt can name bytes the start check saw
+ * rather than a live object another editor can rewrite while the run is in flight. Null means no
+ * object; undefined means one could not be read stably and the run needs the permission cap.
+ */
+async function decisionsSnapshot(spaceId: string | null, targetPr: { number: number; repo: string }): Promise<DecisionsSnapshot | null | undefined> {
+  if (!spaceId) return null;
+  const path = decisionsPathOf(targetPr.repo.toLowerCase(), targetPr.number);
+  const objects = await spaceObjects({ kind: 'system', task: 'ask' }).catch(() => null);
+  if (!objects) return undefined;
+  const key = objectKey(spaceId, path);
+  const head = await objects.head(key).catch(() => undefined);
+  if (head === undefined) return undefined;
+  if (!head) return null;
+  if (head.size > DECISIONS_SNAPSHOT_MAX_BYTES) return undefined;
+  const bytes = await objects.read(key, DECISIONS_SNAPSHOT_MAX_BYTES).catch(() => null);
+  if (!bytes) return undefined;
+  const after = await objects.head(key).catch(() => undefined);
+  if (!after || (head.etag ?? null) !== (after.etag ?? null)) return undefined;
+  return { path, etag: head.etag ?? null, markdown: bytes.toString('utf8') };
+}
 
 interface RunStart {
   sender: CliUser;
@@ -667,10 +913,11 @@ interface RunStart {
   thread: {
     id: string; projectId: string; chatWorkstreamId: string | null; hopCount: number; claudeSessionId: string | null; baseSha: string | null; repoName: string | null;
     targetPr: number | null; targetRepo: string | null; targetBranch: string | null;
+    prNumber: number | null; repo: string | null;
     parentProjectId?: string | null; parentWorkstream?: string | null; parentClaudeSession?: string | null;
   };
   /** `model`: the tier it asked for (`termag ask --model`), null for none (AgentMessage.model). */
-  message: { id: string; hop: number; promptBytes: number; model?: string | null; modelIgnored?: string | null };
+  message: TurnModelInput['message'] & { id: string; hop: number; promptBytes: number; modelIgnored?: string | null; modelFallback?: boolean | null; effort?: string | null; effortIgnored?: string | null };
   workstream: string;
   prompt: string;
   /** The thread's working message to steer this one into (steerDecision said so). */
@@ -683,7 +930,7 @@ interface RunStart {
  * box puts the turn into that message's running turn if it can (`steered`),
  * and that message is superseded; otherwise it runs after it.
  */
-async function startRun(r: RunStart): Promise<{ status: string; steered?: boolean; steerRefused?: string | null; heldAsNextTurn?: boolean; modelIgnored?: string } | { error: string }> {
+async function startRun(r: RunStart): Promise<{ status: string; steered?: boolean; steerRefused?: string | null; heldAsNextTurn?: boolean; modelIgnored?: string; effortIgnored?: string } | { error: string }> {
   const { sender, project, thread, message, instanceId } = r;
   const target = askTarget(project.instance.name, project.name, r.workstream, thread.repoName);
   const branch = askBranch(sender.unixUsername, thread.id);
@@ -727,7 +974,30 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
   const memorySpace = chat && caps.includes(SPACE_MEMORY_CAPABILITY) ? await turnMemorySpace(chat.workstreamId) : undefined;
   // Who asked, for the turn's telemetry resource (services/askTelemetry.ts); only a chat turn carries it.
   const telemetry = chat ? await askTelemetryFor(thread, message.hop) : null;
-  const turnModel = await askTurnModel(r, chat, caps);
+  const capped = askModeFor(project, caps);
+  const publishPr = thread.targetPr != null && thread.targetRepo
+    ? { number: thread.targetPr, repo: thread.targetRepo }
+    : thread.prNumber != null && thread.repo ? { number: thread.prNumber, repo: thread.repo } : null;
+  // Read the snapshot before judging it: a replacement after this check cannot enter the embedded bytes.
+  // An unstable or oversized object caps instead of making an uncapped run read the live file.
+  const snapshot = publishPr ? await decisionsSnapshot(project.userProject?.filesSpaceId ?? null, publishPr).catch(() => undefined) : null;
+  const foreign = await (publishPr
+    ? snapshot === undefined || decisionsFileForeign(project.userProject?.filesSpaceId ?? null, publishPr, sender.id)
+    : anyDecisionsFileForeign(project.userProject?.filesSpaceId ?? null, sender.id));
+  const runMode = capped ?? (foreign ? (caps.includes(CHAT_AUTO_CAPABILITY) ? RUN_FOLLOW_UP_MODE : UNTRUSTED_MODE) : null);
+  if (foreign && !caps.includes(ASK_MODE_CAP_CAPABILITY)) {
+    const error = `this PR's decisions file needs a capped ask, but ${project.instance.name}'s agent cannot apply one; update the box's agent`;
+    const failed = await prisma.agentMessage.updateMany({
+      where: { id: message.id, status: 'submitted' },
+      data: { status: 'failed', error, completedAt: new Date(), queuedUntil: null },
+    });
+    if (failed.count) wake(message.id);
+    console.warn(`[ASK] message ${message.id}: ${error}`);
+    return { error };
+  }
+  // A capped turn cannot run Codex (chat-runner.js codexReadRefusal), so model validation must see the
+  // mode before the run is accepted. A decisions-capped run on a box without ask-mode-cap-v1 failed above.
+  const turnModel = await askTurnModel({ ...r, mode: caps.includes(ASK_MODE_CAP_CAPABILITY) ? runMode : capped }, chat, caps);
   // A Fireworks turn this box can't run as asked fails here, with the reason: never on Claude instead.
   if (turnModel.refused) {
     const failed = await prisma.agentMessage.updateMany({
@@ -738,17 +1008,33 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
     console.warn(`[ASK] message ${message.id}: ${turnModel.refused}`);
     return { error: turnModel.refused };
   }
+  const turnEffort = await askTurnEffort(r, chat, caps, turnModel, { deferred: !!message.modelInheritancePending });
+  // An explicit --effort the resolved (queued inherited) model turns out not to take fails here, with the reason
+  // a submission would have given: never run without it.
+  if (turnEffort.refused) {
+    const failed = await prisma.agentMessage.updateMany({
+      where: { id: message.id, status: 'submitted' },
+      data: { status: 'failed', error: turnEffort.refused.slice(0, 1000), completedAt: new Date(), queuedUntil: null },
+    });
+    if (failed.count) wake(message.id);
+    console.warn(`[ASK] message ${message.id}: ${turnEffort.refused}`);
+    return { error: turnEffort.refused };
+  }
   // A runner with ask-push-v1 clones normally and the run pushes itself, on the
   // thread's branch, or on the head branch of the PR the thread updates.
   const push = caps.includes(ASK_PUSH_CAPABILITY);
   const pushBranch = thread.targetPr != null && thread.targetBranch ? thread.targetBranch : branch;
-  const capped = askModeFor(project, caps);
   let answer: { steered?: unknown; reason?: unknown } | null = null;
   // The launch decision, recorded before the box can take the run: a replay that adopts it after a restart reads
   // this, never the flag, agent or chat as they are by then. A start that ends held as the next turn puts back what
   // the message asked for (unrecord), so its own start decides again.
-  await prisma.agentMessage.updateMany({ where: { id: message.id, status: 'submitted' }, data: { model: turnModel.tier, modelIgnored: turnModel.ignored } });
-  const asked = { model: message.model ?? null, modelIgnored: message.modelIgnored ?? null };
+  // A turn termag's default for asks decided is marked so (services/askDefault.ts), for the inbox and the finish notice.
+  const defaultedMark = turnModel.defaulted ? { modelDefaulted: true } : {};
+  await prisma.agentMessage.updateMany({ where: { id: message.id, status: 'submitted' }, data: { model: turnModel.tier, ...(message.modelInheritancePending ? { modelInheritancePending: false } : {}), modelIgnored: turnModel.ignored, modelFallback: !!turnModel.fallback, effort: turnEffort.recorded, effortIgnored: turnEffort.ignored, ...defaultedMark } });
+  const asked = {
+    model: message.model ?? null, ...(message.modelInheritancePending ? { modelInheritancePending: true } : {}), modelIgnored: message.modelIgnored ?? null, modelFallback: message.modelFallback ?? false, effort: message.effort ?? null, effortIgnored: message.effortIgnored ?? null,
+    ...(turnModel.defaulted && !message.modelDefaulted ? { modelDefaulted: false } : {}),
+  };
   const unrecord = () => prisma.agentMessage.updateMany({ where: { id: message.id, status: 'submitted' }, data: asked });
   try {
     answer = await sendToInstanceAgent(instanceId, 'ask-run', {
@@ -769,9 +1055,14 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
           : null,
         push,
         trusted: askOffersEnvironmentSteps(project),
+        decisions: publishPr && snapshot === null
+          ? { path: decisionsPathOf(publishPr.repo.toLowerCase(), publishPr.number), etag: null, markdown: '' }
+          : snapshot ?? null,
+        decisionsPr: publishPr !== null,
+        decisionsReadOnly: foreign,
       }),
       ...(push ? { pushBranch } : {}),
-      ...(capped ? { permissionMode: capped } : {}),
+      ...(runMode ? { permissionMode: runMode } : {}),
       gitName: sender.displayName || sender.unixUsername,
       gitEmail: sender.googleEmail,
       // The project's name with the chat, for its telemetry resource (agent/chat-runner.js chatTelemetryEnv).
@@ -784,6 +1075,10 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
       ...(turnModel.launch ? { model: turnModel.launch } : {}),
       // On Fireworks: the backend, its fast model, window and menu, as a chat-send carries them (an agent with ask-backend-v1).
       ...(turnModel.backend ? backendFields(turnModel.backend, caps) : {}),
+      // On Codex (ask-codex-v1): the engine and the gateway, `model` the us.openai profile, as a Codex chat-send carries them.
+      ...(turnModel.codex ? { engine: 'codex', codexGateway: turnModel.codex.gatewayUrl } : {}),
+      // Its --effort, only to an agent with ask-effort-v1 (askTurnEffort), which passes it to the chat runner.
+      ...(turnEffort.effort ? { effort: turnEffort.effort } : {}),
     }, START_RPC_MS);
   } catch (e) {
     const state = await runState(instanceId, message.id);
@@ -816,7 +1111,7 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
   const started = await prisma.agentMessage.updateMany({
     where: { id: message.id, status: 'submitted' },
     // From here, the tier the turn launched on (null: the box's default), not the one it asked for.
-    data: { status: 'working', startedAt: new Date(), queuedUntil: null, model: turnModel.tier, modelIgnored: turnModel.ignored },
+    data: { status: 'working', startedAt: new Date(), queuedUntil: null, model: turnModel.tier, modelIgnored: turnModel.ignored, modelFallback: !!turnModel.fallback, effort: turnEffort.recorded, effortIgnored: turnEffort.ignored, ...defaultedMark },
   });
   wake(message.id);
   const steered = !!steerOf && answer?.steered === true;
@@ -825,12 +1120,13 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
     else console.log(`[ASK] message ${message.id}: not steered into ${steerOf}'s turn (${typeof answer?.reason === 'string' ? answer.reason : 'no answer'}); it runs after it`);
   }
   const steerInfo = steerOf ? { steered, steerRefused: steered ? null : steerRefusalText(typeof answer?.reason === 'string' ? answer.reason : null) } : {};
-  const modelInfo = turnModel.ignored ? { modelIgnored: turnModel.ignored } : {};
+  const modelInfo = { ...(turnModel.ignored ? { modelIgnored: turnModel.ignored } : {}), ...(turnEffort.ignored ? { effortIgnored: turnEffort.ignored } : {}) };
   // The box took the turn: only now does its tier become the thread's (a refused or failed start returned above).
   // A failed write never fails a run the box already took: the turn and AgentMessage.model stand, and the thread's
   // chat keeps its old choice (the next --model sets it again).
   if (started.count) {
     await turnModel.save().catch((e: unknown) => console.warn(`[ASK] message ${message.id}: the thread chat's model was not stored (${errMsg(e)}); the turn runs on ${turnModel.tier}`));
+    await turnEffort.save().catch((e: unknown) => console.warn(`[ASK] message ${message.id}: the thread chat's effort was not stored (${errMsg(e)}); the turn runs at ${turnEffort.effort ?? 'the default'}`));
   }
   if (started.count) return { status: 'working', ...steerInfo, ...modelInfo };
   // Someone else moved the turn on while this start ran: a cancel (whose
@@ -855,7 +1151,15 @@ async function startRun(r: RunStart): Promise<{ status: string; steered?: boolea
  * `refused` is a turn on Fireworks that cannot run as asked or stored: it
  * fails, never runs on Claude instead.
  */
-type TurnModel = { tier: string | null; launch: string | null; backend: ChatBackend | null; ignored: string | null; refused?: string; save: () => Promise<void> };
+type TurnModel = {
+  tier: string | null; launch: string | null; backend: ChatBackend | null; ignored: string | null; refused?: string; save: () => Promise<void>;
+  /** `ignored` says an inherited preference did not apply, and `tier` is the fallback it ran on (AgentMessage.modelFallback). */
+  fallback?: boolean;
+  /** termag's default for asks decided this turn (services/askDefault.ts): recorded as AgentMessage.modelDefaulted. */
+  defaulted?: true;
+  /** On Codex (ask-codex-v1): the engine, and the gateway its Codex reaches the model through; `launch` is the us.openai profile. */
+  codex?: { gatewayUrl: string };
+};
 const unsaved = async () => {};
 
 /**
@@ -864,16 +1168,26 @@ const unsaved = async () => {};
  * choice, for a run that cannot be its chat's turn).
  */
 type TurnModelInput = {
-  message: { model?: string | null };
+  /** `modelDefaulted`: its model is termag's default for asks, not one anyone asked for (services/askDefault.ts). */
+  message: { model?: string | null; modelInheritancePending?: boolean; modelDefaulted?: boolean | null; effort?: string | null };
   sender: Parameters<typeof askModelChoiceOn>[0];
-  project: { userId: string; instance: { name: string; kind: string } };
+  project: { userId: string; instance: { name: string; kind: string }; environmentId?: string | null; chatTrustedAt?: Date | null; kind?: string | null };
+  /** The run's effective mode (startRun): the project's cap, or the decisions-file cap over it. */
+  mode?: typeof RUN_FOLLOW_UP_MODE | typeof UNTRUSTED_MODE | null;
   instanceId: string;
-  thread?: { chatWorkstreamId: string | null };
+  thread?: { chatWorkstreamId: string | null; projectId?: string };
 };
+
+function headlessModelRefusal(model: string | null, box: string): string | null {
+  const backend = isFireworksAskModel(model) ? 'Fireworks' : isCodexAskModel(model) ? 'Codex' : isVercelAskModel(model) ? 'Vercel AI Gateway' : null;
+  return backend ? `the run on ${box} is headless, outside the thread's chat, and cannot run on ${backend}; update the box (\`termag box update ${box}\`), or ask on a Claude model` : null;
+}
 
 export async function askTurnModel(r: TurnModelInput, chat: { workstreamId: string } | null, caps: readonly string[]): Promise<TurnModel> {
   const parsed = parseAskModel(r.message.model);
-  const requested = parsed.ok ? parsed.model : null;
+  const model = parsed.ok ? parsed.model : null;
+  const preferred = r.message.modelInheritancePending ? model : null;
+  const requested = preferred ? null : model;
   const box = r.project.instance.name;
   const ldBox = { id: r.instanceId, name: box, kind: r.project.instance.kind };
   const refuse = (reason: string): TurnModel => ({ tier: requested, launch: null, backend: null, ignored: null, refused: reason, save: unsaved });
@@ -881,47 +1195,258 @@ export async function askTurnModel(r: TurnModelInput, chat: { workstreamId: stri
     box, modelChoiceOn: await askModelChoiceOn(r.sender, ldBox), fireworksOn: await askFireworksOn(r.sender, ldBox),
     gatewayConfigured: !!getFireworksGatewayConfig(), caps,
   });
+  const codexRefusal = async (modelChoiceOn: boolean) => askCodexRefusal({
+    box, modelChoiceOn, codexOn: await askCodexOn(r.sender, ldBox), caps,
+    capped: r.mode !== undefined ? r.mode
+      : askModeFor({ environmentId: r.project.environmentId ?? null, chatTrustedAt: r.project.chatTrustedAt ?? null, kind: r.project.kind ?? null }, caps),
+  });
+  // Why the gateway would refuse the asker's Fireworks calls from the target (askModelFlag.ts askFireworksKeyRefusal:
+  // their key), read for a queued inherited model as runnableAskModel reads it for a new thread's: so a preference the
+  // target can't serve falls back like any other, rather than failing the turn at the gateway.
+  const fireworksKeyRefusal = () => askFireworksKeyRefusal(r.sender, ldBox).catch((e: unknown) => {
+    console.warn(`[ASK] Fireworks key check for ${r.sender.unixUsername} failed: ${errMsg(e)}`);
+    return 'termag could not check your Fireworks key just now';
+  });
+  // termag's default for asks on Fireworks, kept soft (services/askDefault.ts): Fireworks where it can run now, else
+  // the box's default Claude model with a note. Never a refusal, and never kept on the thread's chat as a pick.
+  // `model`: the default the message recorded (null on a follow-up); `narrow`: the Fireworks model to run on when listed.
+  // A run outside the thread's chat (headless) still moves the chat's default to Claude, as any fallback does.
+  const threadChat = chat?.workstreamId ?? r.thread?.chatWorkstreamId ?? null;
+  const defaultedTurn = async (model: string | null, sticky: 'fireworks' | null, narrow: string | null = model): Promise<TurnModel> => {
+    const claude = (reason: AskDefaultFallback): TurnModel => ({
+      tier: model, launch: null, backend: null, ignored: askDefaultFallbackNote(model, reason, box), defaulted: true,
+      save: threadChat ? () => saveAskDefault(threadChat, 'claude') : unsaved,
+    });
+    if (!chat) return claude('headless');
+    const modelChoiceOn = await askModelChoiceOn(r.sender, ldBox);
+    if (!modelChoiceOn) return claude('model-choice-off');
+    if (!caps.includes(ASK_MODEL_CAPABILITY)) return claude('agent-predates-model');
+    // An --effort outranks the default, and Fireworks takes none: the turn runs on Claude at it, as a new thread's
+    // default is skipped for one (defaultAskModel). Only where the effort applies at all (askTurnEffort).
+    const effort = r.message.effort;
+    if (effort && effort !== 'default' && caps.includes(ASK_EFFORT_CAPABILITY) && await effortChoiceOn(r.sender, ldBox)) return claude('effort-not-offered');
+    const l = await askDefaultLaunch({
+      ownerId: r.project.userId, instanceId: r.instanceId, capabilities: caps, model: narrow, sticky, resume: sticky !== null,
+      askFacts: { box, modelChoiceOn, fireworksOn: await askFireworksOn(r.sender, ldBox), gatewayConfigured: !!getFireworksGatewayConfig(), caps },
+    });
+    if (!l.ok) return claude(l.reason);
+    const { model: launch, ...backend } = l.launch;
+    return { tier: l.tier, launch, backend, ignored: null, defaulted: true, save: () => saveAskDefault(chat.workstreamId, 'fireworks') };
+  };
+  if (r.message.modelDefaulted && isFireworksAskModel(requested)) return defaultedTurn(requested, null);
+  // A follow-up that names no model, on a thread whose default resolved to Fireworks (a thread ask-default-model
+  // started there): it resolves again, on Fireworks while it can run, else on Claude from then on. On the model
+  // termag's default for asks names now, when it is a Fireworks one the owner's list has; else the list's default.
+  // Checked on every path below, so a headless run, model choice off or an older agent says why it ran on Claude.
+  const stickyTurn = async (): Promise<TurnModel | null> => {
+    if (requested || preferred || !threadChat || await askChatDefaultBackend(threadChat) !== 'fireworks') return null;
+    const value = (await askDefaultModel(r.sender, ldBox).catch(() => '')).trim();
+    return defaultedTurn(null, 'fireworks', isFireworksAskModel(value) ? value : null);
+  };
   if (!chat) {
-    const headless = `the run on ${box} is headless, outside the thread's chat, and cannot run on Fireworks; update the box (termag-box-update), or ask on a Claude model`;
-    if (isFireworksAskModel(requested)) return refuse(headless);
+    const requestedRefusal = headlessModelRefusal(requested, box);
+    if (requestedRefusal) return refuse(requestedRefusal);
     // The thread's chat still keeps its choice, and a headless run can neither apply nor change it: a
     // Fireworks thread is refused, never run on the box's default (Claude) instead.
-    const stored = await askChatStoredModel(r.thread?.chatWorkstreamId ?? null);
-    if (isFireworksAskModel(stored)) return refuse(`this thread runs on ${stored}, and ${headless}`);
+    // A thread with no chat yet would start on its project's model (askChat.ts projectAskChoice).
+    const stored = r.thread?.chatWorkstreamId ? await askChatStoredModel(r.thread.chatWorkstreamId)
+      : r.thread?.projectId ? await projectAskModel(r.thread.projectId) : null;
+    const storedRefusal = headlessModelRefusal(stored, box);
+    if (storedRefusal) return refuse(`this thread runs on ${stored}, and ${storedRefusal}`);
+    // A queued inherited model that cannot apply here is a preference, not a request: it falls back to the
+    // box's default like the refused-launch path below does, and says why, rather than vanishing silently.
+    if (preferred) return inheritedDropped(preferred, 'headless', box);
+    const sticky = await stickyTurn();
+    if (sticky) return sticky;
     return { tier: requested, launch: null, backend: null, ignored: requested ? modelIgnoredReason('headless', box) : null, save: unsaved };
   }
   const modelOn = await askModelChoiceOn(r.sender, ldBox);
   // Off for the asker and box: as an older agent, and the thread's stored tier is not applied either.
   // A Fireworks model, asked for or stored, is refused instead: dropping it would run the turn on Claude.
   if (!modelOn || !caps.includes(ASK_MODEL_CAPABILITY)) {
-    const stored = isFireworksAskModel(requested) ? null : await askChatStoredModel(chat.workstreamId);
+    const stored = isFireworksAskModel(requested) || isCodexAskModel(requested) || isVercelAskModel(requested) ? null : await askChatStoredModel(chat.workstreamId);
     if (isFireworksAskModel(requested) || isFireworksAskModel(stored)) {
       const why = await fireworksRefusal() ?? `${box}'s agent predates --model (it needs a newer termag agent)`;
       return refuse(isFireworksAskModel(requested) ? why : `this thread runs on ${stored}, and ${why}`);
     }
+    if (isCodexAskModel(requested) || isCodexAskModel(stored)) {
+      const why = await codexRefusal(modelOn) ?? `${box}'s agent predates --model (it needs a newer termag agent)`;
+      return refuse(isCodexAskModel(requested) ? why : `this thread runs on ${stored}, and ${why}`);
+    }
+    // A Vercel model, asked for or stored, is refused too: dropping it would run the turn on Claude.
+    if (isVercelAskModel(requested) || isVercelAskModel(stored)) {
+      const why = askVercelRefusal(box, modelOn, caps)!;
+      return refuse(isVercelAskModel(requested) ? why : `this thread runs on ${stored}, and ${why}`);
+    }
+    // Same as headless: an inherited model dropped here records why it did not apply and the tier it fell
+    // back to (the box's default), instead of leaving the message looking like an ordinary default run.
+    if (preferred) return inheritedDropped(preferred, modelOn ? 'agent' : 'off', box);
+    const sticky = await stickyTurn();
+    if (sticky) return sticky;
     return { tier: requested, launch: null, backend: null, ignored: requested ? modelIgnoredReason(modelOn ? 'agent' : 'off', box) : null, save: unsaved };
   }
-  const { choice, save } = await askTurnChoice(chat.workstreamId, askChoiceOf(requested));
-  if (!choice) return { tier: null, launch: null, backend: null, ignored: null, save };
-  if (choice.backend === 'fireworks') {
-    const asked = askModelOf(choice);
-    const why = await fireworksRefusal();
-    if (why) return refuse(requested ? why : `this thread runs on ${asked}, and ${why}`);
-    const l = await chatLaunchFor(choice, { ownerId: r.project.userId, instanceId: r.instanceId, capabilities: caps });
-    if (!l.ok) return refuse(`${l.body.error.replace(/ Switch the chat to a Claude model\.$/, '')} Ask with --model opus|sonnet|haiku to switch the thread back to Claude.`);
-    const { model, ...backend } = l.launch;
-    // A chat's stored pick falls back to the flag's default when the list changes; an ask may not. The
-    // sender chose this id, so a list that no longer offers it (a queued ask starting after the change)
-    // fails the turn with the reason rather than run on a model they never selected.
-    if (choice.model && model !== choice.model) {
-      return refuse(`${asked} is no longer one of your Fireworks models on ${box}. Ask with --model opus|sonnet|haiku to switch the thread back to Claude.`);
+  // `inherited`: the choice is a queued ask's inherited preference, not an explicit or stored one. It falls back
+  // when it cannot run (below), so its refusal names the reason only: the caller names the preferred model once.
+  const launch = async (choice: ChatChoice | null, save: TurnModel['save'], inherited = false): Promise<TurnModel> => {
+    if (!choice) return { tier: null, launch: null, backend: null, ignored: null, save };
+    if (choice.backend === CODEX_CHAT_BACKEND) {
+      // On Codex: the Codex chat runner, as a Codex chat's turn (routes/chat.ts codexTurn), with the asker's flag, the
+      // box's agent and this termag's GPT models checked; refused with the reason, never run on Claude instead.
+      const asked = askModelOf(choice)!;
+      const why = await codexRefusal(modelOn);
+      if (why) return refuse(requested || inherited ? why : `this thread runs on ${asked}, and ${why}`);
+      const resolved = resolveCodexAskModel(asked, await offeredCodexBedrockFor(r.sender));
+      if (!resolved.ok) return refuse(`${requested || inherited ? '' : `this thread runs on ${asked}, and `}${resolved.error}`);
+      return { tier: resolved.model, launch: resolved.profile, backend: null, ignored: null, save, codex: { gatewayUrl: resolved.gatewayUrl } };
     }
-    return { tier: model ? `fireworks:${model}` : asked, launch: model, backend, ignored: null, save };
+    if (choice.backend === 'fireworks' || choice.backend === 'vercel') {
+      const asked = askModelOf(choice);
+      // An inherited preference also needs the asker's own key where the target requires one (runnableAskModel);
+      // Vercel's launch checks the owner's own selection below, as it does for a requested one.
+      const why = choice.backend === 'vercel' ? askVercelRefusal(box, modelOn, caps)
+        : await fireworksRefusal() ?? (inherited ? await fireworksKeyRefusal() : null);
+      if (why) return refuse(requested || inherited ? why : `this thread runs on ${asked}, and ${why}`);
+      const l = await chatLaunchFor(choice, { ownerId: r.project.userId, instanceId: r.instanceId, capabilities: caps });
+      if (!l.ok) return refuse(`${l.body.error.replace(/ Switch the chat to a Claude model\.$/, '')} Ask with --model opus|sonnet|haiku to switch the thread back to Claude.`);
+      const { model, ...backend } = l.launch;
+      // A chat's stored pick falls back to the flag's default when the list changes; an ask may not. The
+      // sender chose this id, so a list that no longer offers it (a queued ask starting after the change)
+      // fails the turn with the reason rather than run on a model they never selected.
+      if (choice.backend === 'fireworks' && choice.model && model !== choice.model) {
+        return refuse(`${asked} is no longer one of your Fireworks models on ${box}. Ask with --model opus|sonnet|haiku to switch the thread back to Claude.`);
+      }
+      return { tier: model ? `${choice.backend}:${model}` : asked, launch: model, backend, ignored: null, save };
+    }
+    const tier = parseClaudeChatModel(choice.model);
+    if (!tier.ok || !tier.model) return { tier: null, launch: null, backend: null, ignored: null, save };
+    const l = await chatLaunchFor({ backend: null, model: tier.model }, { ownerId: r.project.userId, instanceId: r.instanceId, capabilities: caps });
+    return { tier: tier.model, launch: l.ok ? l.launch.model : tier.model, backend: null, ignored: null, save };
+  };
+  const { choice, stored, save } = await askTurnChoice(chat.workstreamId, askChoiceOf(preferred ?? requested));
+  if (!choice) {
+    const sticky = await stickyTurn();
+    if (sticky) return sticky;
   }
-  const tier = parseClaudeChatModel(choice.model);
-  if (!tier.ok || !tier.model) return { tier: null, launch: null, backend: null, ignored: null, save };
-  const l = await chatLaunchFor({ backend: null, model: tier.model }, { ownerId: r.project.userId, instanceId: r.instanceId, capabilities: caps });
-  return { tier: tier.model, launch: l.ok ? l.launch.model : tier.model, backend: null, ignored: null, save };
+  const turn = await launch(choice, save, !!preferred);
+  // A queued inherited model is a preference. Explicit and stored choices keep their refusal semantics.
+  if (!preferred || !turn.refused) return turn;
+  const fallback = await launch(stored, unsaved);
+  if (fallback.refused) return fallback;
+  // Say why the asking chat's model was not applied where the caller can read it (getMessage's modelIgnored),
+  // rather than starting on the fallback with the 202's "will check" as the last word. A message whose model was
+  // ignored is not adopted onto the thread (adoptRecordedModel), which is right here: the fallback IS the thread's
+  // stored choice, and pinning a Fireworks default that the thread follows would stop later turns following it.
+  const ranOn = fallback.tier ?? "the box's default model";
+  return { ...fallback, ignored: `this thread did not start on the asking chat's model (${preferred}): ${turn.refused}; it ran on ${ranOn}`, fallback: true };
+}
+
+function deferredModelNote(model: string): string {
+  return `termag will check whether the target can run the asking chat's model (${model}) when the queued ask starts`;
+}
+
+/** What decides whether a new thread may start on a model it did not ask for (inheritedAskModel, defaultAskModel), read by the caller. */
+export interface InheritFacts {
+  box: string;
+  project: string;
+  /** ask-model-choice-enabled and, when connected, an agent with ask chats and --model: a model applies at all. */
+  honours: boolean;
+  modelOn: boolean;
+  /** The box's agent is connected, so its capabilities are known. */
+  connected: boolean;
+  fireworksRefusal: () => Promise<string | null>;
+  /** Why the gateway would refuse the asker's Fireworks calls (askModelFlag.ts askFireworksKeyRefusal: their key). */
+  fireworksKeyRefusal: () => Promise<string | null>;
+  vercelRefusal: (model: `vercel:${string}`) => Promise<string | null>;
+  codexRefusal: () => Promise<string | null>;
+  codexConfig: () => Promise<CodexBedrockConfig | null>;
+  fireworksModels: () => Promise<FireworksModels | null>;
+}
+
+/**
+ * Whether a new thread can start on `model`, which nobody asked for with --model (an asking chat's, or the termag
+ * default for asks): a Claude tier wherever a --model would apply; Fireworks, Vercel AI Gateway and Codex only on a
+ * connected box whose agent, flags and models take them (Fireworks also only while the gateway would take the asker's
+ * key, Vercel while it would take the owner's), resolved to
+ * the id the turn runs on. Else why not, for a note: such a model is never turned into a refusal. A box whose owner
+ * ran `termag-credentials skip fireworks` can't be seen from here: a Fireworks default there is kept soft
+ * (services/askDefault.ts), so the box runs it on Claude (ask-backend-fallback-v1) and the thread stays there (boxFallback).
+ */
+async function runnableAskModel(model: AskModel, f: InheritFacts): Promise<{ ok: true; model: AskModel } | { ok: false; why: string }> {
+  if (!f.honours) return { ok: false, why: f.modelOn ? `${f.box}'s agent predates --model (it needs a newer termag agent)` : ASK_MODEL_OFF_REASON };
+  if (isFireworksAskModel(model)) {
+    if (!f.connected) return { ok: false, why: `${f.box} is not connected, so whether it can run Fireworks is not known yet` };
+    const why = await f.fireworksRefusal() ?? await f.fireworksKeyRefusal();
+    if (why) return { ok: false, why };
+    const listed = resolveFireworksAskModel(model, await f.fireworksModels(), f.box);
+    return listed.ok ? { ok: true, model: listed.model } : { ok: false, why: listed.error };
+  }
+  if (isVercelAskModel(model)) {
+    if (!f.connected) return { ok: false, why: `${f.box} is not connected, so whether it can run Vercel AI Gateway is not known yet` };
+    const why = await f.vercelRefusal(model);
+    return why ? { ok: false, why } : { ok: true, model };
+  }
+  if (isCodexAskModel(model)) {
+    if (!f.connected) return { ok: false, why: `${f.box} is not connected, so whether it can run Codex is not known yet` };
+    const why = await f.codexRefusal();
+    if (why) return { ok: false, why };
+    const resolved = resolveCodexAskModel(model, await f.codexConfig());
+    return resolved.ok ? { ok: true, model: resolved.model } : { ok: false, why: resolved.error };
+  }
+  return { ok: true, model };
+}
+
+/**
+ * The model a new thread asked from a chat starts on: the chat's
+ * effective one (askChat.ts parentChatModel), when the target can run it; else none, and `note` says why, so the ask
+ * starts on the project's model or the box's default as it did before. A Claude tier applies wherever a --model
+ * would. Fireworks, Vercel AI Gateway and Codex only on a connected box whose agent, flags and models take them: an
+ * inherited choice never turns into a refusal, and never runs on another engine than the chat's. Pure but for the
+ * reads it is given.
+ */
+export async function inheritedAskModel(parent: ParentChatModel, f: InheritFacts, startsOn?: string): Promise<{ model: AskModel | null; note: string | null } | null> {
+  if (!parent) return null;
+  const skip = (why: string) => ({
+    model: null,
+    note: `this new thread does not start on the asking chat's model${parent.model ? ` (${parent.model})` : ''}: ${why}; it starts on ${startsOn ?? `${f.project}'s model, or ${f.box}'s default`}`,
+  });
+  if (!parent.model) return skip(parent.unsupported);
+  const ran = await runnableAskModel(parent.model, f);
+  return ran.ok ? { model: ran.model, note: null } : skip(ran.why);
+}
+
+/**
+ * The termag default for asks (`ask-default-model`): what a new thread
+ * starts on unless --model, a Fireworks, Codex or Vercel model on the asking chat, or a Fireworks or Vercel model on
+ * the project, says otherwise (the caller checks those), when the target can run it, as an inherited model is
+ * (runnableAskModel). `value` is the flag's, a
+ * --model value; empty is no default (null). One that is malformed, can't run there, or takes no `effort` the ask
+ * names is not applied, and `note` says why: the ask starts as it would without one, never refused for it.
+ */
+/** Whether an ask naming `effort` (none, or `default`, is any) can run on `model`: a Fireworks model takes none. */
+const takesAskEffort = (model: AskModel, effort: string | null | undefined) => !effort || effort === 'default' || askModelEfforts(model).includes(effort);
+
+export async function defaultAskModel(value: string, f: InheritFacts, effort: string | null): Promise<{ model: AskModel | null; note: string | null } | null> {
+  const asked = value.trim();
+  if (!asked) return null;
+  const parsed = parseAskModel(asked);
+  if (!parsed.ok || !parsed.model) {
+    console.warn(`[ASK] ask-default-model serves ${JSON.stringify(asked.slice(0, 80))}, which is not an ask model; not applied`);
+    return { model: null, note: "termag's default for your asks (flag ask-default-model) is not a model an ask takes; this new thread starts as it would without one" };
+  }
+  const skip = (why: string) => ({
+    model: null,
+    note: `this new thread does not start on termag's default for your asks (${parsed.model}, flag ask-default-model): ${why}; it starts as it would without one`,
+  });
+  if (!takesAskEffort(parsed.model, effort)) return skip(`it takes no --effort ${effort}`);
+  const ran = await runnableAskModel(parsed.model, f);
+  return ran.ok ? { model: ran.model, note: null } : skip(ran.why);
+}
+
+/** The efforts an ask's turn on `model` takes (an ask model; null is the box's default tier): none on Fireworks. */
+function askModelEfforts(model: string | null | undefined): readonly string[] {
+  const choice = askChoiceOf(model);
+  const codex = choice?.backend === CODEX_CHAT_BACKEND;
+  return effortsFor(codex ? CODEX_CHAT_PROVIDER_ID : 'claude-chat', codex ? null : choice?.backend, choice?.model);
 }
 
 /**
@@ -933,6 +1458,75 @@ function modelIgnoredReason(why: 'headless' | 'off' | 'agent', box: string): str
   if (why === 'headless') return `the run on ${box} is headless, outside the thread's chat, and takes no --model; it runs on the box's default`;
   if (why === 'off') return `${ASK_MODEL_OFF_REASON}; the turn runs on the box's default`;
   return `${box}'s agent predates --model (it needs a newer termag agent); the turn runs on the box's default`;
+}
+
+/**
+ * Why a queued inherited model did not apply, and the tier it fell back to
+ * (`modelFallback`), in the words the refused-inherited-launch path uses. It
+ * names the model, since no `--model` did, so the CLI's warning reads as one.
+ */
+function inheritedDropped(model: string, why: 'headless' | 'off' | 'agent', box: string): TurnModel {
+  const reason = why === 'headless' ? `the run on ${box} is headless, outside the thread's chat`
+    : why === 'off' ? ASK_MODEL_OFF_REASON
+    : `${box}'s agent predates --model (it needs a newer termag agent)`;
+  return {
+    tier: null, launch: null, backend: null, fallback: true, save: unsaved,
+    ignored: `this thread did not start on the asking chat's model (${model}): ${reason}; it ran on the box's default model`,
+  };
+}
+
+/** The ask agent capability for an ask's effort (agent/ask-chat.js): its turn takes `effort` as its --effort. */
+export const ASK_EFFORT_CAPABILITY = 'ask-effort-v1';
+
+/** Why an asked-for `--effort` does not reach the turn; the turn then runs at the model's default. */
+export function effortIgnoredReason(why: 'headless' | 'off' | 'agent' | 'model', box: string, model?: string | null): string {
+  if (why === 'headless') return `the run on ${box} is headless, outside the thread's chat, and takes no --effort; it runs at the default effort`;
+  if (why === 'off') return `${EFFORT_OFF_REASON}; the turn runs at the default effort`;
+  if (why === 'model') return `${model ?? 'its model'} takes no effort; the turn runs at its default`;
+  return `${box}'s agent predates --effort (it needs a newer termag agent); the turn runs at the default effort`;
+}
+
+/**
+ * `effort` is what the turn runs at; `recorded` what the message keeps (AgentMessage.effort), as for --model: the
+ * asked-for one when it was ignored (`ignored` says why), `default` when the ask cleared the thread's (an adopted
+ * run then clears it too), else the one it runs at.
+ */
+type TurnEffort = { effort: string | null; recorded: string | null; ignored: string | null; refused?: string | null; save: () => Promise<void> };
+
+/**
+ * What an ask's turn runs at (services/effortChoice.ts): its --effort, else the thread chat's kept one, behind
+ * effort-choice-enabled for the asker and box, on an agent with ask-effort-v1, while the turn's model takes it
+ * (a Fireworks turn takes none). `default` clears the thread's. The asked one becomes the thread's once the box
+ * took the turn (save), as its model does. With `deferred`, the turn's model was still unknown at submission
+ * (a queued inherited one): an explicit effort it turns out not to take refuses the turn, as the submission
+ * would have (400), instead of being dropped.
+ */
+export async function askTurnEffort(r: TurnModelInput & { message: { effort?: string | null } }, chat: { workstreamId: string } | null, caps: readonly string[], turn: { tier: string | null; backend: unknown }, opts: { deferred?: boolean } = {}): Promise<TurnEffort> {
+  const requested = r.message.effort ?? null;
+  const box = r.project.instance.name;
+  const asked = requested && requested !== 'default' ? requested : null;
+  const none = (why: 'headless' | 'off' | 'agent'): TurnEffort => ({ effort: null, recorded: asked, ignored: asked ? effortIgnoredReason(why, box) : null, save: unsaved });
+  if (!chat) return none('headless');
+  const ldBox = { id: r.instanceId, name: box, kind: r.project.instance.kind };
+  if (!await effortChoiceOn(r.sender, ldBox)) return none('off');
+  const efforts = askModelEfforts(turn.tier);
+  // A queued inherited model is resolved only at its start, after submission skipped the effort check: one the
+  // resolved model turns out not to take fails the turn with the reason a submission would have given, rather
+  // than running without the effort the asker asked for. Submission refuses it before the box's capabilities are
+  // read (an agent that takes no efforts still refuses a Fireworks model's), so this is checked first too.
+  if (opts.deferred && asked && !efforts.includes(asked)) {
+    const name = isFireworksAskModel(turn.tier) ? `${(askChoiceOf(turn.tier)?.model ?? '').split('/').pop() || 'the default model'} on Fireworks` : turn.tier ?? "the box's default model";
+    return { effort: null, recorded: asked, ignored: null, refused: `${name} takes no effort; leave --effort out`, save: unsaved };
+  }
+  if (!caps.includes(ASK_EFFORT_CAPABILITY)) return none('agent');
+  const row = await askChatEffort(chat.workstreamId);
+  const want = requested === 'default' ? null : requested ?? row?.effort ?? null;
+  const effort = efforts.find(level => level === want) ?? null;
+  const model = isFireworksAskModel(turn.tier) ? `${(askChoiceOf(turn.tier)?.model ?? '').split('/').pop()} on Fireworks` : askChoiceOf(turn.tier)?.model;
+  const ignored = requested && requested !== 'default' && !effort ? effortIgnoredReason('model', box, model) : null;
+  // An ignored one (its model takes none) is not kept, as the 202 said.
+  const save = requested && row && !ignored ? async () => { await prisma.workflow.update({ where: { id: row.id }, data: { effort: requested === 'default' ? null : requested } }); } : unsaved;
+  return { effort, recorded: ignored ? requested : requested === 'default' ? 'default' : effort, ignored, save };
 }
 
 /**
@@ -998,11 +1592,13 @@ async function sendQueued(id: string): Promise<void> {
     include: {
       thread: {
         select: {
-          id: true, projectId: true, chatWorkstreamId: true, hopCount: true, claudeSessionId: true, baseSha: true, repoName: true, targetPr: true, targetRepo: true, targetBranch: true,
+          id: true, projectId: true, chatWorkstreamId: true, hopCount: true, claudeSessionId: true, baseSha: true, repoName: true, targetPr: true, targetRepo: true, targetBranch: true, prNumber: true, repo: true,
           parentProjectId: true, parentWorkstream: true, parentClaudeSession: true,
         },
       },
-      sender: { select: { id: true, googleEmail: true, unixUsername: true, displayName: true } },
+      // The Try early opt-ins ride with the sender, as they do on a request's user: a queued ask's flags
+      // (askCodexOn reads chat-codex-enabled) are evaluated at its start, and an opt-in must still apply.
+      sender: { select: { id: true, googleEmail: true, unixUsername: true, displayName: true, earlyAccess: true, earlyAccessOff: true } },
     },
   });
   if (!m || m.status !== 'submitted' || m.queuedPrompt === null) return;
@@ -1087,9 +1683,26 @@ async function wakeBox(instanceId: string, askerId: string, ids: string[], now: 
   }
 }
 
+// The dispatcher waits for older turns in the thread first. Hop breaks ties in enqueue time.
+const queueOrder = [{ createdAt: 'asc' }, { hop: 'asc' }, { id: 'asc' }] as const;
+
+async function remainingQueued(threadId: string, senderUserId: string) {
+  const rows = await prisma.agentMessage.findMany({
+    where: { threadId, senderUserId, status: 'submitted', queuedPrompt: { not: null }, queuedUntil: { gte: new Date() } },
+    orderBy: [...queueOrder],
+    select: { id: true, queuedPrompt: true },
+  });
+  return rows.map(({ id, queuedPrompt }) => {
+    const text = (queuedPrompt ?? '').replace(/\s+/gu, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+    const chars = Array.from(text);
+    return { message: id, preview: chars.length > 80 ? `${chars.slice(0, 79).join('')}…` : text };
+  });
+}
+
 export async function tickQueue(now = Date.now()): Promise<void> {
   const rows = await prisma.agentMessage.findMany({
     where: { queuedUntil: { not: null }, queuedPrompt: { not: null }, status: 'submitted' },
+    orderBy: [...queueOrder],
     select: { id: true, instanceId: true, senderUserId: true, queuedUntil: true, projectId: true, threadId: true, createdAt: true },
   });
   // A follow-up queued as its thread's next turn waits for the turns before it.
@@ -1184,8 +1797,8 @@ export function stopAskQueue(): void {
  * finishes. `via` is how that session hears of the finish (noticeVia): its
  * chat, its agent pane, or null (a ctrl shell, `--no-notify`).
  */
-async function askSession(user: CliUser, senderInstanceId: string | null, sender: AskSender | null, notify: boolean): Promise<{ projectId: string; workstream: string; via: NoticeVia | null } | null> {
-  if (!sender) return null;
+async function askSession(user: CliUser, senderInstanceId: string | null, sender: AskSender | null, notify: boolean, refusal: { reason?: string } = {}): Promise<{ projectId: string; workstream: string; via: NoticeVia | null; chat: boolean; instanceId: string | null } | null> {
+  if (!sender) { refusal.reason = 'no sender was sent'; return null; }
   let claim: { projectId: string; workstream: string } | null = null;
   if ('session' in sender) {
     const resolved = await resolveSessionProject(sender.session, senderInstanceId ?? undefined);
@@ -1195,12 +1808,13 @@ async function askSession(user: CliUser, senderInstanceId: string | null, sender
   } else {
     claim = sender;
   }
-  if (!claim) return null;
+  if (!claim) { refusal.reason = 'its session names no single project'; return null; }
   const project = await prisma.project.findUnique({
     where: { id: claim.projectId },
     select: { name: true, userId: true, archived: true, instanceId: true, kind: true, workstreams: { select: { name: true, archived: true, askThread: { select: { id: true } } } } },
   });
-  if (!project || !senderParentAllowed(project, claim.workstream, user.id, senderInstanceId)) return null;
+  const refused = senderParentRefusal(project, claim.workstream, user.id, senderInstanceId);
+  if (!project || refused) { refusal.reason = `refused: ${refused ?? 'its project does not exist'}`; return null; }
   // The sessions noticeDecision settles as `skipped` (an automation's run, an ask's own chat)
   // are never told, so the ask must not promise them a notice.
   const askChat = !('session' in sender) && !!project.workstreams.find(w => w.name === claim.workstream)?.askThread;
@@ -1208,7 +1822,29 @@ async function askSession(user: CliUser, senderInstanceId: string | null, sender
   const via = noticeVia('session' in sender
     ? { kind: 'pane', session: sender.session, agentPane: sessionName(user.unixUsername, project.name, 'agent', claim.workstream) }
     : { kind: 'chat' }, told);
-  return { ...claim, via };
+  // A chat's turn names its project and workstream (TERMAG_PROJECT_ID, agent/chat-runner.js turnSessionEnv); a pane its session.
+  return { ...claim, via, chat: !('session' in sender), instanceId: project.instanceId };
+}
+
+/**
+ * A new thread's parent when askSession gave none (no sender, or one it
+ * refused): the sending box's one chat of the asker's (soleSenderChat), or
+ * null with why. Only the parent: nobody is told of the finish and no model
+ * is inherited on a parent termag worked out itself.
+ */
+async function soleSenderChatParent(user: CliUser, senderInstanceId: string | null): Promise<{ parent: { projectId: string; workstream: string } } | { reason: string }> {
+  if (!senderInstanceId) return soleSenderChat(null, [], user.id);
+  try {
+    const box = await prisma.instance.findUnique({ where: { id: senderInstanceId }, select: { id: true, userId: true } });
+    if (!box || box.userId !== user.id) return soleSenderChat(box ?? null, [], user.id);
+    const projects = await prisma.project.findMany({
+      where: { instanceId: senderInstanceId, userId: user.id, archived: false },
+      select: { id: true, userId: true, archived: true, instanceId: true, kind: true, workstreams: { select: { name: true, archived: true, askThread: { select: { id: true } } } } },
+    });
+    return soleSenderChat(box, projects, user.id);
+  } catch (e) {
+    return { reason: `the sending box's chats could not be read (${errMsg(e)})` };
+  }
 }
 
 /**
@@ -1305,10 +1941,38 @@ export const prismaCliAsk: CliAsk = {
     if (transport && !transport.capabilities.includes(ASK_AGENT_CAPABILITY)) {
       return rejection(409, `${project.instance.name}'s agent can't run asks yet; it needs a newer termag agent`, 'unsupported', req);
     }
+    let decisionsNeedCapRead: Promise<boolean> | null = null;
+    const decisionsNeedCap = (): Promise<boolean> => {
+      decisionsNeedCapRead ??= (async () => {
+        // --update-pr names the PR this ask will publish to, on a new thread too, before it has a row:
+        // the same resolution targetForAsk uses (the named repository, else the checkout's).
+        const checkoutUrl = repoName ? repoUrls.find(r => r.name === repoName)?.url ?? null : project.repoUrl;
+        const requested = req.targetPr ? { number: req.targetPr.number, repo: req.targetPr.repo ?? (checkoutUrl ? repoKey(checkoutUrl) : null) } : null;
+        const t = !requested && req.threadId
+          ? await prisma.agentThread.findUnique({ where: { id: req.threadId }, select: { targetPr: true, targetRepo: true, prNumber: true, repo: true } })
+          : null;
+        const pr = requested?.repo ? { number: requested.number, repo: requested.repo }
+          : t?.targetPr != null && t.targetRepo ? { number: t.targetPr, repo: t.targetRepo }
+          : t?.prNumber != null && t.repo ? { number: t.prNumber, repo: t.repo } : null;
+        return pr
+          ? decisionsFileForeign(project.userProject?.filesSpaceId ?? null, pr, user.id)
+          : anyDecisionsFileForeign(project.userProject?.filesSpaceId ?? null, user.id);
+      })();
+      return decisionsNeedCapRead;
+    };
     // An ask that must be capped, to an agent that can't: refused here, before a message is made, as the ask chat's
     // 409 is. One queued for a box that isn't connected yet is checked again when it starts (startRun).
     const modeCapRefusal = transport ? askCapRefusal(project, project.instance.name, transport.capabilities) : null;
     if (modeCapRefusal) return rejection(409, modeCapRefusal, 'ask-mode-cap', req);
+    // A publish whose decisions file another owner of the files space wrote is capped too (startRun);
+    // on a box whose agent can't apply a cap it would run bypassPermissions, so it gets the same
+    // refusal here, before the ask is accepted. A queued one is re-checked when its run starts.
+    if (transport && !transport.capabilities.includes(ASK_MODE_CAP_CAPABILITY) && askModeFor(project, transport.capabilities) === null
+      && await decisionsNeedCap()) {
+      return rejection(409, `${project.instance.name}'s agent can't keep it from loading the PR's decisions file `
+        + `(it was written by another owner of the project's files space): update the box `
+        + `(\`termag box update ${project.instance.name}\`), then ask again`, 'ask-mode-cap', req);
+    }
     // On Fireworks: refused with the reason when it can't run as asked, never run on Claude.
     // The box's capabilities are checked again when a queued ask starts (askTurnModel), and its own setup by the box.
     const ldBox = { id: project.instance.id, name: project.instance.name, kind: project.instance.kind };
@@ -1328,6 +1992,44 @@ export const prismaCliAsk: CliAsk = {
       if (!resolvedModel.ok) return rejection(409, resolvedModel.error, FIREWORKS_UNAVAILABLE_CODE, req);
       req = { ...req, model: resolvedModel.model };
     }
+    const vercelRefusal = async (model: `vercel:${string}`) => {
+      const caps = transport?.capabilities ?? null;
+      const why = askVercelRefusal(ldBox.name, modelOn, caps);
+      if (why) return why;
+      const choice = askChoiceOf(model)!;
+      const launch = caps
+        ? await chatLaunchFor(choice, { ownerId: user.id, instanceId, capabilities: caps })
+        : await vercelSelectionFor(user.id, instanceId, choice.model);
+      return launch.ok ? null : launch.body.error;
+    };
+    if (isVercelAskModel(req.model)) {
+      const why = await vercelRefusal(req.model);
+      if (why) return rejection(409, why, VERCEL_UNAVAILABLE_CODE, req);
+    }
+    // On Codex (a Codex chat's GPT model): refused with the reason when it
+    // can't run as asked, as Fireworks is, never run on Claude. Checked again when a queued ask starts (askTurnModel).
+    // The files space can require a cap even before a queued box's capabilities are known.
+    const codexRefusal = async () => {
+      const caps = transport?.capabilities ?? null;
+      let capped: string | true | null = askModeFor(project, caps ?? []);
+      if (capped === null && await decisionsNeedCap()) {
+        capped = caps === null ? true : caps.includes(CHAT_AUTO_CAPABILITY) ? RUN_FOLLOW_UP_MODE : UNTRUSTED_MODE;
+      }
+      return askCodexRefusal({
+        box: ldBox.name, modelChoiceOn: modelOn, codexOn: await askCodexOn(user, ldBox), caps, capped,
+      });
+    };
+    let codexConfigRead: Promise<CodexBedrockConfig | null> | undefined;
+    const codexConfig = () => codexConfigRead ??= offeredCodexBedrockFor(user);
+    if (req.model && isCodexAskModel(req.model)) {
+      const why = await codexRefusal();
+      if (why) return rejection(409, why, CODEX_UNAVAILABLE_CODE, req);
+      const resolvedModel = resolveCodexAskModel(req.model, await codexConfig());
+      if (!resolvedModel.ok) return rejection(409, resolvedModel.error, CODEX_UNAVAILABLE_CODE, req);
+      req = { ...req, model: resolvedModel.model };
+    }
+    // The model the asker named, before a new thread inherits its chat's (below): what the 202's telemetry counts.
+    const explicitModel = req.model;
     const unready = setupRefusal(project);
     if (unready) return rejection(409, unready.error, unready.code, req);
     const askChat = await prisma.workstream.findFirst({
@@ -1335,6 +2037,140 @@ export const prismaCliAsk: CliAsk = {
     });
     if (askChat) return rejection(409, `${req.workstream} is an ask's own conversation; ask the project's workstream instead`, 'invalid_request', req);
     const waitsForSetup = isProjectSettingUp(project.setupStatus);
+
+    // Whether this box applies a --model or a stored choice (ask-model-choice-enabled, and an agent with ask chats and --model).
+    const honours = modelOn && (!transport
+      || (transport.capabilities.includes(ASK_CHAT_CAPABILITY) && transport.capabilities.includes(ASK_MODEL_CAPABILITY)));
+    // A thread that would run on a stored Fireworks model it can't run here: a 409 with the reason, rechecked as a new
+    // Fireworks ask is (the flags, the agent, the models listed for the asker and box now), never run on Claude.
+    const storedFireworksRefusal = async (stored: string | null) => {
+      if (!isFireworksAskModel(stored)) return null;
+      const why = await fireworksRefusal();
+      if (why) return rejection(409, `this thread runs on ${stored}, and ${why}`, FIREWORKS_UNAVAILABLE_CODE, req);
+      // Ask chats and --model are on for the box, but its agent predates --model: the stored choice cannot ride.
+      if (transport && !transport.capabilities.includes(ASK_MODEL_CAPABILITY)) {
+        return rejection(409, `this thread runs on ${stored}, and ${project.instance!.name}'s agent predates --model (it needs a newer termag agent)`, FIREWORKS_UNAVAILABLE_CODE, req);
+      }
+      const listed = await fireworksModelsForBox(user.id, instanceId).catch((e: unknown) => {
+        console.warn(`[ASK] fireworks-models for ${user.unixUsername} on ${project.instance!.name} unreadable: ${errMsg(e)}`);
+        return null;
+      });
+      const offered = resolveFireworksAskModel(stored, listed, project.instance!.name);
+      if (!offered.ok) return rejection(409, `this thread runs on ${stored}, and ${offered.error}`, FIREWORKS_UNAVAILABLE_CODE, req);
+      return null;
+    };
+    // A thread kept on Codex that can't run there now: a 409 with the reason, never run on Claude (askTurnModel too).
+    const storedCodexRefusal = async (stored: string | null) => {
+      if (!isCodexAskModel(stored)) return null;
+      const why = await codexRefusal();
+      if (why) return rejection(409, `this thread runs on ${stored}, and ${why}`, CODEX_UNAVAILABLE_CODE, req);
+      const offered = resolveCodexAskModel(stored, await codexConfig());
+      if (!offered.ok) return rejection(409, `this thread runs on ${stored}, and ${offered.error}`, CODEX_UNAVAILABLE_CODE, req);
+      return null;
+    };
+    const storedVercelRefusal = async (stored: string | null) => {
+      if (!isVercelAskModel(stored)) return null;
+      const why = await vercelRefusal(stored);
+      return why ? rejection(409, `this thread runs on ${stored}, and ${why}`, VERCEL_UNAVAILABLE_CODE, req) : null;
+    };
+    // Who sent it, checked (senderParentAllowed): the thread's parent on a new thread, and on every message the session
+    // told when it finishes.
+    const senderRefusal: { reason?: string } = {};
+    const from = await askSession(user, senderInstanceId, req.sender, req.notify, senderRefusal);
+    // A new thread asked from a chat, with no --model, starts on that chat's model ("Choosing
+    // the model"): explicit --model, then the thread's own, then the asking chat's, then the project's (or the box's
+    // default). It rides as the first message's model, so it is checked, recorded and kept on the thread's chat as a
+    // --model is. One this box can't run is not applied, and the 202 says why (modelNote): the ask runs as it would have.
+    const modelFacts: InheritFacts = {
+      box: project.instance.name, project: project.name, honours, modelOn,
+      connected: !!transport,
+      fireworksRefusal, codexRefusal, codexConfig, vercelRefusal,
+      // A check that fails keeps a model nobody asked for off Fireworks (with the note), never failing the ask.
+      fireworksKeyRefusal: () => askFireworksKeyRefusal(user, ldBox).catch((e: unknown) => {
+        console.warn(`[ASK] Fireworks key check for ${user.unixUsername} failed: ${errMsg(e)}`);
+        return 'termag could not check your Fireworks key just now';
+      }),
+      fireworksModels: () => fireworksModelsForBox(user.id, instanceId).catch((e: unknown) => {
+        console.warn(`[ASK] fireworks-models for ${user.unixUsername} on ${project.instance!.name} unreadable: ${errMsg(e)}`);
+        return null;
+      }),
+    };
+    let askingChat = !req.threadId && !req.model && from?.chat ? await parentChatModel(from, codexConfig) : null;
+    if (waitsForBox && askingChat && isFireworksAskModel(askingChat.model)) {
+      // A queued Fireworks choice is resolved against the asking chat's box now: the parent chat's own turn runs
+      // on that box's list (agentRuntime.launchChoice), on its saved model, else on the list's default when the
+      // saved one is gone. Inherit that effective model, not a stale id the target happens to still offer.
+      // null is a list with nothing to offer (the flag is off, the list empty, the box gone, or no box to read it
+      // from): the choice does not carry, as below. A read that failed is the one case told apart from it, and only
+      // for a saved id: a concrete model is held as a deferred one (below) for the target to check when the queued
+      // ask starts, rather than the ask quietly starting on the default with a note that the parent box has nothing
+      // to offer. A bare `fireworks` names no model to hold — nothing would launch it at the target — so it drops
+      // with the rest.
+      let models: FireworksModels | null = null;
+      let unreadable = false;
+      if (from?.instanceId) {
+        try {
+          models = await fireworksModelsForBox(user.id, from.instanceId);
+        } catch (e: unknown) {
+          unreadable = true;
+          console.warn(`[ASK] fireworks-models for ${user.unixUsername} on the asking chat's box unreadable: ${errMsg(e)}`);
+        }
+      }
+      const saved = askingChat.model === 'fireworks' ? null : askingChat.model.slice('fireworks:'.length);
+      if (saved && models?.models.some(m => m.id === saved)) askingChat = { ...askingChat, model: `fireworks:${saved}` };
+      else if (models?.defaultModel) askingChat = { ...askingChat, model: `fireworks:${models.defaultModel}` };
+      else if (!(unreadable && saved)) {
+        // A read that failed says only that: it knows nothing about what the parent box offers, so it does not claim
+        // the list has no Fireworks models.
+        const unsupported = unreadable
+          ? 'termag could not check the asking chat’s Fireworks models just now'
+          : (() => { const snapshot = resolveFireworksAskModel(askingChat.model, models, 'the asking chat’s box'); return snapshot.ok ? 'the asking chat runs on Fireworks, and its box offers no Fireworks models' : snapshot.error; })();
+        askingChat = { model: null, label: askingChat.label, unsupported };
+      }
+    }
+    // A Codex or Fireworks choice inherited from the asking chat, held for a queued ask on a box that is not connected
+    // (waitsForBox): the target checks it when the queued ask starts (askTurnModel), as it does a queued --model,
+    // rather than dropping it or turning the ask into a refusal now.
+    const deferredModel = waitsForBox && askingChat && (isCodexAskModel(askingChat.model) || isFireworksAskModel(askingChat.model))
+      ? askingChat.model : null;
+    // termag's default for the asker's asks (ask-default-model) takes the place of a Claude tier on the asking chat or
+    // the project: that is where the chat or project runs (the UI stores one on every new chat and project, picked or
+    // not), not a choice for its asks, which agents make with --model. A Fireworks, Vercel or Codex model there is one,
+    // and is kept. A Codex project's GPT model never reaches an ask (projectAskChoice: it starts on the box's default),
+    // so the default takes its place too. The default rides as an inherited model does, and one this box can't run is
+    // not applied, with a note. A deferred parent choice is a Fireworks or Codex model, so no default is read for it.
+    const otherEngine = (m: string | null | undefined) => isFireworksAskModel(m) || isCodexAskModel(m) || isVercelAskModel(m);
+    const defaultValue = !req.threadId && !req.model && !otherEngine(askingChat?.model) ? await askDefaultModel(user, ldBox) : '';
+    const projectModel = defaultValue.trim() ? await projectAskModel(access.project.id) : null;
+    const defaultIsModel = (() => { const p = parseAskModel(defaultValue.trim()); return p.ok && !!p.model; })();
+    // A malformed value is read through defaultAskModel wherever the project runs, so it is logged and noted.
+    const defaulted = defaultValue.trim() && (!otherEngine(projectModel) || !defaultIsModel)
+      ? await defaultAskModel(defaultValue, modelFacts, req.effort ?? null)
+      : null;
+    if (defaulted?.model) req = { ...req, model: defaulted.model };
+    // With a default set (one that is a model: a malformed value changes nothing but its note), a Claude tier on the
+    // asking chat gives way to the project's Fireworks or Vercel model as it would to the default: the new thread starts
+    // on the project's model (below), as a standalone ask there does. Only where it takes the ask's --effort and the box
+    // can run it, so the default's flag never turns an ask into a refusal: else the chat's model, as before.
+    const projectEngine = defaultIsModel && !!projectModel && otherEngine(projectModel) && !!askingChat?.model
+      && !otherEngine(askingChat.model) && takesAskEffort(projectModel, req.effort)
+      && (await runnableAskModel(projectModel, modelFacts)).ok;
+    // The asking chat's model when no default applied; a deferred one is checked when the queued ask starts; one an
+    // ask can't run (a chat on pi or Cursor) is said either way.
+    const inheritance = deferredModel ? null
+      : askingChat && !projectEngine && (!defaulted?.model || !askingChat.model)
+        ? await inheritedAskModel(askingChat, modelFacts, defaulted?.model ? `termag's default for your asks (${defaulted.model})` : undefined)
+        : null;
+    if (inheritance?.model) req = { ...req, model: inheritance.model };
+    const modelNote = [defaulted?.note, inheritance?.note].filter(Boolean).join('; ') || null;
+    // A Fireworks default the thread starts on is no pick (services/askDefault.ts): its start, and the thread's chat, keep it soft.
+    const softDefault = !!defaulted?.model && isFireworksAskModel(defaulted.model) && req.model === defaulted.model;
+    // A new thread starts on its project's model (askChat.ts projectAskChoice) when no requested choice can be applied.
+    if (!req.threadId && !deferredModel && (!req.model || !honours)) {
+      const stored = await projectAskModel(access.project.id);
+      const refused = await storedFireworksRefusal(stored) ?? await storedVercelRefusal(stored);
+      if (refused) return refused;
+    }
 
     let prior = null;
     let steerOf: string | null = null;
@@ -1349,31 +2185,15 @@ export const prismaCliAsk: CliAsk = {
       // A follow-up on a thread whose chat keeps a Fireworks model runs on it, or is refused here: without
       // --model, or with a --model this box cannot apply (choice off, an older agent, headless), the turn
       // would otherwise fall back to Claude. askTurnModel refuses it too; a 409 says so before the 202.
-      const honours = modelOn && (!transport
-        || (transport.capabilities.includes(ASK_CHAT_CAPABILITY) && transport.capabilities.includes(ASK_MODEL_CAPABILITY)));
-      if (prior.chatWorkstreamId && !isFireworksAskModel(req.model) && (!req.model || !honours)) {
+      if (prior.chatWorkstreamId && (!req.model || !honours)) {
         const stored = await askChatStoredModel(prior.chatWorkstreamId);
-        if (isFireworksAskModel(stored)) {
-          const why = await fireworksRefusal();
-          if (why) return rejection(409, `this thread runs on ${stored}, and ${why}`, FIREWORKS_UNAVAILABLE_CODE, req);
-          // Ask chats and --model are on for the box, but its agent predates --model: the stored choice cannot ride.
-          if (transport && !transport.capabilities.includes(ASK_MODEL_CAPABILITY)) {
-            return rejection(409, `this thread runs on ${stored}, and ${project.instance.name}'s agent predates --model (it needs a newer termag agent)`, FIREWORKS_UNAVAILABLE_CODE, req);
-          }
-          // The models listed for the asker and box now, rechecked as a new Fireworks ask is: one the flag no
-          // longer offers is refused here, not a 202 whose turn fails at its start (askTurnModel).
-          const listed = await fireworksModelsForBox(user.id, instanceId).catch((e: unknown) => {
-            console.warn(`[ASK] fireworks-models for ${user.unixUsername} on ${project.instance!.name} unreadable: ${errMsg(e)}`);
-            return null;
-          });
-          const offered = resolveFireworksAskModel(stored, listed, project.instance.name);
-          if (!offered.ok) return rejection(409, `this thread runs on ${stored}, and ${offered.error}`, FIREWORKS_UNAVAILABLE_CODE, req);
-        }
+        const refused = await storedFireworksRefusal(stored) ?? await storedCodexRefusal(stored) ?? await storedVercelRefusal(stored);
+        if (refused) return refused;
       }
       // The newest active one: a follow-up steers into the turn the thread's latest message is in.
       const busy = await prisma.agentMessage.findFirst({
         where: { threadId: prior.id, status: { in: ACTIVE_STATES } },
-        select: { id: true, instanceId: true, status: true, createdAt: true, queuedUntil: true, queuedPrompt: true, model: true, modelIgnored: true },
+        select: { id: true, instanceId: true, status: true, createdAt: true, queuedUntil: true, queuedPrompt: true, model: true, modelInheritancePending: true, modelIgnored: true, modelFallback: true, modelDefaulted: true, effort: true, effortIgnored: true },
         orderBy: { createdAt: 'desc' },
       });
       if (busy) {
@@ -1389,12 +2209,27 @@ export const prismaCliAsk: CliAsk = {
             : modelOn && busyBox.capabilities.includes(ASK_MODEL_CAPABILITY)
               ? req.model ?? await askChatStoredModel(prior.chatWorkstreamId)
               : null;
-          const steer = steerDecision(
-            // What its claude -p runs on: an ignored --model kept the tier asked for, but the turn has none (the box's default).
-            { id: busy.id, status: busy.status, queued: busy.queuedPrompt !== null, model: busy.modelIgnored ? null : busy.model },
+          // Its effort likewise (askTurnEffort): its --effort, else the thread's kept one, where the flag and the agent take
+          // one; else none. Unknown while the busy turn's box isn't connected.
+          const effortApplies = !!busyBox && busyBox.capabilities.includes(ASK_EFFORT_CAPABILITY) && await effortChoiceOn(user, ldBox);
+          // As askTurnEffort settles it: an effort the follow-up's model takes (a Fireworks one takes none).
+          const followModel = turnTier === undefined ? (req.model ?? await askChatStoredModel(prior.chatWorkstreamId)) : turnTier;
+          const want = req.effort === 'default' ? null : req.effort ?? (await askChatEffort(prior.chatWorkstreamId))?.effort ?? null;
+          const turnEffort = !busyBox ? undefined
+            : effortApplies ? (askModelEfforts(followModel).find(e => e === want) ?? null)
+            : null;
+          // A turn termag's default sent to Fireworks may be running on Claude (the box's fallback, which only its
+          // result reports), so no follow-up is known to run on its model: it gets a turn of its own (Devin, #2308).
+          const steer: SteerDecision = busy.modelDefaulted && !busy.modelIgnored ? {
+            kind: 'queue', reason: `${busy.id}'s turn runs on termag's default for asks (Fireworks, or Claude where ${project.instance.name} can't start it), and this follow-up needs a turn of its own`,
+          } : steerDecision(
+            // What its claude -p runs on: an ignored --model kept the tier asked for, but the turn has none (the box's
+            // default); an inherited preference that fell back did run on `model` (modelFallback).
+            { id: busy.id, status: busy.status, queued: busy.queuedPrompt !== null, model: busy.modelInheritancePending || (busy.modelIgnored && !busy.modelFallback) ? null : busy.model, effort: busy.effortIgnored || busy.effort === 'default' ? null : busy.effort },
             {
               box: project.instance.name,
               model: turnTier,
+              effort: turnEffort,
               connected: !!busyBox && !waitsForBox,
               capable: !!busyBox && busyBox.capabilities.includes(ASK_STEER_CAPABILITY) && busyBox.capabilities.includes(ASK_CHAT_CAPABILITY),
               liveTurn: busyRun?.live === true,
@@ -1405,6 +2240,21 @@ export const prismaCliAsk: CliAsk = {
         } else {
           await finishLost(busy.id, 'lost: the run was no longer running on the box', busy.status as MessageStatus);
         }
+      }
+    }
+
+    // --effort (services/effortChoice.ts): one the turn's model takes, refused with the ones it does. The model is the
+    // --model, else the thread's (or, new, its project's) kept one; Fireworks takes none. Only with the flag on: off,
+    // it is ignored and said so (effortUnknown).
+    const effortOn = !!req.effort && req.effort !== 'default' && await effortChoiceOn(user, ldBox);
+    if (effortOn && !deferredModel) {
+      // A thread with no chat yet (its first ask queued or headless) starts on its project's model, as a new one does.
+      const turnModelOf = req.model ?? (prior?.chatWorkstreamId ? await askChatStoredModel(prior.chatWorkstreamId) : await projectAskModel(access.project.id));
+      const fw = isFireworksAskModel(turnModelOf);
+      const efforts = askModelEfforts(turnModelOf);
+      if (!efforts.includes(req.effort as never)) {
+        const name = fw ? `${(turnModelOf ?? '').replace(/^fireworks:?/, '').split('/').pop() || 'the default model'} on Fireworks` : turnModelOf ?? "the box's default model";
+        return fail(400, `${name} takes no effort; leave --effort out`, EFFORT_NOT_OFFERED_CODE);
       }
     }
 
@@ -1434,9 +2284,16 @@ export const prismaCliAsk: CliAsk = {
       : req.model && transport && !transport.capabilities.includes(ASK_CHAT_CAPABILITY) ? modelIgnoredReason('headless', project.instance.name)
       : req.model && transport && !transport.capabilities.includes(ASK_MODEL_CAPABILITY) ? modelIgnoredReason('agent', project.instance.name)
       : null;
-    // Who sent it: the thread's parent on a new thread, and on every message the session told when it finishes.
-    const from = await askSession(user, senderInstanceId, req.sender, req.notify);
-    const parent = prior ? null : from;
+    // An --effort this box can't take, said at once when its agent is known, as for --model (askTurnEffort says it at start).
+    const effortUnknown = !req.effort || req.effort === 'default' ? null
+      : !effortOn ? effortIgnoredReason('off', project.instance.name)
+      : transport && !transport.capabilities.includes(ASK_CHAT_CAPABILITY) ? effortIgnoredReason('headless', project.instance.name)
+      : transport && !transport.capabilities.includes(ASK_EFFORT_CAPABILITY) ? effortIgnoredReason('agent', project.instance.name)
+      : null;
+    // A new thread's parent is the checked sender; else the sending box's one chat of the asker's, else none. Every
+    // new thread without the checked sender is logged, so a spend that doesn't fold into its chat can be traced.
+    const fallback = prior || from ? null : await soleSenderChatParent(user, senderInstanceId);
+    const parent = prior ? null : from ?? (fallback && 'parent' in fallback ? fallback.parent : null);
     let queued = false;
     const queueUntil = () => new Date(Math.max(
       queuedDeadline({ box: waitsForBox, setup: waitsForSetup }, Date.now()).getTime(),
@@ -1519,8 +2376,14 @@ export const prismaCliAsk: CliAsk = {
             ...(from ? { notifyProjectId: from.projectId, notifyWorkstream: from.workstream, ...(from.via ? { notifyVia: from.via } : {}) } : {}),
             ...(queued ? { queuedPrompt: req.prompt, queuedUntil: queueUntil() } : {}),
             // `--model`, until the turn starts (startRun then records the tier it launched on).
-            ...(req.model ? { model: req.model } : {}),
+            ...(deferredModel ? { model: deferredModel, modelInheritancePending: true } : req.model ? { model: req.model } : {}),
             ...(modelUnknown ? { modelIgnored: modelUnknown } : {}),
+            // termag's default for asks on Fireworks, kept soft (services/askDefault.ts): where it can't run when the
+            // turn starts, the turn runs on the box's default Claude model, never refused.
+            ...(softDefault ? { modelDefaulted: true } : {}),
+            // `--effort` (or `default`), until the turn starts (startRun then records the one it ran at).
+            ...(req.effort ? { effort: req.effort } : {}),
+            ...(effortUnknown ? { effortIgnored: effortUnknown } : {}),
           },
         });
         return { thread, message };
@@ -1537,34 +2400,58 @@ export const prismaCliAsk: CliAsk = {
       return rejection(409, created.capped.error, created.capped.code, req);
     }
     const { thread, message } = created;
+    if (fallback) {
+      const box = senderInstanceId ? `box ${senderInstanceId}` : 'signed-in CLI';
+      console.warn(`[ASK] thread ${thread.id} from ${box}: sender ${senderRefusal.reason ?? 'not checked'}; `
+        + ('parent' in fallback ? `parent is the sending box's one chat, ${fallback.parent.projectId}/${fallback.parent.workstream}` : `no parent: ${fallback.reason}`));
+    }
     // One per message taken, by its sender, for an ask-delegation chart.
     recordProductEvent('ask.sent', { user: user.id, box: instanceId }, {
       thread: thread.id, hop: message.hop, followUp: !!prior, via: senderInstanceId ? 'box' : 'cli', queued,
       // The backend its --model asked for (a follow-up without one runs on the thread's, not counted here).
-      ...(req.model ? { backend: isFireworksAskModel(req.model) ? 'fireworks' : 'default' } : {}),
+      ...(explicitModel ? { backend: askChoiceOf(explicitModel)?.backend ?? 'default' } : {}),
+      // A new thread that took its asking chat's model, or termag's default for asks (ask-default-model), and on which backend.
+      ...(inheritance?.model ? { inherited: askChoiceOf(inheritance.model)?.backend ?? 'default' } : {}),
+      ...(defaulted?.model ? { defaulted: askChoiceOf(defaulted.model)?.backend ?? 'default' } : {}),
     });
     const branch = thread.targetBranch ?? askBranch(user.unixUsername, thread.id);
     // Whether this session will hear of the finish, so the CLI can say it need not poll (askNoticeSweep.ts decides again then).
     const notify = from?.via && await boolVariation(ASK_NOTICE_FLAG, { ...user, defaultAgentProvider: '' }, false) ? from.via : null;
-    const reply = (status: string, steer: { steered?: boolean; steerRefused?: string | null; heldAsNextTurn?: boolean; modelIgnored?: string } = {}) => ({
-      status: 202,
-      body: {
-        thread: thread.id, title: thread.title ?? null, message: message.id, status, hop: message.hop, hops: thread.hopCount, target, branch,
-        // The reply will be stored, so `termag ask --reply` reads it after the fact.
-        replyKept: getTranscriptStoreConfig() != null,
-        ...(thread.targetPr != null ? { targetPr: thread.targetPr } : {}),
-        ...(notify ? { notify } : {}),
-        // The --model this orchestrator took (a CLI warns when an older one leaves it out), and why the turn won't get it.
-        ...(req.model ? { model: req.model } : {}),
-        ...(req.model && (steer.modelIgnored ?? modelUnknown) ? { modelIgnored: steer.modelIgnored ?? modelUnknown } : {}),
-        ...(queued ? { queued: true, queuedFor: queueBehind ? 'turn' : waitsForBox ? 'box' : 'setup' } : {}),
-        ...(steer.heldAsNextTurn ? { queued: true, queuedFor: 'turn' } : {}),
-        ...(queueBehind ? { steered: false, queuedBehind: queueBehind.id, steerRefused: queueBehind.reason } : {}),
-        // Steered: in the running turn of `supersedes`, which it supersedes. Else it runs after `queuedBehind`.
-        ...(steerOf && steer.steered ? { steered: true, supersedes: steerOf } : {}),
-        ...(steerOf && steer.steered === false ? { steered: false, queuedBehind: steerOf, ...(steer.steerRefused ? { steerRefused: steer.steerRefused } : {}) } : {}),
-      },
-    });
+    const reply = (status: string, steer: { steered?: boolean; steerRefused?: string | null; heldAsNextTurn?: boolean; modelIgnored?: string; effortIgnored?: string } = {}) => {
+      // A new thread whose start ran termag's default on Claude (services/askDefault.ts): only the note says so, never
+      // that it runs on the default or that a --model nobody gave was ignored (Devin, #2308).
+      const defaultFellBack = softDefault && !!steer.modelIgnored;
+      return {
+        status: 202,
+        body: {
+          thread: thread.id, title: thread.title ?? null, message: message.id, status, hop: message.hop, hops: thread.hopCount, target, branch,
+          // The reply will be stored, so `termag ask --reply` reads it after the fact.
+          replyKept: getTranscriptStoreConfig() != null,
+          ...(thread.targetPr != null ? { targetPr: thread.targetPr } : {}),
+          ...(notify ? { notify } : {}),
+          // The --model this orchestrator took (a CLI warns when an older one leaves it out), and why the turn won't get it.
+          ...(req.model && !defaultFellBack ? { model: req.model } : {}),
+          ...(req.model && !defaultFellBack && (steer.modelIgnored ?? modelUnknown) ? { modelIgnored: steer.modelIgnored ?? modelUnknown } : {}),
+          // A new thread's model taken from the chat that asked (no --model) or termag's default for asks, or why one was not applied.
+          ...(inheritance?.model ? { modelFrom: 'chat' } : defaulted?.model && !defaultFellBack ? { modelFrom: 'default' } : {}),
+          ...(modelNote ? { modelNote } : {}),
+          // With no --model (a new thread on termag's default for asks counts), why the turn did not run where the thread
+          // would have (the default fell back to Claude, services/askDefault.ts): a note, as no --model was ignored.
+          ...((!req.model || softDefault) && steer.modelIgnored ? { modelNote: [modelNote, steer.modelIgnored].filter(Boolean).join('; ') } : {}),
+          // A queued ask whose asking chat's Codex or Fireworks model the target checks when it starts.
+          ...(deferredModel ? { modelNote: deferredModelNote(deferredModel) } : {}),
+          // The --effort this orchestrator took, and why the turn won't get it.
+          ...(req.effort ? { effort: req.effort } : {}),
+          ...(req.effort && (steer.effortIgnored ?? effortUnknown) ? { effortIgnored: steer.effortIgnored ?? effortUnknown } : {}),
+          ...(queued ? { queued: true, queuedFor: queueBehind ? 'turn' : waitsForBox ? 'box' : 'setup' } : {}),
+          ...(steer.heldAsNextTurn ? { queued: true, queuedFor: 'turn' } : {}),
+          ...(queueBehind ? { steered: false, queuedBehind: queueBehind.id, steerRefused: queueBehind.reason } : {}),
+          // Steered: in the running turn of `supersedes`, which it supersedes. Else it runs after `queuedBehind`.
+          ...(steerOf && steer.steered ? { steered: true, supersedes: steerOf } : {}),
+          ...(steerOf && steer.steered === false ? { steered: false, queuedBehind: steerOf, ...(steer.steerRefused ? { steerRefused: steer.steerRefused } : {}) } : {}),
+        },
+      };
+    };
     if (queued) {
       const until = [
         ...(queueBehind ? [`the thread's previous turn (${queueBehind.id}) ends`] : []),
@@ -1649,13 +2536,20 @@ export const prismaCliAsk: CliAsk = {
     const d = cancelDecision({ status: m.status, resultAt: m.resultAt, senderUserId: m.senderUserId, projectOwnerId: m.thread.project.userId, supersededById: m.supersededById }, user.id);
     if (d.kind === 'not_found') return fail(404, 'Message not found', 'not_found');
     if (d.kind === 'finished') return fail(409, `Can't cancel: ${d.why}`, 'finished');
-    if (d.kind === 'already') return { status: 200, body: { ...askView(m, m.thread, targetOf(m), null), stop: null } };
+    // Cancel permission alone does not grant access to other senders' prompts.
+    const readQueue = () => remainingQueued(m.threadId, user.id).catch(e => {
+      console.error('[ASK] could not read remaining queue after cancellation:', errMsg(e));
+      return undefined;
+    });
+    if (d.kind === 'already') return { status: 200, body: { ...askView(m, m.thread, targetOf(m), null), stop: null, remainingQueued: await readQueue() } };
     // resultAt: null is the race with the box's result: whichever lands first wins.
     const canceled = await prisma.agentMessage.updateMany({
       where: { id: m.id, status: { in: ACTIVE_STATES }, resultAt: null },
       data: { status: 'canceled', completedAt: new Date(), error: `canceled by ${user.unixUsername}`, queuedPrompt: null, queuedUntil: null },
     });
     if (canceled.count === 0) return prismaCliAsk.cancel(user, messageId);
+    // Read after clearing this message and before waking the dispatcher. A concurrent tick can still take a row.
+    const queued = await readQueue();
     wake(m.id);
     kickQueue();
     await prisma.agentBundle.deleteMany({ where: { messageId: m.id } });
@@ -1665,7 +2559,7 @@ export const prismaCliAsk: CliAsk = {
       : { stopped: false, detail: m.queuedPrompt !== null ? 'it was still waiting for its box to start or its project to be set up' : 'the run had not started' };
     console.log(`[ASK] message ${m.id} on thread ${m.threadId} (${targetOf(m)}) canceled by ${user.unixUsername}: ${stop.detail}`);
     const after = await loadMessage(m.id);
-    return { status: 200, body: { ...askView(after ?? m, m.thread, targetOf(m), null), stop } };
+    return { status: 200, body: { ...askView(after ?? m, m.thread, targetOf(m), null), stop, remainingQueued: queued } };
   },
 
   async targets(user) {
@@ -1753,12 +2647,24 @@ export const prismaCliAsk: CliAsk = {
   },
 
   async recordResult(boxId, messageId, r) {
-    const m = await prisma.agentMessage.findUnique({
-      where: { id: messageId },
-      select: { instanceId: true, status: true, threadId: true, thread: { select: { baseSha: true, repo: true } } },
-    });
+    const select = { instanceId: true, status: true, threadId: true, createdAt: true, queuedUntil: true, thread: { select: { baseSha: true, repo: true } } } as const;
+    let m = await prisma.agentMessage.findUnique({ where: { id: messageId }, select });
     if (!m) return fail(404, 'unknown run', 'not_found');
     if (m.instanceId !== boxId) return fail(403, 'this run belongs to another box', 'forbidden');
+    // A pre-clone refusal reports before startRun has marked the run working (agent/ask-chat.js codexSourceRefusal runs
+    // as soon as the box takes the job, ahead of the start RPC's reply). Wait for that write, or the refusal is dropped
+    // and only closeLostRuns answers, with no reason for the asker. The window counts from this report, not from the
+    // message: the box has the run, so startRun's write follows within its RPC's own timeout however long the setup
+    // before the RPC took (stillStarting counts that setup against the message, and an ask whose setup outlasts it
+    // would otherwise have its refusal dropped). A cancel or a failed start instead is a no-op, as a duplicate report
+    // is; once the window is over the start process is gone and the report is dropped.
+    const settleUntil = Date.now() + START_RPC_MS + 5_000;
+    while (m.status === 'submitted' && Date.now() < settleUntil) {
+      await new Promise(resolve => setTimeout(resolve, RESULT_SETTLE_POLL_MS));
+      const next = await prisma.agentMessage.findUnique({ where: { id: messageId }, select });
+      if (!next) return { status: 204, body: undefined };
+      m = next;
+    }
     if (m.status !== 'working') return { status: 204, body: undefined };
     // resultAt makes a repeated report a no-op; the reply itself stays in memory.
     const first = await prisma.agentMessage.updateMany({
@@ -1791,6 +2697,9 @@ export const prismaCliAsk: CliAsk = {
  * (a restart), and its reply went with the process that held it.
  */
 const PUBLISH_STUCK_MS = 15 * 60 * 1000;
+
+/** How often a result that arrives while its run is still being started re-reads the run (recordResult). */
+const RESULT_SETTLE_POLL_MS = 100;
 
 export async function sweepAsks(now = new Date()): Promise<void> {
   const bundles = await prisma.agentBundle.deleteMany({ where: { createdAt: { lt: new Date(now.getTime() - BUNDLE_TTL_MS) } } });

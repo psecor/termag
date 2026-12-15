@@ -10,16 +10,17 @@ import {
   getCredentialStoreConfig, openCredential, readCredential, sealCredential, writeCredentials, deleteCredentials,
 } from './credentialStore';
 import { API_BROKER_FLAG } from './apiBroker';
-import { boolVariation, jsonVariation, jsonVariationOrUnknown } from './featureFlags';
+import { boolVariation, jsonVariation, jsonVariationOrUnknown, flagSourceEnabled } from './featureFlags';
 import type { FlagUser } from './featureFlags';
 import { loopbackAllowed, LOOPBACK_SERVERS_FLAG } from './mcpOAuthLoopback';
 import { asSecrets, defaultConnectors, mcpCredentialProvider, MCP_DEFAULTS_FLAG, type DefaultConnector, type Secrets } from './mcpConnectors';
-import { forgetOAuth, freshAccessToken, refreshTokens, revokeToken, type DiscoveredOAuth, type OAuthLockIo, type StoredOAuth } from './mcpOAuth';
+import { forgetOAuth, freshAccessToken, refreshTokens, revokeToken, type DiscoveredOAuth, type OAuthClient, type OAuthLockIo, type OAuthTokens, type StoredOAuth } from './mcpOAuth';
 import { safeOAuthHttp } from './mcpOAuthHttp';
 import { MCP_SCOPE_LABELS_FLAG, parseScopeLabels, type ScopeLabels } from './mcpOAuthScopes';
+import { MCP_TOOL_POLICY_FLAG, parseToolPolicy, TOOL_POLICY_NOT_LOADED, UNLOADED_TOOL_POLICY, type ToolPolicy } from './mcpToolPolicy';
 import { MCP_UPSTREAM_ALLOWLIST_FLAG, parseUpstreamAllowlist, UNLOADED_ALLOWLIST, type UpstreamAllowlist } from './mcpUpstreamAllowlist';
 
-const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 /** Scope labels for the scope checklist (the mcp-oauth-scope-labels flag); Slack's table while the flag serves nothing. */
 export async function scopeLabelsForUser(user: FlagUser): Promise<ScopeLabels> {
@@ -40,6 +41,31 @@ export async function upstreamAllowlistForUser(user: FlagUser): Promise<Upstream
 export async function upstreamAllowlistForUserId(userId: string): Promise<UpstreamAllowlist> {
   const user = await prisma.user.findUnique({ where: { id: userId }, select: LD_USER_SELECT });
   return user ? upstreamAllowlistForUser(user) : { loaded: true, entries: [] };
+}
+
+let warnedUnloaded = false;
+
+/**
+ * Which tools this user's connectors may call (the mcp-tool-policy flag).
+ * UNLOADED_TOOL_POLICY, which refuses every tools/call, when the orchestrator
+ * never loaded the flag: no flag source, or an evaluation that errored
+ * (not initialised, the flag unknown). An outage after the first load keeps the
+ * SDK's last value.
+ */
+export async function toolPolicyForUser(user: FlagUser): Promise<ToolPolicy> {
+  const served = flagSourceEnabled() ? await jsonVariationOrUnknown(MCP_TOOL_POLICY_FLAG, user, {}) : null;
+  if (served) return parseToolPolicy(served.value);
+  if (!warnedUnloaded) {
+    warnedUnloaded = true;
+    console.warn(`[MCP] ${MCP_TOOL_POLICY_FLAG}: never loaded (no SDK key, SDK not initialised or failed, or the flag is missing): ${TOOL_POLICY_NOT_LOADED}, so every tools/call is refused`);
+  }
+  return UNLOADED_TOOL_POLICY;
+}
+
+/** toolPolicyForUser for a connector's owner, by id; every tools/call is refused when there is no such user. */
+export async function toolPolicyForUserId(userId: string): Promise<ToolPolicy> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: LD_USER_SELECT });
+  return user ? toolPolicyForUser(user) : UNLOADED_TOOL_POLICY;
 }
 
 /** The catalog of MCP servers this user is offered (the mcp-default-connectors flag); empty while it is off. */
@@ -250,12 +276,30 @@ export async function setLinkStatus(connectorId: string, status: 'linked' | 'nee
   await prisma.mcpConnector.updateMany({ where: { id: connectorId }, data: { linkStatus: status, linkError: error?.slice(0, 500) ?? null } });
 }
 
-/** Revokes (best effort) and deletes an oauth connector's client and tokens, under its lock. */
-export function forgetConnectorOAuth(connector: { id: string; userId: string; oauthMetadata?: unknown }): Promise<void> {
+const SLACK_REVOKE_FLAG = 'mcp-slack-revoke-enabled';
+
+/** Whether mcp-slack-revoke-enabled is on for the owner. Reads the owner's row on a cache miss, so never call it inside withOAuthLock. */
+async function slackRevokeEnabled(userId: string): Promise<boolean> {
+  const user = await ldUserForId(userId);
+  return !!user && (await boolVariation(SLACK_REVOKE_FLAG, user, false));
+}
+
+/** Revokes a token at its server for the owner, best effort. Slack's auth.revoke is made only while mcp-slack-revoke-enabled is on for them. Never throws; not for use inside withOAuthLock. */
+export async function revokeAtUpstream(userId: string, meta: DiscoveredOAuth, client: OAuthClient, tokens: OAuthTokens): Promise<boolean> {
+  return revokeToken(meta, client, tokens, safeOAuthHttp(), { slackRevoke: await slackRevokeEnabled(userId) });
+}
+
+/**
+ * Deletes an oauth connector's client and tokens under its lock, then revokes the tokens at the server (best effort).
+ * `opts.slackRevoke` true makes Slack's auth.revoke call regardless of mcp-slack-revoke-enabled (a purge, services/suspension.ts); unset, the flag decides.
+ */
+export async function forgetConnectorOAuth(connector: { id: string; userId: string; oauthMetadata?: unknown }, opts: { slackRevoke?: boolean } = {}): Promise<void> {
   const meta = connector.oauthMetadata as DiscoveredOAuth | null;
+  // Read before the lock: the lock holds a pool connection, and the owner's row may need another.
+  const slackRevoke = meta ? opts.slackRevoke ?? await slackRevokeEnabled(connector.userId) : false;
   return forgetOAuth({
     withLock: fn => withOAuthLock(connector.userId, connector.id, fn),
-    revoke: (client, tokens) => (meta ? revokeToken(meta, client, tokens, safeOAuthHttp()) : Promise.resolve(false)),
+    revoke: (client, tokens) => (meta ? revokeToken(meta, client, tokens, safeOAuthHttp(), { slackRevoke }) : Promise.resolve(false)),
   });
 }
 

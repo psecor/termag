@@ -78,6 +78,7 @@ interface Instruments {
   bytes: Counter;
   refusals: Counter;
   requests: Counter;
+  retries: Counter;
   bounces: Counter;
 }
 
@@ -96,6 +97,7 @@ function inst(): Instruments {
     bytes: meter.createCounter('termag.preview.bytes_relayed', { unit: 'By', description: 'Bytes relayed, by direction: up (viewer to app) or down' }),
     refusals: meter.createCounter('termag.preview.refusals', { description: 'Preview requests and sockets refused, by code' }),
     requests: meter.createCounter('termag.preview.requests', { description: 'Preview HTTP requests answered, by status class' }),
+    retries: meter.createCounter('termag.preview.retries', { description: 'Preview GET and HEAD requests sent again on a fresh tunnel after their kept-alive one turned out closed' }),
     bounces: meter.createCounter('termag.preview.handoff_bounces', { description: 'Used codes back in their minute from a browser with no session for the link: a hand-off that went round again' }),
   };
   if (liveGaugeFor !== meter) {
@@ -139,6 +141,10 @@ export function bytesRelayed(direction: 'up' | 'down', n: number): void {
 
 export function refused(code: string): void {
   safely(() => inst().refusals.add(1, attrs({ 'termag.code': code })));
+}
+
+export function retriedRequest(): void {
+  safely(() => inst().retries.add(1, attrs({})));
 }
 
 export function answered(status: number): void {

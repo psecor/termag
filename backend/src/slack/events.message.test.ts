@@ -7,8 +7,9 @@ vi.mock('./executor', () => ({
   executeClaudeCommand: vi.fn(async () => 'answer'),
   resolveWorkingDir: vi.fn(async () => '/tmp'),
 }));
+const updater = vi.hoisted(() => ({ finalize: vi.fn(async (_text: string) => {}) }));
 vi.mock('./streaming', () => ({
-  StreamingMessageUpdater: class { appendChunk = vi.fn(async () => {}); finalize = vi.fn(async () => {}); },
+  StreamingMessageUpdater: class { appendChunk = vi.fn(async () => {}); finalize = updater.finalize; },
 }));
 vi.mock('./formatting', () => ({ formatResponse: vi.fn(), formatError: vi.fn(() => 'err'), formatWelcome: vi.fn(() => 'welcome'), splitMessage: vi.fn() }));
 vi.mock('./homeView', () => ({ publishHomeView: vi.fn() }));
@@ -17,6 +18,8 @@ vi.mock('./access', () => ({
   slackUserRefusal: vi.fn(async () => null),
   slackRefusalText: vi.fn(() => 'Ask for access in #termag-help.'),
   slackChatAllowed: vi.fn(() => true),
+  slackChatPermitted: vi.fn(async () => true),
+  slackUserSuspended: vi.fn(async () => false),
 }));
 vi.mock('./collab', () => ({ handleCollabThreadMessage: vi.fn(async () => false) }));
 vi.mock('../services/workstreams', () => ({ ensureMainWorkstream: vi.fn() }));
@@ -34,7 +37,7 @@ vi.mock('./agentTurn', () => ({ runAgentTurn: vi.fn(async () => {}) }));
 import { registerEventHandlers } from './events';
 import { executeClaudeCommand } from './executor';
 import { handleCollabThreadMessage } from './collab';
-import { slackChatAllowed, slackUserRefusal } from './access';
+import { slackChatAllowed, slackChatPermitted, slackUserRefusal, slackUserSuspended } from './access';
 import { slackAgentEnabled } from '../services/slackAgentFlag';
 import { runAgentTurn } from './agentTurn';
 import { agentRuns, claudeSessionFor, rememberClaudeSession } from './agentSession';
@@ -91,6 +94,64 @@ describe('the Slack message handler', () => {
     // A user of its own: the handler rate-limits per user, and U1 spoke in the test before.
     await events.get('message')!({ event: { user: 'U9DM', channel: 'D1', channel_type: 'im', ts: '2.0', text: 'hello' }, say, client });
     expect(executeClaudeCommand).toHaveBeenCalled();
+  });
+
+  it('runs the executor with an abort signal that suspension can fire, tracked by the Slack user until the turn ends', async () => {
+    const { abortSlackRunsFor, activeSlackRunUsers } = await import('./agentSession');
+    let signal: AbortSignal | undefined;
+    let during: string[] = [];
+    vi.mocked(executeClaudeCommand).mockImplementationOnce(async (_p, opts) => { signal = opts.signal; during = activeSlackRunUsers(); abortSlackRunsFor(['U9SUSPRUN']); return 'answer'; });
+    const events = fakeApp();
+    await events.get('message')!({ event: { user: 'U9SUSPRUN', channel: 'D9S', channel_type: 'im', ts: '9.1', text: 'hello' }, say, client });
+    expect(during).toContain('U9SUSPRUN');
+    expect(signal!.aborted).toBe(true);
+    expect(activeSlackRunUsers()).not.toContain('U9SUSPRUN');
+  });
+
+  it('starts no executor turn when the user was suspended between the gate and the turn\'s registration', async () => {
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    vi.mocked(executeClaudeCommand).mockClear();
+    const events = fakeApp();
+    await events.get('message')!({ event: { user: 'U9GAP', channel: 'D9G', channel_type: 'im', ts: '9.2', text: 'hello' }, say, client });
+    expect(executeClaudeCommand).not.toHaveBeenCalled();
+    expect(updater.finalize).toHaveBeenCalledWith('Your termag access is suspended.');
+  });
+
+  it('in a channel, tells only the sender about a suspension found after the gate, and ends the placeholder without it', async () => {
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    updater.finalize.mockClear(); say.mockClear(); client.chat.postEphemeral.mockClear();
+    const events = fakeApp();
+    await events.get('app_mention')!({ event: { user: 'U9CHAN', channel: 'C9', ts: '9.4', text: '<@BOT> hi' }, say, client, context: { botUserId: 'BOT' } });
+    expect(client.chat.postEphemeral).toHaveBeenCalledWith(expect.objectContaining({ user: 'U9CHAN', text: 'Your termag access is suspended.' }));
+    expect(say).not.toHaveBeenCalledWith(expect.objectContaining({ text: 'Your termag access is suspended.' }));
+    expect(updater.finalize).toHaveBeenCalledWith('_Stopped._');
+  });
+
+  it('in a DM, finishes the placeholder with the suspension note', async () => {
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    updater.finalize.mockClear();
+    const events = fakeApp();
+    await events.get('message')!({ event: { user: 'U9DMS', channel: 'D9S2', channel_type: 'im', ts: '9.5', text: 'hello' }, say, client });
+    expect(updater.finalize).toHaveBeenCalledWith('Your termag access is suspended.');
+  });
+
+  it('in a DM, posts the suspension note as a message when updating the placeholder fails', async () => {
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    updater.finalize.mockRejectedValueOnce(new Error('message_not_found'));
+    say.mockClear();
+    const events = fakeApp();
+    await events.get('message')!({ event: { user: 'U9DMF', channel: 'D9F', channel_type: 'im', ts: '9.6', text: 'hello' }, say, client });
+    expect(say).toHaveBeenCalledWith(expect.objectContaining({ text: 'Your termag access is suspended.' }));
+  });
+
+  it('says the suspension, not a stop error, when a suspension aborts the running executor turn', async () => {
+    const { abortSlackRunsFor } = await import('./agentSession');
+    vi.mocked(executeClaudeCommand).mockImplementationOnce(async () => { abortSlackRunsFor(['U9SUSP2']); throw new Error('Claude run stopped'); });
+    say.mockClear();
+    const events = fakeApp();
+    await events.get('message')!({ event: { user: 'U9SUSP2', channel: 'D9T', channel_type: 'im', ts: '9.3', text: 'hello' }, say, client });
+    expect(updater.finalize).toHaveBeenCalledWith('Your termag access is suspended.');
+    expect(say).not.toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('Error') }));
   });
 
   it('points someone the Slack gate refuses at where to ask, only them, without running the executor', async () => {
@@ -232,6 +293,16 @@ describe('a choice button click', () => {
     expect(runAgentTurn).toHaveBeenCalledWith(expect.objectContaining({
       channelId: 'D61', threadTs: '4.0', message: 'Post them', userId: 'U-CL1', react: false, recipient: null,
     }));
+  });
+
+  it('runs no turn for someone slackChatPermitted refuses (a suspended person on the list), and leaves the buttons', async () => {
+    vi.mocked(slackAgentEnabled).mockResolvedValue(true);
+    vi.mocked(slackChatPermitted).mockResolvedValueOnce(false);
+    fakeApp();
+    await actionFor('agent_choice_0')(click('U-SUSP', 'U-SUSP', 'D69'));
+    expect(runAgentTurn).not.toHaveBeenCalled();
+    expect(client.chat.update).not.toHaveBeenCalled();
+    vi.mocked(slackAgentEnabled).mockResolvedValue(false);
   });
 
   it('leaves the buttons when the turn refuses to start (busy, the cap, a restart)', async () => {

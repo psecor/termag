@@ -50,5 +50,5 @@ export function createCliPreviewShares(deps: CliPreviewShareDeps): CliPreviewSha
 
 export const prismaCliPreviewShares = createCliPreviewShares({
   shares: defaultPreviewShareRouteDeps,
-  people: { search: searchPeople },
+  people: { search: (q, selfId) => searchPeople(q, selfId) },
 });

@@ -18,7 +18,7 @@ const { CliJwt, localCliJwtKey } = await import('../services/cliJwt');
 const { AgentTunnels, tunnelHeartbeat } = await import('../services/agentTunnels');
 const { handleAgentTunnelUpgrade, isAgentTunnelPath } = await import('./cliT3');
 const {
-  createCliForward, forwardMaxConcurrent, forwardServerOptions, forwardTarget, parseForwardPort,
+  createCliForward, forwardMaxConcurrent, forwardServerOptions, forwardTarget, gitForwardTarget, parseForwardPort,
   DEFAULT_FORWARD_MAX_CONCURRENT, FORWARD_MAX_LIFETIME_MS, FORWARD_SUBPROTOCOL, FORWARD_SUBPROTOCOL_V2, FORWARD_TOKEN_CLOSE_CODE,
   FORWARD_OVERDUE_IDLE_MS, FORWARD_RENEWAL_REFUSED_CLOSE_CODE, FORWARD_V1_MAX_LIFETIME_MS, FORWARD_V1_REFUSE_AFTER,
   FORWARD_CONTROL_FRAMES_PER_WINDOW,
@@ -109,15 +109,21 @@ let forward: CliForward;
 let forwardWss: InstanceType<typeof WebSocketServer>;
 let logs: string[];
 
+// The git upgrade's lookups: the agent's capabilities and the owner's projects.
+let gitCaps: string[] | null;
+let gitProjects: Record<string, string>;
+let withGit: boolean;
+
 function build(opts: {
-  portCap?: number; maxConcurrent?: number; boxDropGraceMs?: number; recheckMs?: number; maxLifetimeMs?: number;
+  portCap?: number; gitCap?: number; maxConcurrent?: number; maxPerPort?: number; boxDropGraceMs?: number; recheckMs?: number; maxLifetimeMs?: number;
   v1MaxLifetimeMs?: number; v1RefuseAfter?: number;
 } = {}) {
-  tunnels = new AgentTunnels({ send: fakeAgent, caps: { port: opts.portCap ?? 128 }, ttlMs: 300 });
+  tunnels = new AgentTunnels({ send: fakeAgent, caps: { port: opts.portCap ?? 128, git: opts.gitCap ?? 16 }, ttlMs: 300 });
   forwardWss = new WebSocketServer(forwardServerOptions());
   forward = createCliForward({
     bearer, boxes, tunnels, wss: forwardWss, isServing: () => !draining,
-    maxConcurrent: opts.maxConcurrent, heartbeat: (ws) => tunnelHeartbeat(ws, HB), now: Date.now,
+    ...(withGit ? { git: { capabilities: () => gitCaps, project: async (_u: CliUser, _b: string, name: string) => (gitProjects[name] ? { dir: gitProjects[name] } : null) } } : {}),
+    maxConcurrent: opts.maxConcurrent, maxPerPort: opts.maxPerPort, heartbeat: (ws) => tunnelHeartbeat(ws, HB), now: Date.now,
     boxDropGraceMs: opts.boxDropGraceMs, recheckMs: opts.recheckMs, maxLifetimeMs: opts.maxLifetimeMs,
     v1MaxLifetimeMs: opts.v1MaxLifetimeMs,
     // Not the real date: these tests mean v1 as it is until the refusal date, whenever they run.
@@ -126,6 +132,9 @@ function build(opts: {
 }
 
 beforeAll(async () => {
+  withGit = true;
+  gitCaps = ['port-forward-v1', 'webapp-git-v1'];
+  gitProjects = { webapp: '/home/alice/code/webapp' };
   build();
   tunnelWss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   const app = express();
@@ -135,6 +144,8 @@ beforeAll(async () => {
     const url = new URL(req.url ?? '', 'http://x');
     const target = forwardTarget(url, '/termag');
     if (target) { void forward.upgrade(req, socket, head, target); return; }
+    const git = gitForwardTarget(url, '/termag');
+    if (git) { void forward.upgradeGit(req, socket, head, git); return; }
     if (isAgentTunnelPath(url.pathname, '/termag')) {
       void handleAgentTunnelUpgrade(req, socket, head, {
         tunnels, wss: tunnelWss, heartbeat: (ws) => tunnelHeartbeat(ws, HB),
@@ -158,6 +169,9 @@ afterAll(async () => {
 });
 
 beforeEach(() => {
+  withGit = true;
+  gitCaps = ['port-forward-v1', 'webapp-git-v1'];
+  gitProjects = { webapp: '/home/alice/code/webapp' };
   build();
   mode = 'echo';
   rpcs = [];
@@ -521,6 +535,68 @@ describe('the relay', () => {
   });
 });
 
+describe("the sync's git transport: GET …/webapp/git", () => {
+  const V2 = { protocols: [FORWARD_SUBPROTOCOL_V2] };
+  const GIT = '/boxes/box-1/webapp/git?project=webapp&service=upload-pack&protocol=version%3D2';
+
+  it('knows its path and nothing else', () => {
+    expect(gitForwardTarget(new URL('http://x/termag/api/cli/v1/boxes/b%201/webapp/git?project=p'), '/termag')).toEqual({ boxId: 'b 1' });
+    for (const p of ['/termag/api/cli/v1/boxes/b/webapp/git/x', '/termag/api/cli/v1/boxes/b/webapp/sync', '/api/cli/v1/boxes/b/webapp/git']) {
+      expect(gitForwardTarget(new URL(`http://x${p}`), '/termag'), p).toBeNull();
+    }
+  });
+
+  it("asks the agent for the project's own checkout and relays both ways, as a v2 forward", async () => {
+    const d = await dial(GIT, V2);
+    if (d.kind !== 'open') throw new Error(`refused: ${d.status} ${d.body.code}`);
+    expect(d.ws.protocol).toBe(FORWARD_SUBPROTOCOL_V2);
+    expect(rpcs[0]).toMatchObject({ target: { kind: 'git', service: 'upload-pack', dir: '/home/alice/code/webapp', protocol: 'version=2' } });
+    const echoed = new Promise<string>((resolve) => d.ws.once('message', (m) => resolve(String(m))));
+    d.ws.send(Buffer.from('0000'), { binary: true });
+    expect(await echoed).toBe('0000');
+    const closed = closeOf(agentEnds[0]);
+    d.ws.close(1000);
+    await closed;
+    await until(() => logs.some(l => l.startsWith('[FORWARD] close')));
+    expect(logs.filter(l => l.startsWith('[FORWARD]'))[0]).toMatch(/^\[FORWARD\] open user=alice box=box-1 target=git:upload-pack protocol=v2 setupMs=\d+$/);
+    expect(logs.find(l => l.startsWith('[FORWARD] close'))).toMatch(/^\[FORWARD\] close user=alice box=box-1 target=git:upload-pack bytesIn=4 bytesOut=4 durationMs=\d+ code=1000$/);
+  });
+
+  it('refuses, in order and before any tunnel: auth, a box token, v1 alone, the query, access, the capability, the project, the cap', async () => {
+    expect(await refusal(GIT, { ...V2, headers: {} })).toEqual([401, 'auth_required']);
+    expect(await refusal(GIT, { ...V2, headers: { authorization: `Bearer ${BOX_TOKEN}` } })).toEqual([403, 'forbidden']);
+    // New: no v1 to keep alive, so a CLI must offer v2.
+    expect(await refusal(GIT, { protocols: [FORWARD_SUBPROTOCOL] })).toEqual([400, 'invalid_request']);
+    for (const q of ['project=webapp&service=upload-archive', 'project=../x&service=upload-pack', 'service=upload-pack', 'project=webapp&service=upload-pack&protocol=version%3D3']) {
+      expect(await refusal(`/boxes/box-1/webapp/git?${q}`, V2), q).toEqual([400, 'invalid_request']);
+    }
+    expect(accessCalls).toBe(0);
+    access = { ok: false, status: 409, error: 'no', code: 'box_not_ready' };
+    expect(await refusal(GIT, V2)).toEqual([409, 'box_not_ready']);
+    access = { ok: true };
+    gitCaps = ['port-forward-v1'];
+    expect(await refusal(GIT, V2)).toEqual([501, 'box_outdated']);
+    gitCaps = ['port-forward-v1', 'webapp-git-v1'];
+    expect(await refusal('/boxes/box-1/webapp/git?project=other&service=receive-pack', V2)).toEqual([404, 'no_project']);
+    expect(rpcs).toEqual([]);
+    build({ gitCap: 1 });
+    const first = await dial(GIT, V2);
+    expect(first.kind).toBe('open');
+    expect(await refusal(GIT, V2)).toEqual([429, 'too_many_tunnels']);
+    // Its own cap: a port forward to the same box still opens.
+    const port = await opened();
+    if (first.kind === 'open') first.ws.close(1000);
+    port.close(1000);
+    expect(logs).toContain('[FORWARD] refused user=alice box=box-1 target=git:upload-pack status=501 code=box_outdated');
+  });
+
+  it('is refused 404 by an orchestrator built without its lookups', async () => {
+    withGit = false;
+    build();
+    expect(await refusal(GIT, V2)).toEqual([404, 'not_found']);
+  });
+});
+
 describe('v2: the access token renewed in band', () => {
   const BOTH = [FORWARD_SUBPROTOCOL_V2, FORWARD_SUBPROTOCOL];
   type Ws = InstanceType<typeof WebSocket>;
@@ -839,8 +915,9 @@ describe('limits', () => {
   it('caps one user\'s forwards to one box, and frees the slot when one closes', async () => {
     build({ portCap: 2 });
     const a = await opened();
-    const b = await opened();
-    expect(await refusal('/boxes/box-1/forward/3000')).toEqual([429, 'too_many_tunnels']);
+    const b = await opened('/boxes/box-1/forward/3001');
+    const d = await dial('/boxes/box-1/forward/3002');
+    expect(d).toEqual({ kind: 'refused', status: 429, body: { code: 'too_many_tunnels', error: 'At most 2 forwarded connections to one box' } });
     const freed = closeOf(agentEnds[0]);
     a.close(1000);
     await freed;
@@ -848,6 +925,33 @@ describe('limits', () => {
     const c = await opened();
     b.close(1000);
     c.close(1000);
+  });
+
+  it("gives each port at most its share of the box's cap, so one port can't starve the rest", async () => {
+    build({ portCap: 4, maxPerPort: 2 });
+    const a = await opened();
+    const b = await opened();
+    const d = await dial('/boxes/box-1/forward/3000');
+    expect(d).toEqual({ kind: 'refused', status: 429, body: { code: 'too_many_tunnels', error: 'At most 2 forwarded connections to port 3000 of one box' } });
+    expect(logs).toContain('[FORWARD] refused user=alice box=box-1 port=3000 status=429 code=too_many_tunnels');
+    expect(rpcs).toHaveLength(2);
+    // Another port still has the rest of the box's slots.
+    const c = await opened('/boxes/box-1/forward/3001');
+    // A close gives the port its slot back.
+    const freed = closeOf(agentEnds[0]);
+    a.close(1000);
+    await freed;
+    await until(() => tunnels.count('alice', 'box-1', 'port') === 2);
+    const e = await opened();
+    for (const ws of [b, c, e]) ws.close(1000);
+  });
+
+  it("gives a port's slot back when its tunnel fails to open", async () => {
+    build({ maxPerPort: 1 });
+    mode = 'closed';
+    expect(await refusal('/boxes/box-1/forward/3000')).toEqual([502, 'port_closed']);
+    mode = 'echo';
+    (await opened()).close(1000);
   });
 
   it('holds the process to its ceiling, all users together', async () => {
@@ -921,7 +1025,12 @@ describe('the probe', () => {
     const r = await probe();
     expect(r.status).toBe(200);
     expect(r.headers.get('cache-control')).toBe('no-store');
-    expect(await r.json()).toEqual({ ok: true, capability: 'port-forward-v1', maxConnections: 128 });
+    expect(await r.json()).toEqual({ ok: true, capability: 'port-forward-v1', maxConnections: 128, maxConnectionsPerPort: 32 });
+  });
+
+  it("never reports a port's share above the box's cap", async () => {
+    build({ portCap: 8 });
+    expect(await (await probe()).json()).toMatchObject({ maxConnections: 8, maxConnectionsPerPort: 8 });
   });
 
   it('refuses as the socket does: 401, box token 403, access, draining', async () => {

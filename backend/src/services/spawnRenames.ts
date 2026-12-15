@@ -3,10 +3,15 @@
  * parent and its foster by project id plus workstream name (and keeps the
  * child's project name and the parent's session for display), so a renamed
  * workstream or project would otherwise break the tree's parent links, the
- * status history's watched sessions and the dashboard's links. Best effort:
+ * status history's watched sessions and the dashboard's links. So does an
+ * ask's thread, which names the chat that asked by project id and workstream
+ * name (AgentThread.parentWorkstream): under chat-agents-panel-enabled a
+ * renamed session keeps its asks. Best effort:
  * a failure is logged and never fails the rename.
  */
 import { prisma } from '../db';
+import { CHAT_AGENTS_PANEL_FLAG } from './chatAgents';
+import { boolVariation } from './featureFlags';
 import { parseOrphanHome } from './spawnOrphans';
 import * as tmux from './tmux';
 
@@ -28,6 +33,7 @@ async function reparentSessions(userId: string, unixUsername: string, projectId:
 
 export async function renameSpawnWorkstream(
   user: { id: string; unixUsername: string }, project: { id: string; name: string }, from: string, to: string,
+  opts: { since?: Date } = {},
 ): Promise<void> {
   try {
     const userId = user.id;
@@ -42,6 +48,25 @@ export async function renameSpawnWorkstream(
     }
   } catch (err) {
     console.warn(`[SPAWN] could not carry the rename ${project.name}/${from} → ${to} into agent_spawns:`, (err as Error).message);
+  }
+  await renameAskParents(user.id, project, from, to, opts.since);
+}
+
+/**
+ * The asks a renamed session sent name it by its new name, so its Agents panel, its card and the sidebar's nesting
+ * still find them. Asks are owner-only (gotcha ask-owner-only): the owner's threads only. An ask names its sender by
+ * name alone, so only those since the renamed workstream was made: one from an earlier session of that name, since
+ * removed, stays where it was.
+ */
+async function renameAskParents(userId: string, project: { id: string; name: string }, from: string, to: string, since?: Date): Promise<void> {
+  try {
+    const where = { originUserId: userId, parentProjectId: project.id, parentWorkstream: from, ...(since ? { createdAt: { gte: since } } : {}) };
+    if (!await prisma.agentThread.count({ where })) return;
+    const owner = await prisma.user.findUnique({ where: { id: userId } });
+    if (!owner || !await boolVariation(CHAT_AGENTS_PANEL_FLAG, owner, false)) return;
+    await prisma.agentThread.updateMany({ where, data: { parentWorkstream: to } });
+  } catch (err) {
+    console.warn(`[ASK] could not carry the rename ${project.name}/${from} → ${to} into its asks:`, (err as Error).message);
   }
 }
 

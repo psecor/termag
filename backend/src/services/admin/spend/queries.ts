@@ -6,9 +6,9 @@
 import { prisma } from '../../../db';
 import type { Range } from '../range';
 import { dayKey } from '../range';
-import { tokenSourceSql } from '../tokenSource';
+import { modelTokenSourceSql } from '../tokenSource';
 import { computeSpend, spendTrend, type Pool, type PoolAllocation, type PoolKind, type PoolShare, type Price, type SpendConfig, type SpendReport, type SpendWeek, type TokenDay } from './model';
-import { DEFAULT_CONFIG, DEFAULT_POOLS, DEFAULT_PRICES } from './config';
+import { DEFAULT_CONFIG, DEFAULT_POOLS, DEFAULT_PRICES, PRICES_BY_VERSION, PRICES_VERSION } from './config';
 
 const SETTINGS_ID = 'settings';
 
@@ -20,16 +20,34 @@ async function ensureSeeded() {
       if (err?.code !== 'P2002') throw err;
       return prisma.spendSettings.findUniqueOrThrow({ where: { id: SETTINGS_ID } });
     });
-  if (s.seeded) return s;
-  return prisma.$transaction(async tx => {
-    // Claim the seed first, so two first readers cannot both insert the defaults.
-    const claimed = await tx.spendSettings.updateMany({ where: { id: SETTINGS_ID, seeded: false }, data: { seeded: true, modelMix: DEFAULT_CONFIG.modelMix } });
-    if (claimed.count === 1) {
-      await tx.modelPrice.createMany({ data: DEFAULT_PRICES, skipDuplicates: true });
-      await tx.spendPool.createMany({ data: DEFAULT_POOLS });
-    }
-    return tx.spendSettings.findUniqueOrThrow({ where: { id: SETTINGS_ID } });
-  });
+  if (!s.seeded) {
+    await prisma.$transaction(async tx => {
+      // Claim the seed first, so two first readers cannot both insert the defaults.
+      const claimed = await tx.spendSettings.updateMany({ where: { id: SETTINGS_ID, seeded: false }, data: { seeded: true, modelMix: DEFAULT_CONFIG.modelMix, pricesVersion: PRICES_VERSION } });
+      if (claimed.count === 1) {
+        await tx.modelPrice.createMany({ data: DEFAULT_PRICES, skipDuplicates: true });
+        await tx.spendPool.createMany({ data: DEFAULT_POOLS });
+      }
+    });
+  }
+  // A defaults change after an orchestrator seeded once: take the versions it
+  // hasn't, in order, inserting only that version's rows — never the whole
+  // catalog, which would restore a Claude default an admin deleted or
+  // replaced and reprice history. Claim and insert in one transaction, so a
+  // failed insert retries on the next read instead of marking the version
+  // taken with the rows missing.
+  let version = s.pricesVersion;
+  for (const v of Object.keys(PRICES_BY_VERSION).map(Number).sort((a, b) => a - b)) {
+    if (version >= v) continue;
+    await prisma.$transaction(async tx => {
+      const claimed = await tx.spendSettings.updateMany({ where: { id: SETTINGS_ID, pricesVersion: { lt: v } }, data: { pricesVersion: v } });
+      if (claimed.count === 1) {
+        version = v;
+        await tx.modelPrice.createMany({ data: PRICES_BY_VERSION[v], skipDuplicates: true });
+      }
+    });
+  }
+  return prisma.spendSettings.findUniqueOrThrow({ where: { id: SETTINGS_ID } });
 }
 
 function toMix(v: unknown): SpendConfig['modelMix'] {
@@ -83,16 +101,17 @@ export async function saveSpendConfig(next: { config: SpendConfig; prices: Price
   return getSpendConfig();
 }
 
+/** Token days as the spend model prices them: split by the model and backend the logs named (modelTokenSourceSql), model '' where they name none. */
 async function tokenDays(sinceKey: string, untilKey: string): Promise<TokenDay[]> {
-  const rows = await prisma.$queryRaw<Array<{ userId: string; provider: string; date: string; estimated: boolean; input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number }>>`
-    SELECT t."userId", t."provider", t."date", t."estimated",
+  const rows = await prisma.$queryRaw<Array<{ userId: string; provider: string; date: string; estimated: boolean; model: string; backend: string; input: number; output: number; cacheRead: number; cacheCreate: number; reasoning: number }>>`
+    SELECT t."userId", t."provider", t."date", t."estimated", t."model", t."backend",
            SUM(t."input")::float8 AS "input", SUM(t."output")::float8 AS "output",
            SUM(t."cacheRead")::float8 AS "cacheRead", SUM(t."cacheCreate")::float8 AS "cacheCreate",
            SUM(t."reasoning")::float8 AS "reasoning"
-    FROM ${tokenSourceSql(sinceKey, untilKey)} t
-    GROUP BY t."userId", t."provider", t."date", t."estimated"`;
+    FROM ${modelTokenSourceSql(sinceKey, untilKey)} t
+    GROUP BY t."userId", t."provider", t."date", t."estimated", t."model", t."backend"`;
   return rows.map(r => ({
-    userId: r.userId, provider: r.provider, date: r.date, estimated: r.estimated,
+    userId: r.userId, provider: r.provider, date: r.date, estimated: r.estimated, model: r.model, backend: r.backend,
     input: Number(r.input), output: Number(r.output), cacheRead: Number(r.cacheRead), cacheCreate: Number(r.cacheCreate), reasoning: Number(r.reasoning),
   }));
 }
@@ -125,16 +144,20 @@ async function agentMs(range: Range): Promise<Map<string, Map<string, number>>> 
 /**
  * Peak people at once on a pool's providers: per minute of context_samples,
  * the distinct owners of workstreams that had tokens on those providers that
- * day. An undercount where a provider reports no context;
- * null when nothing was seen.
+ * day, on the pool's own inference backend (a provider's tokens served by
+ * another backend don't size the pool's boxes). An undercount where a provider
+ * reports no context; null when nothing was seen.
  */
 async function peakConcurrent(range: Range, providers: string[]): Promise<number | null> {
   if (!providers.length) return null;
   const rows = await prisma.$queryRaw<Array<{ peak: number | null }>>`
     WITH ws AS (
-      SELECT DISTINCT "projectId", "workstream", "date" FROM token_usage_days
-      WHERE "provider" = ANY(${providers}) AND NOT "estimated" AND "projectId" IS NOT NULL AND "workstream" IS NOT NULL
-        AND "date" >= ${range.sinceKey} AND "date" <= ${range.untilKey}
+      -- The pool's own rows only: the source is the per-model one, so a
+      -- provider's tokens on another inference backend (pi on Fireworks in
+      -- the Self-hosted pool's providers) don't size the pool's boxes.
+      SELECT DISTINCT "projectId", "workstream", "date" FROM ${modelTokenSourceSql(range.sinceKey, range.untilKey)} t
+      WHERE "provider" = ANY(${providers}) AND "backend" IS DISTINCT FROM 'fireworks'
+        AND NOT "estimated" AND "projectId" IS NOT NULL AND "workstream" IS NOT NULL
     ), m AS (
       SELECT c."bucket", COUNT(DISTINCT p."userId") AS n
       FROM context_samples c

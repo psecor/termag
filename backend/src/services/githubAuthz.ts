@@ -4,6 +4,8 @@
  * header and, for GraphQL and repository PATCH, the body. An allow carries the
  * owner's GitHub Authorization header, which Envoy puts in place of the box
  * token; a refusal's status and message go back to git or gh as they are.
+ * An Actions log download can instead be answered with a 302 to a ticket on
+ * the orchestrator, which fetches the log itself (services/githubActionsLogs.ts).
  */
 
 import {
@@ -13,6 +15,7 @@ import {
   brokerTarget,
   ownerAuthorization,
   pushRepo,
+  isActionsLogDownload,
   ssoRequiredMessage,
   targetOwner,
   unservedApiReason,
@@ -48,6 +51,14 @@ export interface AuthzDeps {
    * pooled (a personal one).
    */
   poolEnvironmentRepos?: (environmentId: string) => Promise<readonly string[] | null>;
+  /**
+   * The orchestrator URL that serves an Actions log download for this box (a
+   * signed ticket for this path), or null to refuse it with unservedApiReason:
+   * github-broker-actions-logs-enabled is off for the owner and box, or the
+   * orchestrator has no URL boxes reach. Absent: every log download is refused
+   * before any other check, as before.
+   */
+  actionsLogUrl?: (box: AuthzBox, restPath: string) => Promise<string | null>;
 }
 
 /**
@@ -75,13 +86,15 @@ function deny(status: number, message: string, audit: string): AuthzDecision {
 export async function decideGithubRequest(req: AuthzRequest, deps: AuthzDeps): Promise<AuthzDecision> {
   const target = brokerTarget(req.method, req.path, req.search);
   if (!target) return deny(404, 'Not a path the termag GitHub broker forwards', 'not a brokered path');
-  const unserved = target.kind === 'api' ? unservedApiReason(req.method, target.logPath) : null;
-  if (unserved) return deny(404, unserved, `api ${req.method.toUpperCase()} ${target.logPath} not served (Actions log download)`);
+  const logDownload = target.kind === 'api' && isActionsLogDownload(req.method, target.logPath);
+  const refuseLog = () => deny(404, unservedApiReason(req.method, target.logPath)!, `api ${req.method.toUpperCase()} ${target.logPath} not served (Actions log download)`);
+  if (logDownload && !deps.actionsLogUrl) return refuseLog();
   const token = boxTokenFrom(req.authorization);
   if (!token) return deny(401, "The termag GitHub broker needs this box's agent token", 'no box token');
 
   const box = await deps.boxForToken(token);
   if (!box) return deny(401, 'Unknown or revoked box token', 'unknown box token');
+  if (box.ownerRefusal) return deny(403, box.ownerRefusal, `user=${box.userId} instance=${box.instanceId} owner refused`);
   if (!box.managed && box.pool && (isEnvPoolStatus(box.pool.status) || box.pool.environmentId)) {
     return decidePoolRequest(req, target, { instanceId: box.instanceId, ...box.pool }, deps);
   }
@@ -109,6 +122,22 @@ export async function decideGithubRequest(req: AuthzRequest, deps: AuthzDeps): P
       deps.onSsoRequired?.(box.userId);
       return deny(403, ssoRequiredMessage(entry[0], entry[1].ssoUrl), `${who} ${target.kind} ${m} ${target.logPath} refused (token not SSO-authorized for ${entry[0]})`);
     }
+  }
+
+  // An Actions log download: GitHub's redirect to signed storage fails when the
+  // box follows it, so the box is sent to the orchestrator, which fetches the
+  // log with the owner's token and streams it back. The ticket names this path
+  // only, for a couple of minutes. Envoy always passes a check's Location (and
+  // status) to the client, whatever its allowed_client_headers list.
+  if (logDownload) {
+    const url = await deps.actionsLogUrl!(box, target.logPath);
+    if (!url) return refuseLog();
+    return {
+      allow: false, status: 302,
+      message: 'The termag GitHub broker serves Actions logs from the termag orchestrator; follow the redirect.',
+      audit: `${who} api ${m} ${target.logPath} redirected to the orchestrator (Actions log download)`,
+      headers: { location: url },
+    };
   }
 
   // A push from this box: who, which box and which repository, never refs or commits (the broker never sees the pack).

@@ -18,7 +18,7 @@ import {
 const card = (over: Partial<CardInput> = {}): CardInput => ({
   id: 'cr1', kind: 'help', ask: 'Status tests fail on the box', context: ['Started after #420'], tried: 'Reran with -t',
   helpWanted: 'A guess at the cause', evidence: 'Error: boom', links: ['https://github.com/o/r/pull/1'], state: 'open',
-  origin: 'agent', senderSlackId: 'U123ABC', senderName: 'Pat', where: { label: 'termag · slack-app', link: 'https://t/termag/?project=p1&ws=slack-app' },
+  origin: 'agent', senderSlackId: 'U123ABC', senderName: 'Pat', where: { label: 'termag · slack-app', link: 'https://t/termag/labs?project=p1&ws=slack-app' },
   cc: [], ...over,
 });
 
@@ -101,13 +101,20 @@ describe('cards', () => {
 
   it('says who it is from, where, and that an agent drafted it', () => {
     const t = texts(cardBlocks(card(), { interactive: true }).blocks);
-    expect(t).toContain('From <@U123ABC> · <https://t/termag/?project=p1&ws=slack-app|termag · slack-app> · drafted with Claude in termag');
+    expect(t).toContain('From <@U123ABC> · <https://t/termag/labs?project=p1&ws=slack-app|termag · slack-app> · drafted with Claude in termag');
     expect(texts(cardBlocks(card({ origin: 'web' }), { interactive: true }).blocks)).toContain('sent from termag');
   });
 
   it('escapes Slack mrkdwn in user text', () => {
     const t = texts(cardBlocks(card({ context: ['a <b> & c'] }), { interactive: false }).blocks);
     expect(t).toContain('a &lt;b&gt; &amp; c');
+  });
+
+  it('opens the chat view when the session has one, else Lab, and nothing without a link', () => {
+    const link = (c: CardInput) => (cardBlocks(c, { interactive: true }).blocks as any[]).find(b => b.type === 'actions').elements.find((e: any) => e.action_id === 'collab_open_link');
+    expect(link(card({ where: { label: 'x', link: 'https://t/labs?project=p1', chatLink: 'https://t/chat/p/p1' } }))).toMatchObject({ text: { text: 'Open in the chat view' }, url: 'https://t/chat/p/p1' });
+    expect(link(card({ where: { label: 'x', link: 'https://t/labs?project=p1', chatLink: null } }))).toMatchObject({ text: { text: 'Open in Lab' }, url: 'https://t/labs?project=p1' });
+    expect(link(card({ where: { label: 'x', link: null } }))).toBeUndefined();
   });
 
   it('has Reply only while open, and no buttons at all in a preview', () => {

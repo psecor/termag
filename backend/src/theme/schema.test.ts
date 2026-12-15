@@ -123,11 +123,12 @@ describe('validateTheme', () => {
       .toMatchObject({ dailyTheme: false });
   });
 
-  it('keeps a light palette, stores dark as absent, and rejects anything else', () => {
+  it('keeps a light or system palette, stores dark as absent, and rejects anything else', () => {
     expect(DEFAULT_THEME.palette).toBeUndefined();
     expect(validateTheme({ ...DEFAULT_THEME, palette: 'light' })).toEqual({ ok: true, theme: { ...DEFAULT_THEME, palette: 'light' } });
     expect(validateTheme({ ...DEFAULT_THEME, palette: 'dark' })).toEqual({ ok: true, theme: DEFAULT_THEME });
-    for (const bad of ['system', 'Light', true, null, {}]) {
+    expect(validateTheme({ ...DEFAULT_THEME, palette: 'system' })).toEqual({ ok: true, theme: { ...DEFAULT_THEME, palette: 'system' } });
+    for (const bad of ['System', 'auto', 'Light', true, null, {}]) {
       expect(validateTheme({ ...DEFAULT_THEME, palette: bad })).toMatchObject({ ok: false, error: /palette/ });
     }
   });
@@ -215,9 +216,11 @@ describe('normalizeTheme', () => {
 });
 
 describe('normalizeTheme palette', () => {
-  it('reads light back and anything else as dark (absent)', () => {
+  it('reads light and system back and anything else as dark (absent)', () => {
     expect(normalizeTheme({ version: 1, background: { mode: 'hyperspace' }, palette: 'light' }).palette).toBe('light');
-    for (const other of ['dark', 'system', undefined, 1]) {
+    // Match my computer is kept as chosen; apply.ts resolves it.
+    expect(normalizeTheme({ version: 1, background: { mode: 'hyperspace' }, palette: 'system' }).palette).toBe('system');
+    for (const other of ['dark', 'auto', undefined, 1]) {
       expect(normalizeTheme({ version: 1, background: { mode: 'hyperspace' }, palette: other })).toEqual(DEFAULT_THEME);
     }
   });

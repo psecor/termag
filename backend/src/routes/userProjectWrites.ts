@@ -30,10 +30,14 @@ import { isChatRunnerProvider } from '../providers/registry';
 import { archivePowerFor, type LifecycleBox } from '../services/chatLifecycle';
 import { projectNameKey, USER_PROJECT_NAME_MAX } from '../services/userProjects';
 import { userProjectViewFor } from '../services/userProjectViews';
+import { renameForSelf, renameProject } from '../services/projectMembers';
+import { boundLockWait, lockWaitRanOut } from '../services/teamArchiveHold';
 import { projectFilesEnabled, useExistingSpace } from '../services/projectFiles';
 import { notifyWorkspaceChange } from '../services/workspaceEvents';
 import { archiveChatFor } from './chats';
 import { archiveOwnedProject } from './projects';
+import { lockProject, ownedProject, type Reached } from '../services/projectAccess';
+import type { SpaceRole } from '../services/spaces/spaceAccess';
 import type { Prisma } from '@prisma/client';
 import type { RouteResult } from './routeResult';
 
@@ -164,14 +168,26 @@ async function othersOnBoxes(checkouts: readonly PlanCheckout[]): Promise<Map<st
   return new Map(totals.flatMap(t => (t.instanceId ? [[t.instanceId, t._count] as const] : [])));
 }
 
-async function ownProject(userId: string, id: string) {
-  return prisma.userProject.findFirst({ where: { id, userId }, select: { id: true, name: true, nameKey: true, archivedAt: true } });
+/** The project as the caller may change it, or the 404 or 403 to answer (services/projectAccess.ts). */
+async function reached(userId: string, id: string, minRole: SpaceRole): Promise<{ ok: true; project: Reached } | { ok: false; result: RouteResult }> {
+  const reach = await ownedProject(userId, id, minRole);
+  return reach.ok ? reach : { ok: false, result: { status: reach.status, body: { error: reach.error, code: reach.code } } };
 }
 
-/** GET /api/user-projects/:id/archive-plan: what archiving would take, and each box's fate. */
+/** How many live sessions the project's other members have in it: a team project's archive archives them too. */
+async function otherMembersSessions(userId: string, userProjectId: string): Promise<number> {
+  return prisma.workstream.count({ where: { archived: false, project: { userProjectId, archived: false, userId: { not: userId } } } });
+}
+
+/**
+ * GET /api/user-projects/:id/archive-plan: what archiving would take, and each box's fate. An owner's: only an owner
+ * archives. `otherSessions` is the other members' live sessions in it, which the archive also archives (their boxes
+ * keep running, so `boxes` is only the owner's).
+ */
 export async function archivePlanFor(user: Express.User, id: string): Promise<RouteResult> {
-  const project = await ownProject(user.id, id);
-  if (!project) return { status: 404, body: USER_PROJECT_NOT_FOUND };
+  const reach = await reached(user.id, id, 'owner');
+  if (!reach.ok) return reach.result;
+  const project = { ...reach.project, name: reach.project.myName };
   const checkouts = await liveCheckouts(user.id, id);
   const others = await othersOnBoxes(checkouts);
   return {
@@ -181,6 +197,7 @@ export async function archivePlanFor(user: Express.User, id: string): Promise<Ro
       name: project.name,
       archived: project.archivedAt !== null,
       sessions: checkouts.reduce((n, c) => n + c.sessions, 0),
+      otherSessions: await otherMembersSessions(user.id, id),
       checkouts: checkouts.map(c => ({ projectId: c.projectId, name: c.name, kind: c.kind, sessions: c.sessions, boxName: c.box?.name ?? null })),
       boxes: boxFates(checkouts, boxId => others.get(boxId) ?? 0),
     },
@@ -190,12 +207,16 @@ export async function archivePlanFor(user: Express.User, id: string): Promise<Ro
 /** A box the archive stopped, or tried to: the chat archive's own answer. */
 interface BoxReport { boxId: string; boxName: string; action: 'stop'; status?: string | null; error?: string }
 
-async function archiveCheckouts(user: Express.User, checkouts: readonly PlanCheckout[]) {
+/**
+ * Archive the person's checkouts. `powerBox: false` leaves every box running (the chat archive's mode for it): the
+ * sweep of a team project's other members archives theirs that way, since their boxes aren't the archiving owner's.
+ */
+async function archiveCheckouts(user: Express.User, checkouts: readonly PlanCheckout[], opts: { powerBox?: boolean } = {}) {
   const archived: Array<{ projectId: string; name: string }> = [];
   const failed: Array<{ projectId: string; name: string; status: number; error: string }> = [];
   const boxes: BoxReport[] = [];
   for (const c of checkouts) {
-    const result = c.kind === 'chat' ? await archiveChatFor(user, c.projectId) : await archiveOwnedProject(user, c.projectId);
+    const result = c.kind === 'chat' ? await archiveChatFor(user, c.projectId, opts) : await archiveOwnedProject(user, c.projectId);
     if (result.status !== 200) {
       const error = (result.body as { error?: string } | null)?.error ?? 'It would not archive';
       failed.push({ projectId: c.projectId, name: c.name, status: result.status, error });
@@ -213,7 +234,9 @@ async function archiveCheckouts(user: Express.User, checkouts: readonly PlanChec
 /**
  * PATCH /api/user-projects/:id: `{ name?, archived?, filesSpace? }` → 200 the
  * project's view (with `archive`, what an archive did); 400
- * user_project_invalid; 404 when it isn't the caller's; 409
+ * user_project_invalid; 404 when the caller isn't a member, 403 when they
+ * aren't an owner (each change is an owner's: the name, archive and
+ * `filesSpace`; a member names it for themselves with PATCH …/members/me); 409
  * user_project_name_taken (with the clash's `projectId` and `archived`); 409
  * user_project_archive_incomplete when a checkout wouldn't archive (the
  * project stays live; `archive.failed` says which and why). `filesSpace`
@@ -229,8 +252,9 @@ export async function patchUserProjectFor(user: Express.User, id: string, body: 
     const { ok: _ok, ...why } = plan;
     return { status: 400, body: { ...why, code: 'user_project_invalid' } };
   }
-  const project = await ownProject(user.id, id);
-  if (!project) return { status: 404, body: USER_PROJECT_NOT_FOUND };
+  const reach = await reached(user.id, id, 'owner');
+  if (!reach.ok) return reach.result;
+  const project = reach.project;
 
   if (plan.filesSpace !== undefined) {
     if (!await projectFilesEnabled(user)) return { status: 404, body: { error: 'Project files are not on for you', code: 'project_files_disabled' } };
@@ -238,8 +262,19 @@ export async function patchUserProjectFor(user: Express.User, id: string, body: 
     if (!used.ok) return { status: used.status, body: { error: used.error, code: used.code } };
   }
 
-  if (plan.name && plan.name.name !== project.name) {
-    const renamed = await renameUserProject(user.id, id, plan.name);
+  // The name the caller sees is their own (their member row's, maybe suffixed or set for themselves):
+  // sent back unchanged, it renames nothing, rather than making their name everyone's. The project's own
+  // name, from someone whose name for it differs ("Termag (team)"), becomes theirs (as PATCH …/members/me),
+  // or answers why not.
+  if (plan.name && plan.name.name === project.name && project.myName !== project.name) {
+    const own = await renameForSelf(id, user.id, plan.name.name);
+    if (!own.ok) {
+      const { ok: _ok, status, ...why } = own;
+      // A clash is the name field's, as renameUserProject's is, so the rename dialog marks it there.
+      return { status, body: why.code === 'user_project_name_taken' ? { ...why, field: 'name' } : why };
+    }
+  } else if (plan.name && plan.name.name !== project.name && plan.name.name !== project.myName) {
+    const renamed = await renameUserProject(user.id, project, plan.name);
     if (renamed) return renamed;
   }
 
@@ -248,14 +283,17 @@ export async function patchUserProjectFor(user: Express.User, id: string, body: 
     archive = await archiveCheckouts(user, await liveCheckouts(user.id, id));
     // What's live now decides, not what this request managed: another archive running at the
     // same moment may have taken a checkout this one was refused (already archived), and a
-    // session started meanwhile keeps the project live. Read and marked under the per-person
-    // lock a new checkout attaches under (services/userProjects.ts attachCheckout), so none can
-    // join between the read and the mark.
+    // session started meanwhile keeps the project live. Read and marked under the project's lock
+    // and then the per-person lock a new checkout attaches under (services/userProjects.ts
+    // attachCheckout), so none of the caller's can join between the read and the mark. A team
+    // project's other members' checkouts are archived right after the mark, off this request
+    // (sweepArchivedTeamProject): their lock, their workspace told, their boxes left running.
     // A create in flight for this project that attaches after the mark brings the project back
     // (services/userProjects.ts attachCheckout), so its session is never left in an archived one.
     let left: PlanCheckout[];
     try {
       left = await prisma.$transaction(async tx => {
+        await lockProject(tx, id);
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`user-projects:${user.id}`}))`;
         const live = await liveCheckouts(user.id, id, tx);
         if (live.length === 0) await tx.userProject.update({ where: { id }, data: { archivedAt: new Date() } });
@@ -272,10 +310,24 @@ export async function patchUserProjectFor(user: Express.User, id: string, body: 
         body: { ...(view ?? {}), archive, code: 'user_projects_unavailable', error: 'Its sessions are archived, but the project is busy; archive it again to finish' },
       };
     }
+    if (left.length === 0 && project.teamAt !== null) {
+      void sweepArchivedTeamProject(id).catch(err => console.warn(`[USER-PROJECTS] ${id}: archiving members' checkouts failed: ${(err as Error).message}`));
+    }
     const why = new Map(archive.failed.map(f => [f.projectId, f]));
     archive.failed = left.map(c => why.get(c.projectId) ?? { projectId: c.projectId, name: c.name, status: 409, error: 'It started while the project was archiving' });
   } else if (plan.archived === false && project.archivedAt !== null) {
-    await prisma.userProject.update({ where: { id }, data: { archivedAt: null } });
+    // Under the project's lock, so a sweep archiving members' checkouts (archiveMemberCheckouts) stops before its next one.
+    // That sweep holds it while one checkout's box answers: a wait past UNARCHIVE_LOCK_WAIT is a 503, and the same PATCH again finishes it.
+    try {
+      await prisma.$transaction(async tx => {
+        await boundLockWait(tx, UNARCHIVE_LOCK_WAIT.ms);
+        await lockProject(tx, id);
+        await tx.userProject.update({ where: { id }, data: { archivedAt: null } });
+      }, { ...LOCKED_TX, timeout: Math.max(LOCKED_TX.timeout, UNARCHIVE_LOCK_WAIT.ms + 10_000) });
+    } catch (err) {
+      if (!lockWaitRanOut(err)) throw err;
+      return { status: 503, body: { code: 'user_projects_unavailable', error: 'The project is busy archiving its sessions; unarchive it again in a moment' } };
+    }
   }
   // The person's other tabs re-read their projects (the sidebar's groups, the header's name, its files).
   if (plan.name || plan.archived !== undefined || plan.filesSpace !== undefined) notifyWorkspaceChange(user.id, 'projects');
@@ -294,39 +346,188 @@ export async function patchUserProjectFor(user: Express.User, id: string, body: 
 
 /** As services/userProjects.ts's own TX_OPTIONS: a write waits out a backfill holding the lock. */
 const LOCKED_TX = { maxWait: 10_000, timeout: 30_000 };
+/** How long an unarchive waits for the archive sweep's hold on the project's lock (a test shortens it). */
+export const UNARCHIVE_LOCK_WAIT = { ms: 15_000 };
 
 /**
- * Rename under the project record's per-person lock (services/userProjects.ts
- * lockUser's key), so a backfill choosing a name at the same moment can't take
- * it. A clash answers 409; a lock held past the transaction's limit, 503; null
- * when renamed.
+ * Rename (services/projectMembers.ts renameProject): the project's name and each
+ * member's name for it that they haven't renamed themselves, under the project's
+ * lock and then the people's (services/userProjects.ts lockUser's key), so a
+ * backfill choosing a name at the same moment can't take it. A clash answers
+ * 409; a lock held past the transaction's limit, 503; null when renamed.
  */
-async function renameUserProject(userId: string, id: string, next: { name: string; nameKey: string }): Promise<RouteResult | null> {
-  const taken = (clash: { id: string; name: string; archivedAt: Date | null }): RouteResult => ({
+async function renameUserProject(userId: string, project: Reached, next: { name: string; nameKey: string }): Promise<RouteResult | null> {
+  const id = project.id;
+  // The name is checked against the creator's: theirs is the project's own name (other members get a suffix).
+  // Only the creator hears which of their projects clashes (its id, name and archive, for the field's "open it"): another
+  // owner is told the name they typed is taken, nothing of a project they may not be in.
+  const own = project.userId === userId;
+  const taken = (clash: { id: string; name: string; archived: boolean }): RouteResult => ({
     status: 409,
-    body: {
-      error: `You already have a project called ${clash.name}`, code: 'user_project_name_taken', field: 'name',
-      projectId: clash.id, archived: clash.archivedAt !== null,
-    },
+    body: own
+      ? { error: `You already have a project called ${clash.name}`, code: 'user_project_name_taken', field: 'name', projectId: clash.id, archived: clash.archived }
+      : { error: `The project's creator already has a project called ${next.name}`, code: 'user_project_name_taken', field: 'name' },
   });
   try {
-    return await prisma.$transaction(async tx => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`user-projects:${userId}`}))`;
-      // A change of case alone is its own name.
-      const clash = await tx.userProject.findFirst({
-        where: { userId, nameKey: next.nameKey, id: { not: id } },
-        select: { id: true, name: true, archivedAt: true },
-      });
-      if (clash) return taken(clash);
-      await tx.userProject.update({ where: { id }, data: { name: next.name, nameKey: next.nameKey } });
-      return null;
-    }, LOCKED_TX);
+    const renamed = await renameProject(id, next);
+    return renamed.ok ? null : taken(renamed.taken);
   } catch (err) {
     const code = (err as { code?: string }).code;
     // P2028: the transaction gave up waiting (a long backfill held the lock): nothing changed.
     if (code === 'P2028') return { status: 503, body: { error: 'Your projects are busy; try again', code: 'user_projects_unavailable' } };
     if (code !== 'P2002') throw err;
-    const clash = await prisma.userProject.findFirst({ where: { userId, nameKey: next.nameKey }, select: { id: true, name: true, archivedAt: true } });
-    return taken(clash ?? { id: '', name: next.name, archivedAt: null });
+    const clash = await prisma.userProject.findFirst({ where: { userId: project.userId, nameKey: next.nameKey }, select: { id: true, name: true, archivedAt: true } });
+    return taken(clash ? { id: clash.id, name: clash.name, archived: clash.archivedAt !== null } : { id: '', name: next.name, archived: false });
   }
+}
+
+/**
+ * A team project an owner archived archives the project for everyone, and only
+ * the owner's own checkouts then. Every other member's live checkouts of it are
+ * archived straight after, off the owner's request, as the archive does them
+ * but leaving their boxes running (only the owner's own may stop), then read
+ * again under the project's lock and that member's
+ * own (services/userProjects.ts attachCheckout's), with `projects` pushed to
+ * their workspace. Three ways start it: the owner's archive
+ * (`sweepArchivedTeamProject`, which tries a checkout that won't archive again
+ * a few times), the leader's sweep every ten minutes
+ * (`startArchivedTeamCheckoutSweep`, which also covers a restart between
+ * tries), and the member's own project list (`archiveLeftCheckouts`), so a
+ * checkout never stays live because its member never opens termag again.
+ */
+
+/** Who still has live checkouts of an archived team project (that one, or any; that person's, or anyone's). */
+async function membersLeft(only: { userProjectId?: string; userId?: string } = {}): Promise<Array<{ userId: string; userProjectId: string }>> {
+  const { userProjectId, userId } = only;
+  const rows = await prisma.project.findMany({
+    where: {
+      archived: false,
+      ...(userId ? { userId } : {}),
+      userProject: { is: { archivedAt: { not: null }, teamAt: { not: null }, ...(userProjectId ? { id: userProjectId } : {}) } },
+    },
+    select: { userId: true, userProjectId: true },
+    distinct: ['userId', 'userProjectId'],
+    orderBy: [{ userProjectId: 'asc' }, { userId: 'asc' }],
+  });
+  return rows.flatMap(r => (r.userProjectId ? [{ userId: r.userId, userProjectId: r.userProjectId }] : []));
+}
+
+/** How long one checkout's archive may hold the project's lock: it waits on the checkout's box. */
+const SWEEP_CHECKOUT_TX = { maxWait: 10_000, timeout: 120_000 };
+
+/**
+ * Archive one member's live checkouts of an archived team project, each under
+ * the project's lock and only while the project is still archived: an
+ * unarchive (PATCH, or an owner's pick in attachCheckout) takes the same lock,
+ * so it lands between two checkouts and the sweep stops there. Answers how
+ * many it archived and how many are still live (one that won't archive, or
+ * one that attached while it ran), read under the project's lock and theirs;
+ * none are counted once the project is live again.
+ */
+async function archiveMemberCheckouts(user: Express.User, userProjectId: string): Promise<{ archived: number; left: number }> {
+  const done: Awaited<ReturnType<typeof archiveCheckouts>> = { archived: [], failed: [], boxes: [] };
+  for (const c of await liveCheckouts(user.id, userProjectId)) {
+    const step = await prisma.$transaction(async tx => {
+      await lockProject(tx, userProjectId);
+      const project = await tx.userProject.findUnique({ where: { id: userProjectId }, select: { archivedAt: true } });
+      if (!project?.archivedAt) return null;
+      const still = await tx.project.count({ where: { id: c.projectId, userId: user.id, userProjectId, archived: false } });
+      // Never their box: the chat archive leaves it running (powerBox: false), and Lab's leaves a box alone.
+      return still ? archiveCheckouts(user, [c], { powerBox: false }) : { archived: [], failed: [], boxes: [] };
+    }, SWEEP_CHECKOUT_TX);
+    if (!step) {
+      if (done.archived.length > 0) notifyWorkspaceChange(user.id, 'projects');
+      return { archived: done.archived.length, left: 0 };
+    }
+    done.archived.push(...step.archived);
+    done.failed.push(...step.failed);
+  }
+  const left = await prisma.$transaction(async tx => {
+    await lockProject(tx, userProjectId);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`user-projects:${user.id}`}))`;
+    const project = await tx.userProject.findUnique({ where: { id: userProjectId }, select: { archivedAt: true } });
+    return project?.archivedAt ? (await liveCheckouts(user.id, userProjectId, tx)).length : 0;
+  }, LOCKED_TX);
+  if (done.archived.length > 0) notifyWorkspaceChange(user.id, 'projects');
+  for (const f of done.failed) {
+    console.warn(`[USER-PROJECTS] ${user.id}: checkout ${f.projectId} of archived team project ${userProjectId} would not archive (${f.status}): ${f.error}`);
+  }
+  return { archived: done.archived.length, left };
+}
+
+/** Each member's checkouts listed by `membersLeft`, one member at a time. Answers how many it archived and how many members still have some live. */
+async function archiveMembersLeft(left: ReadonlyArray<{ userId: string; userProjectId: string }>): Promise<{ archived: number; left: number }> {
+  let archived = 0;
+  let still = 0;
+  for (const m of left) {
+    const user = await prisma.user.findUnique({ where: { id: m.userId } });
+    if (!user) continue;
+    try {
+      const got = await archiveMemberCheckouts(user as Express.User, m.userProjectId);
+      archived += got.archived;
+      if (got.left > 0) still++;
+    } catch (err) {
+      still++;
+      console.warn(`[USER-PROJECTS] ${m.userId}: archiving checkouts of archived team project ${m.userProjectId} failed: ${(err as Error).message}`);
+    }
+  }
+  return { archived, left: still };
+}
+
+/** How long the owner's archive waits before each try again: then the leader's sweep takes over. */
+export const ARCHIVE_RETRY_MS = [30_000, 120_000, 600_000];
+
+/**
+ * After an owner archived team project `userProjectId`: archive every other
+ * member's live checkouts of it, trying again after each of `retryMs` while
+ * any are left. Run off the request (`void`); answers how many it archived.
+ */
+export async function sweepArchivedTeamProject(userProjectId: string, retryMs: readonly number[] = ARCHIVE_RETRY_MS): Promise<number> {
+  let archived = 0;
+  for (let attempt = 0; ; attempt++) {
+    const left = await membersLeft({ userProjectId });
+    if (left.length === 0) return archived;
+    const got = await archiveMembersLeft(left);
+    archived += got.archived;
+    if (got.left === 0 || attempt >= retryMs.length) return archived;
+    await new Promise(resolve => setTimeout(resolve, retryMs[attempt]).unref());
+  }
+}
+
+/** The leader's sweep: every member's live checkouts of every archived team project. Answers how many it archived. */
+export async function sweepArchivedTeamCheckouts(): Promise<number> {
+  return (await archiveMembersLeft(await membersLeft())).archived;
+}
+
+const ARCHIVED_TEAM_SWEEP_MS = 10 * 60_000;
+let archivedTeamTimer: NodeJS.Timeout | null = null;
+let archivedTeamRunning = false;
+
+/** Leader work: `sweepArchivedTeamCheckouts` at start and every ten minutes, one run at a time. */
+export function startArchivedTeamCheckoutSweep(intervalMs = ARCHIVED_TEAM_SWEEP_MS): void {
+  if (archivedTeamTimer) return;
+  const tick = () => {
+    if (archivedTeamRunning) return;
+    archivedTeamRunning = true;
+    sweepArchivedTeamCheckouts()
+      .then(n => { if (n > 0) console.log(`[USER-PROJECTS] archived ${n} member checkout(s) of archived team projects`); })
+      .catch(err => console.error('[USER-PROJECTS] archived team checkout sweep failed:', err))
+      .finally(() => { archivedTeamRunning = false; });
+  };
+  archivedTeamTimer = setInterval(tick, intervalMs);
+  archivedTeamTimer.unref();
+  tick();
+}
+
+export function stopArchivedTeamCheckoutSweep(): void {
+  if (archivedTeamTimer) clearInterval(archivedTeamTimer);
+  archivedTeamTimer = null;
+}
+
+/** The member's own share of the sweep, on their project list: a backstop to the two above. Answers how many it archived. */
+export async function archiveLeftCheckouts(user: Express.User): Promise<number> {
+  const left = await membersLeft({ userId: user.id });
+  let archived = 0;
+  for (const m of left) archived += (await archiveMemberCheckouts(user, m.userProjectId)).archived;
+  return archived;
 }

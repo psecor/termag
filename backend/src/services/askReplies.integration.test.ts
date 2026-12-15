@@ -1,6 +1,6 @@
 /**
- * Stored ask replies (askReplyStore.ts, docs/agent-messaging.md "Stored
- * replies") against a real Postgres, through askService: the box's result
+ * Stored ask replies (askReplyStore.ts)
+ * against a real Postgres, through askService: the box's result
  * stores the reply, sealed, in the transaction that finishes the message; only
  * the sender reads it, after the fact and from another process; the inbox says
  * it is stored and unread; and the ask sweep deletes it after 14 days.
@@ -33,7 +33,7 @@ vi.mock('./agentRegistry', () => ({
 }));
 vi.mock('./boxLifecycle', () => ({ registerBoxBusyCheck: vi.fn() }));
 vi.mock('./askReplyListener', () => ({ startReplyListener: vi.fn(), stopReplyListener: vi.fn() }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false), stringVariation: vi.fn(async () => ''), isLdEnabled: vi.fn(() => false) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => false), stringVariation: vi.fn(async () => ''), flagSourceEnabled: vi.fn(() => false) }));
 
 const REPLY = 'Fixed in server/flags.go; the PR is pushed.';
 const ada = { id: 'u-ada', unixUsername: 'ada', displayName: 'Ada', googleEmail: 'ada@example.com' };

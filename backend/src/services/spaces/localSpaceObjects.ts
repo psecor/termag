@@ -37,7 +37,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { createReadStream, createWriteStream, promises as fs } from 'fs';
 import { join } from 'path';
-import { Transform, type Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import type { PutCondition } from './spaceMemory';
 import {
@@ -312,6 +312,17 @@ export class LocalSpaceObjects implements SpaceObjects {
     if (!cur) return null;
     const { dir, entry } = cur;
     return { path: join(dir, entry.versionId), size: entry.size, etag: entry.etag!, contentType: entry.contentType, lastModified: new Date(entry.lastModified) };
+  }
+
+  /** The orchestrator's own write (systemWriter.ts): `body` becomes the key's new version if `condition` holds, else 412. */
+  async putObject(key: string, body: Buffer, contentType: string, condition: PutCondition | null = null): Promise<{ etag: string | null; versionId: string | null }> {
+    const { file, md5: contentMd5 } = await this.receive(Readable.from([body]), body.length);
+    try {
+      const entry = await this.commit(key, file, { size: body.length, contentType, digest: contentMd5 }, condition);
+      return { etag: entry.etag, versionId: entry.versionId };
+    } finally {
+      await fs.rm(file, { force: true });
+    }
   }
 
   /** A signed PUT's body becomes the key's new version, if the signed condition holds. */

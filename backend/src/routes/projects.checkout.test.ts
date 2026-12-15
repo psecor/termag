@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+// These tests pin a box pane's launch, not the checkout guard: the keys are kept as an unmarked checkout runs them.
+import { unguardedSend } from '../services/fixtures/unguardedLaunch';
 
 /**
  * A reconnect during the pane checkout's delivery wait used to type the bare
@@ -12,7 +14,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 type WorkflowRow = { id: string; type: string; provider: string; workstream: { name: string } };
 type ProjectRow = {
   id: string; name: string; userId: string; instanceId: string | null;
-  repoUrl: string | null; setupStatus: string; setupAttempt: number;
+  repoUrl: string | null; setupStatus: string; setupAttempt: number; kind?: string;
 };
 type Box = ReturnType<typeof box>;
 
@@ -57,7 +59,7 @@ const prisma = {
 };
 
 const sendForProject = vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}) => {
-  state.sent.push({ type, payload });
+  state.sent.push(unguardedSend({ type, payload }));
   if (type === 'tmux-send-keys') {
     const keys = String(payload.keys ?? '');
     // A bare resume is what reconstruction types. Once that is in the pane the
@@ -72,6 +74,19 @@ vi.mock('../db', () => ({ prisma }));
 // The viewer is offered Fireworks unless a test says otherwise (services/fireworksFlag.ts fireworksOfferedTo).
 const offered = vi.hoisted(() => ({ value: { defaultModel: 'accounts/fireworks/models/kimi-k3', fastModel: 'accounts/fireworks/models/kimi-k3', models: [{ id: 'accounts/fireworks/models/kimi-k3', label: 'Kimi K3', context: null }] } as unknown }));
 vi.mock('../services/fireworksFlag', () => ({ fireworksOfferedTo: vi.fn(async () => offered.value) }));
+const vercel = vi.hoisted(() => ({ enabled: false, model: 'deepseek/deepseek-v4-pro' }));
+vi.mock('../services/featureFlags', async importOriginal => {
+  const ld = await importOriginal<typeof import('../services/featureFlags')>();
+  return { ...ld, boolVariation: vi.fn((key, ...args) => key === 'chat-codex-enabled' ? Promise.resolve(vercel.enabled) : ld.boolVariation(key, ...args)) };
+});
+vi.mock('../services/vercelGateway', async importOriginal => ({
+  ...(await importOriginal<object>()),
+  vercelOfferedTo: vi.fn(async () => vercel.enabled),
+}));
+vi.mock('../services/vercelCodex', async importOriginal => ({
+  ...(await importOriginal<object>()),
+  findVercelCodexModel: vi.fn(async (id: string) => id === vercel.model ? { id, label: 'DeepSeek V4 Pro' } : undefined),
+}));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn(), requireAuthOrAgentToken: vi.fn() }));
 vi.mock('../slack/channels', () => ({ createProjectChannel: vi.fn(async () => null) }));
 vi.mock('../slack/lts', () => ({ setNotificationTarget: vi.fn() }));
@@ -87,6 +102,7 @@ vi.mock('../services/userProjects', async importOriginal => ({
 vi.mock('../services/agentRegistry', () => ({
   isAgentConnected: vi.fn(() => true),
   isProjectAgentConnected: vi.fn(() => true),
+  projectAgentCapabilities: vi.fn(() => []),
   instanceAgentTransport: vi.fn(() => ({ conn: {}, capabilities: [], agentCommit: null, helloReceived: true })),
   onBoxAgentHello: vi.fn(() => () => {}),
   onBoxAgentFrame: vi.fn(() => () => {}),
@@ -127,6 +143,7 @@ async function findProject(args: { where: Record<string, unknown> }) {
 }
 
 beforeEach(() => {
+  vercel.enabled = false;
   record.on = false;
   state.workflows = [];
   state.project = null;
@@ -149,8 +166,8 @@ beforeEach(() => {
   prisma.userCredential.findUnique.mockResolvedValue({ provider: 'github' });
   prisma.project.create.mockImplementation(async (args: { data: Omit<ProjectRow, 'id' | 'setupAttempt'> }) => {
     state.order.push('project');
-    const { name, userId, instanceId, repoUrl, setupStatus } = args.data;
-    state.project = { id: 'p1', name, userId, instanceId, repoUrl, setupStatus, setupAttempt: 0 };
+    const { name, userId, instanceId, repoUrl, setupStatus, kind } = args.data;
+    state.project = { id: 'p1', name, userId, instanceId, repoUrl, setupStatus, setupAttempt: 0, ...(kind ? { kind } : {}) };
     return state.project;
   });
   prisma.project.findUnique.mockImplementation(async (args: { select?: unknown }) => {
@@ -180,6 +197,63 @@ function keysSent(): string[] {
 }
 
 describe('repo create checkout', () => {
+  it('creates a trusted Ergo chat only when the existing Codex gate and model mapping are available', async () => {
+    vercel.enabled = true;
+    state.box = box('ec2');
+    const input = {
+      name: 'research', instanceId: 'box1', chatTrusted: true,
+      initialAgent: { enabled: true, provider: 'codex-chat', model: 'ergo-1.0' },
+    };
+    vi.stubEnv('CODEX_GATEWAY_URL', 'https://gateway.example/openai/v1');
+    vi.stubEnv('CODEX_BEDROCK_MODELS', 'gpt-6.2-sol=us.openai.gpt-6.2-sol');
+    try {
+      expect(await createProjectFor(user, input)).toMatchObject({ status: 400 });
+      vi.stubEnv('CODEX_BEDROCK_MODELS', 'gpt-6.2-sol=us.openai.gpt-6.2-sol,ergo-1.0=us.amazon.ergo-1.0');
+      vercel.enabled = false;
+      expect(await createProjectFor(user, input)).toMatchObject({ status: 403, body: { code: 'codex-off' } });
+      vercel.enabled = true;
+      expect(await createProjectFor(user, input)).toMatchObject({ status: 201 });
+      expect(prisma.workflow.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ provider: 'codex-chat', backend: null, model: 'ergo-1.0' }),
+      }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { provider: 'codex-chat', backend: null, model: vercel.model },
+    { provider: 'claude-chat', backend: 'vercel', model: `claude-code/${vercel.model}[1m]` },
+  ])('starts a trusted new Gateway chat on Codex from a $provider request', async initial => {
+    vercel.enabled = true;
+    state.box = box('ec2');
+    const input = {
+      name: 'research', instanceId: 'box1',
+      initialAgent: { enabled: true, ...initial },
+    };
+    expect(await createProjectFor(user, input)).toMatchObject({ status: 409, body: { code: 'codex-refused' } });
+    expect(await createProjectFor(user, {
+      ...input, chatTrusted: true, initialAgent: { ...input.initialAgent, model: 'example/unavailable' },
+    })).toMatchObject({ status: 400 });
+    expect(prisma.project.create).not.toHaveBeenCalled();
+
+    expect(await createProjectFor(user, { ...input, chatTrusted: true })).toMatchObject({ status: 201 });
+    expect(prisma.project.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ chatTrustedAt: expect.any(Date) }),
+    }));
+    expect(prisma.workflow.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ provider: 'codex-chat', backend: null, model: vercel.model }),
+    }));
+  });
+
+  it('refuses Vercel on the orchestrator before creating or launching an admin project', async () => {
+    expect(await createProjectFor(user, {
+      name: 'on-this-host', instanceId: null, initialAgent: { enabled: true, provider: 'claude', backend: 'vercel', model: 'meta/muse-ember' },
+    })).toMatchObject({ status: 400, body: { error: 'Vercel AI Gateway runs only on a box.' } });
+    expect(state.project).toBeNull();
+    expect(state.sent).toEqual([]);
+  });
+
   it('a reconnect during the delivery wait still runs the clone', async () => {
     state.box = box('ec2');
     let reconstructed = false;
@@ -286,10 +360,10 @@ describe('repo create checkout', () => {
     expect(prisma.project.create.mock.calls[0][0].data.repoUrl).toBe(null);
     expect(prisma.workstream.upsert.mock.calls[0][0].create.branch).toBe('main');
     expect(prisma.project.findFirst.mock.calls[0][0].where).toEqual({
-      userId: 'u1', name: 'notes', archived: true, instanceId: 'box1',
+      userId: 'u1', name: 'notes', archived: true, instanceId: 'box1', kind: { in: ['normal', 'automation'] },
     });
     expect(prisma.project.findFirst.mock.calls[1][0].where).toEqual({
-      userId: 'u1', name: 'notes', archived: true,
+      userId: 'u1', name: 'notes', archived: true, kind: { in: ['normal', 'automation'] }, NOT: { userProject: { is: { teamAt: { not: null }, archivedAt: { not: null } } } },
     });
   });
 
@@ -308,6 +382,53 @@ describe('repo create checkout', () => {
       expect(result.status).toBeLessThan(300);
       expect(prisma.workflow.create.mock.calls[0][0].data).toMatchObject({ provider: 'claude', backend, model });
     }
+  });
+
+  describe('a managed kind (space-orchestrator), from termag\'s own caller', () => {
+    const orch = { name: 'space-pay', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude-chat' }, chatTrusted: true, chatOrchestrator: true, kind: 'space-orchestrator' as const };
+
+    it('keeps the kind only when the caller names it as managed; a body\'s kind alone is dropped', async () => {
+      state.box = box('ec2');
+      expect((await createProjectFor(user, orch, { managedKind: 'space-orchestrator' })).status).toBe(201);
+      expect(prisma.project.create.mock.calls[0][0].data).toMatchObject({ kind: 'space-orchestrator', chatOrchestrator: true, chatTrustedAt: expect.any(Date) });
+      prisma.project.create.mockClear();
+      expect((await createProjectFor(user, orch)).status).toBe(201);
+      expect(prisma.project.create.mock.calls[0][0].data).not.toHaveProperty('kind');
+    });
+
+    it('makes no proj- Slack channel for it, which would name a private space publicly (review 4590625285)', async () => {
+      state.box = box('ec2');
+      const { createProjectChannel } = await import('../slack/channels');
+      vi.mocked(createProjectChannel).mockClear();
+      expect((await createProjectFor(user, orch, { managedKind: 'space-orchestrator' })).status).toBe(201);
+      expect(createProjectChannel).not.toHaveBeenCalled();
+      // A person's project still gets its channel.
+      expect((await createProjectFor(user, { ...orch, name: 'notes', kind: undefined })).status).toBe(201);
+      expect(vi.mocked(createProjectChannel).mock.calls.map(c => c.slice(0, 2))).toEqual([[user.unixUsername, 'notes']]);
+    });
+
+    it('brings back only an archived project of that kind, with its trust and orchestrator flags', async () => {
+      state.box = box('ec2');
+      prisma.project.findFirst.mockResolvedValueOnce({ id: 'old', name: 'space-pay', archived: true, instanceId: 'box1', kind: 'space-orchestrator', workflows: [], workstreams: [] });
+      const result = await createProjectFor(user, orch, { managedKind: 'space-orchestrator' });
+      expect(result.status).toBeLessThan(300);
+      // Every archived lookup is filtered to the managed kind, so a person's archived project of that name is never taken.
+      const archivedLookups = prisma.project.findFirst.mock.calls.filter(c => (c[0].where as { archived?: boolean }).archived === true);
+      expect(archivedLookups.length).toBeGreaterThan(0);
+      for (const call of archivedLookups) expect(call[0].where).toMatchObject({ kind: 'space-orchestrator' });
+      // Only on its own box: an archived orchestrator on another of the runner's boxes may be another space's (review 4606289562).
+      for (const call of archivedLookups) expect(call[0].where).toMatchObject({ instanceId: 'box1' });
+      const update = prisma.project.update.mock.calls.find(c => (c[0] as { data: { archived?: boolean } }).data.archived === false)!;
+      expect(update[0].data).toMatchObject({ chatTrustedAt: expect.any(Date), chatOrchestrator: true });
+    });
+
+    it('an ordinary un-archive still comes back untrusted', async () => {
+      state.box = box('ec2');
+      prisma.project.findFirst.mockResolvedValueOnce({ id: 'old', name: 'notes', archived: true, instanceId: 'box1', workflows: [], workstreams: [] });
+      await createProjectFor(user, { name: 'notes', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude-chat' }, chatTrusted: true, chatOrchestrator: true });
+      const update = prisma.project.update.mock.calls.find(c => (c[0] as { data: { archived?: boolean } }).data.archived === false)!;
+      expect(update[0].data).toMatchObject({ chatTrustedAt: null, chatOrchestrator: false });
+    });
   });
 
   it("keeps a simple-UI chat's model on its agent row, not the project", async () => {
@@ -357,7 +478,7 @@ describe('repo create checkout', () => {
     });
     expect(prisma.project.findFirst).toHaveBeenCalledTimes(1);
     expect(prisma.project.findFirst.mock.calls[0][0].where).toEqual({
-      userId: 'u1', name: 'widget', archived: true, instanceId: 'box1',
+      userId: 'u1', name: 'widget', archived: true, instanceId: 'box1', kind: { in: ['normal', 'automation'] },
     });
     expect(state.sent).toEqual([]);
   });
@@ -432,11 +553,29 @@ describe('repo create checkout', () => {
     state.box = box('ec2');
     await createProjectFor(user, { name: 'widget', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude' }, userProjectId: 'up1' });
     const lookups = prisma.project.findFirst.mock.calls.map(c => c[0].where).filter(w => w.archived === true);
-    expect(lookups).toEqual([{ userId: 'u1', name: 'widget', archived: true, instanceId: 'box1' }]);
+    expect(lookups).toEqual([{ userId: 'u1', name: 'widget', archived: true, instanceId: 'box1', kind: { in: ['normal', 'automation'] } }]);
     expect(prisma.project.create).toHaveBeenCalled();
     // The set it was checked on goes to the attach, so a repository added to the project meanwhile keeps the checkout there.
     const { attachCheckout } = await import('../services/userProjects');
     expect(attachCheckout).toHaveBeenCalledWith('u1', 'p1', 'up1', '');
+  });
+
+  it("never brings back another box's archived no-repo checkout for termag's own fresh create (termag launch)", async () => {
+    state.box = box('ec2');
+    // An archived scratch on another box: a plain no-repo create would move it here and un-archive it.
+    prisma.project.findFirst.mockImplementation(async (args: { where: Record<string, unknown> }) =>
+      (args.where.archived === true ? (args.where.instanceId === undefined ? { ...archivedWidget(), instanceId: 'box2', repoUrl: null } : null) : findProject(args)));
+    const result = await createProjectFor(user, { name: 'widget', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude' } }, { fresh: true });
+    expect(result.status).toBe(201);
+    const lookups = prisma.project.findFirst.mock.calls.map(c => c[0].where).filter(w => w.archived === true);
+    expect(lookups).toEqual([{ userId: 'u1', name: 'widget', archived: true, instanceId: 'box1', kind: { in: ['normal', 'automation'] } }]);
+    expect(prisma.project.update).not.toHaveBeenCalled();
+    // One on its own box holds the name: refused as taken, never restored.
+    prisma.project.findFirst.mockImplementation(async (args: { where: Record<string, unknown> }) =>
+      (args.where.archived === true ? { ...archivedWidget(), repoUrl: null } : findProject(args)));
+    expect(await createProjectFor(user, { name: 'widget', instanceId: 'box1', initialAgent: { enabled: true, provider: 'claude' } }, { fresh: true }))
+      .toEqual({ status: 409, body: { error: 'An archived checkout is named widget', code: 'checkout_name_taken' } });
+    expect(prisma.project.update).not.toHaveBeenCalled();
   });
 
   it('still un-archives for a plain no-repo create, as before', async () => {
@@ -467,9 +606,11 @@ describe('repo create checkout', () => {
     const archivedLookups = prisma.project.findFirst.mock.calls
       .map(c => c[0].where)
       .filter(w => w.archived === true);
+    // Only kinds a person makes come back from a person's create: never an archived space orchestrator (review 4606289562).
+    const hand = { in: ['normal', 'automation'] };
     expect(archivedLookups).toEqual([
-      { userId: 'u1', name: 'widget', archived: true, instanceId: 'box1' },
-      { userId: 'u1', name: 'widget', archived: true },
+      { userId: 'u1', name: 'widget', archived: true, instanceId: 'box1', kind: hand },
+      { userId: 'u1', name: 'widget', archived: true, kind: hand, NOT: { userProject: { is: { teamAt: { not: null }, archivedAt: { not: null } } } } },
     ]);
   });
 });

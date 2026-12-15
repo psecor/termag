@@ -111,6 +111,20 @@ describe.skipIf(!adminUrl)('PATCH /api/user-projects/:id against Postgres', () =
     expect((await prisma.userProject.findUniqueOrThrow({ where: { id: sample } })).nameKey).toBe('sample app');
   });
 
+  it('takes a name a stale creator row of another project still holds, and names the clash that is there', async () => {
+    const docs = await projectNamed('docs');
+    // An older orchestrator renamed docs; its creator row still says "docs".
+    await prisma.$executeRaw`UPDATE "user_projects" SET "name" = 'Docs site', "nameKey" = 'docs site' WHERE "id" = ${docs}`;
+    const sample = (await prisma.userProject.findFirstOrThrow({ where: { userId: 'own', id: { not: docs } } })).id;
+    const res = await writes.patchUserProjectFor(own, sample, { name: 'docs' });
+    expect(res.status).toBe(200);
+    expect(await prisma.userProjectMember.findFirstOrThrow({ where: { userProjectId: docs } })).toMatchObject({ nameKey: 'docs site' });
+    expect(await prisma.userProjectMember.findFirstOrThrow({ where: { userProjectId: sample } })).toMatchObject({ nameKey: 'docs' });
+    // Put back for the cases below.
+    expect((await writes.patchUserProjectFor(own, sample, { name: 'sample APP' })).status).toBe(200);
+    expect((await writes.patchUserProjectFor(own, docs, { name: 'docs' })).status).toBe(200);
+  });
+
   it("is the owner's only", async () => {
     const sample = (await prisma.userProject.findFirstOrThrow({ where: { userId: 'own', nameKey: 'sample app' } })).id;
     expect((await writes.patchUserProjectFor(pal, sample, { name: 'mine now' })).status).toBe(404);

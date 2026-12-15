@@ -31,12 +31,18 @@ vi.mock('./credentialStore', () => ({
   }),
 }));
 
-const ld = vi.hoisted(() => ({ contextTokens: undefined as number | undefined, reads: [] as unknown[][] }));
+const ld = vi.hoisted(() => ({ contextTokens: undefined as number | undefined, cacheTtl: undefined as string | undefined, subagentTtl: undefined as string | undefined, codexTokens: undefined as number | undefined, reads: [] as unknown[][], ttlReads: [] as unknown[][] }));
 vi.mock('./featureFlags', async importOriginal => ({
   ...(await importOriginal<typeof import('./featureFlags')>()),
   numberVariation: vi.fn(async (...args: unknown[]) => {
     ld.reads.push(args);
-    return ld.contextTokens ?? (args[2] as number);
+    const served = args[0] === 'codex-context-tokens' ? ld.codexTokens : ld.contextTokens;
+    return served ?? (args[2] as number);
+  }),
+  stringVariation: vi.fn(async (...args: unknown[]) => {
+    ld.ttlReads.push(args);
+    const served = args[0] === 'claude-subagent-prompt-cache-ttl' ? ld.subagentTtl : ld.cacheTtl;
+    return served ?? (args[2] as string);
   }),
 }));
 
@@ -235,6 +241,99 @@ describe('deliverToInstance', () => {
       expect(out.CLAUDE_CODE_USE_BEDROCK).toBe('1');
       expect(out).not.toHaveProperty('CLAUDE_CODE_AUTO_COMPACT_WINDOW');
     });
+
+    describe("Codex's (codex-context-tokens)", () => {
+      const codexEnv = async (tokens: number | undefined) => {
+        ld.codexTokens = tokens;
+        try { return await gatewayEnv(undefined); } finally { ld.codexTokens = undefined; }
+      };
+
+      it("is left out with no flag value (Codex's own), read for the owner and the box", async () => {
+        const out = await codexEnv(undefined);
+        expect(out.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('400000');
+        expect(out).not.toHaveProperty('TERMAG_CODEX_AUTO_COMPACT_TOKENS');
+        const read = ld.reads.find(r => r[0] === 'codex-context-tokens');
+        expect(read?.slice(0, 3)).toEqual(['codex-context-tokens', expect.objectContaining({ id: 'u', unixUsername: 'u' }), 0]);
+        expect(read?.[3]).toEqual({ id: 'i', name: 'box', kind: 'ec2' });
+      });
+
+      it("is the flag's value, clamped to what the box takes, apart from Claude's", async () => {
+        const out = await codexEnv(150_000);
+        expect(out.TERMAG_CODEX_AUTO_COMPACT_TOKENS).toBe('150000');
+        expect(out.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('400000');
+        expect((await codexEnv(1_000)).TERMAG_CODEX_AUTO_COMPACT_TOKENS).toBe('64000');
+        expect((await codexEnv(4_000_000)).TERMAG_CODEX_AUTO_COMPACT_TOKENS).toBe('1000000');
+        expect(await codexEnv(0)).not.toHaveProperty('TERMAG_CODEX_AUTO_COMPACT_TOKENS');
+      });
+    });
+  });
+
+  describe('the prompt cache TTL (claude-prompt-cache-ttl)', () => {
+    const env = {
+      CLAUDE_GATEWAY_URL: 'https://claude-gateway.termag.example.com',
+      CLAUDE_BEDROCK_REGION: 'us-east-2',
+      CLAUDE_BEDROCK_MODELS: 'opus=us.anthropic.claude-opus-5-5,sonnet=us.anthropic.claude-sonnet-5-5,haiku=us.anthropic.claude-haiku-4-5',
+    };
+    const gatewayEnv = async (ttl: string | undefined) => {
+      const saved = Object.fromEntries(Object.keys(env).map(k => [k, process.env[k]]));
+      Object.assign(process.env, env);
+      ld.cacheTtl = ttl;
+      ld.ttlReads = [];
+      registry.agent = { conn: ec2Box, capabilities: V1 };
+      registry.sent = [];
+      try {
+        await deliverToInstance('i', 'u');
+      } finally {
+        for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+        ld.cacheTtl = undefined;
+      }
+      const claude = sentSteps().find(s => (s as { provider?: string }).provider === 'claude-gateway') as { payload: { env: Record<string, string> } };
+      return claude.payload.env;
+    };
+
+    it('is left out with no flag value, read for the owner and the box', async () => {
+      const out = await gatewayEnv(undefined);
+      expect(out.CLAUDE_CODE_USE_BEDROCK).toBe('1');
+      expect(out).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+      expect(ld.ttlReads[0]?.slice(0, 3)).toEqual(['claude-prompt-cache-ttl', expect.objectContaining({ id: 'u', unixUsername: 'u' }), '']);
+      expect(ld.ttlReads[0]?.[3]).toEqual({ id: 'i', name: 'box', kind: 'ec2' });
+    });
+
+    it("is the flag's value when it is 1h or 5m", async () => {
+      expect((await gatewayEnv('1h')).CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('1h');
+      expect((await gatewayEnv('5m')).CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('5m');
+    });
+
+    it('is left out for a value Claude Code would reject', async () => {
+      expect(await gatewayEnv('2h')).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+    });
+
+    describe("the subagents' TTL (claude-subagent-prompt-cache-ttl)", () => {
+      const subagentEnv = async (ttl: string | undefined, main?: string) => {
+        ld.subagentTtl = ttl;
+        try { return await gatewayEnv(main); } finally { ld.subagentTtl = undefined; }
+      };
+
+      it('is left out with no flag value, read for the owner and the box', async () => {
+        const out = await subagentEnv(undefined, '1h');
+        expect(out.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('1h');
+        expect(out).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL');
+        const read = ld.ttlReads.find(r => r[0] === 'claude-subagent-prompt-cache-ttl');
+        expect(read?.slice(0, 3)).toEqual(['claude-subagent-prompt-cache-ttl', expect.objectContaining({ id: 'u', unixUsername: 'u' }), '']);
+        expect(read?.[3]).toEqual({ id: 'i', name: 'box', kind: 'ec2' });
+      });
+
+      it("is the flag's value when it is 1h or 5m, apart from the main conversation's", async () => {
+        const out = await subagentEnv('1h');
+        expect(out.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBe('1h');
+        expect(out).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+        expect((await subagentEnv('5m', '1h')).CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBe('5m');
+      });
+
+      it('is left out for a value Claude Code would reject', async () => {
+        expect(await subagentEnv('1 hour')).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL');
+      });
+    });
   });
 
   it('sends nothing to an agent that predates credentials-v1', async () => {
@@ -395,6 +494,24 @@ describe('planDelivery: agent telemetry', () => {
     const claude = sessionTelemetrySettings(DEST, { user: 'cmuser01', box: 'cm_box-02' }).env.OTEL_RESOURCE_ATTRIBUTES;
     expect(claude).toBe(AGENTS.resourceAttributes.replace(',termag.session', ',service.name=termag-claude-session,termag.agent=claude,termag.session'));
     expect(agentTelemetrySettings(DEST, { user: 'u,x=y', box: 'b1' }).resourceAttributes)
+      .toBe('telemetry.project_id=5f0c1e2d3a4b5c6d7e8f9a0b,termag.session.kind=interactive');
+  });
+
+  it("adds the owner's unix username beside the context keys, on every agent's resource", () => {
+    const keys = { user: 'cmuser01', box: 'cm_box-02', name: 'alice' };
+    expect(agentTelemetrySettings(DEST, keys).resourceAttributes)
+      .toBe(`${AGENTS.resourceAttributes},termag.user.name=alice`);
+    expect(sessionTelemetrySettings(DEST, keys).env.OTEL_RESOURCE_ATTRIBUTES)
+      .toBe('telemetry.project_id=5f0c1e2d3a4b5c6d7e8f9a0b,service.name=termag-claude-session,termag.agent=claude,termag.session.kind=interactive,termag.user.id=cmuser01,termag.box.id=cm_box-02,termag.user.name=alice');
+    // Every character the box's resource check (deploy/termag-credentials AGENT_RESOURCE) allows.
+    expect(agentTelemetrySettings(DEST, keys).resourceAttributes).toMatch(/^[A-Za-z0-9._=,-]+$/);
+  });
+
+  it('leaves the username out when it would need escaping, is missing, or has no context keys to sit beside', () => {
+    for (const name of ['a,b=c', 'al ice', '', null, undefined]) {
+      expect(agentTelemetrySettings(DEST, { user: 'cmuser01', box: 'cm_box-02', name }).resourceAttributes).toBe(AGENTS.resourceAttributes);
+    }
+    expect(agentTelemetrySettings(DEST, { user: 'u,x=y', box: 'b1', name: 'alice' }).resourceAttributes)
       .toBe('telemetry.project_id=5f0c1e2d3a4b5c6d7e8f9a0b,termag.session.kind=interactive');
   });
 
@@ -641,5 +758,33 @@ describe('deliveryInFlight', () => {
     await tick();
     expect(deliveryInFlight('i')).toBeNull();
     vi.mocked(sendToInstanceAgent).mockImplementation(async (...args: unknown[]) => { registry.sent.push(args); });
+  });
+});
+
+describe('cli-go', () => {
+  it('is gated on cli-go-v1, and never in planDelivery: cliGoDelivery.ts sends it', () => {
+    expect(providersFor([...ALL, 'cli-go-v1'])).toContain('cli-go');
+    expect(providersFor(ALL)).not.toContain('cli-go');
+    expect(planDelivery(OFF, [...ALL, 'cli-go-v1']).some(s => s.provider === 'cli-go')).toBe(false);
+  });
+
+  it('is sent at connect after every other step, github included, with a seq; removed with the reason from a box that is not managed; never to an older agent', async () => {
+    const provs = () => (registry.sent as [string, string, Record<string, unknown>][]).map(([, , p]) => p.provider);
+    const cliGo = () => (registry.sent as [string, string, Record<string, unknown>][]).filter(([, , p]) => p.provider === 'cli-go');
+    registry.agent = { conn: ec2Box, capabilities: [...BOTH, 'cli-go-v1'] };
+    registry.sent = [];
+    await deliverToInstance('i', 'u');
+    // No flag source here, so box-cli-go-enabled is its fallback, off: a remove, with a seq.
+    expect(cliGo()).toEqual([['i', 'credentials-remove', { provider: 'cli-go', reason: expect.stringContaining('box-cli-go-enabled'), seq: expect.any(Number) }, 30_000]]);
+    expect(provs().indexOf('cli-go')).toBe(provs().length - 1);
+    expect(provs().indexOf('github')).toBeLessThan(provs().indexOf('cli-go'));
+    registry.agent = { conn: externalBox, capabilities: [...BOTH, 'cli-go-v1'] };
+    registry.sent = [];
+    await deliverToInstance('i', 'u');
+    expect(cliGo()).toEqual([['i', 'credentials-remove', { provider: 'cli-go', reason: REASONS.notManaged }, 30_000]]);
+    registry.agent = { conn: ec2Box, capabilities: BOTH };
+    registry.sent = [];
+    await deliverToInstance('i', 'u');
+    expect(cliGo()).toEqual([]);
   });
 });

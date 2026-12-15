@@ -133,6 +133,8 @@ export interface WorkstreamPrStore {
   /** Records a link unless a stronger one is there (see replaces). False when the workstream is not the user's. */
   record: (userId: string, pr: { repo: string; number: number }, at: { projectId: string; workstream: string }, source: StoredLinkSource) => Promise<boolean>;
   detach: (userId: string, pr: { repo: string; number: number }) => Promise<void>;
+  /** record's `created` link, saying whether it stored a new one ('new') or one was there ('exists'). */
+  recordCreated?: (userId: string, pr: { repo: string; number: number }, at: { projectId: string; workstream: string }) => Promise<'new' | 'exists' | false>;
 }
 
 export const prismaWorkstreamPrs: WorkstreamPrStore = {
@@ -174,6 +176,19 @@ export const prismaWorkstreamPrs: WorkstreamPrStore = {
   async detach(userId, pr) {
     await prisma.workstreamPr.deleteMany({ where: { userId, repo: pr.repo.toLowerCase(), number: pr.number } });
   },
+  async recordCreated(userId, pr, at) {
+    const ws = await prisma.workstream.findFirst({
+      where: { name: at.workstream, archived: false, project: { id: at.projectId, userId, archived: false } },
+      select: { id: true },
+    });
+    if (!ws) return false;
+    // As record's `created`: first link wins, atomically. The count says whether this one was first.
+    const r = await prisma.workstreamPr.createMany({
+      data: [{ userId, repo: pr.repo.toLowerCase(), number: pr.number, workstreamId: ws.id, source: 'created' }],
+      skipDuplicates: true,
+    });
+    return r.count > 0 ? 'new' : 'exists';
+  },
 };
 
 /** Stores the live checkout links the pipeline found, so they outlast the checkout moving on. */
@@ -190,6 +205,14 @@ export interface PrCreatedEvent {
   projectId: string;
   workstream: string;
   pr: { repo: string; number: number };
+  /** Who saw it: a chat's own events (chatPrLinks.ts), or a tmux session's hook milestone. Absent from older callers. */
+  via?: 'chat' | 'hook';
+  /**
+   * Set by recordCreatedLinkAt: true when this event stored the PR's link, none being there before; false when one
+   * was (this session's or another's: an opened URL the box reported for a PR already linked). Unset from a store
+   * that can't tell.
+   */
+  newLink?: boolean;
 }
 
 const prCreatedListeners = new Set<(ev: PrCreatedEvent) => void>();
@@ -218,7 +241,7 @@ export async function recordCreatedLink(
   if (!pr) return false;
   const resolved = await (deps.resolve ?? resolveSessionProject)(session, instanceId);
   if (!resolved || isAmbiguousSession(resolved) || !resolved.projectId || !resolved.workstream) return false;
-  return recordCreatedLinkAt({ userId: resolved.userId, projectId: resolved.projectId, workstream: resolved.workstream, pr }, deps.store);
+  return recordCreatedLinkAt({ userId: resolved.userId, projectId: resolved.projectId, workstream: resolved.workstream, pr, via: 'hook' }, deps.store);
 }
 
 /**
@@ -227,9 +250,13 @@ export async function recordCreatedLink(
  * every onPrCreated listener told.
  */
 export async function recordCreatedLinkAt(ev: PrCreatedEvent, store: WorkstreamPrStore = prismaWorkstreamPrs): Promise<boolean> {
-  const recorded = await store.record(ev.userId, ev.pr, { projectId: ev.projectId, workstream: ev.workstream }, 'created');
+  const at = { projectId: ev.projectId, workstream: ev.workstream };
+  const r = store.recordCreated ? await store.recordCreated(ev.userId, ev.pr, at) : await store.record(ev.userId, ev.pr, at, 'created');
+  const recorded = r !== false;
+  // Whether this event stored the link: a listener that acts only on a PR the session opened needs it (prFollowAuto.ts).
+  const told: PrCreatedEvent = store.recordCreated ? { ...ev, newLink: r === 'new' } : ev;
   for (const listener of [...prCreatedListeners]) {
-    try { listener(ev); } catch (err) { console.warn(`[WORKSTREAM-PR] a pr_created listener failed: ${(err as Error).message}`); }
+    try { listener(told); } catch (err) { console.warn(`[WORKSTREAM-PR] a pr_created listener failed: ${(err as Error).message}`); }
   }
   return recorded;
 }

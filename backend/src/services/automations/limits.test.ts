@@ -9,8 +9,12 @@ describe('parseAutomationLimits', () => {
   });
 
   it('takes good keys and falls back one by one on bad ones', () => {
-    const got = parseAutomationLimits({ minIntervalMinutes: 5, maxEnabledPerUser: 0, dailyRunMinutes: '9', perBoxConcurrent: 3.5, pauseAfterFailures: 5 });
+    const got = parseAutomationLimits({ minIntervalMinutes: 5, maxEnabledPerUser: 0, dailyRunMinutes: '9', pauseAfterFailures: 5 });
     expect(got).toEqual({ ...DEFAULT_AUTOMATION_LIMITS, minIntervalMinutes: 5, pauseAfterFailures: 5 });
+  });
+
+  it('ignores the removed per-box concurrency option', () => {
+    expect(parseAutomationLimits({ perBoxConcurrent: 1 })).toEqual(DEFAULT_AUTOMATION_LIMITS);
   });
 
   it('caps absurd values back to the default', () => {

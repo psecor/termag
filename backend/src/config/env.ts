@@ -194,6 +194,48 @@ export function otlpDestinationFromEnv(env: OtlpDestinationEnv): OtlpDestination
   return { project, endpoint };
 }
 
+// ── Operaton (Agent processes' engine) ────────────────────────────────────────
+
+export interface OperatonEnv {
+  OPERATON_URL?: string;
+  OPERATON_REST_PASSWORD?: string;
+}
+
+export interface OperatonConfig {
+  /** The REST root, ending in `/engine-rest` (no trailing slash). */
+  restUrl: string;
+  /** The engine's one REST user. */
+  user: string;
+  password: string;
+}
+
+/** Engine user ids allow no `-`, so it is `termag`, not `termag-orchestrator`. */
+export const OPERATON_REST_USER = 'termag';
+
+/**
+ * The engine Agent processes run on: its base URL
+ * (`/engine-rest` is added unless the path already ends in it; https, or http
+ * to a loopback host only, for `make operaton-up`) and the password of its one
+ * REST user (a secret, `/termag/operaton/rest_password` in production). Off
+ * (null) without both, or with a URL that has credentials, a query or a
+ * fragment: with no engine, Agent processes are off whatever the flag says.
+ */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+export function operatonFromEnv(env: OperatonEnv): OperatonConfig | null {
+  const raw = env.OPERATON_URL?.trim();
+  const password = env.OPERATON_REST_PASSWORD;
+  if (!raw || !password || /[\r\n]/.test(password)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  const loopback = LOOPBACK_HOSTS.has(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null;
+  if (url.username || url.password || url.search || url.hash) return null;
+  const path = url.pathname.replace(/\/+$/, '');
+  url.pathname = path.endsWith('/engine-rest') ? path : `${path}/engine-rest`;
+  return { restUrl: url.toString().replace(/\/+$/, ''), user: OPERATON_REST_USER, password };
+}
+
 // ── Warm pool ─────────────────────────────────────────────────────────────────
 
 export interface WarmPoolEnv {

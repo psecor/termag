@@ -4,7 +4,7 @@ import { sortUserProjectViews, userProjectView, type UserProjectRow } from './us
 const T = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes));
 
 function row(over: Partial<UserProjectRow> = {}): UserProjectRow {
-  return { id: 'up1', name: 'termag', archivedAt: null, createdAt: T(0), repos: [], filesSpace: null, checkouts: [], ...over };
+  return { id: 'up1', name: 'termag', archivedAt: null, createdAt: T(0), repoSetKey: '', formerRepoSetKeys: [], repos: [], filesSpace: null, checkouts: [], ...over };
 }
 
 const checkout = (id: string, minute: number, over: Partial<UserProjectRow['checkouts'][number]> = {}) => ({
@@ -71,5 +71,13 @@ describe('a project\'s view', () => {
       userProjectView(row({ id: 'empty', createdAt: T(5) })),
     ];
     expect(sortUserProjectViews(views).map(v => v.id)).toEqual(['new', 'empty', 'old']);
+  });
+});
+
+describe('collectsRepoless', () => {
+  it('marks only the project the lookup gives repo-less sessions', () => {
+    expect(userProjectView(row({ id: 'scratch' }), 'scratch').collectsRepoless).toBe(true);
+    expect(userProjectView(row({ id: 'other' }), 'scratch').collectsRepoless).toBe(false);
+    expect(userProjectView(row({ id: 'scratch' })).collectsRepoless).toBe(false);
   });
 });

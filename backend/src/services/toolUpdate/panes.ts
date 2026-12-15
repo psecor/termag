@@ -11,6 +11,7 @@
 import { reviewSessionNames, sessionBelongsToUser, sessionName } from '../tmux';
 import { chatNoticeText, type ChatNoticeEntry, type ChatNoticePane } from './notice';
 import type { ReportedPane } from './run';
+import { isPanelessWorkstream } from '../threadChat';
 
 export interface AgentPaneTarget {
   projectId: string;
@@ -25,15 +26,15 @@ export interface AgentPaneTarget {
 export interface BoxProject {
   id: string;
   name: string;
-  workflows: Array<{ type: string; provider: string | null; backend: string | null; model: string | null; workstream: { name: string; askThread?: { id: string } | null } }>;
+  workflows: Array<{ type: string; provider: string | null; backend: string | null; model: string | null; workstream: { name: string; askThread?: { id: string } | null; handoffFromWorkstreamId?: string | null } }>;
 }
 
-/** Every agent pane name of these projects → its target. An ask's chat workstream has no pane. */
+/** Every agent pane name of these projects → its target. An ask's or a desktop thread's chat workstream has no pane. */
 export function agentPaneIndex(projects: BoxProject[], unixUsername: string, defaultProvider: string): Map<string, AgentPaneTarget> {
   const out = new Map<string, AgentPaneTarget>();
   for (const p of projects) {
     for (const wf of p.workflows) {
-      if (wf.type !== 'agent' || wf.workstream.askThread) continue;
+      if (wf.type !== 'agent' || isPanelessWorkstream(wf.workstream)) continue;
       out.set(sessionName(unixUsername, p.name, 'agent', wf.workstream.name), {
         projectId: p.id, projectName: p.name, workstream: wf.workstream.name,
         provider: wf.provider ?? defaultProvider, backend: wf.backend, model: wf.model,
@@ -103,7 +104,7 @@ export function otherPaneIndex(projects: BoxProject[], unixUsername: string): Ma
   };
   for (const p of projects) {
     for (const wf of p.workflows) {
-      if (wf.workstream.askThread) continue;
+      if (isPanelessWorkstream(wf.workstream)) continue;
       const ws = wf.workstream.name;
       for (const pane of ['ctrl', 'data', 'data-ctrl'] as const) add(sessionName(unixUsername, p.name, pane, ws), { projectId: p.id, workstream: ws, pane });
       for (const name of reviewSessionNames(unixUsername, p.name, ws)) add(name, { projectId: p.id, workstream: ws, pane: 'review' });

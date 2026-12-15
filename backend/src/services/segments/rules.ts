@@ -28,7 +28,11 @@ export interface UserDay {
   tokenRows: number;
   visited: boolean;
 }
-export interface CreationsDay { boxes: number; projects: number; workstreams: number }
+export interface CreationsDay {
+  boxes: number; projects: number; workstreams: number;
+  /** Claude cloud sessions started that day that did work (posted tokens); each counts like a workstream. */
+  cloudSessions?: number;
+}
 
 /** Activity: any signal fires the day. */
 export function isActiveDay(d: UserDay): boolean {
@@ -69,7 +73,7 @@ export function segmentFor(
     ? tenureStart : dateAddDays(day, -(RULES.POWER_CREAT_WINDOW - 1));
   for (let d = lo; d <= day; d = dateAddDays(d, 1)) {
     const c = creations.get(d);
-    if (c) { boxes += c.boxes; creationsCount += c.projects + c.workstreams; }
+    if (c) { boxes += c.boxes; creationsCount += c.projects + c.workstreams + (c.cloudSessions ?? 0); }
   }
   const powerCreation = boxes >= RULES.POWER_BOXES || creationsCount >= RULES.POWER_CREATIONS;
 

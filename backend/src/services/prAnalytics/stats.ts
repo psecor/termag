@@ -34,6 +34,53 @@ export function distribution(perPerson: number[]): Distribution {
   };
 }
 
+/** The share of PRs the core contributors account for between them. */
+export const CORE_SHARE = 0.8;
+
+/**
+ * How concentrated PRs are across contributors (Metrics).
+ * A median says little when two people write most of the PRs and a dozen
+ * write one each, so the summary reports these instead.
+ */
+export interface Concentration {
+  /** The fewest people who together have at least CORE_SHARE of the PRs; ties at the cut-off are all core. */
+  core: number;
+  /** The core's PRs, and the rest's. */
+  corePrs: number;
+  occasional: number;
+  occasionalPrs: number;
+  /** (Σ PRs)² / Σ PRs²: how many equally busy people the output is worth. */
+  effective: number;
+  /** The share of PRs by the two busiest people, 0..1. */
+  top2Share: number;
+}
+
+/** The PR count at or above which a contributor is core: the CORE_SHARE cut-off. 0 when there are no PRs. */
+export function coreThreshold(perPerson: number[]): number {
+  const v = perPerson.filter(n => n > 0).sort((a, b) => b - a);
+  const total = v.reduce((s, n) => s + n, 0);
+  let sum = 0;
+  // The epsilon keeps 0.8 × total from missing an exact hit to float rounding.
+  for (const n of v) { sum += n; if (sum >= total * CORE_SHARE - 1e-9) return n; }
+  return 0;
+}
+
+export function concentration(perPerson: number[]): Concentration {
+  const v = perPerson.filter(n => n > 0).sort((a, b) => b - a);
+  const total = v.reduce((s, n) => s + n, 0);
+  if (!total) return { core: 0, corePrs: 0, occasional: 0, occasionalPrs: 0, effective: 0, top2Share: 0 };
+  const cut = coreThreshold(v);
+  const core = v.filter(n => n >= cut);
+  const corePrs = core.reduce((s, n) => s + n, 0);
+  const squares = v.reduce((s, n) => s + n * n, 0);
+  return {
+    core: core.length, corePrs,
+    occasional: v.length - core.length, occasionalPrs: total - corePrs,
+    effective: Math.round((total * total / squares) * 10) / 10,
+    top2Share: ((v[0] ?? 0) + (v[1] ?? 0)) / total,
+  };
+}
+
 /** Median of a list (PR sizes in the contributor table). */
 export function median(values: number[]): number {
   const v = [...values].sort((a, b) => a - b);

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: input/output mappings on a start event, a boundary event and gateways, and an output parameter on an end event.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       operaton:inputOutput mapping unsupported for element type 'startEvent'.
+       operaton:inputOutput mapping unsupported for element type 'parallelGateway'.
+       operaton:inputOutput mapping unsupported for element type 'exclusiveGateway'.
+       operaton:inputOutput mapping unsupported for element type 'inclusiveGateway'.
+       operaton:outputParameter not allowed for element type 'endEvent'.
+       operaton:inputOutput mapping unsupported for element type 'boundaryEvent'. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_mappings" targetNamespace="https://termag/processes/deploy_fail_mappings">
+  <bpmn:process id="deploy_fail_mappings" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start"><bpmn:extensionElements><operaton:inputOutput><operaton:inputParameter name="note">checked</operaton:inputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="split" />
+    <bpmn:parallelGateway id="split"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:parallelGateway>
+    <bpmn:sequenceFlow id="f2" sourceRef="split" targetRef="merge" />
+    <bpmn:sequenceFlow id="f3" sourceRef="split" targetRef="gw" />
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.merge"></bpmn:serviceTask>
+    <bpmn:boundaryEvent id="deadline" attachedToRef="merge"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:exclusiveGateway id="gw"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="f4" sourceRef="merge" targetRef="join" />
+    <bpmn:sequenceFlow id="f5" sourceRef="deadline" targetRef="join" />
+    <bpmn:sequenceFlow id="f6" sourceRef="gw" targetRef="join" />
+    <bpmn:inclusiveGateway id="join"><bpmn:extensionElements><operaton:inputOutput><operaton:inputParameter name="note">checked</operaton:inputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:inclusiveGateway>
+    <bpmn:sequenceFlow id="f7" sourceRef="join" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:endEvent>
+  </bpmn:process>
+</bpmn:definitions>

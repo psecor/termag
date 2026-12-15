@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 const ld = vi.hoisted(() => ({ value: null as unknown }));
-vi.mock('../featureFlags', () => ({ jsonVariation: vi.fn(async () => ld.value) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), jsonVariation: vi.fn(async () => ld.value) }));
 
 import { DEFAULT_SPACE_SLACK_LIMITS, parseSpaceSlackLimits, spaceSlackLimitsFor } from './limits';
 

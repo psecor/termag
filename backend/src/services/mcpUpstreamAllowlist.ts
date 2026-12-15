@@ -80,12 +80,17 @@ export function parseUpstreamAllowlist(flagValue: unknown): UpstreamAllowlist {
   return { loaded: true, entries };
 }
 
+/** Whether a parsed connector URL falls under a parsed entry: same host and port, and the entry's path or below it. */
+export function entryCovers(e: AllowlistEntry, want: AllowlistEntry): boolean {
+  return e.host === want.host && e.port === want.port
+    && (e.path === '' || want.path === e.path || want.path.startsWith(`${e.path}/`));
+}
+
 /** Whether `upstream` (a connector's URL) is on `list`. */
 export function upstreamAllowed(list: UpstreamAllowlist, upstream: string): boolean {
   const want = parseAllowlistUrl(upstream);
   if (!want) return false;
-  return list.entries.some(e => e.host === want.host && e.port === want.port
-    && (e.path === '' || want.path === e.path || want.path.startsWith(`${e.path}/`)));
+  return list.entries.some(e => entryCovers(e, want));
 }
 
 /** Why `upstream` is refused under `list`, or null when it is allowed. */

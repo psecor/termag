@@ -6,7 +6,8 @@
 // the session stack can run in another request's async context
 // (connect-pg-simple's pool, index.ts), so reading the active context there
 // could name the wrong request's span; the request object can't.
-// Ids only, never an email or a name. A no-op outside a traced request.
+// Ids only, never an email or a display name; the one name is the user's unix
+// username, termag.user.name (userSpanAttributes). A no-op outside a traced request.
 import { context, type Attributes, type Context, type Span } from '@opentelemetry/api';
 import { getRPCMetadata } from '@opentelemetry/core';
 import type { NextFunction, Request, Response } from 'express';
@@ -29,4 +30,15 @@ export function serverSpanMiddleware(req: Request, _res: Response, next: NextFun
 export function setServerSpanAttributes(req: object, attributes: Attributes): void {
   const span = serverSpans.get(req);
   if (span?.isRecording()) span.setAttributes(attributes);
+}
+
+/**
+ * Who made the request: the user's cuid (`termag.user`) and unix username
+ * (`termag.user.name`), so a query can group by person without a join. Never
+ * the email or the display name.
+ */
+export function userSpanAttributes(user: { id: string; unixUsername?: string | null }): Attributes {
+  const attributes: Attributes = { 'termag.user': user.id };
+  if (user.unixUsername) attributes['termag.user.name'] = user.unixUsername;
+  return attributes;
 }

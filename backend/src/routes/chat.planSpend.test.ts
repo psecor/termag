@@ -30,8 +30,8 @@ vi.mock('../services/sessionAccess', () => ({
   })),
 }));
 const flagsOn = vi.hoisted(() => ({ keys: new Set<string>() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async (key: string) => flagsOn.keys.has(key)) }));
-vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksOfferedTo: vi.fn(async () => null) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async (key: string) => flagsOn.keys.has(key)) }));
+vi.mock('../services/fireworksFlag', () => ({ fireworksModelsForBox: vi.fn(async () => null), fireworksToolSearchForBox: vi.fn(async () => false), fireworksOfferedTo: vi.fn(async () => null) }));
 vi.mock('../services/automations/chatGate', () => ({ runChatRefusalFor: vi.fn(async () => null), RUN_CHAT_REFUSAL_TEXT: {} }));
 vi.mock('../services/tmux', () => ({
   projectDirFor: vi.fn(() => '/home/owner/termag/projects/proj'),

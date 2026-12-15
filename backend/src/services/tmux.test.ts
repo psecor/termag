@@ -103,7 +103,7 @@ describe('exactSessionTarget', () => {
   });
 });
 
-describe('review slot names (docs/parallel-reviews.md)', () => {
+describe('review slot names', () => {
   it('keeps slot 1 as the review role\'s name and suffixes the rest after the role', async () => {
     const { reviewSessionName, reviewSessionNames, reviewSlotOf, sessionName, MAX_REVIEW_SLOTS } = await import('./tmux');
     expect(reviewSessionName('alice', 'termag', 'main', 1)).toBe(sessionName('alice', 'termag', 'review', 'main'));

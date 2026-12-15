@@ -7,7 +7,7 @@
 import { prisma } from '../../db';
 import { instanceAgentTransport, isInstanceAgentConnected } from '../agentRegistry';
 import { MAX_RUNNERS_PER_BOX, REFUSAL_TEXTS, RUNNER_AGENT_CAPABILITY, runnerBoxes } from '../claudeRunnerSpawn';
-import type { Range } from './range';
+import { calendarDay, calendarMidnight, type Range } from './range';
 import { getAllStatuses } from '../status';
 import { statusKey } from '../statusKey';
 import { buildSessions, isStartedFor, isStillRetried, liveRuns, RUN_LOST_REASON, usageSelect, type CloudSessionView, type EventInput, type RunInput } from '../claudeSessions';
@@ -658,7 +658,7 @@ export function buildCloudReport(runs: ReportRunRow[], events: ReportEventRow[],
   // returns the start day only as a fallback for the latency samples.
   const groupOfRun = (r: ReportRunRow): [string, string] => {
     switch (groupBy) {
-      case 'day': { const k = r.startedAt.toISOString().slice(0, 10); return [k, k]; }
+      case 'day': { const k = calendarDay(r.startedAt, range.timeZone); return [k, k]; }
       case 'owner': return [r.userId, r.owner];
       case 'box': return [r.instanceId, r.boxName];
       case 'platform': return [r.clientPlatform ?? 'unknown', r.clientPlatform ?? 'unknown'];
@@ -667,7 +667,7 @@ export function buildCloudReport(runs: ReportRunRow[], events: ReportEventRow[],
   };
   const groupOfEvent = (e: ReportEventRow): [string, string] | null => {
     switch (groupBy) {
-      case 'day': { const k = e.at.toISOString().slice(0, 10); return [k, k]; }
+      case 'day': { const k = calendarDay(e.at, range.timeZone); return [k, k]; }
       case 'owner': return [e.userId, e.owner];
       default: return null;
     }
@@ -698,7 +698,11 @@ export function buildCloudReport(runs: ReportRunRow[], events: ReportEventRow[],
   };
   // Day rows exist for every day of the range, so the chart has no gaps and a
   // run that started before the range never opens a row outside it.
-  const days = groupBy === 'day' ? range.keys.map(k => { const start = Date.parse(`${k}T00:00:00Z`); return { k, start, end: start + 86_400_000 }; }) : [];
+  const days = groupBy === 'day' ? range.keys.map((k, i) => ({
+    k,
+    start: calendarMidnight(k, range.timeZone).getTime(),
+    end: range.keys[i + 1] ? calendarMidnight(range.keys[i + 1], range.timeZone).getTime() : until,
+  })) : [];
   for (const d of days) acc(d.k, d.k);
 
   const runByOrder = new Map(runs.map(r => [r.orderId, r]));
@@ -757,7 +761,7 @@ export function buildCloudReport(runs: ReportRunRow[], events: ReportEventRow[],
   const rows = [...groups.values()].map(a => ({ key: a.key, label: a.label, ...finish(a) }));
   rows.sort((x, y) => groupBy === 'day' ? x.key.localeCompare(y.key) : (y.runs - x.runs) || x.label.localeCompare(y.label));
   // The prior range, judged by the same rules over its own window.
-  const priorSince = since - range.days * 24 * 60 * 60 * 1000;
+  const priorSince = calendarMidnight(range.priorKeys[0], range.timeZone).getTime();
   const priorStarted = priorRuns.filter(r => inRange(r.startedAt, priorSince, since));
   return {
     range: { since: range.sinceKey, until: range.untilKey, days: range.days },
@@ -783,7 +787,7 @@ const reportRunSelect = {
  * box RPC, no titles.
  */
 export async function cloudReport(range: Range, groupBy: ReportGroup, now: Date = new Date()): Promise<CloudReport> {
-  const priorSince = new Date(range.sinceTs.getTime() - range.days * 24 * 60 * 60 * 1000);
+  const priorSince = calendarMidnight(range.priorKeys[0], range.timeZone);
   const overlapping = (from: Date, to: Date) => ({ startedAt: { lt: to }, OR: [{ endedAt: null }, { endedAt: { gte: from } }] });
   const [runRows, priorRows, eventRows] = await Promise.all([
     prisma.claudeRunnerSession.findMany({ where: overlapping(range.sinceTs, range.untilTs), select: reportRunSelect }),

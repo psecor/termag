@@ -14,7 +14,7 @@ vi.mock('../db', () => ({
   },
 }));
 vi.mock('../middleware/auth', () => ({ requireAuth: () => {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: async () => true, jsonVariation: async () => null }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: async () => true, jsonVariation: async () => null }));
 vi.mock('../services/credentialStore', () => ({
   getCredentialStoreConfig: () => (created.store ? { kmsKeyArn: 'arn:aws:kms:us-east-1:1:key/x' } : null),
   writeCredentials: async () => {}, readCredential: async () => null, deleteCredentials: async () => {},

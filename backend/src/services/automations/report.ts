@@ -15,7 +15,7 @@ import type { AutomationRun } from '@prisma/client';
 import { sendForProject } from '../agentRegistry';
 import { getSlackApp } from '../../slack/app';
 import { findSecretsInText } from '../secretPatterns';
-import { slackEscape, webBase, sessionLink } from '../briefing/slack';
+import { slackEscape, webBase, sessionLink, chatSessionLink } from '../briefing/slack';
 
 export interface BranchSummary {
   /** Commits on the run branch that origin/<default> lacks; null when unknown. */
@@ -61,6 +61,7 @@ export function changesLabel(s: BranchSummary): string {
 
 export interface ReportInput {
   projectId: string;
+  runProjectId?: string;
   projectName: string;
   /** The project's repository; a PR is linked only when it lives there. */
   repoUrl: string | null;
@@ -114,8 +115,8 @@ export function reportText(i: ReportInput): string {
   const summary = reportableSummary(i.run.summary);
   if (summary) lines.push(slackQuote(summary));
   if (i.base && i.run.workstream) {
-    // The workspace deep link, as the briefing's Slack links use.
-    lines.push(`<${sessionLink(i.base, i.projectId, i.run.workstream)}|the run> · <${i.base}/automations/${encodeURIComponent(i.projectId)}|the automation>`);
+    const href = i.runProjectId ? chatSessionLink(i.base, i.runProjectId, i.run.workstream) : sessionLink(i.base, i.projectId, i.run.workstream);
+    lines.push(`<${href}|the run> · <${i.base}/labs/automations/${encodeURIComponent(i.projectId)}|the automation>`);
   }
   return lines.join('\n');
 }

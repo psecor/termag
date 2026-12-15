@@ -20,11 +20,14 @@ const up = vi.hoisted(() => ({
   ensureUserProjects: vi.fn(async () => ({ attached: 0, created: 0 })),
   createPersonUserProject: vi.fn(async (): Promise<{ ok: true; id: string } | { ok: false; taken: { id: string; name: string; archived: boolean } }> => ({ ok: true, id: 'u1-p' })),
   addUserProjectRepo: vi.fn(async (): Promise<{ ok: true } | { ok: false; status: 400 | 404 | 409; code: string; error: string }> => ({ ok: true })),
+  removeUserProjectRepo: vi.fn(async (): Promise<{ ok: true } | { ok: false; status: 404 | 409; code: string; error: string }> => ({ ok: true })),
 }));
 vi.mock('../services/userProjects', async () => {
   const actual = await vi.importActual<typeof import('../services/userProjects')>('../services/userProjects');
   return { ...up, planNewUserProject: actual.planNewUserProject };
 });
+const members = vi.hoisted(() => ({ claimProjectInvites: vi.fn(async (): Promise<unknown[]> => []) }));
+vi.mock('../services/projectMembers', async () => ({ ...await vi.importActual<typeof import('../services/projectMembers')>('../services/projectMembers'), ...members }));
 const multi = vi.hoisted(() => ({ on: true }));
 vi.mock('../services/multiRepoFlag', () => ({ multiRepoEnabled: vi.fn(async () => multi.on) }));
 const views = vi.hoisted(() => ({
@@ -35,6 +38,7 @@ vi.mock('../services/userProjectViews', () => views);
 const writes = vi.hoisted(() => ({
   patchUserProjectFor: vi.fn(async (_u: unknown, id: string, body: unknown) => ({ status: 200, body: { id, body } })),
   archivePlanFor: vi.fn(async (_u: unknown, id: string) => ({ status: 200, body: { id, boxes: [] } })),
+  archiveLeftCheckouts: vi.fn(async () => 0),
 }));
 vi.mock('./userProjectWrites', () => writes);
 const icons = vi.hoisted(() => ({ refreshDueIconsInBackground: vi.fn(async () => undefined), refreshForPicker: vi.fn(), lastBestIcon: vi.fn() }));
@@ -104,6 +108,25 @@ describe('GET /api/user-projects', () => {
     await get('');
     expect(pushed).toHaveBeenCalledWith('u1', 'projects');
     setWorkspaceChangeCallback(null);
+  });
+
+  it('claims the invites for the caller before it lists, tells their other tabs when one joined, and lists when the claim fails', async () => {
+    const { setWorkspaceChangeCallback } = await import('../services/workspaceEvents');
+    const pushed = vi.fn();
+    setWorkspaceChangeCallback(pushed);
+    try {
+      const order: string[] = [];
+      members.claimProjectInvites.mockImplementationOnce(async () => { order.push('claim'); return [{ projectId: 'team', name: 'Termag', addedById: 'u2' }]; });
+      views.listUserProjectViews.mockImplementationOnce(async (userId: string) => { order.push('list'); return [{ id: `${userId}-p`, name: 'termag' }]; });
+      expect((await get('')).status).toBe(200);
+      expect(order).toEqual(['claim', 'list']);
+      expect(members.claimProjectInvites).toHaveBeenCalledWith('u1');
+      expect(pushed).toHaveBeenCalledWith('u1', 'projects');
+      members.claimProjectInvites.mockRejectedValueOnce(new Error('db down'));
+      expect((await get('')).status).toBe(200);
+    } finally {
+      setWorkspaceChangeCallback(null);
+    }
   });
 
   it('still answers when the backfill fails', async () => {
@@ -217,6 +240,28 @@ describe('PATCH /api/user-projects/:id and GET /:id/archive-plan', () => {
   it('needs a sign-in', async () => {
     expect((await patch('/up1', { archived: true }, null)).status).toBe(401);
     expect((await get('/up1/archive-plan', null)).status).toBe(401);
+  });
+});
+
+describe('DELETE /api/user-projects/:id/repos/:owner/:name', () => {
+  const removeRepo = async (id: string, repo: string, user: string | null = 'u1') => {
+    const res = await fetch(`${base}/${id}/repos/${repo}`, { method: 'DELETE', headers: user ? { 'x-test-user': user } : {} });
+    return { status: res.status, body: await res.json() as Record<string, unknown> };
+  };
+
+  it("removes the repository from the caller's project, answers its view and tells their other tabs", async () => {
+    const { setWorkspaceChangeCallback } = await import('../services/workspaceEvents');
+    const pushed = vi.fn();
+    setWorkspaceChangeCallback(pushed);
+    expect(await removeRepo('u1-p', 'example-org/termag')).toEqual({ status: 200, body: { id: 'u1-p', name: 'termag' } });
+    expect(up.removeUserProjectRepo).toHaveBeenCalledWith('u1', 'u1-p', 'example-org/termag');
+    expect(pushed).toHaveBeenCalledWith('u1', 'projects');
+    setWorkspaceChangeCallback(null);
+  });
+
+  it('answers the refusal as it is, pushing nothing', async () => {
+    up.removeUserProjectRepo.mockResolvedValueOnce({ ok: false, status: 404, code: 'user_project_repo_not_found', error: "o/r isn't in that project" });
+    expect(await removeRepo('u1-p', 'o/r')).toEqual({ status: 404, body: { error: "o/r isn't in that project", code: 'user_project_repo_not_found' } });
   });
 });
 

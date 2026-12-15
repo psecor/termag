@@ -22,7 +22,7 @@ export const WORKSPACE_UNSUPPORTED = 'Update termag on this box to use more than
 /** The box agent capability for renaming a multi-repo project or its workstream (project-rename's `workspace`, workspace-move). */
 export const WORKSPACE_RENAME_CAPABILITY = 'workspace-rename-v1';
 
-export const WORKSPACE_RENAME_UNSUPPORTED = "This box's termag agent cannot rename a project with several repositories yet; update the box and try again";
+export const WORKSPACE_RENAME_UNSUPPORTED = "This box's termag agent cannot rename a project with several repositories yet; update the box (`termag box update <box>`) and try again";
 
 // The directory name of a repository's checkout. No dots: the box's clone unit
 // is named termag-project-clone@<projectId>--<name>.service, and

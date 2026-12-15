@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { LIMITS, fillCounts, parseFeedbackFilter, parseFeedbackInput, parseStatusChange, underRateLimit, FEEDBACK_PER_HOUR } from './feedback';
+import { LIMITS, fillCounts, parseFeedbackFilter, parseFeedbackInput, parseStatusChange, parseWebFeedback, underRateLimit, webReporter, FEEDBACK_PER_HOUR } from './feedback';
 
 // Feedback parsing (services/feedback.ts): the body, the
 // kind, the reporter context and the redaction a bug report also gets.
@@ -62,5 +62,26 @@ describe('the rest', () => {
     expect(fillCounts({ new: 2 })).toEqual({ new: 2, seen: 0 });
     expect(underRateLimit(FEEDBACK_PER_HOUR - 1)).toBe(true);
     expect(underRateLimit(FEEDBACK_PER_HOUR)).toBe(false);
+  });
+});
+
+// Try early's Send feedback.
+describe('feedback from a Try early row', () => {
+  it('takes only the text and kind a browser can know', () => {
+    expect(parseWebFeedback({ body: 'Love it', kind: 'praise', agentProvider: 'claude', cliVersion: '9', projectId: 'p1' })).toEqual({
+      ok: expect.objectContaining({ body: 'Love it', kind: 'praise', agentProvider: null, cliVersion: null, projectId: null, workstream: null }),
+    });
+    expect(parseWebFeedback({ body: '' })).toHaveProperty('error');
+    expect(parseWebFeedback(undefined)).toHaveProperty('error');
+  });
+
+  it('comes from the person, on the web, with no box', () => {
+    expect(webReporter('u1')).toEqual({ reporterUserId: 'u1', credential: 'web', boxId: null, projectId: null, workstream: null, threadId: null, boxAgentCommit: null, boxAgentCapabilities: [] });
+  });
+
+  it('is filtered by feature keys, and a key that is not one is refused', () => {
+    expect(parseFeedbackFilter({ feature: 'terminal-tabs-enabled,light-mode-enabled' })).toEqual({ ok: expect.objectContaining({ features: ['terminal-tabs-enabled', 'light-mode-enabled'] }) });
+    expect(parseFeedbackFilter({ feature: '' })).toEqual({ ok: expect.not.objectContaining({ features: expect.anything() }) });
+    expect(parseFeedbackFilter({ feature: 'Terminal Tabs' })).toHaveProperty('error');
   });
 });

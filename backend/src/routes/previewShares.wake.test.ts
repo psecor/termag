@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Instance, User } from '@prisma/client';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 vi.mock('../services/briefing/slack', () => ({ slackIdFor: vi.fn() }));
 vi.mock('../services/boxPower', () => ({

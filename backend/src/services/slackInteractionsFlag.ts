@@ -24,13 +24,41 @@
  * But while a flag source exists and has not received its flags yet
  * (a slow start, or the flag source down at boot), Slack stays off: the switch is
  * there to keep the bot quiet in a workspace, and a fallback must not undo it.
+ *
+ * Notifications (`slack-notifications-enabled`, a second switch read for the
+ * same context): while interactions are off in a workspace, it lets through
+ * only what slackNotifier() sends, and only in the notification shape
+ * (isNotificationCall): a person lookup (users.lookupByEmail, users.info) and a
+ * one-person DM from the bot (conversations.open for one user, chat.postMessage
+ * to a user or D… DM with no thread, chat.update in a D… DM). Only two callers
+ * use slackNotifier: Slack photos (routes/users.ts, services/slackPhotos.ts)
+ * and multiplayer chat's DMs (services/chatMemberSlack.ts). Every other caller
+ * of the app's client stays refused, whatever it sends, and nothing inbound
+ * changes: events, commands, buttons and views are still acked and dropped by
+ * slackInteractionsMiddleware, so the DMs' URL buttons open their link and
+ * show no error, and nothing runs.
+ *
+ *   interactions on               everything, as before (notifications not read)
+ *   interactions off, notif. on   auth.test, plus slackNotifier's lookups and DMs
+ *   interactions off, notif. off  auth.test only
+ *
+ * So notifications only ever adds to a workspace that has interactions off,
+ * and turning interactions off still leaves termag doing nothing interactive
+ * in Slack. To stop the DMs and lookups too, turn notifications off. An
+ * unknown workspace is off for both. Notifications falls back off, and is off
+ * while the flag source hasn't delivered its flags, for the interactions switch's
+ * reason: in a workspace that is off, an unknown must keep it quiet. Without
+ * a flag source at all, interactions falls back on, so the lookups and DMs go
+ * anyway.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { boolVariationForContext, flagsInitialized } from './featureFlags';
 import { serviceSlackFlagContext, type FlagSlackWorkspace } from './featureFlags';
 import { deploymentEnvironment } from './otel';
 import { termagVersion } from './termagVersion';
 
 export const SLACK_INTERACTIONS_FLAG = 'slack-interactions-enabled';
+export const SLACK_NOTIFICATIONS_FLAG = 'slack-notifications-enabled';
 
 /** The Web API methods the client still calls when the switch is off. */
 export const SLACK_METHODS_WHEN_OFF: ReadonlySet<string> = new Set(['auth.test']);
@@ -58,6 +86,104 @@ export async function slackInteractionsEnabled(workspace: FlagSlackWorkspace): P
   if (!flagsInitialized()) return false;
   const sha = await termagVersion().then(v => v.sha, () => null);
   return boolVariationForContext(SLACK_INTERACTIONS_FLAG, serviceSlackFlagContext(sha, deploymentEnvironment(), workspace), true);
+}
+
+/**
+ * Whether termag may send slackNotifier's lookups and DMs in this workspace
+ * while interactions are off there. Falls back off, and is off while
+ * the flag source has no flags yet (see the header).
+ */
+export async function slackNotificationsEnabled(workspace: FlagSlackWorkspace): Promise<boolean> {
+  if (!flagsInitialized()) return false;
+  const sha = await termagVersion().then(v => v.sha, () => null);
+  return boolVariationForContext(SLACK_NOTIFICATIONS_FLAG, serviceSlackFlagContext(sha, deploymentEnvironment(), workspace), false);
+}
+
+/** A Slack user id (U…, or W… on Enterprise Grid). */
+const USER_ID = /^[UW][A-Z0-9]{2,}$/;
+/** A one-to-one DM's conversation id: Slack's D… ids are only ever an IM between two parties. */
+const DM_ID = /^D[A-Z0-9]{2,}$/;
+
+/**
+ * Whether a message's blocks hold only link buttons as controls: a button with
+ * a `url` opens its link in the person's browser, and the action Slack still
+ * sends for it is acked and dropped while interactions are off. Any other
+ * control (a plain button, a menu, an input) would do nothing, so isn't sent.
+ */
+function onlyLinkControls(blocks: unknown): boolean {
+  if (blocks === undefined) return true;
+  let list = blocks;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { return false; }
+  }
+  if (!Array.isArray(list)) return false;
+  const linkButton = (e: unknown) => {
+    const el = (e ?? {}) as Record<string, unknown>;
+    return el.type === 'button' && typeof el.url === 'string';
+  };
+  return list.every(b => {
+    const block = (b ?? {}) as Record<string, unknown>;
+    if (block.type === 'actions') return Array.isArray(block.elements) && block.elements.every(linkButton);
+    if (block.type === 'input') return false;
+    return block.accessory === undefined || linkButton(block.accessory);
+  });
+}
+
+/**
+ * Whether a Web API call is in the notification shape: a person lookup, or a
+ * one-person DM from the bot (no channel, group DM, thread or broadcast) whose
+ * only controls are link buttons. Pure; reads the arguments as
+ * @slack/web-api hands them to makeRequest.
+ */
+export function isNotificationCall(method: string, args: unknown): boolean {
+  const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+  const is = (v: unknown, re: RegExp) => typeof v === 'string' && re.test(v);
+  switch (method) {
+    case 'users.lookupByEmail': return typeof a.email === 'string' && a.email.includes('@');
+    case 'users.info': return is(a.user, USER_ID);
+    case 'conversations.open': return is(a.users, USER_ID) && a.channel === undefined;
+    case 'chat.postMessage':
+      return (is(a.channel, USER_ID) || is(a.channel, DM_ID)) && a.thread_ts === undefined && a.reply_broadcast === undefined
+        && a.attachments === undefined && onlyLinkControls(a.blocks);
+    case 'chat.update':
+      return is(a.channel, DM_ID) && typeof a.ts === 'string' && a.reply_broadcast === undefined
+        && a.attachments === undefined && onlyLinkControls(a.blocks);
+    default: return false;
+  }
+}
+
+/** Set only while slackNotifier's own call runs: the gate lets the notification path through for it alone. */
+const notificationCall = new AsyncLocalStorage<true>();
+
+type ApiMethod = (args: Record<string, unknown>) => Promise<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+/** The calls slackNotifier makes: a person lookup, and a DM from the bot. */
+export interface SlackNotifier {
+  users: { lookupByEmail: ApiMethod; info: ApiMethod };
+  conversations: { open: ApiMethod };
+  chat: { postMessage: ApiMethod; update: ApiMethod };
+}
+
+/**
+ * The Slack app's client, narrowed to the notification calls, for the two
+ * callers allowed them while interactions are off (see the header). Each call
+ * is the client's own bound method, run so the gate knows it came from here;
+ * the gate still checks its shape and slack-notifications-enabled. With
+ * interactions on, the calls go through as any other. Null without a client.
+ */
+export function slackNotifier(client: unknown): SlackNotifier | null {
+  if (!client) return null;
+  const c = client as Record<string, Record<string, ApiMethod> | undefined>;
+  const call = (group: string, name: string): ApiMethod => args => notificationCall.run(true, () => {
+    const fn = c[group]?.[name];
+    if (typeof fn !== 'function') return Promise.reject(new Error(`Slack client has no ${group}.${name}`));
+    return fn.call(c[group], args);
+  });
+  return {
+    users: { lookupByEmail: call('users', 'lookupByEmail'), info: call('users', 'info') },
+    conversations: { open: call('conversations', 'open') },
+    chat: { postMessage: call('chat', 'postMessage'), update: call('chat', 'update') },
+  };
 }
 
 function str(v: unknown): string | null {
@@ -131,19 +257,31 @@ let refusedLogged = false;
 
 /**
  * Makes a WebClient refuse every call but SLACK_METHODS_WHEN_OFF while the
- * switch is off for `workspace`, decided per call. Wraps the instance's
- * makeRequest: each bound method (`client.chat.postMessage`, …) goes through
- * apiCall, which looks makeRequest up on the instance, and so does
- * filesUploadV2's upload. slackInteractionsFlag.test.ts calls a real WebClient
- * to keep that true across @slack/web-api upgrades. Idempotent; returns the client.
+ * switch is off for `workspace`, decided per call, except a call slackNotifier
+ * makes in the notification shape while `notifications` is on there. Wraps the
+ * instance's makeRequest: each bound method (`client.chat.postMessage`, …)
+ * goes through apiCall, which looks makeRequest up on the instance with the
+ * call's arguments, and so does filesUploadV2's upload. Retries happen inside
+ * the original makeRequest, so a call is decided once.
+ * slackInteractionsFlag.test.ts calls a real WebClient to keep that true across
+ * @slack/web-api upgrades. Idempotent; returns the client.
  */
-export function gateSlackClient<T>(client: T, workspace: SlackWorkspaceLookup, enabled: SlackInteractionsCheck = slackInteractionsEnabled): T {
+export function gateSlackClient<T>(
+  client: T,
+  workspace: SlackWorkspaceLookup,
+  enabled: SlackInteractionsCheck = slackInteractionsEnabled,
+  notifications: SlackInteractionsCheck = slackNotificationsEnabled,
+): T {
   const c = client as unknown as { makeRequest?: (url: string, ...rest: unknown[]) => Promise<unknown>; [GATED]?: true };
   if (!c || typeof c.makeRequest !== 'function' || c[GATED]) return client;
   const original = c.makeRequest.bind(c);
   c.makeRequest = async (url: string, ...rest: unknown[]) => {
     const method = methodOf(url);
-    if (!SLACK_METHODS_WHEN_OFF.has(method) && !(await slackInteractionsAllowed(await workspace(), enabled))) {
+    if (SLACK_METHODS_WHEN_OFF.has(method)) return original(url, ...rest);
+    const ws = await workspace();
+    if (await slackInteractionsAllowed(ws, enabled)) return original(url, ...rest);
+    const fromNotifier = notificationCall.getStore() === true;
+    if (!(fromNotifier && isNotificationCall(method, rest[0]) && (await slackInteractionsAllowed(ws, notifications)))) {
       if (!refusedLogged) {
         refusedLogged = true;
         console.log(`[SLACK] ${SLACK_INTERACTIONS_FLAG} is off: Slack Web API calls are refused (first: ${method})`);

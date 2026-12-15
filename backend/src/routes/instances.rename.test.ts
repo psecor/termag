@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  * owner's live boxes, and the box token's label follows the name.
  */
 
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async (_key: string, _user: unknown, fallback: boolean) => fallback),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: boolean) => fallback),
   stringVariation: vi.fn(async (_key: string, _user: unknown, fallback: string) => fallback),

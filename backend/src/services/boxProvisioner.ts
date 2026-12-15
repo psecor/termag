@@ -69,6 +69,8 @@ import {
 import { fromTemporaryCredentials } from '@aws-sdk/credential-providers';
 import { Instance, Prisma } from '@prisma/client';
 import { prisma } from '../db';
+import { primaryPrivateIp } from './ec2PrivateIp';
+import { rememberPrivateIp } from './boxSourceBinding';
 import { OWNED_BOX_SELECT, type OwnedBoxRow } from './ownedBoxRow';
 import { createHash, randomBytes } from 'crypto';
 import { stuckWarmingReason, type StuckWarmingReason } from './warmPoolPlanner';
@@ -88,11 +90,14 @@ import { ownerAuthorizedKeyLines } from './sshKeySync';
 import { BOX_SETUP_DIR, BOX_SETUP_FILE, isSetupOff } from './boxSetup';
 import { flavorSpec, type BoxFlavor } from './boxFlavor';
 import {
+  EC2_GROUP_IN_USE,
   EC2_GROUP_NOT_FOUND,
   EC2_INSTANCE_NOT_FOUND,
   EC2_PERMISSION_NOT_FOUND,
+  EC2_TERMINATION_REFUSED,
   FAILED_LAUNCH_SWEEP_BATCH,
   IAM_NOT_FOUND,
+  SG_DELETE_RETRY_DELAYS_MS,
   TEARDOWN_SWEEP_BATCH,
   failedLaunchLeftoversWhere,
   isAwsNotFound,
@@ -109,6 +114,7 @@ import {
 } from './boxEcrPolicy';
 import { failRoot, rootSpan, traceSweep } from './tracing/spans';
 import { boxVolumeInitRate, isVolumeInitRateRefusal } from './boxVolumeInitRate';
+import { rootVolumeKmsKeyFor } from './boxRootVolumeKms';
 import { boxVolumePerformance, effectiveVolumePerformance, isVolumePerformanceRefusal, volumePerformanceFor, type VolumePerformance } from './boxVolumePerformance';
 import { recordImageFloor } from './boxImageFloor';
 import { parseSharedBoxRole, rolesWithExpiredDenies, scheduleSharedRoleDenyRelease, sweepSharedRoleDenies, usesSharedRole, type SharedBoxRole } from './boxSharedRole';
@@ -133,6 +139,7 @@ export interface BoxConfig {
   assumeRoleArn?: string;      // optional: cross-account provisioner role to assume for every AWS call
   managedTag: string;          // ManagedBy tag value the grant scopes on
   rootVolumeGb: number;
+  rootVolumeKmsKeyId?: string; // optional: the box key (ID, ARN, alias or alias ARN), used while box-root-volume-cmk-enabled is on for a launch (boxRootVolumeKms.ts); unset: the account's default EBS key
   gitTokenSecretArn?: string;  // optional: private-repo PAT, read at boot via SSM/SM
   ecrPull?: BoxEcrPullConfig;  // optional: pull-only ECR repositories for the box role (boxEcrPolicy.ts)
   sharedRole?: SharedBoxRole;  // optional: the role + instance profile every new box launches with (boxSharedRole.ts)
@@ -185,6 +192,11 @@ export function getBoxConfig(env: NodeJS.ProcessEnv = process.env): BoxConfig | 
     // snapshot's size when the image is bigger, so this never has to keep pace
     // with the bake.
     rootVolumeGb,
+    // Optional: the box key (terraform box_ebs_kms.tf). A security scanner can be
+    // granted a customer-managed key, not aws/ebs, so a box launched with it
+    // is scanned in place instead of copied. Only used while
+    // box-root-volume-cmk-enabled is on for the launch (boxRootVolumeKms.ts).
+    rootVolumeKmsKeyId: env.BOX_ROOT_VOLUME_KMS_KEY_ID?.trim() || undefined,
     gitTokenSecretArn: env.BOX_GIT_TOKEN_SECRET_ARN || undefined,
     ecrPull: parseBoxEcrPull(env),
     sharedRole: parseSharedBoxRole(env),
@@ -589,6 +601,7 @@ export async function provisionBox(args: ProvisionArgs): Promise<void> {
     image: args.image,
     diskGiB: args.diskGiB,
     flavor: args.flavor,
+    ownerId: args.instance.userId,
     extraTags: [
       { Key: 'Owner', Value: args.owner },
       { Key: 'BoxName', Value: args.boxName },
@@ -635,6 +648,7 @@ export async function provisionPoolBox(args: ProvisionPoolArgs): Promise<boolean
     image: PUBLISHED_IMAGE,
     // A pool box is always the full flavor — BOX_FLAVORS.minimal.warmPoolEligible is false, nowhere claims one.
     flavor: 'full',
+    ownerId: null,
     extraTags: [
       { Key: 'BoxName', Value: args.instance.name },
       { Key: 'Pool', Value: 'warm' },
@@ -680,6 +694,7 @@ export async function provisionEnvPoolBox(args: ProvisionEnvPoolArgs): Promise<b
     flavor: 'full',
     diskGiB: args.diskGiB,
     startSubnetId: args.subnetId,
+    ownerId: null,
     extraTags: [
       { Key: 'BoxName', Value: args.instance.name },
       { Key: 'Pool', Value: 'environment' },
@@ -722,6 +737,8 @@ interface LaunchBoxArgs {
   flavor: BoxFlavor;
   /** The subnet to try first (an environment pool's zone balance); unset: the rotation. */
   startSubnetId?: string | null;
+  /** Whose box-root-volume-cmk-enabled decides the root volume's key (boxRootVolumeKms.ts): the owner, or null for a pool box. */
+  ownerId: string | null;
 }
 
 /** The AWS resource handles a successful launch leaves behind. */
@@ -852,8 +869,12 @@ async function runLaunch(cfg: BoxConfig, a: LaunchBoxArgs, failedKind: 'box' | '
     //    without awaiting them, so there is often no parent span, and a
     //    request's would have ended long before the instance is up.
     const launched = await rootSpan('termag.box.launch', { 'termag.box.flavor': a.flavor }, async (span) => {
+      //    The root volume's key (box-root-volume-cmk-enabled, for the owner or
+      //    the pool): the box key when on, else unset and aws/ebs. Read inside
+      //    the span so its feature_flag event ties the launch to the variation.
+      const rootVolumeKmsKeyId = await rootVolumeKmsKeyFor(cfg.rootVolumeKmsKeyId, a.ownerId);
       const l = await runInstanceWithFallback(ec2, a.boxName, true,
-        { ami, name, securityGroupId, instanceProfileName, userData: a.userData, cfg, tags, volumeInitRate, volumePerformance }, a.startSubnetId);
+        { ami, name, securityGroupId, instanceProfileName, userData: a.userData, cfg, tags, volumeInitRate, volumePerformance, rootVolumeKmsKeyId }, a.startSubnetId);
       const perf = effectiveVolumePerformance(l.volumePerformance);
       span.setAttributes({
         'termag.box.instance_type': l.instanceType,
@@ -865,6 +886,8 @@ async function runLaunch(cfg: BoxConfig, a: LaunchBoxArgs, failedKind: 'box' | '
         // flag is off, EBS refused them, or they fit only the baseline.
         'termag.box.volume_throughput': perf.throughput,
         'termag.box.volume_iops': perf.iops,
+        // Whether the root volume names the box key (box-root-volume-cmk-enabled).
+        'termag.box.root_volume_cmk': rootVolumeKmsKeyId !== undefined,
       });
       return l;
     });
@@ -887,12 +910,17 @@ async function runLaunch(cfg: BoxConfig, a: LaunchBoxArgs, failedKind: 'box' | '
       return null;
     }
 
-    // 6. Private DNS, diagnostic only. Status stays `provisioning` (or
-    //    `warming` for a pool box) until the agent dials in. Never fails the
-    //    launch: the box is running and its handles are already recorded.
-    const hostname = await describePrivateDns(ec2, ec2InstanceId);
-    if (hostname) {
-      await record({ hostname }).catch(e => console.error(`[BOX] could not record hostname for ${a.boxName}:`, errMsg(e)));
+    // 6. Private DNS (diagnostic only) and the primary private IPv4, which
+    //    the gateway's checks bind the box's token to (boxSourceBinding.ts).
+    //    Status stays `provisioning` (or `warming` for a pool box) until the
+    //    agent dials in. Never fails the launch: the box is running and its
+    //    handles are already recorded.
+    const { hostname, privateIp } = await describePrivateAddress(ec2, ec2InstanceId);
+    if (hostname || privateIp) {
+      await record({ ...(hostname ? { hostname } : {}), ...(privateIp ? { privateIp } : {}) })
+        // The binding's caches name the box at its new address at once.
+        .then(() => { if (privateIp) rememberPrivateIp(a.instanceId, privateIp); })
+        .catch(e => console.error(`[BOX] could not record the address of ${a.boxName}:`, errMsg(e)));
     }
 
     return { ec2InstanceId, securityGroupId, iamRoleName };
@@ -1237,6 +1265,8 @@ interface RunArgs {
   volumeInitRate?: number;
   /** The root volume's throughput and IOPS above gp3's baseline (services/boxVolumePerformance.ts), before fitting to its size; unset: baseline. */
   volumePerformance?: VolumePerformance;
+  /** The KMS key the root volume is encrypted with (services/boxRootVolumeKms.ts); unset: the account's default EBS key. */
+  rootVolumeKmsKeyId?: string;
 }
 
 /** What a launch got, for its record, its log line and its span. */
@@ -1385,14 +1415,19 @@ function rootVolumePerformance(a: Pick<RunArgs, 'ami' | 'hibernation' | 'volumeP
 
 /**
  * The root device's Ebs block, the one place it is built. Encrypted is also
- * a hard requirement of hibernation.
+ * a hard requirement of hibernation. With rootVolumeKmsKeyId the volume is
+ * encrypted with that key; without it, with the account's default.
  */
-export function rootEbs(a: Pick<RunArgs, 'ami' | 'hibernation' | 'volumeInitRate' | 'volumePerformance'>, hibernate: boolean): EbsBlockDevice {
+export function rootEbs(
+  a: Pick<RunArgs, 'ami' | 'hibernation' | 'volumeInitRate' | 'volumePerformance' | 'rootVolumeKmsKeyId'>,
+  hibernate: boolean,
+): EbsBlockDevice {
   const perf = rootVolumePerformance(a, hibernate);
   return {
     VolumeSize: rootVolumeGb(a, hibernate),
     VolumeType: 'gp3',
     Encrypted: true,
+    ...(a.rootVolumeKmsKeyId ? { KmsKeyId: a.rootVolumeKmsKeyId } : {}),
     DeleteOnTermination: true,
     // EBS copies the whole snapshot in at this rate, in place of loading
     // each block on first read (and of FSR, where that is on too).
@@ -1455,13 +1490,13 @@ async function runInstanceOnce(ec2: EC2Client, a: RunArgs, hibernate: boolean): 
   throw lastErr instanceof Error ? lastErr : new Error('RunInstances failed');
 }
 
-async function describePrivateDns(ec2: EC2Client, instanceId: string): Promise<string | null> {
+async function describePrivateAddress(ec2: EC2Client, instanceId: string): Promise<{ hostname: string | null; privateIp: string | null }> {
   try {
     const res = await ec2.send(new DescribeInstancesCommand({ InstanceIds: [instanceId] }));
     const inst = res.Reservations?.[0]?.Instances?.[0];
-    return inst?.PrivateDnsName || inst?.PrivateIpAddress || null;
+    return { hostname: inst?.PrivateDnsName || inst?.PrivateIpAddress || null, privateIp: primaryPrivateIp(inst) };
   } catch {
-    return null;
+    return { hostname: null, privateIp: null };
   }
 }
 
@@ -1701,8 +1736,20 @@ export async function terminateBox(instance: Instance): Promise<boolean> {
   //    this step is done.
   //    Requires the provisioner's IAM grant to allow RevokeSecurityGroupIngress
   //    on those SGs — the terraform module exposes that separately.
+  //    The revoke always runs: when termination was refused (termination
+  //    protection), the instance is still running and must not keep a path to
+  //    the backend listener. Only the SG delete waits for the instance to go,
+  //    since its ENI holds the SG until then and a delete could answer nothing
+  //    but DependencyViolation for the two minutes of retries. The sweep
+  //    retries the whole teardown.
   if (instance.securityGroupId) {
-    clean = (await releaseSecurityGroup(ec2, cfg, instance.securityGroupId)) && clean;
+    if (instanceGone) {
+      clean = (await releaseSecurityGroup(ec2, cfg, instance.securityGroupId)) && clean;
+    } else {
+      await revokeBackendIngress(ec2, cfg, instance.securityGroupId);
+      console.error(`[BOX] SG ${instance.securityGroupId} of ${instance.id} kept: its instance is not terminated yet; :3040 ingress revoked`);
+      clean = false;
+    }
   }
 
   // 3. A role of its own: detach/delete it and its instance profile. The
@@ -1788,8 +1835,13 @@ export async function sweepExpiredSharedRoleDenies(now: Date): Promise<number> {
   return removed;
 }
 
-/** Revoke every :3040 ingress rule that points at the box SG, then delete it (terminateBox step 2). */
-async function releaseSecurityGroup(ec2: EC2Client, cfg: BoxConfig, boxSgId: string): Promise<boolean> {
+/**
+ * Revoke every :3040 ingress rule that points at the box SG (terminateBox
+ * step 2). Safe with the instance still running: it is what removes a box's
+ * path to the backend listener. Failures are logged; the SG delete that
+ * follows (releaseSecurityGroup) is what decides whether the step is done.
+ */
+async function revokeBackendIngress(ec2: EC2Client, cfg: BoxConfig, boxSgId: string): Promise<void> {
   let referencing: string[] = [];
   try {
     referencing = await findSecurityGroupsReferencing(ec2, boxSgId);
@@ -1810,6 +1862,11 @@ async function releaseSecurityGroup(ec2: EC2Client, cfg: BoxConfig, boxSgId: str
       console.error(`[BOX] revoke :3040 ingress from ${groupId} for ${boxSgId} failed:`, errMsg(err));
     }
   }
+}
+
+/** Revoke every :3040 ingress rule that points at the box SG, then delete it (terminateBox step 2). */
+async function releaseSecurityGroup(ec2: EC2Client, cfg: BoxConfig, boxSgId: string): Promise<boolean> {
+  await revokeBackendIngress(ec2, cfg, boxSgId);
   return deleteSgWithRetry(ec2, boxSgId);
 }
 
@@ -1818,6 +1875,13 @@ async function terminateInstance(ec2: EC2Client, instanceId: string): Promise<bo
     await ec2.send(new TerminateInstancesCommand({ InstanceIds: [instanceId] }));
   } catch (err) {
     if (isAwsNotFound(err, EC2_INSTANCE_NOT_FOUND)) return true;
+    // Termination (or stop) protection. termag never turns it on, so someone did
+    // on purpose (a hold for an investigation, say): it is left on, the error
+    // stays recorded, and the teardown stays unfinished until a person acts.
+    if (isAwsNotFound(err, EC2_TERMINATION_REFUSED)) {
+      console.error(`[BOX] terminate instance ${instanceId} refused (OperationNotPermitted): termination protection is on; turn it off in EC2 to let the teardown finish`);
+      return false;
+    }
     console.error(`[BOX] terminate instance ${instanceId} failed:`, errMsg(err));
     return false;
   }
@@ -1974,19 +2038,27 @@ async function waitForTerminated(ec2: EC2Client, instanceId: string): Promise<bo
   return false;
 }
 
+/**
+ * Delete the box SG, waiting out DependencyViolation (the terminated
+ * instance's ENI still detaching) on SG_DELETE_RETRY_DELAYS_MS. Already gone
+ * is done; any other refusal is final for this run, and the provisioning
+ * sweep retries the teardown.
+ */
 async function deleteSgWithRetry(ec2: EC2Client, sgId: string): Promise<boolean> {
-  for (let i = 0; i < 6; i++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       await ec2.send(new DeleteSecurityGroupCommand({ GroupId: sgId }));
       return true;
     } catch (err) {
       if (isAwsNotFound(err, EC2_GROUP_NOT_FOUND)) return true;
-      // DependencyViolation while the terminated ENI lingers — back off.
-      if (i === 5) { console.error(`[BOX] delete SG ${sgId} failed:`, errMsg(err)); return false; }
-      await sleep(10000);
+      const wait = isAwsNotFound(err, EC2_GROUP_IN_USE) ? SG_DELETE_RETRY_DELAYS_MS[attempt] : undefined;
+      if (wait === undefined) {
+        console.error(`[BOX] delete SG ${sgId} failed after ${attempt + 1} attempt(s):`, errMsg(err));
+        return false;
+      }
+      await sleep(wait);
     }
   }
-  return false;
 }
 
 // ── Stuck-provisioning sweep ─────────────────────────────────────────────────

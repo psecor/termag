@@ -107,6 +107,17 @@ function clientsFor(cfg: BoxConfig, box: Instance): QuarantineClients {
   return { ec2: new EC2Client(awsClientConfig(cfg, region)), iam: new IAMClient(awsClientConfig(cfg, region)) };
 }
 
+/**
+ * A box token an owner's suspension revoked is already revoked, so the revoke
+ * skips it; lifting the suspension would restore it. Quarantine owns the token
+ * from here, so it leaves the suspension's restore, and does so before it
+ * revokes: a lift that restores a token in between is then revoked by the
+ * revoke that follows, and a lift after the release restores nothing.
+ */
+async function releaseFromSuspensionRestore(db: Pick<typeof prisma, 'agentToken'>, instanceId: string): Promise<void> {
+  await db.agentToken.updateMany({ where: { instanceId, revokedBySuspension: true }, data: { revokedBySuspension: false } });
+}
+
 export async function quarantineBox(
   instanceId: string,
   actor: QuarantineActor,
@@ -173,7 +184,9 @@ async function runQuarantine(read: Instance, actor: QuarantineActor, reason: str
         },
       });
       if (claim.count === 0) return null;
-      return tx.agentToken.updateMany({ where: { instanceId: box.id, revokedAt: null }, data: { revokedAt: now } });
+      await releaseFromSuspensionRestore(tx, box.id);
+      const revoked = await tx.agentToken.updateMany({ where: { instanceId: box.id, revokedAt: null }, data: { revokedAt: now } });
+      return revoked;
     });
     if (!moved) return { result: { status: 409, body: { error: 'The box changed state; reload and try again' } }, actedOn: null };
     // The owner's list changes here, at the claim, not when the AWS steps end:
@@ -182,6 +195,7 @@ async function runQuarantine(read: Instance, actor: QuarantineActor, reason: str
     console.warn(`[QUARANTINE] ${box.name} (${box.id}, ${box.ec2InstanceId ?? 'no EC2'}) quarantined by ${actor.googleEmail} from ${box.status}: ${reason}`);
     await record('tokens', 'done', `${moved.count} token(s) revoked`);
   } else if (todo.has('tokens')) {
+    await releaseFromSuspensionRestore(prisma, box.id);
     const revoked = await prisma.agentToken.updateMany({ where: { instanceId: box.id, revokedAt: null }, data: { revokedAt: now } });
     await record('tokens', 'done', `${revoked.count} token(s) revoked`);
   }

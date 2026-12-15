@@ -66,7 +66,7 @@ export interface ProviderConfig {
    *  promptLaunch can be restarted INTO. */
   handoffWriter?: boolean;
   /** termag-reconcile installs the opt-in agent-orchestrator skill for it
-   *  (deploy/claude-skills/agent-orchestrator, into ~/.claude/skills), so the
+   *  (deploy/claude-skills/agent-orchestrator, in the provider’s skills directory), so the
    *  simple UI's New session offers "Act as an orchestrator". */
   orchestratorSkill?: boolean;
   /** Typed into the running agent to drop its conversation in place (handoff
@@ -96,7 +96,8 @@ export interface ProviderConfig {
   /** The headless agent the chat runner drives for this provider's turns:
    *  'claude' = `claude -p` stream-json, 'pi' = pi's JSON mode, 'cursor' =
    *  `cursor-agent -p` stream-json (agent chat-cursor-v1), 'devin' = the
-   *  Devin CLI's ACP server (agent chat-devin-v1). Set on every
+   *  Devin CLI's ACP server (agent chat-devin-v1), 'codex' = `codex
+   *  app-server` (agent chat-codex-v2). Set on every
    *  chatRunner entry (registry.test.ts). */
   chatEngine?: ChatEngine;
   /** The chatRunner provider an automation on this user-facing provider runs
@@ -212,7 +213,7 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     orchestratorSkill: true,
     clearCommand: '/clear',
     compactCommand: '/compact',
-    backends: ['fireworks'],
+    backends: ['fireworks', 'vercel'],
     processNames: ['claude'],
     // t3:claude: the desktop app's threads, Claude Code under a box's t3
     // server, posting through the same hooks.
@@ -239,7 +240,7 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     chatEngine: 'claude',
     orchestratorSkill: true,
     // Its turns start with the backend's settings (agent/chat-runner.js).
-    backends: ['fireworks'],
+    backends: ['fireworks', 'vercel'],
     // A trusted (bypassPermissions) turn reads ~/.claude.json like any Claude
     // Code session; dontAsk and auto turns start no MCP server at all
     // (agent/chat-runner.js, permissionArgs).
@@ -269,6 +270,34 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     usagePrecision: 'exact',
   },
 
+  // OpenAI's Codex driven headless by the chat runner (agent chat-codex-v2): one
+  // `codex app-server` per turn (agent/codex-app.js), a turn/start per message,
+  // resumed by the thread Codex names; its model is a GPT one (services/codexChatModel.ts).
+  // The simple UI's model picker starts or switches a chat onto it, with
+  // chat-codex-enabled. Its status source is its own (the runner posts
+  // `chat-runner:codex`, services/chatRunner.ts chatStatusSource), so its
+  // working time is booked to it, not to claude-chat.
+  'codex-chat': {
+    id: 'codex-chat',
+    displayName: 'Codex (chat)',
+    selectable: false,
+    badge: 'CX',
+    color: { base: 'rgba(35, 170, 100, 0.6)', bright: 'rgba(72, 220, 140, 0.9)' },
+    lightColor: { base: 'rgba(26, 127, 55, 0.6)', bright: 'rgba(17, 99, 41, 0.9)' },
+    launchCommand: '',
+    processNames: [],
+    statusSources: ['chat-runner:codex'],
+    chatRunner: true,
+    chatEngine: 'codex',
+    orchestratorSkill: true,
+    // The chat runner rebuilds broker entries from termag-credentials' Claude HTTP record for each granted turn;
+    // every turn runs under a CODEX_HOME of the chat's own (agent/chat-runner.js codexChatHome).
+    mcpConfig: 'claude',
+    // Codex reports tokens per turn, not a cost the usage scanner reads.
+    usageMethod: 'none',
+    usagePrecision: 'estimated',
+  },
+
   cursor: {
     id: 'cursor',
     displayName: 'Cursor',
@@ -277,11 +306,16 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     color: { base: 'rgba(160, 80, 220, 0.6)', bright: 'rgba(200, 140, 255, 0.9)' },
     lightColor: { base: 'rgba(130, 80, 223, 0.6)', bright: 'rgba(102, 57, 186, 0.9)' },
     launchCommand: 'cursor-agent',
+    resumeCommand: 'cursor-agent --continue',
+    resumeNeedsConversation: true,
     promptLaunch: f => `cursor-agent "$(cat ${f})"`,
+    handoffWriter: true,
+    orchestratorSkill: true,
     // A chat id is the UUID Cursor names its chat directory by (~/.cursor/chats/<workspace md5>/<id>).
     resumeById: id => (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? `cursor-agent --resume ${id}` : null),
     processNames: ['cursor-agent'],
-    statusSources: ['tmux-poller', 'tmux-poller:cursor'],
+    // cursor-hooks: deploy/cursor-hooks.json on boxes; tmux-poller:cursor for orchestrator-hosted projects.
+    statusSources: ['cursor-hooks', 'tmux-poller', 'tmux-poller:cursor'],
     needsPoller: true,
     pollerConfig: {
       idlePattern: /^\s*→\s/m,
@@ -481,6 +515,8 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
   // none ships, so no provider names it for automations). Never offered in a
   // picker. Its status is the runner's (`chat-runner`), not the pi extension's:
   // a runner turn does not load termag-status.ts.
+  // claude-chat is for Claude. New sessions can pick the managed GLM gateway.
+  // The headless runner reports status itself and skips the pane extension.
   'pi-chat': {
     id: 'pi-chat',
     displayName: 'pi (chat)',
@@ -491,9 +527,10 @@ export const PROVIDERS: Record<string, ProviderConfig> = {
     launchCommand: '',
     // Its turns run in their own tmux session, never the pane (like claude-chat).
     processNames: [],
-    statusSources: ['chat-runner'],
+    statusSources: ['chat-runner:pi'],
     chatRunner: true,
     chatEngine: 'pi',
+    backends: ['selfhost'],
     // A trusted turn loads the owner's own pi setup, MCP servers included,
     // like a pane; the open tiers pass --no-extensions, so no MCP server
     // starts (agent/chat-runner.js, piTurnArgs).
@@ -548,7 +585,7 @@ export function isSelectableProvider(id: string | null | undefined): boolean {
 }
 export type AgentProvider = string;
 /** The engines a chat-runner provider's turns can run on (agent/chat-engines.js). */
-export type ChatEngine = 'claude' | 'pi' | 'cursor' | 'devin';
+export type ChatEngine = 'claude' | 'pi' | 'cursor' | 'devin' | 'codex';
 
 /** The simple UI's chat provider: accepted on create although no picker offers it. */
 export const CHAT_PROVIDER_ID = 'claude-chat';
@@ -559,9 +596,8 @@ export function isChatRunnerProvider(id: string | null | undefined): boolean {
 export function chatEngineOf(id: string | null | undefined): ChatEngine | undefined {
   return isChatRunnerProvider(id) ? PROVIDERS[id!].chatEngine : undefined;
 }
-/** The engines the box's chat runner can drive today. A2 (the pi engine,
- *  agent capability chat-pi-v1) adds 'pi'; until then a pi chat would run Claude. */
-export const SUPPORTED_CHAT_ENGINES: ReadonlySet<ChatEngine> = new Set<ChatEngine>(['claude']);
+/** The engines offered in New session. The create and send routes check backend availability. */
+export const SUPPORTED_CHAT_ENGINES: ReadonlySet<ChatEngine> = new Set<ChatEngine>(['claude', 'codex', 'pi']);
 /** A chat-runner provider a new chat or automation may be created on: its engine is supported. */
 export function isLaunchableChatProvider(id: string | null | undefined): boolean {
   const engine = chatEngineOf(id);
@@ -578,6 +614,8 @@ export function automationProviders(): string[] {
  *  (the harness's own: Claude Code's settings, pi's own model configuration). */
 export const MODEL_BACKENDS: Record<string, { displayName: string; badge: string }> = {
   fireworks: { displayName: 'Fireworks', badge: 'FW' },
+  vercel: { displayName: 'Vercel AI Gateway', badge: 'VG' },
+  selfhost: { displayName: 'Self-hosted', badge: 'SH' },
 };
 
 export function backendsFor(provider: string): string[] {

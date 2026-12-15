@@ -26,7 +26,7 @@
  */
 
 import { PROVIDERS } from '../providers/registry';
-import { FIREWORKS_CAPABILITY, FIREWORKS_MENU_CAPABILITY, FIREWORKS_PI_MENU_CAPABILITY } from './fireworksGateway';
+import { FIREWORKS_CAPABILITY, FIREWORKS_MENU_CAPABILITY, FIREWORKS_PI_MENU_CAPABILITY, TOOL_SEARCH_ENV } from './fireworksGateway';
 
 export const TELEMETRY_REPLAY_CAPABILITY = 'telemetry-replay-v1';
 
@@ -71,13 +71,25 @@ export interface LaunchOptions {
   /** On Fireworks: the flag's models for the harness's /model (fireworksMenuArg), typed only to a box that takes them:
    *  fireworks-menu-v1 for Claude Code, fireworks-pi-menu-v1 for pi. */
   models?: string;
+  /** Claude Code on Fireworks (fireworks-tool-search-enabled): TOOL_SEARCH_ENV ahead of launch-settings, so MCP
+   *  tool schemas are deferred. An environment variable, so a box script that predates it ignores it. */
+  toolSearch?: boolean;
   /** A spawned agent's spawn (spawnTelemetryFor), for the resource's termag.spawn.*. */
   spawn?: SpawnTelemetry | null;
+  /** Start the agent confined when the pane's checkout came from a pull request or a fork
+   *  (checkoutGuarded): every box pane of a provider that has a confined launch. */
+  confineCheckout?: boolean;
   /**
    * The pane's Project files and My files (services/projectFiles.ts paneFilesFor), already granted to the box,
    * for the agent's TERMAG_SPACE and TERMAG_MY_FILES (filesEnvPrefix). Only for a box with project-files-v1.
    */
   files?: { project: string | null; mine: string | null } | null;
+  /**
+   * Pi's parent span for a launch that carries a prompt (agentRuntime's agentTraceparent), as TERMAG_TRACEPARENT
+   * on the agent's command. Ahead of the line but inside withPaneLaunch's group, since an assignment can't precede
+   * a `{`, and never in the stored launch.
+   */
+  traceparent?: string;
 }
 
 /** What a spawned agent's launch names of its spawn. */
@@ -105,7 +117,7 @@ function withModel(command: string, modelArgs: string[]): string {
 }
 
 // What a box must advertise to start a harness on each backend.
-const BACKEND_CAPABILITY: Record<string, string> = { fireworks: FIREWORKS_CAPABILITY };
+const BACKEND_CAPABILITY: Record<string, string> = { fireworks: FIREWORKS_CAPABILITY, vercel: 'vercel-gateway-v1' };
 
 // What a box must advertise to take a harness's /model list (`--models`).
 const MENU_CAPABILITY: Record<string, string> = { claude: FIREWORKS_MENU_CAPABILITY, pi: FIREWORKS_PI_MENU_CAPABILITY };
@@ -149,8 +161,8 @@ export const RESUME_FALLBACK_NOTICE = 'termag: no conversation to continue here;
  */
 function onBackend(
   launchCommand: string, opts: LaunchOptions & { id: string | null; env: string },
-): { final: string } | { command: string } | null {
-  const { provider, backend, capabilities, id, env, model, fastModel, context, models } = opts;
+): ({ final: string } | { command: string }) & { store?: PaneLaunch } | null {
+  const { provider, backend, capabilities, id, env, model, fastModel, context, models, toolSearch, project, workstream } = opts;
   if (!backend || !provider || !(PROVIDERS[provider]?.backends ?? []).includes(backend)) return null;
   const capability = BACKEND_CAPABILITY[backend];
   if (capability && !capabilities.includes(capability)) {
@@ -165,14 +177,62 @@ function onBackend(
     ...(model && MODEL_ARG.test(model) ? ['--model', model] : []),
     ...(provider === 'claude' && fastModel && MODEL_ARG.test(fastModel) ? ['--fast', fastModel] : []),
     ...(context && Number.isInteger(context) ? ['--context', String(context)] : []),
-    ...(models && MODELS_ARG.test(models) && capabilities.includes(MENU_CAPABILITY[provider] ?? '') ? ['--models', models] : []),
+    ...(models && MODELS_ARG.test(models) && (backend === 'vercel' || capabilities.includes(MENU_CAPABILITY[provider] ?? '')) ? ['--models', models] : []),
   ];
   if (provider === 'claude') {
-    const settings = [`${PANE_KIND_ENV}${env}termag-credentials launch-settings --backend ${backend}`, ...pick, id ?? '-'].join(' ');
-    return { final: [`termag_settings=$(${settings}) && ${PANE_KIND_ENV}claude --settings "$termag_settings"`, ...rest].join(' ') };
+    // With tool search on, the box script leaves Claude Code's experimental betas on.
+    const search = toolSearch && backend === 'fireworks' ? TOOL_SEARCH_ENV : '';
+    const run = (replay: string) => {
+      const settings = [`${PANE_KIND_ENV}${env}${search}termag-credentials launch-settings --backend ${backend}`, ...pick, replay].join(' ');
+      return `termag_settings=$(${settings}) && ${PANE_KIND_ENV}command claude --settings "$termag_settings"`;
+    };
+    // The pane's shell is the person's once the agent exits, and a bare
+    // `claude` typed there reads only ~/.claude/settings.json: Bedrock. So the
+    // line first defines `claude` in that shell as this backend's launch (no
+    // replay: the person starts it, not the browser), and the agent itself
+    // runs `command claude`, past the function. The function lives as long as
+    // the pane's shell, and Switch agent kills the pane (stopAgentPane), so it
+    // never outlives the workstream's backend. Defined ahead of the launch,
+    // not after it, so the line's status stays the agent's (resumeOrFresh).
+    // The whole line is one `{ …; }` group (current shell, so the function
+    // stays), so a caller's `pre && <line>` or resumeOrFresh's `[ $? -eq 1 ]
+    // && <line>` guards the agent's launch too, not only the definition.
+    return {
+      final: `{ claude() { ${run('-')} "$@"; }; ${[run(id ?? '-'), ...rest].join(' ')}; }`,
+      store: { name: 'TERMAG_PANE_CLAUDE', value: [`${resourceEnvPrefix(project, workstream)}${search}termag-credentials launch-settings --backend ${backend}`, ...pick].join(' ') },
+    };
   }
   const launcher = provider === 'pi' ? PI_LAUNCHER[backend] : undefined;
-  return launcher ? { command: [launcher, ...pick, ...rest].join(' ') } : null;
+  return launcher ? { command: [launcher, ...pick, ...rest].join(' '), store: { name: 'TERMAG_PANE_PI', value: [launcher, ...pick].join(' ') } } : null;
+}
+
+/**
+ * The workstream's backend launch, without the browser's replay id, the
+ * spawn's ids or the launch's own arguments, for the agent session's tmux
+ * environment: the box's
+ * deploy/termag-pane-shell reads it at each `claude` or `pi` typed by hand in
+ * the workstream's panes. TERMAG_PANE_CLAUDE is the words ahead of the replay
+ * id in `termag-credentials launch-settings … <replay|->`, TERMAG_PANE_PI pi's
+ * whole launch. Stored by the launch line itself, so it lives exactly as long
+ * as the agent session: Switch agent kills it, and the next launch stores its
+ * own backend's or none.
+ */
+interface PaneLaunch {
+  name: 'TERMAG_PANE_CLAUDE' | 'TERMAG_PANE_PI';
+  value: string;
+}
+
+/**
+ * `{ [ -z "${TMUX-}" ] || tmux set-environment <name> '<value>' 2>/dev/null;
+ * <line>; }`: the group keeps the line one command to its callers (a `pre &&
+ * <line>`, resumeOrFresh), and the store's own failure never stops the
+ * launch. Only inside tmux: outside it, `tmux set-environment` would set the
+ * variable on whichever session of the default server was used last. Nothing
+ * for a line with no agent on it.
+ */
+function withPaneLaunch(line: string, store?: PaneLaunch): string {
+  if (!line || !store) return line;
+  return `{ [ -z "\${TMUX-}" ] || tmux set-environment ${store.name} ${shellQuote(store.value)} 2>/dev/null; ${line}; }`;
 }
 
 /**
@@ -273,6 +333,124 @@ function withFilesEnv(command: string, files: LaunchOptions['files']): string {
 const AGENT_COMMAND_START = new RegExp(`(^|&& |\\|\\| )${PANE_KIND_ENV.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g');
 
 /**
+ * What a pane's agent starts with in a checkout made from a pull request
+ * (gotcha pane-pr-checkout-confined). The checkout's agent config is the
+ * pull request author's, and it runs as the box user once loaded: Claude's
+ * .claude/settings*.json (hooks, apiKeyHelper, env, allow rules) and
+ * .mcp.json servers, pi's .pi files. So it never loads, as GitHub never
+ * hands a pull request's workflow the repository's secrets; the person's own
+ * setup still does.
+ * - `pr` (a pull request from the same repository, whose author can already
+ *   push to it): Claude loads only the box user's settings, where the status
+ *   hooks are (deploy/claude-settings.json), and only the user-scope MCP
+ *   servers in ~/.claude.json (metaterm and the owner's connectors, which
+ *   termag-reconcile and termag-credentials write there), read in the pane
+ *   when the line runs; pi passes `--no-approve`, which keeps the checkout's
+ *   .pi files from loading (agent/chat-runner.js piTurnArgs). Their tools are
+ *   as always.
+ * - `fork`: as well, Claude waits on plan mode (nothing is edited or run until
+ *   the person approves a plan or leaves it with Shift+Tab) and has no MCP
+ *   server at all, and pi gets the runner's read-only tools and no extension
+ *   or skill; pi's status extension is an explicit `-e`,
+ *   which still loads.
+ * --mcp-config comes first because it takes values up to the next option,
+ * and a brief is the command's last word. Cursor, Devin and Codex are not
+ * covered (yet).
+ */
+const CONFINED_ARGS: Record<string, Record<CheckoutKind, string[]>> = {
+  claude: {
+    // -e: an empty ~/.claude.json prints nothing yet exits 0 without it, which would type an empty --mcp-config.
+    pr: ['--strict-mcp-config', '--mcp-config', `"$(jq -ce '{mcpServers: (.mcpServers // {})}' ~/.claude.json 2>/dev/null || echo '{"mcpServers":{}}')"`, '--setting-sources', 'user'],
+    fork: ['--strict-mcp-config', '--mcp-config', `'{"mcpServers":{}}'`, '--setting-sources', 'user', '--permission-mode', 'plan'],
+  },
+  pi: {
+    pr: ['--no-approve'],
+    fork: ['--no-approve', '--no-extensions', '--no-skills', '--tools', 'read,grep,find,ls'],
+  },
+};
+
+/** The two marks git-worktree-add-pr writes (agent/git-worktree-pr.js): a same-repository pull request's, a fork's. */
+type CheckoutKind = 'pr' | 'fork';
+
+/**
+ * What a launch in a pull request's checkout tells the person at the pane:
+ * what it left out, and how to start it with everything. pi's names its
+ * launcher on a backend (the one it stores), since a bare `pi` runs the
+ * stored launch only in a zsh pane with the pane-shell hook
+ * (deploy/termag-pane-shell).
+ */
+export function confinedNotice(provider: string, kind: CheckoutKind, piLauncher = 'pi'): string {
+  if (provider === 'claude') {
+    return kind === 'pr'
+      ? "termag: this checkout came from a pull request, so Claude starts without the .claude settings and .mcp.json servers in it, which are its author's. Quit and run claude to load them."
+      : 'termag: this checkout came from a fork, so Claude starts in plan mode, with no MCP servers and without the .claude settings in it. Shift+Tab leaves plan mode; quit and run claude to start it with everything.';
+  }
+  return kind === 'pr'
+    ? `termag: this checkout came from a pull request, so pi starts without the .pi files in it, which are its author's. Quit and run ${piLauncher} to load them.`
+    : `termag: this checkout came from a fork, so pi starts read-only, without the .pi files in it, extensions or skills. Quit and run ${piLauncher} to start it with everything.`;
+}
+
+/** Whether a pane of this provider has a confined launch (CONFINED_ARGS). */
+export function confinesCheckout(provider: string | undefined): boolean {
+  return !!provider && provider in CONFINED_ARGS;
+}
+
+/**
+ * The checkout's own word on where it came from, read in the pane when the
+ * line runs: `branch.<current branch>.termagCheckout`, which
+ * git-worktree-add-pr sets to `pr` or `fork` (agent/git-worktree-pr.js) and
+ * the chat runner reads too. `git branch --show-current` names the branch
+ * as its config does, where `symbolic-ref --short` says `heads/<name>` once a
+ * tag or another ref shares the name. Empty when it is unset, `own`, HEAD is
+ * detached, or the directory is not a repository, all quietly.
+ */
+const CHECKOUT_PROBE = '"$(git config --local --get "branch.$(git branch --show-current 2>/dev/null).termagCheckout" 2>/dev/null)"';
+
+/**
+ * A kind's call to termag_launch with its arguments and its notice, in
+ * TERMAG_PANE_NOTICE assigned in front of the call (bash and zsh, the panes'
+ * shells, keep it for the call only). termag_launch prints it first, for
+ * every kind; Claude Code's screen hides that line until it quits, so for
+ * Claude `termag-credentials telemetry-launch` or `launch-settings` (inside
+ * the launch's `--settings`) also turns it into a SessionStart hook whose
+ * message Claude Code shows under its banner. The printed line stays for a
+ * launch no box script reads it from (an agent without telemetry-replay-v1,
+ * a box whose script predates the hook): there it shows once Claude quits,
+ * beside the `claude` it says to run. The text is in the line once, not
+ * twice, because a box's restore sends a resume and its fresh fallback in one
+ * tmux command and a Fireworks model menu already takes most of tmux's
+ * command size (Devin on #2768). No subshell: the call runs in the pane's
+ * shell so a Fireworks launch's `claude()` stays there for that `claude`.
+ */
+function noticedCall(notice: string, args: string[]): string {
+  return `TERMAG_PANE_NOTICE=${shellQuote(notice)} termag_launch ${args.join(' ')}`;
+}
+
+/**
+ * termag_launch's first command: the notice its call carries, if any, on a line of its own. `${…-}` because the
+ * bare call (an unmarked checkout) has none, and an owner's shell with `set -u` would abort on reading it (Devin on #2768).
+ */
+const PRINT_NOTICE = `[ -z "\${TERMAG_PANE_NOTICE-}" ] || printf '%s\\n' "$TERMAG_PANE_NOTICE"`;
+
+/**
+ * The launch once, as `termag_launch` with `"$@"` where a kind's arguments go
+ * (right after the harness's word), then a `case` that calls it: with each
+ * kind's arguments and its notice (noticedCall), and bare otherwise. Once,
+ * because a launch can carry the Fireworks model menu
+ * (`--models`, up to ~12 KB) and a line past tmux's command size fails before
+ * the agent starts. The decision is the box's, at launch, so a pane started
+ * before the branch was marked or in a tree the orchestrator never saw being
+ * made still gets it. Definition and `case` are one `{ …; }` group, so the
+ * line is one command to resumeOrFresh and a preLaunch's `&&` (a failed clone
+ * or a stop runs none of it) and exits with the agent's status; the function
+ * stays in the pane's shell, as Fireworks' `claude()` does.
+ */
+function checkoutGuarded(launch: string, arms: Record<CheckoutKind, string>): string {
+  return `{ termag_launch() { ${PRINT_NOTICE}; ${launch}; }; case ${CHECKOUT_PROBE} in `
+    + `pr) ${arms.pr};; fork) ${arms.fork};; *) termag_launch;; esac; }`;
+}
+
+/**
  * The provider's launch (or resume) command: Claude Code's with the telemetry
  * settings (the replay it came from, the project and the workstream) on a box
  * that can print them; Cursor's, Devin's and pi's through
@@ -281,23 +459,48 @@ const AGENT_COMMAND_START = new RegExp(`(^|&& |\\|\\| )${PANE_KIND_ENV.replace(/
  * A non-default backend first swaps in its launcher (onBackend), and a
  * chosen model goes in as `--model` right after the harness's word. Every
  * agent command starts with PANE_KIND_ENV, then the pane's Project files and
- * My files when it has them (filesEnvPrefix); an empty one stays empty.
+ * My files when it has them (filesEnvPrefix); an empty one stays empty. With
+ * confineCheckout, a provider that has a confined launch gets one for each
+ * kind of pull request checkout behind checkoutGuarded, its args right after
+ * the harness's word too.
  */
 export function launchCommandFor(launchCommand: string, opts: LaunchOptions): string {
-  return withFilesEnv(agentLaunchCommand(launchCommand, opts), opts.files);
+  const normal = paneLaunch(launchCommand, opts);
+  const { provider, confineCheckout } = opts;
+  if (!confineCheckout || !provider || !confinesCheckout(provider)) return normal.text;
+  const [first, ...rest] = launchCommand.split(' ');
+  if (first !== PROVIDERS[provider].launchCommand.split(' ')[0]) return normal.text;
+  const launch = paneLaunch([first, '"$@"', ...rest].join(' '), opts).text;
+  // A refusal types no agent: nothing to pass arguments to.
+  if (launch === normal.text) return normal.text;
+  // On a backend, pi's stored launch (`[<resource> termag-agent-otel pi -- ]termag-pi-<backend> --model …`) is the
+  // command to name, --model and all (termag-pi-fireworks refuses to start without one), but not the base64 model menu.
+  const piLauncher = normal.store?.name === 'TERMAG_PANE_PI' ? normal.store.value.split(' -- ').pop()!.replace(/ --models \S+/, '') : undefined;
+  return checkoutGuarded(launch, {
+    pr: noticedCall(confinedNotice(provider, 'pr', piLauncher), CONFINED_ARGS[provider].pr),
+    fork: noticedCall(confinedNotice(provider, 'fork', piLauncher), CONFINED_ARGS[provider].fork),
+  });
 }
 
-function agentLaunchCommand(launchCommand: string, { replaySessionId, capabilities, provider, project, workstream, backend, model, fastModel, context, models, spawn }: LaunchOptions): string {
+/** One launch: the agent's command with its files and trace parent, inside the store of its pane launch. */
+function paneLaunch(launchCommand: string, opts: LaunchOptions): { text: string; store?: PaneLaunch } {
+  const { line, store } = agentLaunchCommand(launchCommand, opts);
+  const files = withFilesEnv(line, opts.files);
+  return { text: withPaneLaunch(files && opts.traceparent ? `TERMAG_TRACEPARENT=${opts.traceparent} ${files}` : files, store), store };
+}
+
+function agentLaunchCommand(launchCommand: string, { replaySessionId, capabilities, provider, project, workstream, backend, model, fastModel, context, models, toolSearch, spawn }: LaunchOptions): { line: string; store?: PaneLaunch } {
   const id = replaySessionIdFrom(replaySessionId);
   const env = `${resourceEnvPrefix(project, workstream)}${spawnEnvPrefix(spawn)}`;
   const modelArgs = model && MODEL_ARG.test(model) ? ['--model', model] : [];
-  const moved = onBackend(launchCommand, { replaySessionId, capabilities, provider, project, workstream, backend, model, fastModel, context, models, id, env });
-  if (moved && 'final' in moved) return moved.final;
+  const moved = onBackend(launchCommand, { replaySessionId, capabilities, provider, project, workstream, backend, model, fastModel, context, models, toolSearch, id, env });
+  if (moved && 'final' in moved) return { line: moved.final, store: moved.store };
   launchCommand = moved ? moved.command : withModel(launchCommand, modelArgs);
-  if (!launchCommand) return launchCommand;
+  if (!launchCommand) return { line: launchCommand };
   // termag-agent-otel execs the agent, which keeps the kind.
   if (provider && OTEL_WRAPPED.has(provider) && capabilities.includes(AGENT_TELEMETRY_CAPABILITY)) {
-    return `${PANE_KIND_ENV}${env}termag-agent-otel ${provider}${id ? ` --replay ${id}` : ''} -- ${launchCommand}`;
+    const store = moved?.store && { ...moved.store, value: `${resourceEnvPrefix(project, workstream)}termag-agent-otel ${provider} -- ${moved.store.value}` };
+    return { line: `${PANE_KIND_ENV}${env}termag-agent-otel ${provider}${id ? ` --replay ${id}` : ''} -- ${launchCommand}`, store };
   }
   // Every Claude command, not only a bare `claude`: a resume (`claude
   // --continue`), a spawn's or a handoff's brief (`claude "$(cat …)"`) and a
@@ -307,8 +510,8 @@ function agentLaunchCommand(launchCommand: string, { replaySessionId, capabiliti
   // for sessions termag did not launch) and adds the checkout's repository and
   // a spawn's ids.
   const [first, ...rest] = launchCommand.split(' ');
-  if (first !== 'claude' || !capabilities.includes(TELEMETRY_REPLAY_CAPABILITY)) return `${PANE_KIND_ENV}${launchCommand}`;
+  if (first !== 'claude' || !capabilities.includes(TELEMETRY_REPLAY_CAPABILITY)) return { line: `${PANE_KIND_ENV}${launchCommand}`, store: moved?.store };
   // `-` stands for "no replay": an older box script reads it as a bad id and
   // prints {}, the current one adds the project and workstream alone.
-  return [`${PANE_KIND_ENV}claude --settings "$(${PANE_KIND_ENV}${env}${inferenceEnvPrefix(model)}termag-credentials telemetry-launch ${id ?? '-'})"`, ...rest].join(' ');
+  return { line: [`${PANE_KIND_ENV}claude --settings "$(${PANE_KIND_ENV}${env}${inferenceEnvPrefix(model)}termag-credentials telemetry-launch ${id ?? '-'})"`, ...rest].join(' ') };
 }

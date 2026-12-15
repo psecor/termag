@@ -16,7 +16,7 @@ import { ORCHESTRATOR_HOST, orchestratorFlags, orchestratorNightlyOn, orchestrat
 import type { User } from '@prisma/client';
 import type { FlagUser } from '../featureFlags';
 import { lastAutoPass } from '../toolUpdate/autoRuns';
-import { cellPolicy, policyReferenceText, policyToolState, unownedToolState, type CellPolicy } from './toolGrade';
+import { cellPolicy, fleetReference, policyReferenceText, policyToolState, unownedToolState, type CellPolicy } from './toolGrade';
 import { collectorStatus } from './collector';
 import { isOnline, short, summarize, type Cell, type CellRefusal, type CellRun, type HostRow, type OrchestratorPanel } from './summary';
 import {
@@ -49,7 +49,7 @@ export function fleetNewest(versions: Array<string | null>): string | null {
 
 /** The tools termag updates, by their inventory name (the matrix's column). */
 const UPDATABLE = new Map<string, ToolDescriptor>(Object.values(TOOL_REGISTRY).map(t => [t.inventoryName, t]));
-const USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 /**
  * A tool's policy for a box's owner and the box; null if the read throws, when the cell grades as an
@@ -149,11 +149,13 @@ export async function softwareMatrix(admin: User | null = null) {
   const boxFleet = new Map<string, Array<string | null>>();
   for (const name of UPDATABLE.keys()) boxFleet.set(name, rows.filter(r => r.component === name && ownedIds.has(r.hostKey)).map(r => (r.ok ? r.version : null)));
   const policies = new Map<string, Map<string, CellPolicy>>();
+  // Each tool's reference once per target, not once per box (fleetReference: per box it was quadratic).
+  const fleetRefs = new Map([...UPDATABLE].map(([name, tool]) => [name, fleetReference(boxFleet.get(name)!, tool)]));
   await Promise.all(owned.flatMap(b => [...UPDATABLE].map(async ([name, tool]) => {
     const p = await readPolicy(tool, b.user!, b);
     if (!p) return;
     const m = policies.get(b.id) ?? new Map<string, CellPolicy>();
-    m.set(name, cellPolicy(p, boxFleet.get(name)!, tool));
+    m.set(name, cellPolicy(p, fleetRefs.get(name)!, tool));
     policies.set(b.id, m);
   })));
   const boxFleetRef = new Map([...boxFleet].map(([name, vs]) => [name, fleetNewest(vs)]));
@@ -290,7 +292,7 @@ export async function clientVersions() {
   const [rows, running] = await Promise.all([prisma.clientVersion.findMany({ orderBy: { lastSeenAt: 'desc' } }), termagVersion()]);
   const users = new Map((await prisma.user.findMany({ where: { id: { in: [...new Set(rows.map(r => r.userId))] } }, select: { id: true, unixUsername: true } })).map(u => [u.id, u.unixUsername]));
   const newest = new Map<string, string | null>();
-  for (const k of ['cli', 'tui', 'metaterm', 'desktop']) newest.set(k, clientReference(rows.filter(r => r.kind === k).map(r => r.version)));
+  for (const k of ['cli', 'cli-go', 'tui', 'metaterm', 'desktop']) newest.set(k, clientReference(rows.filter(r => r.kind === k).map(r => r.version)));
   return {
     runningCommit: running.sha,
     clients: rows.map(r => {

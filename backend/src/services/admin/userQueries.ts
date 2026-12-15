@@ -1,19 +1,26 @@
 /**
  * User directory and activity queries for the admin surface.
  */
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../db';
 import { getConnectedAgents } from '../agentRegistry';
 import { isAdminUser } from './adminAccess';
 import { cloudSummary, type CloudCounts } from './claudeRunnerQueries';
-import { fillDays, dayKey, type Range } from './range';
+import { calendarDay, calendarMidnight, fillDays, utcRollupRange, type Range } from './range';
+import { calendarTimestamp, utcTimestamp } from './calendarSql';
 import { tokenSourceSql } from './tokenSource';
-
-const utcTodayStart = () => { const d = new Date(); d.setUTCHours(0, 0, 0, 0); return d; };
+import { SCIM_ID_PREFIX } from '../../routes/scim';
 
 export interface AdminUser {
   id: string; email: string; displayName: string; unixUsername: string; defaultAgentProvider: string;
   role: 'admin' | 'member'; adminSource: string | null;
   createdAt: string; lastSeenAt: string | null;
+  /** False while the account is one SCIM made that has not signed in yet (its provider id is still synthetic). */
+  signedIn: boolean;
+  /** The latest Okta-verified web request (users.lastOktaSignInAt); null when none was seen. */
+  lastOktaSignInAt: string | null;
+  /** Set while the user is suspended (services/suspension.ts), and why. */
+  suspended: { at: string; reason: string | null; by: string | null } | null;
   boxes: { total: number; ready: number; connected: number };
   legacyAgentConnected: boolean;
   projects: { active: number; archived: number; lastActiveAt: string | null };
@@ -26,6 +33,7 @@ export interface AdminUser {
 }
 
 export async function listUsers(range: Range): Promise<AdminUser[]> {
+  const tokenRange = utcRollupRange(range);
   const [users, worktime, tokens, cloud, cloudRuns] = await Promise.all([
     prisma.user.findMany({
       include: {
@@ -44,7 +52,7 @@ export async function listUsers(range: Range): Promise<AdminUser[]> {
     prisma.$queryRaw<Array<{ userId: string; total: number; input: number; cacheRead: number }>>`
       SELECT "userId", SUM("input" + "output" + "cacheRead" + "cacheCreate")::float8 AS total,
              SUM("input")::float8 AS input, SUM("cacheRead")::float8 AS "cacheRead"
-      FROM ${tokenSourceSql(range.sinceKey, range.untilKey)} t
+      FROM ${tokenSourceSql(tokenRange.sinceKey, tokenRange.untilKey)} t
       GROUP BY "userId"`,
     cloudSummary(),
     prisma.claudeRunnerSession.groupBy({ by: ['userId'], where: { startedAt: { gte: range.sinceTs, lt: range.untilTs } }, _count: true }),
@@ -71,6 +79,9 @@ export async function listUsers(range: Range): Promise<AdminUser[]> {
       id: u.id, email: u.googleEmail, displayName: u.displayName, unixUsername: u.unixUsername, defaultAgentProvider: u.defaultAgentProvider,
       role: isAdminUser(u) ? 'admin' : 'member', adminSource: u.role === 'admin' ? u.adminSource : (isAdminUser(u) ? 'env' : null),
       createdAt: u.createdAt.toISOString(), lastSeenAt: u.lastSeenAt?.toISOString() ?? null,
+      signedIn: !u.googleId.startsWith(SCIM_ID_PREFIX),
+      lastOktaSignInAt: u.lastOktaSignInAt?.toISOString() ?? null,
+      suspended: u.suspendedAt ? { at: u.suspendedAt.toISOString(), reason: u.suspendedReason, by: u.suspendedBy } : null,
       boxes: { total: u.instances.length, ready: u.instances.filter(i => i.status === 'ready').length, connected: u.instances.filter(i => connectedInstances.has(i.id)).length },
       legacyAgentConnected: legacyConnected.has(u.id),
       projects: { active: active.length, archived: u.projects.length - active.length, lastActiveAt: lastActive?.toISOString() ?? null },
@@ -112,9 +123,17 @@ export interface ActiveUsersDay { date: string; signedIn: number; agentWorked: n
  * Daily active users under several definitions. "signedIn" needs
  * users.lastSeenAt history, which does not exist (only the latest value), so
  * it is reported for today only; the other four come from persisted tables.
- * Worktime days are server-local, the rest UTC — labelled in the response.
+ * Working time and tokens use their stored day keys. Browser requests get
+ * token counts separately, since UTC and the chart calendar can differ.
  */
-export async function activeUsers(range: Range): Promise<{ days: ActiveUsersDay[]; totals: Record<string, number>; registered: number; note: string }> {
+export async function activeUsers(range: Range): Promise<{
+  days: ActiveUsersDay[]; tokenDays?: Array<{ date: string; usedTokens: number }>; totals: Record<string, number>; registered: number; note: string;
+}> {
+  const tokenRange = utcRollupRange(range);
+  const today = calendarDay(range.asOf ?? new Date(), range.timeZone);
+  const reachesToday = range.untilKey === today;
+  const since = utcTimestamp(range.sinceTs);
+  const until = utcTimestamp(range.untilTs);
   const [wt, tk, vs, seenToday, registered] = await Promise.all([
     prisma.$queryRaw<Array<{ date: string; agent: number; human: number }>>`
       SELECT "date",
@@ -122,19 +141,18 @@ export async function activeUsers(range: Range): Promise<{ days: ActiveUsersDay[
              COUNT(DISTINCT CASE WHEN "provider" = 'human' AND "totalMs" > 0 THEN "username" END)::int AS human
       FROM work_time_entries WHERE "date" >= ${range.worktimeSinceKey} AND "date" <= ${range.worktimeUntilKey} GROUP BY "date"`,
     prisma.$queryRaw<Array<{ date: string; n: number }>>`
-      SELECT "date", COUNT(DISTINCT "userId")::int AS n FROM ${tokenSourceSql(range.sinceKey, range.untilKey)} t
+      SELECT "date", COUNT(DISTINCT "userId")::int AS n FROM ${tokenSourceSql(tokenRange.sinceKey, tokenRange.untilKey)} t
       WHERE ("input" + "output" + "cacheRead" + "cacheCreate") > 0 GROUP BY "date"`,
     prisma.$queryRaw<Array<{ date: string; n: number }>>`
-      SELECT to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS date, COUNT(DISTINCT "userId")::int AS n
-      FROM project_visits WHERE timestamp >= ${range.sinceTs} AND timestamp < ${range.untilTs} GROUP BY 1`,
-    prisma.user.count({ where: { lastSeenAt: { gte: utcTodayStart() } } }),
+      SELECT to_char(${calendarTimestamp(Prisma.sql`timestamp`, range.timeZone)}, 'YYYY-MM-DD') AS date, COUNT(DISTINCT "userId")::int AS n
+      FROM project_visits WHERE timestamp >= ${since} AND timestamp < ${until} GROUP BY 1`,
+    reachesToday ? prisma.user.count({ where: { lastSeenAt: { gte: calendarMidnight(today, range.timeZone), lt: range.untilTs } } }) : 0,
     prisma.user.count(),
   ]);
-  const reachesToday = range.keys[range.keys.length - 1] === dayKey(utcTodayStart());
   const by = new Map<string, Partial<ActiveUsersDay>>();
   const upd = (d: string, patch: Partial<ActiveUsersDay>) => by.set(d, { ...(by.get(d) ?? {}), ...patch });
   for (const r of wt) upd(r.date, { agentWorked: Number(r.agent), humanWorked: Number(r.human) });
-  for (const r of tk) upd(r.date, { usedTokens: Number(r.n) });
+  if (!range.timeZone) for (const r of tk) upd(r.date, { usedTokens: Number(r.n) });
   for (const r of vs) upd(r.date, { switchedProjects: Number(r.n) });
   // users.lastSeenAt is only the latest value, so "signed in" exists for today alone.
   if (reachesToday) upd(range.keys[range.keys.length - 1], { signedIn: seenToday });
@@ -143,13 +161,18 @@ export async function activeUsers(range: Range): Promise<{ days: ActiveUsersDay[
   const distinct = await prisma.$queryRaw<Array<{ k: string; n: number }>>`
     SELECT 'agentWorked' AS k, COUNT(DISTINCT "username")::int AS n FROM work_time_entries WHERE "date" >= ${range.worktimeSinceKey} AND "date" <= ${range.worktimeUntilKey} AND "provider" <> 'human' AND "totalMs" > 0
     UNION ALL SELECT 'humanWorked', COUNT(DISTINCT "username")::int FROM work_time_entries WHERE "date" >= ${range.worktimeSinceKey} AND "date" <= ${range.worktimeUntilKey} AND "provider" = 'human' AND "totalMs" > 0
-    UNION ALL SELECT 'usedTokens', COUNT(DISTINCT "userId")::int FROM ${tokenSourceSql(range.sinceKey, range.untilKey)} t
-    UNION ALL SELECT 'switchedProjects', COUNT(DISTINCT "userId")::int FROM project_visits WHERE timestamp >= ${range.sinceTs} AND timestamp < ${range.untilTs}
-    UNION ALL SELECT 'signedIn', COUNT(*)::int FROM users WHERE "lastSeenAt" >= ${range.sinceTs}`;
+    UNION ALL SELECT 'usedTokens', COUNT(DISTINCT "userId")::int FROM ${tokenSourceSql(tokenRange.sinceKey, tokenRange.untilKey)} t
+    UNION ALL SELECT 'switchedProjects', COUNT(DISTINCT "userId")::int FROM project_visits WHERE timestamp >= ${since} AND timestamp < ${until}
+    UNION ALL SELECT 'signedIn', COUNT(*)::int FROM users WHERE "lastSeenAt" >= ${since} AND "lastSeenAt" < ${until}`;
   return {
     days,
     totals: Object.fromEntries(distinct.filter(r => r.k !== 'signedIn' || reachesToday).map(r => [r.k, Number(r.n)])),
     registered,
-    note: 'agentWorked/humanWorked use server-local dates; usedTokens/switchedProjects use UTC; signedIn comes from users.lastSeenAt (latest value only), so it is reported for today and for ranges that reach today.',
+    ...(range.timeZone ? {
+      tokenDays: fillDays(tokenRange.keys, new Map(tk.map(r => [r.date, { usedTokens: Number(r.n) }])), () => ({ usedTokens: 0 })),
+      note: 'Project switches follow your local calendar. Working time uses each contributor’s recorded date.',
+    } : {
+      note: 'Working time uses contributors’ recorded dates. Token use and project switches use UTC.',
+    }),
   };
 }

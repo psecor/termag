@@ -6,6 +6,7 @@
  *   tsx src/scripts/spaceSlackLink.ts link <space> <channelId> --as <email> [--preview] [--via slack_command|web|cli|…]
  *   tsx src/scripts/spaceSlackLink.ts create <space> <name> --as <email> [--private] [--invite-members] [--preview]
  *   tsx src/scripts/spaceSlackLink.ts unlink <channelId> --as <email> [--archive] [--preview]
+ *   tsx src/scripts/spaceSlackLink.ts reconcile        one reconcile pass now (needs SLACK_BOT_TOKEN)
  *
  * With SLACK_BOT_TOKEN set it calls Slack. Without it (or with --fake-slack) it
  * runs against a fake workspace holding the one channel, with the actor in it
@@ -22,6 +23,7 @@ import { prisma } from '../db';
 import { closeFeatureFlags, initFeatureFlags } from '../services/featureFlags';
 import { link, unlink, type LinkActor, type LinkDeps, type LinkSlackClient, type LinkVia } from '../services/spaceSlack/link';
 import { prismaSpaceSlackStore } from '../services/spaceSlack/linkStore';
+import { reconcileLinks } from '../services/spaceSlack/reconcile';
 import { spaceSlackLinkDeps } from '../services/spaceSlack/runtime';
 import { fakeSlackWorkspace } from '../services/spaceSlack/spaceSlackTestkit';
 import { findUserByEmail } from '../services/userByEmail';
@@ -33,6 +35,15 @@ function flag(args: string[], name: string): string | undefined {
 
 async function main(): Promise<number> {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === 'reconcile') {
+    // The leader runs this daily (services/spaceSlack/reconcile.ts); here, once, now.
+    if (!process.env.SLACK_BOT_TOKEN) { console.error('reconcile calls Slack: set SLACK_BOT_TOKEN'); return 2; }
+    await initFeatureFlags();
+    const deps = spaceSlackLinkDeps();
+    deps.slack ??= new WebClient(process.env.SLACK_BOT_TOKEN) as unknown as LinkSlackClient;
+    console.log(JSON.stringify(await reconcileLinks(deps), null, 2));
+    return 0;
+  }
   const positional = rest.filter((a, i) => !a.startsWith('--') && !rest[i - 1]?.match(/^--(as|via|name)$/));
   const has = (name: string) => rest.includes(name);
   const email = flag(rest, '--as');

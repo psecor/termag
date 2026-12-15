@@ -2,8 +2,16 @@ import { Router, RequestHandler } from 'express';
 import { WorkflowType } from '@prisma/client';
 import { prisma } from '../db';
 import { CHAT_PROVIDER_ID, PROVIDERS, PROVIDER_IDS, SELECTABLE_PROVIDER_IDS, isBackendFor, isChatRunnerProvider, isLaunchableChatProvider, isSelectableProvider } from '../providers/registry';
-import { isModelFor } from '../services/modelChoices';
+import { isModelFor, normalizeModelChoice } from '../services/modelChoices';
+import { effortChoiceOn, effortsFor, parseEffortChoice } from '../services/effortChoice';
+import { CHAT_CODEX_FLAG, CODEX_CHAT_PROVIDER_ID } from '../services/codexChatModel';
+import { SELFHOST_BACKEND, SELFHOST_CHAT_PROVIDER, selfhostConfig } from '../services/selfhost';
+import { selfhostAllowed } from '../services/selfhostGrant';
+import { codexAstraOn } from '../services/codexModelFlag';
+import { findVercelCodexModel, isVercelCodexModel } from '../services/vercelCodex';
 import { fireworksOfferedTo } from '../services/fireworksFlag';
+import { vercelOfferedTo } from '../services/vercelGateway';
+import { VERCEL_DEFAULT_MODEL, vercelCatalog, vercelModel } from '../services/vercelModels';
 import { requireAuth, requireAuthOrAgentToken } from '../middleware/auth';
 import { parseBulkPinBody } from './bulkPin';
 import { planUnarchiveLaunches } from './unarchive';
@@ -29,11 +37,12 @@ import {
   sendToAgent,
 } from '../services/agentRegistry';
 import { getAllStatuses, moveStatus, setStatus, notifyStatusChange } from '../services/status';
+import { renamePollerSession } from '../services/tmuxPoller';
 import { statusKey } from '../services/statusKey';
 import { createProjectChannel } from '../slack/channels';
 import { setNotificationTarget } from '../slack/lts';
 import { rename } from 'fs/promises';
-import { ensureAgentSessionsAndLaunch, resolveAgentProvider, stopAgentSessions, stopTerminalSlots } from '../services/agentRuntime';
+import { ensureAgentSessionsAndLaunch, resolveAgentProvider, stopAgentSessions, stopTerminalSlots, CODEX_SESSION_STOP_TIMEOUT_MS } from '../services/agentRuntime';
 import { claimUpdateRunning } from '../services/claimUpdateGate';
 import { parseClaudeChatModel } from '../services/claudeChatModel';
 import { replaySessionIdFrom } from '../services/launchCommand';
@@ -58,7 +67,9 @@ import { boxRenameError, boxRenameRpcError, renameSessionPairs } from './project
 import { afterConversationsMoved, carriesConversations } from '../services/renameConversations';
 import { isAdminUser } from '../services/admin/adminAccess';
 import { revokeChats } from '../services/chatRevoke';
-import { LISTED_PROJECT_KINDS, isProjectKind, kindRefusal, projectKindTraits, type ProjectKind } from '../services/projectKind';
+import { checkoutOf } from '../services/chatGitState';
+import { sessionIconOf, type SessionIconRow } from '../services/sessionIcons';
+import { LISTED_PROJECT_KINDS, PROJECT_KINDS, isProjectKind, kindRefusal, projectKindTraits, type ProjectKind } from '../services/projectKind';
 import { recordProductEvent } from '../services/productEvents';
 import { notifyOnSuccess, notifyWorkspaceChange } from '../services/workspaceEvents';
 import { endPreviewShares } from '../services/previewShares';
@@ -67,17 +78,22 @@ import { guideRepos, isWorkspace, planWorkspaceRepos, projectRepoKeys, workspace
 import { prismaEnvironmentStore, withEnvironmentRepos, type ProjectEnvironmentFile } from '../services/environments';
 import { freezeEnvironmentFile } from '../services/projectEnvironment';
 import { MULTI_REPO_DISABLED_CODE, multiRepoEnabled } from '../services/multiRepoFlag';
-import { attachCheckout, checkRequestedUserProject, createRepoUrls, ensureUserProjects, findUserProjectForRepoSet, repoSetKeyForUrls, userProjectsEnabled } from '../services/userProjects';
+import { attachCheckout, checkRequestedUserProject, createRepoUrls, ensureUserProjects, findProjectForCheckout, projectsForLookup, repoSetKeyForUrls, userProjectsEnabled } from '../services/userProjects';
 import { dispatchWorkspace, retryWorkspace, workstreamGuideRepos } from '../services/workspaceSetup';
 import { addProjectRepo, listProjectRepos } from './projectRepos';
 import { mainUseKey, usedMains } from '../services/workstreamUse';
 import { chatSpaceFor, fixedOnCreate, fixListedChatSpaces, resolveChatSpaceChoice } from '../services/chatSpace';
 import { grantSessionFiles, projectFilesEnabled, sessionSpaceChoice } from '../services/projectFiles';
+import { asyncHandler } from '../middleware/errors';
+import { teamArchiveHold, unarchiveUnlessHeld } from '../services/teamArchiveHold';
 
 
 const CAPTURE_MIN_INTERVAL_MS = 1000;
 // A multi-repo rename runs `git worktree repair` in each repository on the box.
 const WORKSPACE_RENAME_TIMEOUT_MS = 60_000;
+// A project-rename on the box first stops any Codex bridge still up (in
+// parallel, each bounded at 7 s) before it moves sessions and folders.
+const PROJECT_RENAME_TIMEOUT_MS = 30_000;
 const captureRateLimits = new Map<string, number>();
 
 function normalizeProvider(provider?: string | null, fallback?: string | null): string {
@@ -121,7 +137,9 @@ export interface CreateProjectInput {
   color?: string;
   /** `backend` and `model`: the model backend the agent runs on and the model it
    *  starts on; absent = the defaults. */
-  initialAgent?: { enabled?: boolean; provider?: string; backend?: string | null; model?: string | null };
+  initialAgent?: { enabled?: boolean; provider?: string; backend?: string | null; model?: string | null;
+    /** The effort its chat turns run at (`project create --effort`, services/effortChoice.ts); absent = the model's default. */
+    effort?: string | null };
   instanceId?: string | null;
   /** Start the project as a clone of this GitHub repo (services/projectTemplates.ts). */
   repoUrl?: string | null;
@@ -211,18 +229,48 @@ export interface CreateProjectInput {
   userProjectId?: unknown;
 }
 
-/** The person's existing project for a create's repositories (findUserProjectForRepoSet), or none. */
+/** The project a create's repositories would join, as attachCheckout finds it (their personal one first, then a team one), or none. */
 async function userProjectForRepos(userId: string, input: { repoUrl?: unknown; repos?: unknown }): Promise<string | null> {
   const urls = createRepoUrls(input);
   if (!urls || urls.length === 0) return null;
-  const projects = await prisma.userProject.findMany({
-    where: { userId, archivedAt: null },
-    select: { id: true, repoSetKey: true, formerRepoSetKeys: true, archivedAt: true, createdAt: true },
-  });
-  return findUserProjectForRepoSet(projects, repoSetKeyForUrls(urls))?.id ?? null;
+  return findProjectForCheckout(await projectsForLookup(prisma, userId), repoSetKeyForUrls(urls))?.id ?? null;
 }
 
-export async function createProjectFor(user: Express.User, input: CreateProjectInput): Promise<RouteResult> {
+/**
+ * `opts.managedKind`: termag's own caller making a project of a kind no person may make by hand
+ * (services/spaceSlack/orchestratorPrisma.ts, `space-orchestrator`). Never read from a body: the kind is kept only
+ * when it equals this, an archived project is brought back only if it already is that kind, and one brought back
+ * gets the input's trust and orchestrator flags again, since termag, not a checkout, decides what it runs.
+ */
+export interface CreateProjectOptions {
+  managedKind?: ProjectKind;
+  automationHomeProjectId?: string;
+  /**
+   * termag's own caller wants a new checkout only (routes/cliLaunchPrisma.ts, `termag launch`), as a create that names
+   * its project does: an archived checkout of that name on the box answers 409 CHECKOUT_NAME_TAKEN, and one on another
+   * box is never brought over (createProjectRow `fresh`).
+   */
+  fresh?: boolean;
+  /**
+   * termag's own caller (services/agentProcesses/backing.ts, a process's checkout) makes an automation's project on a
+   * parked box and wakes it whatever box-wake-on-action-enabled says, as the automation's own runs wake it (wakeBox).
+   * Never from a request body; a quarantined box is still refused.
+   */
+  wakesParkedBox?: boolean;
+}
+
+/** The kinds a person makes through POST /api/projects (projectKind.ts creatableByHand): the only ones their create un-archives. */
+const HAND_MADE_KINDS: ProjectKind[] = PROJECT_KINDS.filter(k => projectKindTraits(k).creatableByHand);
+
+export async function createProjectFor(user: Express.User, input: CreateProjectInput, opts: CreateProjectOptions = {}): Promise<RouteResult> {
+  // Older simple-UI clients ask to start Claude Code on Vercel. The same Gateway pick now starts a Codex chat.
+  // An automation keeps the Vercel backend it was validated on (services/automations/model.ts); only chats go to Codex.
+  const initial = input.initialAgent;
+  if (!opts.managedKind && input.kind !== 'automation' && initial?.provider === CHAT_PROVIDER_ID && initial.backend === 'vercel') {
+    const model = vercelModel(initial.model == null || initial.model === '' ? VERCEL_DEFAULT_MODEL : initial.model);
+    if (!model) return { status: 400, body: { error: 'Choose a valid Vercel AI Gateway model.' } };
+    input = { ...input, initialAgent: { ...initial, provider: CODEX_CHAT_PROVIDER_ID, backend: null, model } };
+  }
   // An environment's repositories, as repoUrl or repos.
   const sourced = await withEnvironmentRepos(prismaEnvironmentStore, user.id, { ...input, environmentFile: undefined });
   if (!('input' in sourced)) return sourced;
@@ -266,9 +314,17 @@ export async function createProjectFor(user: Express.User, input: CreateProjectI
   // Runs on: Auto: the caller's own parked box is taken, and woken once the project exists.
   // A session only: an automation's project or a spawn's keeps today's refusal (they have their own wake rules).
   const session = (!input.kind || input.kind === 'normal') && !input.spawnId;
-  const wakes = session && !!input.instanceId && await boolVariation(BOX_PLACEMENT_FLAG, user, false);
+  // An automation's project too, with box-wake-on-action-enabled (the RFC "Don't make people wait on a box"):
+  // its create wakes the owner's parked box as a session's does, and its project waits for the box's agent, rather than
+  // New automation waiting for the box to be up. Its runs keep their own wake rule (the automation's wakeBox).
+  const automation = input.kind === 'automation' && !input.spawnId;
+  const wakes = !!input.instanceId && (
+    (session && await boolVariation(BOX_PLACEMENT_FLAG, user, false))
+    || (automation && (opts.wakesParkedBox === true || await boolVariation('box-wake-on-action-enabled', user, false))));
   // How the session got its box, for its start timing (services/sessionStartTiming.ts), read before the create wakes it.
-  const startBox = session && input.instanceId && input.initialAgent?.provider === CHAT_PROVIDER_ID
+  // A chat-runner chat on Claude or Codex: both start the same way (a Codex one's first turn on codex-app.js).
+  const startProvider = input.initialAgent?.provider === CHAT_PROVIDER_ID || input.initialAgent?.provider === CODEX_CHAT_PROVIDER_ID ? input.initialAgent.provider : null;
+  const startBox = session && input.instanceId && startProvider
     ? await prisma.instance.findFirst({ where: { id: input.instanceId, userId: user.id }, select: { status: true, claimedAt: true } })
     : null;
   // A just-claimed box is this session's pool claim only if nothing else runs on it yet.
@@ -276,14 +332,14 @@ export async function createProjectFor(user: Express.User, input: CreateProjectI
     ? await prisma.project.count({ where: { instanceId: input.instanceId!, userId: user.id, archived: false } })
     : 0;
   const createStartedAt = Date.now();
-  let result = await createProjectRow(user, input, fixedOnCreate(choice), wakes, requestedUserProject !== null);
+  let result = await createProjectRow(user, input, fixedOnCreate(choice), wakes, requestedUserProject !== null || opts.fresh === true, opts);
   if (wakes && result.status < 300) result = await withBoxWake(user, input.instanceId!, result);
   const id = result.status < 300 && result.body && typeof result.body === 'object' ? (result.body as { id?: unknown }).id : undefined;
   if (typeof id === 'string') result = userProjects ? await withUserProject(user, id, requestedUserProject, result, requestedSetKey) : withoutUserProject(result);
   if (startBox && typeof id === 'string' && result.status === 201) {
     const setup = (result.body as { setupStatus?: unknown }).setupStatus;
     noteSessionCreated(id, 'main', {
-      userId: user.id, boxId: input.instanceId!, provider: CHAT_PROVIDER_ID,
+      userId: user.id, boxId: input.instanceId!, provider: startProvider,
       placement: placementFor(startBox.status, input.warmClaimed ?? claimedJustNow(startBox.claimedAt, startBoxSessions)),
       boxUp: isProjectAgentConnected({ userId: user.id, instanceId: input.instanceId! }) && !WAKEABLE_BOX_STATUSES.includes(startBox.status),
       setupDone: setup === 'ready' || setup === 'none',
@@ -393,7 +449,9 @@ export const CHECKOUT_NAME_TAKEN = 'checkout_name_taken';
  * asking which (a repository's), whatever `archivedName` says. One on another
  * box doesn't hold the name there.
  */
-async function createProjectRow(user: Express.User, input: CreateProjectInput, chatSpace: { spaceId?: string | null; spaceFixedAt?: Date } = {}, wakes = false, fresh = false): Promise<RouteResult> {
+async function createProjectRow(user: Express.User, input: CreateProjectInput, chatSpace: { spaceId?: string | null; spaceFixedAt?: Date } = {}, wakes = false, fresh = false, opts: CreateProjectOptions = {}): Promise<RouteResult> {
+  // A managed kind only from termag's own caller, and only the one it names.
+  const managed = !!opts.managedKind && input.kind === opts.managedKind;
   try {
     const { name, description, color, initialAgent, instanceId, repoUrl: repoUrlInput, defaultBranch } = input;
     if (!name) { return { status: 400, body: { error: 'name required' } }; }
@@ -438,25 +496,70 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
     if (initialAgent?.provider && isChatRunnerProvider(initialAgent.provider) && !isLaunchableChatProvider(initialAgent.provider)) {
       return { status: 400, body: { error: `${initialAgent.provider} cannot run yet: the chat runner has no ${PROVIDERS[initialAgent.provider].chatEngine} engine` } };
     }
+    // Codex's chat only on the creator's chat-codex-enabled (services/codexChatModel.ts).
+    if (initialAgent?.provider === CODEX_CHAT_PROVIDER_ID && !await boolVariation(CHAT_CODEX_FLAG, user, false)) {
+      return { status: 403, body: { error: 'Codex is not on for you in the chat', code: 'codex-off' } };
+    }
     if (initialAgent?.provider && !isSelectableProvider(initialAgent.provider) && !isChatRunnerProvider(initialAgent.provider)) {
       return { status: 400, body: { error: `provider must be one of: ${SELECTABLE_PROVIDER_IDS.join(', ')}` } };
     }
     const initialBackend = initialAgent?.backend == null || initialAgent.backend === '' ? null : initialAgent.backend;
+    if (initialAgent?.provider === SELFHOST_CHAT_PROVIDER &&
+        (initialBackend !== SELFHOST_BACKEND || !instanceId || !selfhostConfig() || (input.kind && input.kind !== 'normal'))) {
+      return { status: 409, body: { error: 'Self-hosted chat requires the Termag inference gateway and a managed box.', code: 'selfhost-unavailable' } };
+    }
+    if (initialBackend === SELFHOST_BACKEND && !await selfhostAllowed(user)) {
+      return { status: 403, body: { error: 'Your Termag account does not have Self-hosted access.', code: 'selfhost-off' } };
+    }
     if (initialBackend !== null
         && (typeof initialBackend !== 'string' || !isBackendFor(normalizeProvider(initialAgent?.provider, user.defaultAgentProvider), initialBackend))) {
       return { status: 400, body: { error: 'that agent cannot run on that model backend' } };
     }
+    if (initialBackend === 'vercel' && !instanceId) {
+      return { status: 400, body: { error: 'Vercel AI Gateway runs only on a box.' } };
+    }
     // A chat's model may come as claudeModel, from the simple UI's create and automations.
-    const initialModel = initialAgent?.model == null || initialAgent.model === ''
+    const rawInitialModel = initialAgent?.model == null || initialAgent.model === ''
       ? (initialBackend === null && initialAgent?.provider === CHAT_PROVIDER_ID ? claudeModel : null)
       : initialAgent.model;
+    // Store the id Termag sends: Auto's canonical resource id is `auto`.
+    const initialModel = typeof rawInitialModel === 'string' ? normalizeModelChoice(initialBackend, rawInitialModel) : rawInitialModel;
+    const codexVercel = initialBackend === null && initialAgent?.provider === CODEX_CHAT_PROVIDER_ID && isVercelCodexModel(initialModel);
+    if (codexVercel && (!initialAgent?.enabled || input.chatTrusted !== true || managed)) {
+      return { status: 409, body: { error: 'Codex on Vercel AI Gateway requires an owned chat with Full access.', code: 'codex-refused' } };
+    }
+    if (codexVercel && !instanceId) {
+      return { status: 400, body: { error: 'Vercel AI Gateway runs only on a box.' } };
+    }
+    // The automation route already validated Vercel for the owner and the target box.
+    // The public project route strips kind and still checks the creator's own flag.
     // Fireworks only while the creator is offered it, with or without a model named (the flag's default).
+    if ((initialBackend === 'vercel' || codexVercel) && input.kind !== 'automation' && !await vercelOfferedTo(user)) {
+      return { status: 403, body: { error: 'Vercel AI Gateway is off for you.', code: 'backend-off' } };
+    }
     const fireworks = initialBackend === 'fireworks' ? await fireworksOfferedTo(user) : null;
     if (initialBackend === 'fireworks' && !fireworks) return { status: 400, body: { error: 'Fireworks models are not on for you' } };
-    if (initialModel !== null
-        && (typeof initialModel !== 'string' || !isModelFor(normalizeProvider(initialAgent?.provider, user.defaultAgentProvider), initialBackend, initialModel, fireworks))) {
+    const vercel = initialBackend === 'vercel' && initialModel !== null ? await vercelCatalog() : [];
+    const codexVercelModel = codexVercel
+      ? await findVercelCodexModel(initialModel)
+      : undefined;
+    const initialProvider = normalizeProvider(initialAgent?.provider, user.defaultAgentProvider);
+    const astra = initialProvider === CODEX_CHAT_PROVIDER_ID && !codexVercel && initialModel !== null && await codexAstraOn(user);
+    const modelOffered = codexVercel ? !!codexVercelModel
+      : typeof initialModel === 'string' && isModelFor(initialProvider, initialBackend, initialModel, fireworks, process.env, vercel, astra);
+    if (initialModel !== null && !modelOffered) {
       return { status: 400, body: { error: 'that model is not offered for that agent and backend' } };
     }
+    // An effort only that harness, backend and model take (services/effortChoice.ts): `default` is none, and it is kept
+    // only with effort-choice-enabled for the creator and box (checked below, once the box is read), whoever calls.
+    let initialEffort: string | null = null;
+    if (initialAgent?.effort != null && initialAgent.effort !== '') {
+      const efforts = codexVercelModel?.efforts ?? effortsFor(initialProvider, initialBackend, initialModel);
+      const parsed = parseEffortChoice(initialAgent.effort, efforts, { backend: initialBackend, model: initialModel });
+      if (!parsed.ok) return { status: 400, body: { error: parsed.error, code: parsed.code } };
+      initialEffort = parsed.effort ?? null;
+    }
+    if (initialEffort && !instanceId && !await effortChoiceOn(user, null)) initialEffort = null;
 
     // If a box was specified, confirm the caller owns it and it's live.
     // null/undefined means a legacy project (lives on the user's
@@ -470,9 +573,13 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
       if (!instance) {
         return { status: 400, body: { error: 'instanceId not found or not owned by you' } };
       }
+      if (initialBackend === SELFHOST_BACKEND && instance.kind !== 'ec2') {
+        return { status: 409, body: { error: 'Self-hosted chat requires a managed Termag EC2 box.', code: 'selfhost-unavailable' } };
+      }
       if (instance.status === 'terminated') {
         return { status: 400, body: { error: 'cannot create a project on a terminated box' } };
       }
+      if (initialEffort && !await effortChoiceOn(user, { id: instance.id, name: instance.name, kind: instance.kind })) initialEffort = null;
       if (instance.status === 'failed') {
         const why = instance.provisioningError ? `: ${instance.provisioningError}` : '';
         return { status: 409, body: { error: `The box failed to launch${why}`, code: 'box-failed' } };
@@ -499,15 +606,20 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
 
     if (input.repos != null) {
       return await createWorkspaceProject(user, input, chatSpace, {
-        name, instanceId: projectInstanceId, boxStatus, replaySessionId, initialBackend, initialModel, wakes,
+        name, instanceId: projectInstanceId, boxStatus, replaySessionId, initialBackend, initialModel, initialEffort, wakes,
       });
     }
 
     let archived = null;
     // A fresh checkout's name only clashes on its own box (the unique index is per box); the cross-box look is for an un-archive.
-    for (const where of fresh ? [{ archived: true as const, instanceId: projectInstanceId }] : archivedLookups(!!repo, projectInstanceId)) {
+    // A managed project is never brought over from another box either: its caller checked the name on this box only
+    // (a space's orchestrator: another space's archived one elsewhere is not this one's, review 4606289562).
+    const sameBoxOnly = fresh || !!opts.managedKind;
+    for (const where of sameBoxOnly ? [{ archived: true as const, instanceId: projectInstanceId }] : archivedLookups(!!repo, projectInstanceId)) {
       archived = await prisma.project.findFirst({
-        where: { userId: user.id, name, ...where },
+        // A managed project only ever comes back as itself: never a person's archived project of the same name. And a
+        // person's create never brings back one of a kind only termag makes (review 4606289562).
+        where: { userId: user.id, name, ...where, kind: opts.managedKind ? opts.managedKind : { in: HAND_MADE_KINDS } },
         include: {
           workflows: { include: { workstream: true } },
           workstreams: { where: { archived: false }, select: { id: true, name: true }, orderBy: { createdAt: 'asc' } },
@@ -566,6 +678,9 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
       }
     }
     if (archivedDisposition === 'unarchive' && archived) {
+      // A checkout of an archived team project stays archived (services/teamArchiveHold.ts).
+      const held = await teamArchiveHold(archived.id);
+      if (held) return { status: held.status, body: { error: held.error, code: held.code } };
       // Un-archiving may move the project to a different box, and archiving
       // killed its sessions anyway, so every workflow it already has must get
       // its tmux sessions (re)created on the chosen host — not just a newly
@@ -599,22 +714,21 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
         return { status: 503, body: { error: 'Box agent is not connected' } };
       }
 
-      await prisma.project.update({
-        where: { id: archived.id },
-        data: {
-          archived: false,
-          description,
-          color,
-          instanceId: projectInstanceId,
-          repoUrl: null,
-          repoDefaultBranch: null,
-          setupStatus: 'none',
-          setupError: null,
-          // The old checkout stays on disk; it is not trusted again until the owner says so.
-          chatTrustedAt: null,
-          chatOrchestrator: false,
-        },
+      const heldNow = await unarchiveUnlessHeld(archived.id, {
+        archived: false,
+        description,
+        color,
+        instanceId: projectInstanceId,
+        repoUrl: null,
+        repoDefaultBranch: null,
+        setupStatus: 'none',
+        setupError: null,
+        // The old checkout stays on disk; it is not trusted again until the owner says so. A managed
+        // project (opts.managedKind) is termag's, so it comes back as termag configures it.
+        chatTrustedAt: managed && input.chatTrusted === true ? new Date() : null,
+        chatOrchestrator: managed && input.chatOrchestrator === true && input.chatTrusted === true,
       });
+      if (heldNow) return { status: heldNow.status, body: { error: heldNow.error, code: heldNow.code } };
 
       // Make sure the project dir exists on the (possibly new) host and seed
       // AGENTS.md / CLAUDE.md there, as fresh-create does. init-wiki skips
@@ -642,7 +756,7 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
           const provider = normalizeProvider(initialAgent?.provider, user.defaultAgentProvider);
           const ws = await ensureMainWorkstream(archived.id);
           const created = await prisma.workflow.create({
-            data: { projectId: archived.id, workstreamId: ws.id, type: 'agent', provider, backend: initialBackend, model: initialModel },
+            data: { projectId: archived.id, workstreamId: ws.id, type: 'agent', provider, backend: initialBackend, model: initialModel, effort: initialEffort },
           });
           createdWorkflowId = created.id;
           await ensureAgentSessionsAndLaunch({
@@ -811,6 +925,7 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
         description,
         color,
         userId: user.id,
+        automationHomeProjectId: opts.automationHomeProjectId,
         instanceId: projectInstanceId,
         repoUrl: repo?.url ?? null,
         setupStatus: setupBox ? 'pending' : 'none',
@@ -819,8 +934,8 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
         launchReplaySessionId: setupBox ? replaySessionId : null,
         chatTrustedAt: input.chatTrusted === true ? new Date() : null,
         environmentId: input.environmentId ?? null,
-        chatOrchestrator: input.chatOrchestrator === true && input.chatTrusted === true && initialAgent?.provider === CHAT_PROVIDER_ID,
-        ...(isProjectKind(input.kind) && projectKindTraits(input.kind).creatableByHand ? { kind: input.kind } : {}),
+        chatOrchestrator: input.chatOrchestrator === true && input.chatTrusted === true && (initialAgent?.provider === CHAT_PROVIDER_ID || initialAgent?.provider === CODEX_CHAT_PROVIDER_ID),
+        ...(isProjectKind(input.kind) && (projectKindTraits(input.kind).creatableByHand || managed) ? { kind: input.kind } : {}),
         ...(input.environmentFile ? { environmentFile: { ...input.environmentFile } } : {}),
       },
     });
@@ -840,12 +955,19 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
       defaultBranch: typeof defaultBranch === 'string' ? defaultBranch : null,
     });
     const ws = await ensureMainWorkstream(project.id, { ...(branch !== undefined ? { branch } : {}), space: chatSpace });
+    // A spawned project's child is its main workstream, by id (AgentSpawn.childWorkstreamId).
+    if (input.spawnId) {
+      await prisma.agentSpawn.updateMany({
+        where: { id: input.spawnId, userId: user.id, childProjectId: project.id, childWorkstreamId: null },
+        data: { childWorkstreamId: ws.id },
+      }).catch(err => console.warn('[PROJECTS] could not link the spawn to its workstream:', (err as Error).message));
+    }
 
     try {
       if (provider) {
         // The launches below (and a box's deferred clone) read the backend from this row.
         await prisma.workflow.create({
-          data: { projectId: project.id, workstreamId: ws.id, type: 'agent', provider, backend: initialBackend, model: initialModel },
+          data: { projectId: project.id, workstreamId: ws.id, type: 'agent', provider, backend: initialBackend, model: initialModel, effort: initialEffort },
         });
       }
       if (setupBox) {
@@ -917,7 +1039,7 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
       spawned: !!input.spawnId,
     });
 
-    startProjectChannel(user, project.id, name, projectInstanceId);
+    startProjectChannel(user, project, name, projectInstanceId);
 
     // Re-fetch with workflows so the response shape matches the existing
     // contract (callers expect `workflows: [...]` on a freshly-created project).
@@ -939,8 +1061,15 @@ async function createProjectRow(user: Express.User, input: CreateProjectInput, c
  * Create Slack channel #proj-<user>-<project> (fire-and-forget, non-blocking).
  * If we know the creator's Slack id, also route the agent session's "needs
  * input" notifications there, matching what `/t create` does.
+ *
+ * Only for a kind shown in project lists (services/projectKind.ts, `inProjectLists`): a proj- channel is one
+ * of the places a person finds and picks a project. A space's orchestrator is reached from the space's own
+ * Slack channel, and its name carries the space's: a public proj- channel would announce a private space's
+ * name to the whole workspace (review 4590625285).
  */
-function startProjectChannel(user: Express.User, projectId: string, name: string, instanceId: string | null): void {
+export function startProjectChannel(user: Express.User, project: { id: string; kind?: string | null }, name: string, instanceId: string | null): void {
+  if (!projectKindTraits(project.kind).inProjectLists) return;
+  const projectId = project.id;
   createProjectChannel(user.unixUsername, name, user.slackUserId ?? undefined).then(channelId => {
     if (!channelId) return;
     prisma.project.update({
@@ -970,7 +1099,7 @@ async function createWorkspaceProject(
   user: Express.User,
   input: CreateProjectInput,
   chatSpace: { spaceId?: string | null; spaceFixedAt?: Date },
-  checked: { name: string; instanceId: string | null; boxStatus: string | null; replaySessionId: string | null; initialBackend: string | null; initialModel: string | null; wakes?: boolean },
+  checked: { name: string; instanceId: string | null; boxStatus: string | null; replaySessionId: string | null; initialBackend: string | null; initialModel: string | null; initialEffort?: string | null; wakes?: boolean },
 ): Promise<RouteResult> {
   if (!await multiRepoEnabled(user)) {
     return { status: 403, body: { error: 'Projects with more than one repository are not on for you', code: MULTI_REPO_DISABLED_CODE } };
@@ -1006,7 +1135,7 @@ async function createWorkspaceProject(
       launchReplaySessionId: checked.replaySessionId,
       chatTrustedAt: input.chatTrusted === true ? new Date() : null,
       environmentId: input.environmentId ?? null,
-      chatOrchestrator: input.chatOrchestrator === true && input.chatTrusted === true && provider === CHAT_PROVIDER_ID,
+      chatOrchestrator: input.chatOrchestrator === true && input.chatTrusted === true && (provider === CHAT_PROVIDER_ID || provider === CODEX_CHAT_PROVIDER_ID),
       repos: { create: planned.repos.map(r => ({ name: r.name, url: r.url, defaultBranch: r.defaultBranch, position: r.position })) },
       ...(input.environmentFile ? { environmentFile: { ...input.environmentFile } } : {}),
     },
@@ -1015,7 +1144,7 @@ async function createWorkspaceProject(
     const ws = await ensureMainWorkstream(project.id, { branch: 'main', space: chatSpace });
     if (provider) {
       await prisma.workflow.create({
-        data: { projectId: project.id, workstreamId: ws.id, type: 'agent', provider, backend: checked.initialBackend, model: checked.initialModel },
+        data: { projectId: project.id, workstreamId: ws.id, type: 'agent', provider, backend: checked.initialBackend, model: checked.initialModel, effort: checked.initialEffort ?? null },
       });
     }
     recordProductEvent('project.created', { user: user.id, box: checked.instanceId }, {
@@ -1034,7 +1163,7 @@ async function createWorkspaceProject(
   // it for a box on its way down, whose agent is about to go.
   const goingDown = !!checked.wakes && !!checked.boxStatus && GOING_DOWN_BOX_STATUSES.includes(checked.boxStatus);
   if (!goingDown) void dispatchWorkspace(project.id).catch(err => console.error(`[PROJECTS] ${project.id}: workspace setup failed:`, (err as Error).message));
-  startProjectChannel(user, project.id, checked.name, checked.instanceId);
+  startProjectChannel(user, project, checked.name, checked.instanceId);
   const created = await prisma.project.findUniqueOrThrow({
     where: { id: project.id },
     include: { workflows: true, workstreams: { orderBy: { createdAt: 'asc' } }, repos: { orderBy: { position: 'asc' } } },
@@ -1305,7 +1434,7 @@ async function renameProjectRow(user: Express.User, id: string, newName: unknown
       if (provider === 'codex') {
         await sendForProject(projectHost, 'codex-session-stop', {
           sessionName: tmux.sessionName(username, oldName, 'agent', wf.workstream.name),
-        }).catch(() => {});
+        }, CODEX_SESSION_STOP_TIMEOUT_MS).catch(() => {});
       }
       providerRestarts.push({ provider, workstream: wf.workstream.name });
     }
@@ -1322,6 +1451,9 @@ async function renameProjectRow(user: Express.User, id: string, newName: unknown
           instanceId: project.instanceId,
           workstream: restart.workstream,
           hostHome: project.instance?.hostHome ?? null,
+          // On the thread it had: the box's record followed the rename
+          // (agent/codex-pane.js); an older agent starts fresh.
+          resume: true,
         }).catch(() => {});
       }
     };
@@ -1352,16 +1484,22 @@ async function renameProjectRow(user: Express.User, id: string, newName: unknown
           sessions, fromDir: pathOf(oldName), toDir: pathOf(newName),
           ...(workspacePlan ? { workspace: workspacePlan } : {}),
           ...(conversations ? { conversations: true } : {}),
-        }, workspacePlan ? WORKSPACE_RENAME_TIMEOUT_MS : undefined);
+        }, workspacePlan ? WORKSPACE_RENAME_TIMEOUT_MS : PROJECT_RENAME_TIMEOUT_MS);
         if (conversations) afterConversationsMoved(user.id, projectHost, answer);
       } catch (err) {
         await restartCodex(oldName);
         return boxRenameRpcError(err instanceof Error ? err.message : String(err));
       }
     } else {
+      // Which workstream each agent pane is, for the poller's replay of a rename a start may race.
+      const agentWorkstream = new Map(project.workflows.filter(wf => wf.type === 'agent')
+        .map(wf => [tmux.sessionName(username, oldName, 'agent', wf.workstream.name), wf.workstream.id]));
       for (const { from, to } of sessions) {
         try {
           await tmux.renameSession(from, to);
+          // Its Cursor estimate follows, only once tmux has renamed it (tmuxPoller.ts renamePollerSession).
+          const ws = agentWorkstream.get(from);
+          renamePollerSession(from, to, username, ws);
         } catch { /* session may not exist */ }
       }
       try {
@@ -1377,7 +1515,7 @@ async function renameProjectRow(user: Express.User, id: string, newName: unknown
       // agent) seeds idle as before, keeping any stop time it had.
       const live = getAllStatuses().get(statusKey(project.instanceId, from));
       if (!moveStatus(from, to, project.instanceId)) {
-        setStatus(to, 'idle', { instanceId: project.instanceId, stoppedAt: live?.stoppedAt });
+        setStatus(to, 'idle', { instanceId: project.instanceId, stoppedAt: live?.stoppedAt, activeAt: live?.activeAt });
       }
       notifyStatusChange(to, project.instanceId);
     }
@@ -1410,6 +1548,8 @@ export interface ArchiveOptions {
    * known as a chat and its reopen needs nothing re-chosen (routes/chats.ts).
    */
   keepWorkflows?: boolean;
+  /** A box credential may only archive an automation whose home project is on its own box, and only that box's checkouts. */
+  boxScope?: string | null;
 }
 
 export async function archiveOwnedProject(user: Express.User, id: string, opts: ArchiveOptions = {}): Promise<RouteResult> {
@@ -1425,64 +1565,87 @@ async function archiveProjectRow(user: Express.User, id: string, opts: ArchiveOp
     if (!project) { return { status: 404, body: { error: 'Not found' } }; }
     if (!projectKindTraits(project.kind).canArchive) { return { status: 400, body: { error: kindRefusal(project.kind, 'be archived') } }; }
 
-    const host = { userId: user.id, instanceId: project.instanceId };
-    // Before the archive commits. A connected box that still has a chat turn
-    // running refuses; an offline one is stopped on the next hello.
-    const blocked = await revokeChats(
-      (type, payload) => sendForProject(host, type, payload),
-      isProjectAgentConnected(host),
-      project.id,
-      project.workstreams,
-    );
-    if (blocked) return { status: 409, body: { error: blocked } };
+    const checkouts = project.kind === 'automation' ? await prisma.project.findMany({
+      where: { automationHomeProjectId: id, userId: user.id, kind: 'automation-checkout', archived: false },
+      include: { workflows: { include: { workstream: true } }, workstreams: { select: { id: true, name: true } } },
+    }) : [];
+    // A box credential acts on its own box only, its checkouts included: a managed checkout a past run left on
+    // another box is archived by the owner's web delete (scope null), never commanded through a local token.
+    if (opts.boxScope && project.instanceId !== opts.boxScope) {
+      return { status: 404, body: { error: 'Not found' } };
+    }
+    // Archiving the home project hides a run's link (a checkout link needs an unarchived home), so it must not
+    // leave a checkout this credential cannot reach: a managed checkout a past run left on another box keeps its
+    // preview shares (a guest's only gate is that row's `archived` flag) and any chat still running there, and this
+    // local token cannot close either. Refuse, and send the owner to the web archive, whose scope null targets
+    // every checkout; a wider scope that succeeds after hiding the home would report a deletion it did not finish.
+    if (opts.boxScope) {
+      const remote = checkouts.filter(c => c.instanceId !== opts.boxScope);
+      if (remote.length) {
+        return { status: 409, body: { error: 'This automation has a checkout on another of your boxes. Archive it from the web to close that checkout.' } };
+      }
+    }
+    const targets = opts.boxScope ? [project, ...checkouts.filter(c => c.instanceId === opts.boxScope)] : [project, ...checkouts];
+    // Check all checkouts first. A running turn on any of them blocks the archive.
+    for (const target of targets) {
+      const host = { userId: user.id, instanceId: target.instanceId };
+      const blocked = await revokeChats(
+        (type, payload) => sendForProject(host, type, payload),
+        isProjectAgentConnected(host),
+        target.id,
+        target.workstreams,
+      );
+      if (blocked) return { status: 409, body: { error: blocked } };
+    }
 
-    const username = user.unixUsername;
+    for (const project of targets) {
+      const username = user.unixUsername;
 
-    // Kill all tmux sessions for this project — via the project's agent.
-    for (const wf of project.workflows) {
-      const wsName = wf.workstream.name;
-      if (wf.type === 'agent') {
-        await stopAgentSessions({
+      // Kill all tmux sessions for this project — via the project's agent.
+      for (const wf of project.workflows) {
+        const wsName = wf.workstream.name;
+        if (wf.type === 'agent') {
+          await stopAgentSessions({
+            userId: user.id,
+            unixUsername: username,
+            projectName: project.name,
+            provider: resolveAgentProvider(wf.provider, user.defaultAgentProvider),
+            instanceId: project.instanceId,
+            workstream: wsName,
+          });
+        } else {
+          await tmux.killSession(tmux.sessionName(username, project.name, 'data', wsName));
+          await tmux.killSession(tmux.sessionName(username, project.name, 'data-ctrl', wsName));
+        }
+      }
+      // The terminal slots belong to each workstream, not to any workflow:
+      // an agentless workstream's tabs — and any slot a
+      // workflow stop above missed — die with the archive too. Every workstream
+      // of the project, workflow or not.
+      for (const ws of project.workstreams) {
+        await stopTerminalSlots({
           userId: user.id,
           unixUsername: username,
           projectName: project.name,
-          provider: resolveAgentProvider(wf.provider, user.defaultAgentProvider),
           instanceId: project.instanceId,
-          workstream: wsName,
-        });
-      } else {
-        await tmux.killSession(tmux.sessionName(username, project.name, 'data', wsName));
-        await tmux.killSession(tmux.sessionName(username, project.name, 'data-ctrl', wsName));
+          workstream: ws.name,
+        }).catch(() => {});
       }
-    }
-    // The terminal slots belong to each workstream, not to any workflow:
-    // an agentless workstream's tabs — and any slot a
-    // workflow stop above missed — die with the archive too. Every workstream
-    // of the project, workflow or not.
-    for (const ws of project.workstreams) {
-      await stopTerminalSlots({
-        userId: user.id,
-        unixUsername: username,
-        projectName: project.name,
-        instanceId: project.instanceId,
-        workstream: ws.name,
-      }).catch(() => {});
+
     }
 
-    // Delete workflows from DB
-    if (!opts.keepWorkflows) await prisma.workflow.deleteMany({ where: { projectId: project.id } });
-
-    // Mark as archived (keep record + directory + browser tabs)
-    await prisma.project.update({
-      where: { id: project.id },
-      data: { archived: true },
-    });
+    // Mark each checkout archived, keeping its directory, before ending its previews.
+    for (const project of targets) {
+      if (!opts.keepWorkflows) await prisma.workflow.deleteMany({ where: { projectId: project.id } });
+      await prisma.project.update({ where: { id: project.id }, data: { archived: true } });
+      const host = { userId: user.id, instanceId: project.instanceId };
     // Its preview shares end: guests closed, profiles forgotten.
-    await endPreviewShares({ projectId: project.id }, 'project-archived', host)
-      .catch(err => console.warn(`[PREVIEW-SHARE] ending ${project.name}'s shares failed: ${(err as Error).message}`));
-    // And its preview audiences, so their links end (services/previewAudience.ts); names stay held (SR19).
-    await endPreviewAudiences({ projectId: project.id }, 'project-gone')
-      .catch(err => console.warn(`[PREVIEW-AUDIENCE] ending ${project.name}'s previews failed: ${(err as Error).message}`));
+      await endPreviewShares({ projectId: project.id }, 'project-archived', host)
+        .catch(err => console.warn(`[PREVIEW-SHARE] ending ${project.name}'s shares failed: ${(err as Error).message}`));
+      // And its preview audiences, so their links end (services/previewAudience.ts); names stay held (SR19).
+      await endPreviewAudiences({ projectId: project.id }, 'project-gone')
+        .catch(err => console.warn(`[PREVIEW-AUDIENCE] ending ${project.name}'s previews failed: ${(err as Error).message}`));
+    }
 
     return { status: 200, body: { ok: true } };
   } catch {
@@ -1495,7 +1658,8 @@ export function projectsRouter(): Router {
 
   const list: RequestHandler = async (req, res) => {
     try {
-      res.json(await listProjectsFor(req.user!.id, { userProjects: await userProjectsEnabled(req.user!) }));
+      const checkoutId = typeof req.query.automationCheckout === 'string' ? req.query.automationCheckout : undefined;
+      res.json(await listProjectsFor(req.user!.id, { userProjects: await userProjectsEnabled(req.user!), checkoutId }));
     } catch {
       res.status(500).json({ error: 'Failed to list projects' });
     }
@@ -1536,6 +1700,13 @@ export function projectsRouter(): Router {
           workstreams,
         );
         if (blocked) { res.status(409).json({ error: blocked }); return; }
+      }
+      // A checkout of an archived team project stays archived (services/teamArchiveHold.ts).
+      if (archived === false && existing.archived) {
+        const held = await unarchiveUnlessHeld(existing.id, { name, description, color, archived });
+        if (held) { res.status(held.status).json({ error: held.error, code: held.code }); return; }
+        res.json({ ok: true });
+        return;
       }
       await prisma.project.update({
         where: { id: existing.id },
@@ -1715,42 +1886,42 @@ export function projectsRouter(): Router {
     res.status(result.status).json(result.body);
   };
 
-  router.get('/', requireAuthOrAgentToken, list);
+  router.get('/', requireAuthOrAgentToken, asyncHandler(list));
   // Starter repos for "first project" (first-run wizard). Before any /:id route.
   router.get('/templates', requireAuth, (_req, res) => {
     res.json(PROJECT_TEMPLATES.map(t => ({ id: t.id, label: t.label, repoUrl: t.repoUrl, blurb: t.blurb })));
   });
-  router.post('/', requireAuth, create);
+  router.post('/', requireAuth, asyncHandler(create));
   // Must precede the `/:id` routes — `/bulk/pin` would otherwise match
   // `/:id/pin` with id="bulk".
-  router.post('/bulk/pin', requireAuth, bulkPin);
-  router.put('/:id', requireAuth, update);
-  router.post('/:id/rename', requireAuth, renameProject);
-  router.post('/:id/pin', requireAuth, togglePin);
-  router.post('/:id/archive', requireAuth, archive);
-  router.post('/:id/workflows', requireAuth, refuseParkedBox('id'), refuseUnreadySetup('id'), addWorkflow);
-  router.post('/:id/clone/retry', requireAuth, refuseParkedBox('id'), async (req, res) => {
+  router.post('/bulk/pin', requireAuth, asyncHandler(bulkPin));
+  router.put('/:id', requireAuth, asyncHandler(update));
+  router.post('/:id/rename', requireAuth, asyncHandler(renameProject));
+  router.post('/:id/pin', requireAuth, asyncHandler(togglePin));
+  router.post('/:id/archive', requireAuth, asyncHandler(archive));
+  router.post('/:id/workflows', requireAuth, refuseParkedBox('id'), refuseUnreadySetup('id'), asyncHandler(addWorkflow));
+  router.post('/:id/clone/retry', requireAuth, refuseParkedBox('id'), asyncHandler(async (req, res) => {
     const setupEnabled = (req.body as { setupEnabled?: unknown } | undefined)?.setupEnabled;
     sendResult(res, await retryCloneFor(req.user!, req.params.id, typeof setupEnabled === 'boolean' ? { setupEnabled } : {}));
-  });
+  }));
   // Runs on: Auto: a waiting session whose box won't wake moves to a new box (behind box-placement-enabled).
-  router.post('/:id/new-box', requireAuth, async (req, res) => {
+  router.post('/:id/new-box', requireAuth, asyncHandler(async (req, res) => {
     sendResult(res, await moveToNewBoxFor(req.user!, req.params.id));
-  });
-  router.post('/:id/clone/start-empty', requireAuth, refuseParkedBox('id'), async (req, res) => {
+  }));
+  router.post('/:id/clone/start-empty', requireAuth, refuseParkedBox('id'), asyncHandler(async (req, res) => {
     sendResult(res, await startEmptyFor(req.user!, req.params.id));
-  });
+  }));
   // A multi-repo project's repositories after creation (routes/projectRepos.ts).
-  router.get('/:id/repos', requireAuth, async (req, res) => {
+  router.get('/:id/repos', requireAuth, asyncHandler(async (req, res) => {
     sendResult(res, await listProjectRepos(req.user!, req.params.id));
-  });
-  router.post('/:id/repos', requireAuth, refuseParkedBox('id'), async (req, res) => {
+  }));
+  router.post('/:id/repos', requireAuth, refuseParkedBox('id'), asyncHandler(async (req, res) => {
     sendResult(res, await addProjectRepo(req.user!, req.params.id, req.body));
-  });
-  router.delete('/:id/workflows/:type', requireAuth, removeWorkflow);
-  router.get('/:id/sessions/:role/capture', requireAuthOrAgentToken, capture);
+  }));
+  router.delete('/:id/workflows/:type', requireAuth, asyncHandler(removeWorkflow));
+  router.get('/:id/sessions/:role/capture', requireAuthOrAgentToken, asyncHandler(capture));
   // The pane output log's tail, for the phone's "Load earlier" (routes/paneHistory.ts).
-  router.get('/:id/sessions/:role/history', requireAuthOrAgentToken, history);
+  router.get('/:id/sessions/:role/history', requireAuthOrAgentToken, asyncHandler(history));
 
   return router;
 }
@@ -1759,10 +1930,23 @@ export function projectsRouter(): Router {
  * A listed workstream: its row, its ask thread, and the signs the simple UI
  * reads for a main that was never used: `hasTranscript`, its chat has a stored
  * transcript, and on main `hasTurns`, it has
- * banked working time (services/workstreamUse.ts).
+ * banked working time (services/workstreamUse.ts). `heldWaiting`: how many of
+ * its messages wait on the orchestrator for it to come up (chatHeld.ts), such
+ * as a new session's first message while its box and checkout are set up, so
+ * the sidebar reads it as starting rather than Not running; absent
+ * for none. `checkout`: each repository's branch or detached HEAD at the chat's
+ * last turn end (services/chatGitState.ts), which the branch line shows over
+ * `branch`, the one the session was created on; absent before one was recorded.
  */
-function workstreamView<W extends { name: string; _count: { chatTranscripts: number } }>({ _count, ...w }: W, mainUsed: boolean) {
-  return { ...w, hasTranscript: _count.chatTranscripts > 0, ...(w.name === 'main' ? { hasTurns: mainUsed } : {}) };
+function workstreamView<W extends SessionIconRow & { name: string; _count: { chatTranscripts: number; chatHeldMessages?: number }; chatTranscripts?: { gitState: unknown }[] }>(
+  { _count, chatTranscripts, icon, ...w }: W, mainUsed: boolean,
+) {
+  const held = _count.chatHeldMessages ?? 0;
+  const checkout = checkoutOf(chatTranscripts?.[0]?.gitState);
+  return {
+    ...w, icon: sessionIconOf({ ...w, icon }), hasTranscript: _count.chatTranscripts > 0, ...(held > 0 ? { heldWaiting: held } : {}), ...(w.name === 'main' ? { hasTurns: mainUsed } : {}),
+    ...(checkout ? { checkout } : {}),
+  };
 }
 
 /**
@@ -1775,7 +1959,7 @@ function workstreamView<W extends { name: string; _count: { chatTranscripts: num
  * their own carries its `userProjectId`. Off, and on a shared checkout, it is
  * null: a collaborator never sees the owner's project.
  */
-export async function listProjectsFor(userId: string, opts: { userProjects?: boolean } = {}) {
+export async function listProjectsFor(userId: string, opts: { userProjects?: boolean; checkoutId?: string } = {}) {
   if (opts.userProjects) {
     const backfill = await ensureUserProjects(userId).catch(err => { console.warn(`[USER-PROJECTS] ${userId}: backfill on list failed: ${(err as Error).message}`); return null; });
     // Its raw-SQL attach pushes nothing of itself: the person's other tabs re-read.
@@ -1790,22 +1974,35 @@ export async function listProjectsFor(userId: string, opts: { userProjects?: boo
     workstreams: {
       orderBy: { createdAt: 'asc' as const },
       include: {
+        icon: { select: { mimeType: true, data: true } },
         askThread: { select: { id: true, title: true, parentProjectId: true, parentWorkstream: true, workstream: true, repoName: true } },
-        _count: { select: { chatTranscripts: true } },
+        // Held messages still waiting (not refused): the sidebar's "starting" (workstreamView heldWaiting).
+        _count: { select: { chatTranscripts: true, chatHeldMessages: { where: { error: null } } } },
+        // The live session's git state at its last turn end, for the branch line's `checkout` (services/chatGitState.ts).
+        chatTranscripts: { where: { current: true }, select: { gitState: true }, orderBy: { updatedAt: 'desc' as const }, take: 1 },
       },
     },
     user: { select: { unixUsername: true } },
     // Only for repoKeys: a workspace's repositories, in checkout order.
     repos: { select: { url: true, position: true }, orderBy: { position: 'asc' as const } },
   };
-  // A space orchestrator is the space's, reached from Slack: never listed (projectKind.ts inProjectLists).
-  const owned = await prisma.project.findMany({
+  // Run links can look up a single managed checkout. It stays out of navigation and pickers.
+  const linked = opts.checkoutId ? await prisma.project.findFirst({
+    where: { id: opts.checkoutId, archived: false, kind: 'automation-checkout' }, include: projectInclude,
+  }) : null;
+  const home = linked?.automationHomeProjectId ? await prisma.project.findFirst({
+    where: { id: linked.automationHomeProjectId, userId: linked.userId, archived: false, kind: 'automation' }, select: { id: true },
+  }) : null;
+  const ownCheckout = home && linked?.userId === userId ? linked : null;
+  const sharedCheckout = home && linked && linked.userId !== userId && await prisma.projectShare.findUnique({
+    where: { projectId_userId: { projectId: home.id, userId } }, select: { projectId: true },
+  }) ? { project: linked } : null;
+  const owned = opts.checkoutId ? (ownCheckout ? [ownCheckout] : []) : await prisma.project.findMany({
     where: { userId, archived: false, kind: { in: LISTED_PROJECT_KINDS } },
     include: projectInclude,
     orderBy: [{ pinned: 'desc' }, { name: 'asc' }],
   });
-
-  const shares = await prisma.projectShare.findMany({
+  const shares = opts.checkoutId ? (sharedCheckout ? [sharedCheckout] : []) : await prisma.projectShare.findMany({
     where: { userId, project: { kind: { in: LISTED_PROJECT_KINDS } } },
     include: { project: { include: projectInclude } },
   });
@@ -1813,11 +2010,33 @@ export async function listProjectsFor(userId: string, opts: { userProjects?: boo
   const listed = [...owned, ...shares.map(s => s.project)];
   const mainOf = (p: { name: string; instanceId: string | null; user: { unixUsername: string } }) =>
     ({ username: p.user.unixUsername, project: p.name, instanceId: p.instanceId });
-  const used = await usedMains(listed.map(mainOf));
-  const views = <W extends Parameters<typeof workstreamView>[0]>(p: Parameters<typeof mainOf>[0] & { workstreams: W[] }) =>
-    p.workstreams.map(w => workstreamView(w, used.has(mainUseKey(mainOf(p)))));
+  const workstreams = listed.flatMap(p => p.workstreams);
+  const listedIds = new Set(listed.map(p => p.id));
+  const missingAskParents = new Set<string>();
+  for (const { askThread } of workstreams) {
+    if (askThread?.parentProjectId && askThread.parentWorkstream && !listedIds.has(askThread.parentProjectId)) {
+      missingAskParents.add(askThread.parentProjectId);
+    }
+  }
+  // Managed automation checkouts are excluded from the project list. Identify their asks so the sidebar can
+  // fold them away even when it has no parent row. Ordinary missing parents still use the sidebar's fallback.
+  const [used, automationParents] = await Promise.all([
+    usedMains(listed.map(mainOf)),
+    missingAskParents.size ? prisma.project.findMany({
+      where: { id: { in: [...missingAskParents] }, userId, kind: 'automation-checkout' },
+      select: { id: true },
+    }) : [],
+  ]);
+  const automationParentIds = new Set(automationParents.map(p => p.id));
+  const views = (p: typeof listed[number]) => {
+    const mainUsed = used.has(mainUseKey(mainOf(p)));
+    return p.workstreams.map(w => ({
+      ...workstreamView(w, mainUsed),
+      ...(w.askThread?.parentWorkstream && automationParentIds.has(w.askThread.parentProjectId ?? '') ? { automationAsk: true } : {}),
+    }));
+  };
   const boxOfWs = new Map(listed.flatMap(p => p.workstreams.map(ws => [ws.id, p.instanceId] as const)));
-  await fixListedChatSpaces(listed.flatMap(p => p.workstreams), ws => boxOfWs.get(ws.id) ?? null)
+  await fixListedChatSpaces(workstreams, ws => boxOfWs.get(ws.id) ?? null)
     .catch(err => console.warn(`[PROJECTS] fixing chat spaces: ${(err as Error).message}`));
 
   return [
@@ -1837,6 +2056,8 @@ export async function listProjectsFor(userId: string, opts: { userProjects?: boo
       // The owner's own trust tick, so New session can offer a worktree from a
       // fresh fetch Full access only where the project has it.
       chatTrusted: p.chatTrustedAt != null,
+      // Its "Act as an orchestrator", which a worktree session's switch starts on.
+      chatOrchestrator: p.chatOrchestrator,
       ownerUsername: p.user.unixUsername, role: 'owner' as const,
     })),
     ...shares

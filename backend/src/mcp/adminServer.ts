@@ -36,6 +36,8 @@ import { prSummary, prContributors, prTrend, prGroups, prIngestStatus, prReviews
 import { REVIEW_TREND_MAX_WEEKS } from '../services/prAnalytics/reviews';
 import { VIEWS, BASES } from '../services/prAnalytics/stats';
 import { boxCostReport } from '../services/boxCost/report';
+import { LEDGER_DAYS, ledgerPrs } from '../services/runLedger/prsExport';
+import { SETTLE_DAYS } from '../services/runLedger/prCost';
 import { getSpendConfig, spendReport, spendTrendReport, TREND_MAX_WEEKS } from '../services/admin/spend/queries';
 import { AREAS, SEVERITIES, STATUSES, fillCounts, sortNewFirst } from '../services/bugReports';
 import { prismaBugReports } from '../services/bugReportsPrisma';
@@ -143,9 +145,9 @@ export function buildServer(actor: { id: string; tokenId: string | null }): McpS
   };
   const notFound = <T>(v: T | null) => v ?? { error: 'no such group' };
   tool('pr_groups', 'PR analytics repo groups: members (repo, pattern, topic), exclusions, and the repos each resolved to with their PR counts.', {}, () => prGroups());
-  tool('pr_summary', 'For one repo group and the last 1, 7 and 30 days: PRs (opened, merged, on the chosen basis), PRs by author class (human, agent, automation: the with/without-bots split), agent-assisted PRs, distinct contributors, and PRs per contributor p50/p95/mean/max.',
+  tool('pr_summary', 'For one repo group and the last 1, 7 and 30 days: PRs (opened, merged, on the chosen basis), PRs by author class (human, agent, automation: the with/without-bots split), agent-assisted PRs, distinct contributors, PRs per contributor p50/p95/mean/max, and concentration: core contributors (the fewest people with 80% of the PRs) and the rest, effective contributors ((Σ PRs)² / Σ PRs²) and the two busiest people\'s share.',
     prArgs, async a => notFound(await prSummary(a.group, a.view ?? 'credited', a.basis ?? 'merged')));
-  tool('pr_contributors', 'Top PR contributors in a repo group over 1, 7 or 30 days: login, PRs, share, agent PRs credited to them, agent-assisted PRs, median PR size (additions + deletions), and the termag user when their GitHub is connected.',
+  tool('pr_contributors', 'Top PR contributors in a repo group over 1, 7 or 30 days: login, PRs, share, agent PRs credited to them, agent-assisted PRs, median PR size (additions + deletions), whether they are core (among the fewest people with 80% of the window\'s PRs), and the termag user when their GitHub is connected.',
     { ...prArgs, window: z.union([z.literal(1), z.literal(7), z.literal(30)]).optional().describe('Days. Default 30.'), limit: z.number().int().min(1).max(100).optional().describe('Default 10.') },
     async a => notFound(await prContributors(a.group, a.view ?? 'credited', a.basis ?? 'merged', a.window ?? 30, a.limit ?? 10)));
   tool('pr_trend', 'Weekly (Monday UTC) PRs in a repo group by author class, PRs in the chosen view and distinct contributors.',
@@ -208,7 +210,7 @@ export function buildServer(actor: { id: string; tokenId: string | null }): McpS
   tool('client_versions', 'The latest client version each user was seen with, per kind (web, mobile, cli, tui, metaterm), and whether it is current: web and mobile against the running orchestrator commit, the others against the newest seen.', {}, () => clientVersions());
   // Spend: estimates, tokens × dated prices plus cost pools (contracts, internal inference boxes).
   const spendArgs = { ...rangeArgs, active: z.boolean().optional().describe('Count only users active in the window (default false: all termag users).') };
-  tool('spend_summary', `Estimated AI spend over a range: metered (tokens × dated prices; Claude priced at the assumed model mix while token rows carry no model) plus cost pools (vendor contracts at termag's share, internal inference boxes), totals, per head, annualised share of the fully loaded person cost, the per-person distribution, per-provider cost and $/M tokens, and each pool. Estimates for relative comparison, not accounting. ${RANGE_NOTE}`,
+  tool('spend_summary', `Estimated AI spend over a range: metered (tokens × dated prices, per model where the logs name it and split by inference backend — the Bedrock gateway, a direct Claude login, Fireworks —; rows that name no model are priced at the assumed model mix) plus cost pools (vendor contracts at termag's share, internal inference boxes), totals, per head, annualised share of the fully loaded person cost, the per-person distribution, per-provider and per-backend cost and $/M tokens, and each pool. Estimates for relative comparison, not accounting. ${RANGE_NOTE}`,
     spendArgs, async a => { const { people: _people, ...rest } = await spendReport(rangeFrom(a), a.active ?? false); return rest; });
   tool('spend_people', 'Estimated AI spend per person over a range: tokens, metered cost, each pool\'s share, total, annualised share of the loaded cost and top provider, most expensive first.',
     { ...spendArgs, limit: z.number().int().min(1).max(500).optional().describe('Default 50.') },
@@ -219,6 +221,14 @@ export function buildServer(actor: { id: string; tokenId: string | null }): McpS
   tool('box_cost', `What the AWS boxes cost over a range: metered hours from EC2 × effective rates from the bill (Savings Plan + EDP). Compute split active / idle / warm pool / booting / orphan (EC2 runs it, termag has no live row), root-volume storage in any power state, per day, per person and per box (most expensive first), and what parked boxes' volumes cost a month. ${RANGE_NOTE}`,
     { ...rangeArgs, limit: z.number().int().min(1).max(500).optional().describe('Boxes and people to return, default 50.') },
     async a => { const r = await boxCostReport(rangeFrom(a)); const n = a.limit ?? 50; return { ...r, people: r.people.slice(0, n), boxes: r.boxes.slice(0, n) }; });
+  // The PRs export: the same rows GET /api/admin/run-ledger/prs serves.
+  tool('run_ledger_prs', `The run ledger's agent PRs closed in a window, one row each, newest first: cost by model, effort and kind of run (chat, ask, review, automation), the top model and its share, and how it went (outcome clean / helped / fixed / settling / closed, review rounds, Bugbot and bot findings, CI on the first push, reruns, people's change requests and commits, fix and blame links). Settled means merged or closed at least ${SETTLE_DAYS} days ago. Whose PR it was is a pseudonymous person key, the same in every export; names only with people: true.`,
+    {
+      days: z.number().int().refine(d => (LEDGER_DAYS as readonly number[]).includes(d), `one of ${LEDGER_DAYS.join(', ')}`).optional().describe(`One of ${LEDGER_DAYS.join(', ')}; default 90.`),
+      people: z.boolean().optional().describe('Add each person\'s name beside the key. Default false.'),
+      limit: z.number().int().min(1).max(2000).optional().describe('Rows to return, newest first; default 500.'),
+    },
+    async a => { const r = await ledgerPrs(a.days ?? 90, { people: a.people ?? false }); return { ...r, total: r.rows.length, rows: r.rows.slice(0, a.limit ?? 500) }; });
   tool('spend_config', 'The spend model\'s assumptions: loaded cost per person, org headcount, the assumed model mix, the dated price table and the cost pools.', {}, () => getSpendConfig());
   // The same store /api/admin/bug-reports reads. Read-only, like every tool
   // here: triage is a PATCH that needs requireAdmin and a signed-in admin session.

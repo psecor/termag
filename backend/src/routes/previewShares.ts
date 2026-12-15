@@ -41,6 +41,7 @@
  * non-grantee can see is the same 404, so a share id reveals nothing. The
  * browser socket's guest path is in routes/browserWs.ts.
  */
+import { sessionSecret, sessionSecrets } from '../services/secrets';
 import { Router, type Request, type RequestHandler, type Response } from 'express';
 import type { Instance, User } from '@prisma/client';
 import { requireAuth } from '../middleware/auth';
@@ -63,7 +64,7 @@ import { checkoutLinkKey, findPrCheckout, type CheckoutCandidate, type CheckoutL
 import { projectDirUnder, resolveProjectRoot } from '../services/projectPaths';
 import { isWorkspace, repoCheckoutDir } from '../services/projectRepos';
 import {
-  activeLinkKeyOf, autoShareDecision, checkLinkSharePr, checkLinkSharePrOnGithub, checkoutRefusalMessage, GUEST_REFUSAL_MESSAGES, type LinkShareTarget, parseAccountHint, parsePathFilter, isLinkToken, isOpenLink, isShareId, LINK_SHARE_DAYS, linkTokenFor, linkTokenHash, localRedirectPath,
+  activeLinkKeyOf, autoShareDecision, checkLinkSharePr, checkLinkSharePrOnGithub, checkoutRefusalMessage, GUEST_REFUSAL_MESSAGES, type LinkShareTarget, parseAccountHint, parsePathFilter, isLinkToken, isOpenLink, isShareId, LINK_SHARE_DAYS, linkTokenFor, linkTokenForShare, linkTokenHash, linkTokenIssued, localRedirectPath,
   type OriginRecipe, parseRecipe, resolveGuestAccess, reviewerSignInHint, safeAtPath, shareLiveness, stackCheckView, ttlHours,
 } from '../services/previewShareRules';
 import {
@@ -72,6 +73,7 @@ import {
 } from '../services/previewShares';
 import { announceLinkShare, defaultWakeDeps, ownerGithub, wakeable, wakeShareBox, type ShareGithubFor, type WakeDeps } from '../services/previewShareLinks';
 import { RouteResult, sendResult } from './routeResult';
+import { isThreadChatWorkstreamName } from '../services/threadChat';
 
 export const PREVIEW_SHARE_TTL_FLAG = 'browser-pane-preview-share-ttl-hours';
 export const PR_AUTO_SHARE_DEFAULT_FLAG = 'browser-pane-pr-auto-share-default';
@@ -124,6 +126,8 @@ export interface PreviewShareRouteDeps {
   siteBase(): string;
   /** The server's secret a link share's token is made with (SESSION_SECRET). */
   linkSecret(): string;
+  /** Every secret a link's token may have been made with, current first (a rotation's previous one too); unset: just `linkSecret()`. */
+  linkSecrets?(): string[];
   /** Seam 4's deps: waking a link share's box (4b). */
   wake: WakeDeps;
   // ── Open links: a link share with no PR, from the share dialog ──
@@ -174,17 +178,21 @@ export const defaultPreviewShareRouteDeps: PreviewShareRouteDeps = {
     return row.archived ? undefined : { id: row.id, branch: row.branch };
   },
   listWorkstreams: async (projectId) => {
-    // An ask's chat has no checkout of its own (services/askChat.ts). Main is
+    // An ask's chat has no checkout of its own (services/askChat.ts), nor has a
+    // desktop thread's, which is main's (services/threadChat.ts). Main is
     // the project's own checkout, row or not; an archived main row is gone, as
     // findWorkstream and findBranch have it, so it adds no implicit main.
-    const rows = await prisma.workstream.findMany({ where: { projectId, askThread: null }, select: { id: true, name: true, archived: true } });
+    // A Restart's continuation runs in its source's checkout, which the source stands for (Bugbot, #2339).
+    const rows = (await prisma.workstream.findMany({ where: { projectId, askThread: null, handoffFromWorkstreamId: null }, select: { id: true, name: true, archived: true } }))
+      .filter(r => !isThreadChatWorkstreamName(r.name));
     const live = rows.filter(r => !r.archived).map(r => ({ id: r.id, name: r.name }));
     return rows.some(r => r.name === 'main') ? live : [{ id: null, name: 'main' }, ...live];
   },
   findCheckout: (input) => findPrCheckout(input, { connected: isProjectAgentConnected, send: sendForProject }),
   githubFor: ownerGithub,
   siteBase: () => `${process.env.FRONTEND_URL ?? 'http://localhost:5173'}${process.env.BASE_PATH ?? ''}`,
-  linkSecret: () => process.env.SESSION_SECRET ?? 'dev-secret',
+  linkSecret: () => sessionSecret(),
+  linkSecrets: () => sessionSecrets(),
   wake: defaultWakeDeps,
   checkStack: async (host, payload) => {
     if (!isProjectAgentConnected(host) || !agentSupportsStackCheck(projectAgentCapabilities(host))) return null;
@@ -193,9 +201,12 @@ export const defaultPreviewShareRouteDeps: PreviewShareRouteDeps = {
 };
 
 /** A link share's link: its token, never its id, opens it (and makes the opener's viewer row). */
-export function linkSharePath(secret: string, shareId: string): string {
-  return `/p/${linkTokenFor(secret, shareId)}`;
+export function linkSharePath(secret: string | readonly string[], shareId: string, storedHash?: string | null): string | undefined {
+  const token = linkTokenForShare(typeof secret === 'string' ? [secret] : secret, shareId, storedHash);
+  return token ? `/p/${token}` : undefined;
 }
+
+const linkSecretsOf = (deps: PreviewShareRouteDeps) => deps.linkSecrets?.() ?? [deps.linkSecret()];
 
 /** A share as its grantee sees it. */
 function granteeView(share: ShareRow, ctx: { ownerName: string; projectName: string; workstream: string | null }, state: { ok: boolean; reason?: string; endedReason?: string | null }) {
@@ -221,7 +232,7 @@ export async function listSharesFor(deps: PreviewShareRouteDeps, user: ShareCall
   const project = await deps.findOwnedProject(user.id, projectId);
   if (!project) return { status: 404, body: { error: 'Project not found' } };
   const shares = await deps.store.listForProject(project.id);
-  return { status: 200, body: { shares: shares.map(v => (v.audience === 'link' ? { ...v, linkPath: linkSharePath(deps.linkSecret(), v.id) } : v)) } };
+  return { status: 200, body: { shares: shares.map(({ linkTokenHash: stored, ...v }) => (v.audience === 'link' ? { ...v, linkPath: linkSharePath(linkSecretsOf(deps), v.id, stored) } : v)) } };
 }
 
 export async function createShareFor(deps: PreviewShareRouteDeps, user: ShareCaller, projectId: string, body: any): Promise<RouteResult> {
@@ -308,7 +319,7 @@ async function createOpenLinkFor(deps: PreviewShareRouteDeps, owner: User, proje
   const existing = await deps.store.liveOpenLink({ projectId: project.id, now: new Date(deps.now()), workstreamIds: workstreamIdsOf(ws.name, ws.id) });
   const renewed = existing && await renewShare(deps, project, owner, existing, recipe.recipe, expiresAt);
   if (renewed) {
-    const path = linkSharePath(deps.linkSecret(), renewed.id);
+    const path = linkSharePath(linkSecretsOf(deps), renewed.id, renewed.linkTokenHash);
     console.log(`[PREVIEW-SHARE] ${owner.id} renewed open link ${renewed.id} (${project.id}/${ws.name})`);
     return { status: 200, body: { id: renewed.id, expiresAt: renewed.expiresAt.toISOString(), link: path, linkPath: path, ttlHours: hours, renewed: true } };
   }
@@ -318,7 +329,7 @@ async function createOpenLinkFor(deps: PreviewShareRouteDeps, owner: User, proje
   });
   await deps.store.recordEvent(share.id, 'created', { actorId: owner.id, detail: { audience: 'link', ttlHours: hours } });
   console.log(`[PREVIEW-SHARE] ${owner.id} shared ${project.id}/${ws.name} by open link for ${hours} h (${share.id})`);
-  const path = linkSharePath(deps.linkSecret(), share.id);
+  const path = linkSharePath(deps.linkSecret(), share.id)!;
   return { status: 201, body: { id: share.id, expiresAt: share.expiresAt.toISOString(), link: path, linkPath: path, ttlHours: hours } };
 }
 
@@ -563,7 +574,9 @@ export async function createLinkShareFor(deps: PreviewShareRouteDeps, user: Shar
     void previewShareEnded(opened.ended, opened.ended.endedReason ?? 'superseded', { supersededBy: ref.number });
   }
   const share = opened.share;
-  const path = linkSharePath(deps.linkSecret(), share.id);
+  const path = linkSharePath(linkSecretsOf(deps), share.id, share.linkTokenHash);
+  // An existing share made with a key that has left both stages has no link that opens it.
+  if (!path) return { status: 409, body: { error: 'This preview share was made with a retired signing key, so its link no longer opens. Stop sharing it, then share it again.', code: 'link-key-retired' } };
   const link = `${deps.siteBase()}${path}`;
   const comment = await announceLinkShare(deps.store, github, share, {
     link, signInHint: reviewerSignInHint(share.originRecipe, settings.accountHint), ownerName: owner.displayName,
@@ -763,6 +776,9 @@ export interface PreviewLinkDeps {
   store: Pick<PreviewShareStore, 'guestContext' | 'linkShareId' | 'addViewer'>;
   isCollaborator: PreviewShareRouteDeps['isCollaborator'];
   userId(req: Request): string | null;
+  isProject?(id: string): Promise<boolean>;
+  /** The secrets a link token must have been made with, current first (SESSION_SECRET and a rotation's previous one). A token made with a retired key opens nothing; unset, the stored hash alone decides. */
+  linkSecrets?(): string[];
   /** Remembers req.originalUrl and answers where to sign in; unset in okta mode, where the ALB signs people in first. */
   signIn?: (req: Request) => Promise<string | null>;
 }
@@ -779,8 +795,9 @@ export function previewLinkRouter(basePath: string, deps: PreviewLinkDeps): Rout
   const router = Router();
   // Mounted at /p alone: per signed-in user, else per address.
   router.use(rateLimit({ capacity: 30, perMinute: 60, keyOf: req => deps.userId(req) ?? req.ip ?? 'anon' }));
-  router.get('/:key', asyncHandler(async (req: Request, res: Response) => {
+  router.get('/:key', asyncHandler(async (req: Request, res: Response, next) => {
     const key = req.params.key;
+    if (!isLinkToken(key) && await deps.isProject?.(key)) { next(); return; }
     const notShared = () => { res.status(404).type('text/plain').send(GUEST_REFUSAL_MESSAGES['not-shared']); };
     if (!isShareId(key)) { notShared(); return; }
     // Only ever a path on this site: the targets below are built from the
@@ -802,14 +819,14 @@ export function previewLinkRouter(basePath: string, deps: PreviewLinkDeps): Rout
     // and opening it is what lets this viewer in. Its id alone never does.
     const byToken = isLinkToken(key);
     const shareId = byToken ? await deps.store.linkShareId(linkTokenHash(key)) : key;
-    if (!shareId) { notShared(); return; }
+    if (!shareId || (byToken && deps.linkSecrets && !linkTokenIssued(deps.linkSecrets(), shareId, key))) { notShared(); return; }
     const ctx = await deps.store.guestContext(shareId);
     if (ctx && (ctx.project.userId === userId || await deps.isCollaborator(ctx.project.id, userId))) {
       // Their own pane is the right tool, and it keeps their own signed-in profile.
       const ws = ctx.workstream?.name ?? 'main';
       // The share rides along: their pane opens its app, not whatever app the dock showed last.
       const browser = `&browserShare=${encodeURIComponent(shareId)}${at ? `&browserAt=${encodeURIComponent(at)}` : ''}`;
-      go(`${basePath}/?project=${encodeURIComponent(ctx.project.id)}&ws=${encodeURIComponent(ws)}&browser=open${browser}`);
+      go(`${basePath}/labs?project=${encodeURIComponent(ctx.project.id)}&ws=${encodeURIComponent(ws)}&browser=open${browser}`);
       return;
     }
     if (byToken && ctx) await deps.store.addViewer(shareId, userId);

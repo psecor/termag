@@ -316,6 +316,51 @@ describe('link: races', () => {
     expect(spaces.eventRows.filter(e => e.action === 'slack.enable')).toHaveLength(1);
   });
 
+  it('two different channels into a space with one slot left: one links, the other hits the cap', async () => {
+    limits.channelsPerSpace = 2;
+    await link(deps, input());
+    ws.add({ id: 'CPUB0002', name: 'pay-two', members: [OWNER.slackId] });
+    ws.add({ id: 'CPUB0003', name: 'pay-three', members: [OWNER.slackId] });
+    const [a, b] = await Promise.all([link(deps, input({ channelId: 'CPUB0002' })), link(deps, input({ channelId: 'CPUB0003' }))]);
+    expect([a.kind, b.kind].sort()).toEqual(['linked', 'refused']);
+    expect([a, b].find(r => r.kind === 'refused')).toMatchObject({ code: 'too_many_channels' });
+    expect(await store.activeChannelCount([...store.slack.values()][0].id)).toBe(2);
+  });
+
+  it('a first link that made the activation and then hits the cap still records the enable, when another link\'s channel holds it', async () => {
+    // Another first link reused this activation and claimed the last slot just before this one's claim.
+    const claim = store.claimChannel.bind(store);
+    vi.spyOn(store, 'claimChannel').mockImplementationOnce(async (row, opts) => {
+      await claim({ ...row, channelId: 'COTHER01', name: 'other' }, opts);
+      return { kind: 'cap' };
+    });
+    expect(await link(deps, input())).toMatchObject({ kind: 'refused', code: 'too_many_channels' });
+    expect(store.slack.size).toBe(1);
+    expect(spaces.eventRows.filter(e => e.action === 'slack.enable')).toHaveLength(1);
+  });
+
+  it('a first link that hits the cap with nothing else holding its activation releases it', async () => {
+    vi.spyOn(store, 'claimChannel').mockResolvedValueOnce({ kind: 'cap' });
+    expect(await link(deps, input())).toMatchObject({ code: 'too_many_channels' });
+    expect(store.slack.size).toBe(0);
+    expect(spaces.eventRows.filter(e => e.action === 'slack.enable')).toEqual([]);
+  });
+
+  it('a created channel that loses the race for the last slot is archived, not left behind', async () => {
+    limits.channelsPerSpace = 1;
+    ws.add({ id: 'CPUB0002', name: 'pay-two', members: [OWNER.slackId] });
+    const [a, b] = await Promise.all([
+      link(deps, input({ channelId: 'CPUB0002' })),
+      link(deps, input({ channelId: undefined, via: 'web', create: { name: 'space-new', private: false, inviteMembers: false } })),
+    ]);
+    const refused = [a, b].filter(r => r.kind === 'refused');
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ code: 'too_many_channels' });
+    if (b.kind === 'refused') {
+      expect([...ws.channels.values()].find(c => c.name === 'space-new')!.is_archived).toBe(true);
+    }
+  });
+
   it('the same link twice at once: one links, the other is the no-op', async () => {
     const [a, b] = await Promise.all([link(deps, input()), link(deps, input())]);
     expect([a, b].map(r => r.kind === 'linked' && r.already).sort()).toEqual([false, true]);
@@ -370,7 +415,7 @@ describe('unlink', () => {
 
   it('previews the threads that stop answering', async () => {
     expect(await unlink(deps, { channelId: 'CPUB0001', actor: OWNER, via: 'slack_command', reason: 'owner', mode: 'preview' }))
-      .toEqual({ kind: 'preview', spaceName: 'payments', channelName: 'pay-team', threads: 3, canArchive: false });
+      .toEqual({ kind: 'preview', spaceName: 'payments', words: { kind: 'space', name: 'payments', spaceName: 'payments' }, channelName: 'pay-team', threads: 3, canArchive: false });
   });
 
   it('commits: marks it unlinked, records it, says so in the channel, freezes the space threads', async () => {
@@ -379,7 +424,7 @@ describe('unlink', () => {
     const res = await unlink(deps, { channelId: 'CPUB0001', actor: OWNER, via: 'slack_command', reason: 'owner', archive: true, mode: 'commit' });
     expect(res).toMatchObject({ kind: 'unlinked', archived: false, channel: { unlinkReason: 'owner' } });
     expect(spaces.eventRows.at(-1)).toMatchObject({ action: 'slack.channel_unlink', surface: 'slack', actorUserId: 'u-own', note: 'linkedVia=slack_command; reason=owner; channel=CPUB0001; name=#pay-team' });
-    expect(post.mock.calls[0][0].text).toBe('This channel is no longer linked to the termag space *payments*.');
+    expect(post.mock.calls[0][0].text).toBe('This channel is no longer linked to the *payments* space.');
     expect(frozen.calls).toEqual([{ at: 'unlink', channelId: 'CPUB0001', spaceName: 'payments' }]);
     // Not created by termag: archive is not honoured.
     expect(archive).not.toHaveBeenCalled();
@@ -424,5 +469,68 @@ describe('unlink', () => {
     await unlink(deps, { channelId: 'CPUB0001', actor: OWNER, via: 'web', reason: 'owner', mode: 'commit' });
     ws.channels.get('CPUB0001')!.members.push('UOTH0001');
     expect(await link(deps, input({ spaceName: 'billing', actor: { userId: 'u-other', slackId: 'UOTH0001' } }))).toMatchObject({ kind: 'linked', already: false });
+  });
+});
+
+describe('link: project words (tech spec §18.1–18.3, §18.11)', () => {
+  const ANA = { kind: 'project' as const, name: 'payments', spaceName: 'payments', ownerUserId: 'u-own', ownerName: 'Ana', ownerUsername: 'ana' };
+  beforeEach(() => { deps = { ...deps, targetWords: async s => (s.name === 'payments' ? ANA : { kind: 'space', name: s.name, spaceName: s.name }) }; });
+
+  it('the confirmation says whose project the channel is linked to, and who can use it, with no role names', async () => {
+    const post = vi.spyOn(ws.client.chat, 'postMessage');
+    expect(await link(deps, input())).toMatchObject({ kind: 'linked' });
+    expect(post.mock.calls[0][0].text).toBe(`This channel is now linked to Ana's *payments* project by <@${OWNER.slackId}>. Members of the *payments* project's files can use termag here.`);
+  });
+
+  it('refusals name the project and say who to ask, not a role', async () => {
+    const res = await link(deps, input({ actor: EDITOR }));
+    expect(res).toMatchObject({ code: 'not_owner', message: "You can't link or unlink channels for Ana's *payments* project. Ask Ana to." });
+    expect((res as { message: string }).message).not.toMatch(/owner|editor|viewer/i);
+  });
+
+  it('needs_invite says what to type: your own project by its name', async () => {
+    ws.add({ id: 'GPRIV002', name: 'secret', is_private: true, is_member: false, members: [OWNER.slackId] });
+    expect(await link(deps, input({ channelId: 'GPRIV002' }))).toMatchObject({ code: 'needs_invite', message: 'Invite me with `/invite @termag`, then run `/t link payments` again.' });
+  });
+
+  it('no refusal says "space" for a project', async () => {
+    const { refusalText } = await import('./link');
+    const codes = ['space_channels_off', 'not_owner', 'channel_dm', 'channel_workstream', 'channel_ext_shared', 'channel_linked', 'too_many_channels', 'private_not_allowed', 'needs_invite', 'not_linked', 'project_not_found'] as const;
+    for (const code of codes) expect(refusalText(code, { target: ANA, limit: 3, asked: 'pay' })).not.toMatch(/\bspace\b/i);
+  });
+
+  it('a team space reads "the *<name>* space"', async () => {
+    const post = vi.spyOn(ws.client.chat, 'postMessage');
+    deps = { ...deps, targetWords: async s => ({ kind: 'space', name: s.name, spaceName: s.name }) };
+    await link(deps, input());
+    expect(post.mock.calls[0][0].text).toMatch(/^This channel is now linked to the \*payments\* space by .*\. Members of the \*payments\* space can use termag here\.$/);
+  });
+
+  it('escapes Slack markup in names people choose', async () => {
+    const post = vi.spyOn(ws.client.chat, 'postMessage');
+    deps = { ...deps, targetWords: async () => ({ ...ANA, name: '<!channel> & co', ownerName: '<@U123>' }) };
+    await link(deps, input());
+    const text = post.mock.calls[0][0].text;
+    expect(text).toContain("&lt;@U123&gt;'s *&lt;!channel&gt; &amp; co* project");
+    expect(text).not.toContain('<!channel>');
+  });
+
+  it('refuses a session channel the database holds, whatever its name', async () => {
+    ws.add({ id: 'CTRMSES1', name: 'trm-ana-termag', members: [OWNER.slackId] });
+    deps = { ...deps, sessionChannelIds: async ids => new Set(ids.filter(id => id === 'CTRMSES1')) };
+    expect(await link(deps, input({ channelId: 'CTRMSES1' }))).toMatchObject({ code: 'channel_workstream', message: "This is a session channel, so it can't be linked to a project." });
+  });
+
+  it('the unlink notice names the project', async () => {
+    await link(deps, input());
+    const post = vi.spyOn(ws.client.chat, 'postMessage');
+    expect(await unlink(deps, { channelId: 'CPUB0001', actor: OWNER, via: 'web', reason: 'owner', mode: 'commit' })).toMatchObject({ kind: 'unlinked', words: ANA });
+    expect(post.mock.calls[0][0].text).toBe("This channel is no longer linked to Ana's *payments* project.");
+  });
+
+  it('a create of the default trm-<project> that is taken suggests trm-<project>-<owner>', async () => {
+    ws.add({ id: 'CTAKEN02', name: 'trm-payments', members: [] });
+    expect(await link(deps, input({ channelId: undefined, via: 'web', create: { name: 'trm-payments', private: false, inviteMembers: false } })))
+      .toMatchObject({ code: 'name_taken', suggestion: 'trm-payments-ana' });
   });
 });

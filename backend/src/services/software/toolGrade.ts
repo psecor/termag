@@ -29,9 +29,28 @@ export interface CellPolicy {
 export interface PolicyInput { mode: ToolUpdateMode; floor: string; target: string }
 export interface ToolVersions { isVersion: (v: unknown) => v is string; latestReference?: string }
 
-/** A box's CellPolicy for one tool: its policy, and the reference behindReference takes from it. */
-export function cellPolicy(policy: PolicyInput, fleetVersions: Array<string | null>, tool: ToolVersions): CellPolicy {
-  return { mode: policy.mode, floor: policy.floor, target: policy.target, reference: behindReference(policy.target, fleetVersions, tool.isVersion, tool.latestReference) };
+/** A tool's reference for a target, over one fleet's versions (behindReference). */
+export type FleetReference = (target: string) => string | null;
+
+/**
+ * behindReference over one fleet, once per target. The reference depends only on the target and the
+ * fleet's versions, not the box, and a target of `latest` reads every version in the fleet: asked again
+ * for each box, that is boxes × fleet version parses per tool, quadratic in the fleet: at about 1,200
+ * boxes it held the orchestrator's event loop for 13-14 s (softwareMatrix, the tool-policy job's first
+ * run 10 minutes after the lease and every Software tab load), long enough to fail the ALB health check.
+ */
+export function fleetReference(fleetVersions: Array<string | null>, tool: ToolVersions): FleetReference {
+  const byTarget = new Map<string, string | null>();
+  return target => {
+    if (!byTarget.has(target)) byTarget.set(target, behindReference(target, fleetVersions, tool.isVersion, tool.latestReference));
+    return byTarget.get(target)!;
+  };
+}
+
+/** A box's CellPolicy for one tool: its policy, and the reference behindReference takes from it (a fleet's versions, or its fleetReference). */
+export function cellPolicy(policy: PolicyInput, fleet: Array<string | null> | FleetReference, tool: ToolVersions): CellPolicy {
+  const reference = typeof fleet === 'function' ? fleet(policy.target) : behindReference(policy.target, fleet, tool.isVersion, tool.latestReference);
+  return { mode: policy.mode, floor: policy.floor, target: policy.target, reference };
 }
 
 /**

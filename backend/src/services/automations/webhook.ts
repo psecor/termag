@@ -60,23 +60,33 @@ export interface WebhookSecret { url: string; secret: string }
  * the row change together or not at all: there is no rollback to get wrong.
  * Throws WebhookStoreUnavailable with no credential store.
  */
-export async function sealWebhook(userId: string, automationId: string, url: string): Promise<{ secret: string; write: Prisma.PrismaPromise<unknown> }> {
+export async function sealWebhook(userId: string, automationId: string, url: string): Promise<{
+  secret: string;
+  write: Prisma.PrismaPromise<unknown>;
+  /** The same write, for an interactive transaction. */
+  writeIn: (tx: Prisma.TransactionClient) => Promise<unknown>;
+}> {
   const cfg = getCredentialStoreConfig();
   if (!cfg) throw new WebhookStoreUnavailable(STORE_OFF);
   const secret = `whsec_${randomBytes(32).toString('base64url')}`;
   const provider = webhookProvider(automationId);
   const ciphertext = await sealCredential(cfg, userId, provider, { url, secret });
-  const write = prisma.userCredential.upsert({
+  const args = {
     where: { userId_provider: { userId, provider } },
     create: { userId, provider, label: 'Automation webhook', ciphertext },
     update: { label: 'Automation webhook', ciphertext },
-  });
-  return { secret, write };
+  } satisfies Prisma.UserCredentialUpsertArgs;
+  return { secret, write: prisma.userCredential.upsert(args), writeIn: tx => tx.userCredential.upsert(args) };
 }
 
 /** The delete of an automation's webhook credential, for the transaction that clears its row's webhookHost. Needs no store. */
 export function forgetWebhookWrite(userId: string, automationId: string): Prisma.PrismaPromise<unknown> {
   return prisma.userCredential.deleteMany({ where: { userId, provider: webhookProvider(automationId) } });
+}
+
+/** forgetWebhookWrite, for an interactive transaction. */
+export function forgetWebhookWriteIn(tx: Prisma.TransactionClient, userId: string, automationId: string): Promise<unknown> {
+  return tx.userCredential.deleteMany({ where: { userId, provider: webhookProvider(automationId) } });
 }
 
 /**

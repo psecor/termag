@@ -2,13 +2,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prisma = vi.hoisted(() => ({
+  user: { findUnique: vi.fn() },
+  instance: { findUnique: vi.fn() },
   automation: { findUnique: vi.fn() },
+  project: { findUnique: vi.fn() },
   workstream: { findUnique: vi.fn() },
   space: { findUnique: vi.fn() },
 }));
 vi.mock('../db', () => ({ prisma }));
+// chatConfinedMcp's own flag read, and the reads mcpConnectorStore (imported with it) names.
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
+  boolVariation: vi.fn(async () => false),
+  flagSourceEnabled: vi.fn(() => false),
+  jsonVariation: vi.fn(async () => null),
+  jsonVariationOrUnknown: vi.fn(async () => null),
+  boolVariationOrUnknown: vi.fn(async () => true),
+}));
 
-import { automationOutputsOf, spaceReadersOf } from './chatConfinedMcp';
+import { CHAT_CODEX_MCP_CAPABILITY, CHAT_CONFINED_MCP_CAPABILITY, automationOutputsOf, brokerMcpFor, spaceReadersOf } from './chatConfinedMcp';
 
 const automationRow = (over: Record<string, unknown> = {}) => ({
   spaceName: 'mine', notifySlack: false, alertPrefix: null, alertRegex: null, alertTarget: 'dm', webhookHost: null, project: { slackChannelId: 'C-proj', _count: { shares: 0, invites: 0 } }, ...over,
@@ -17,11 +28,42 @@ const runChat = (over: Record<string, unknown> = {}) => ({ projectId: 'p1', name
 
 beforeEach(() => vi.clearAllMocks());
 
+it('checks that the project owner also owns the box before granting Codex its connectors', async () => {
+  prisma.user.findUnique.mockResolvedValue({ id: 'owner' });
+  prisma.instance.findUnique.mockResolvedValue(null);
+  expect(await brokerMcpFor({
+    projectId: 'p', workstreamId: 'ws', isOwner: true, ownerId: 'owner', instanceId: 'box', engine: 'codex',
+    agentCapabilities: [CHAT_CONFINED_MCP_CAPABILITY, CHAT_CODEX_MCP_CAPABILITY],
+  })).toBeNull();
+  expect(prisma.instance.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'box', userId: 'owner' } }));
+  expect(prisma.automation.findUnique).not.toHaveBeenCalled();
+});
+
+it('checks that the project owner also owns the box before granting Claude its connectors', async () => {
+  prisma.user.findUnique.mockResolvedValue({ id: 'owner' });
+  prisma.instance.findUnique.mockResolvedValue(null);
+  expect(await brokerMcpFor({
+    projectId: 'p', workstreamId: 'ws', isOwner: true, ownerId: 'owner', instanceId: 'box', engine: 'claude',
+    agentCapabilities: [CHAT_CONFINED_MCP_CAPABILITY],
+  })).toBeNull();
+  expect(prisma.instance.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'box', userId: 'owner' } }));
+  expect(prisma.automation.findUnique).not.toHaveBeenCalled();
+});
+
 describe('automationOutputsOf', () => {
   it('a project that is not an automation is null', async () => {
     prisma.automation.findUnique.mockResolvedValue(null);
     expect(await automationOutputsOf('p1', 'ws1')).toBeNull();
     expect(prisma.workstream.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('reads a remote run’s output rules and shares from the home automation', async () => {
+    prisma.automation.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce(automationRow({
+      project: { slackChannelId: null, _count: { shares: 1, invites: 0 } },
+    }));
+    prisma.project.findUnique.mockResolvedValueOnce({ automationHomeProjectId: 'p1' });
+    prisma.workstream.findUnique.mockResolvedValueOnce(runChat({ projectId: 'remote' }));
+    expect(await automationOutputsOf('remote', 'ws1')).toMatchObject({ workstreamSlack: false, projectSharees: 1 });
   });
 
   it('counts pending project invites only: an accepted or declined one stays as a row (Bugbot, #1433)', async () => {

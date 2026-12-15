@@ -1,5 +1,7 @@
 import { CHAT_PROVIDER_ID } from '../providers/registry';
+import { CODEX_CHAT_PROVIDER_ID } from '../services/codexChatModel';
 import { noteSessionCreated } from '../services/sessionStartTiming';
+import { Prisma } from '@prisma/client';
 import { Router, RequestHandler } from 'express';
 import { prisma } from '../db';
 import { fixedOnCreate, resolveChatSpaceChoice } from '../services/chatSpace';
@@ -10,25 +12,29 @@ import { createRequire } from 'module';
 import fs from 'fs';
 import path from 'path';
 import { requireAuth } from '../middleware/auth';
-import { isProjectAgentConnected, projectAgentCapabilities, sendForProject } from '../services/agentRegistry';
+import { AgentTransportError, isProjectAgentConnected, projectAgentCapabilities, sendForProject } from '../services/agentRegistry';
 import { afterConversationsMoved, carriesConversations } from '../services/renameConversations';
 import { projectDirFor } from '../services/tmux';
 import { gitWorktreeRemoveLocal } from '../services/worktreeRemove';
-import { ensureAgentSessionsAndLaunch, stopAgentSessions, stopTerminalSlots, stopAgentPane, resolveAgentProvider } from '../services/agentRuntime';
+import { ensureAgentSessionsAndLaunch, stopAgentSessions, forgetCodexPaneThread, stopTerminalSlots, stopAgentPane, resolveAgentProvider, CODEX_SESSION_START_TIMEOUT_MS, CODEX_SESSION_STOP_TIMEOUT_MS, codexThreadFields } from '../services/agentRuntime';
 import { ensureProjectRepo } from '../services/gitRepo';
 import { startWorkstreamAgent } from '../services/workstreamAgent';
 import * as tmux from '../services/tmux';
 import { createChannelFor, archiveChannel } from '../slack/channels';
 import { setNotificationTarget, renameNotificationTargets } from '../slack/lts';
 import { PROVIDERS, isBackendFor, isSelectableProvider } from '../providers/registry';
-import { isModelFor } from '../services/modelChoices';
+import { isModelFor, normalizeModelChoice } from '../services/modelChoices';
 import { fireworksOfferedTo } from '../services/fireworksFlag';
+import { vercelLaunchFor, vercelOfferedTo } from '../services/vercelGateway';
+import { vercelCatalog } from '../services/vercelModels';
 import { refuseParkedBox } from '../middleware/parkedBox';
 import { refuseUnreadySetup } from '../middleware/unreadySetup';
 import { clearMilestoneTimer, moveStatus, notifyStatusChange, setStatus, updateStatusMeta } from '../services/status';
+import { renamePollerSession } from '../services/tmuxPoller';
 import type { LaunchOutcome } from '../services/agentRuntime';
 import { planSessionRenames, validateWorkstreamRename } from '../services/workstreamRename';
 import { renameSpawnWorkstream } from '../services/spawnRenames';
+import { retireSpawnsOfRemoved } from '../services/spawnRemoved';
 import { isBranchName, isNewBranchName } from '../services/repoCreate';
 import { repoFromOrigin } from '../services/prBranches';
 import { powerStateError } from '../services/boxPowerPolicy';
@@ -38,6 +44,7 @@ import { revokeChats } from '../services/chatRevoke';
 import { kindRefusal, projectKindTraits } from '../services/projectKind';
 import { isRunName } from '../services/automations/schedule';
 import { isAskChatWorkstreamName } from '../services/agentMessages';
+import { isPanelessWorkstream, isThreadChatWorkstreamName } from '../services/threadChat';
 import { recordProductEvent } from '../services/productEvents';
 import { endPreviewShares } from '../services/previewShares';
 import { endPreviewAudiences } from '../services/previewAudience';
@@ -47,6 +54,8 @@ import {
 } from '../services/workspaceWorkstreams';
 import { workstreamGuideRepos } from '../services/workspaceSetup';
 import { boolVariation } from '../services/featureFlags';
+import { isSetupOff, setupOffRefusal } from '../services/boxSetup';
+import { asyncHandler } from '../middleware/errors';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -78,7 +87,7 @@ function markOwnCheckoutLocal(worktreePath: string, branch: string, repoPath: st
   return Promise.reject(new Error('git-worktree-own.js not found'));
 }
 
-async function gitWorktreeAddLocal(
+export async function gitWorktreeAddLocal(
   projDir: string,
   worktreeName: string,
   branch: string,
@@ -90,6 +99,18 @@ async function gitWorktreeAddLocal(
   // one before branching off, unless a repository is still to be checked out.
   if (initRepo) await ensureProjectRepo(projDir);
   const worktreePath = `${projDir}/.worktrees/${worktreeName}`;
+  // Mirror the box agent's idempotent add (agent/agent.js git-worktree-add): a
+  // worktree already at the path on this branch is reused, not failed on. That
+  // is what makes a same-name retry work after the race cleanup's safe failure
+  // (keeping a tree, above), as it does on boxes; a reused tree is left
+  // unmarked, as there too. A path holding a checkout on another branch still
+  // fails, as before.
+  if (fs.existsSync(worktreePath)) {
+    try {
+      const { stdout } = await execAsync(`git -C ${shellEscape(worktreePath)} rev-parse --abbrev-ref HEAD`);
+      if (stdout.trim() === branch) return;
+    } catch { /* not a worktree: let git worktree add report it */ }
+  }
   await execAsync(
     `git -C ${shellEscape(projDir)} worktree add -b ${shellEscape(branch)} ${shellEscape(worktreePath)} ${shellEscape(baseRef)}`,
   );
@@ -150,8 +171,12 @@ export interface CreateWorkstreamInput {
    * In a multi-repo project the PR goes in its repository's worktree and the
    * other repositories branch off onto the PR's branch name; nothing is
    * adopted (services/workspaceWorkstreams.ts buildWorkstreamTree).
+   * `reviewBranch` (a review chat, routes/prs.ts prWorkstreamOwnBranch): where the PR's branch is already a local
+   * branch on the box, or a worktree has it, the review goes on a new branch of that name instead (or `-2` and on),
+   * which the row records; the person's branch is left as it was. Single-repository projects, and only with an agent
+   * that can (worktree-pr-review-branch-v1); otherwise the PR's branch, as before.
    */
-  pr?: { repo: string; number: number; sameRepo: boolean; headOid: string };
+  pr?: { repo: string; number: number; sameRepo: boolean; headOid: string; reviewBranch?: string };
   /**
    * termag's own caller (the automation scheduler, services/automations/runner.ts):
    * a kind that refuses Branch off… by hand still gets its run workstreams.
@@ -199,6 +224,23 @@ export interface CreateWorkstreamInput {
    * .mcp.json or apiKeyHelper. Only with `attended`.
    */
   readOnly?: boolean;
+  /**
+   * New session's own choices for a worktree session (browserSessionChoices):
+   * `readOnly` keeps the session's chat read-only whatever its project's trust
+   * (Workstream.chatReadOnly), and makes a fetched tree read-only on the box
+   * too; `orchestrator` is the session's own "Act as an orchestrator"
+   * (Workstream.chatOrchestrator), kept only on a session with full access.
+   * They only ever lower what the session may do: nothing here trusts a
+   * project. Without them the session follows its project, as before.
+   */
+  sessionChoices?: SessionChoices;
+}
+
+/** What New session picked for a worktree session itself (CreateWorkstreamInput.sessionChoices). */
+export interface SessionChoices {
+  readOnly: boolean;
+  /** Null: not picked, so the session follows its project's. */
+  orchestrator: boolean | null;
 }
 
 /** The agent capability for a fetch before `git-worktree-add` (agent/agent.js). */
@@ -234,6 +276,8 @@ export const CHECKOUT_NOT_LANDED =
 
 /** The agent capability git-worktree-add-pr needs (agent/git-worktree-pr.js). */
 export const WORKTREE_PR_CAPABILITY = 'worktree-pr-v1';
+/** The agent capability for git-worktree-add-pr's `reviewBranch` (agent/git-worktree-pr.js). */
+export const WORKTREE_PR_REVIEW_BRANCH_CAPABILITY = 'worktree-pr-review-branch-v1';
 const AGENT_CANNOT_CHECK_OUT_PR = "This box's agent cannot check out a pull request yet: update termag on the box and restart its agent.";
 const ORIGIN_READ_TIMEOUT_MS = 10_000;
 
@@ -289,12 +333,59 @@ export async function browserChatSpace(
 }
 
 /**
+ * A browser's `session` choices (CreateWorkstreamInput.sessionChoices), read; null
+ * when the body has none, and the session follows its project.
+ * Nothing in them can trust a project.
+ */
+export function sessionChoicesOf(body: unknown): SessionChoices | null {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const c = b.session && typeof b.session === 'object' ? b.session as Record<string, unknown> : null;
+  if (!c) return null;
+  const readOnly = c.readOnly === true;
+  return {
+    readOnly,
+    orchestrator: typeof c.orchestrator === 'boolean' ? c.orchestrator : null,
+  };
+}
+
+/**
+ * The workstream columns a session's own choices write (Workstream.chatReadOnly, chatOrchestrator). Read only is
+ * `fetched` when the box was asked never to own the tree (read only for good), else `picked`; a session without full
+ * access, Read only or under a project nobody trusts, is read-only either way. The orchestrator is kept only where the
+ * session has full access (it needs it), or will once given it: a `picked` session under a trusted project, whose
+ * ceiling the owner can lift (routes/chat.ts chatTrustFor, scope session), keeps the press for then, and
+ * sessionOrchestrates reads it as off until then. Only the chat runner's turns read it.
+ */
+export function sessionChoiceColumns(
+  choices: SessionChoices,
+  at: { full: boolean; fetchedReadOnly: boolean; projectTrusted?: boolean },
+): { chatReadOnly?: string; chatOrchestrator?: boolean } {
+  if (choices.readOnly) {
+    if (at.fetchedReadOnly) return { chatReadOnly: 'fetched' };
+    return { chatReadOnly: 'picked', ...(choices.orchestrator !== null && at.projectTrusted ? { chatOrchestrator: choices.orchestrator } : {}) };
+  }
+  if (at.fetchedReadOnly) return { chatReadOnly: 'fetched' };
+  return choices.orchestrator !== null && at.full ? { chatOrchestrator: choices.orchestrator } : {};
+}
+
+export function browserSessionChoices(body: unknown): SessionChoices | null {
+  return sessionChoicesOf(body);
+}
+
+/**
  * Whether a browser's fetch is honoured: chat-worktree-sessions-enabled for
  * the caller, read only when the body asks for a fetch it would keep.
  */
 export async function browserFetchAllowed(user: Express.User, body: unknown): Promise<boolean> {
   if (!createWorkstreamBody(body, { allowFetch: true }).fetch) return false;
   return boolVariation('chat-worktree-sessions-enabled', user, false);
+}
+
+const NAME_TAKEN = 'A workstream with that name already exists';
+
+/** Prisma's unique-constraint error, which on workstreams means two creates (or renames) raced on a name. */
+function isNameRace(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 }
 
 /**
@@ -305,7 +396,11 @@ export async function browserFetchAllowed(user: Express.User, body: unknown): Pr
 export async function createWorkstreamFor(user: Express.User, projectId: string, input: CreateWorkstreamInput): Promise<RouteResult> {
   // When the create was asked for: a New session's start timing begins here, its worktree setup inside it.
   const createStartedAt = Date.now();
-  const { name, branch, baseRef, provider, spawnId, pr, system, fetch, attended, readOnly, firstPrompt } = input;
+  const { name, branch, baseRef, provider, spawnId, pr, system, fetch, attended, firstPrompt } = input;
+  // A session's own choices are New session's, for a person (never termag's own caller, an agent spawn or a PR's checkout).
+  const choices = !system && !spawnId && !pr ? input.sessionChoices ?? null : null;
+  // Its Read only makes a fetched tree read-only on the box too, whatever the fetch said.
+  const readOnly = input.readOnly === true || choices?.readOnly === true;
   if (!name) return { status: 400, body: { error: 'name required' } };
   if (!NAME_REGEX.test(name)) {
     return { status: 400, body: { error: 'name must be alphanumeric with dashes/underscores only, at most 64 characters' } };
@@ -318,6 +413,10 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
   }
   if (!system && isAskChatWorkstreamName(name)) {
     return { status: 400, body: { error: 'ask-<id> names are reserved for ask threads' } };
+  }
+  // A thread chat's name means main's checkout (services/threadChat.ts): never a worktree's, the system's included.
+  if (isThreadChatWorkstreamName(name)) {
+    return { status: 400, body: { error: 'thread-<id> names are reserved for desktop threads' } };
   }
   const branchName = branch ?? name;
   // A PR's branch is GitHub's, and may use anything git allows: the box judges it with
@@ -334,11 +433,15 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
     where: { id: projectId, userId: user.id },
     include: {
       user: { select: { unixUsername: true } },
-      instance: { select: { hostHome: true, status: true } },
+      instance: { select: { hostHome: true, status: true, setupEnabled: true } },
     },
   });
   if (!project) return { status: 404, body: { error: 'Project not found' } };
   if (!system && !projectKindTraits(project.kind).canBranchOff) return { status: 400, body: { error: kindRefusal(project.kind, 'branch off') } };
+  // As a new project's create refuses it (routes/projects.ts): a box with termag setup off has no skill to use.
+  if (choices?.orchestrator === true && isSetupOff(project.instance)) return setupOffRefusal('Act as an orchestrator');
+  // What the session's own choices leave it: full access only where the project is already trusted, never more.
+  const sessionFull = !!choices && !choices.readOnly && project.chatTrustedAt != null;
   // What refuseParkedBox / refuseUnreadySetup check on the cookie route, for callers without it (spawns).
   const parked = project.instance ? powerStateError(project.instance.status) : null;
   if (parked) return { status: 409, body: { error: parked } };
@@ -355,7 +458,7 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
     take: 2,
   });
   if (existing.some(w => w.name === name)) {
-    return { status: 409, body: { error: 'A workstream with that name already exists' } };
+    return { status: 409, body: { error: NAME_TAKEN } };
   }
   if (existing.length > 0) {
     return { status: 409, body: { error: `branch ${branchName} is already a workstream's in this project; pick another branch` } };
@@ -366,7 +469,13 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
 
   // The workstream's name: the one asked for, or an adopted worktree's directory.
   let wsName: string = name;
+  // Its branch: the one asked for, or a review chat's own branch the box made (pr.reviewBranch), which a failed write
+  // below deletes with the worktree, as it does a branch-off's.
+  let rowBranch: string = branchName;
+  let madeBranch: string | undefined;
   let fetched = false;
+  // The box was asked never to record the tree as the project's own (Read only from a fresh fetch).
+  let fetchedReadOnly = false;
   let baseSha: string | null = null;
   // An adopted or reused worktree is not ours to remove if the row cannot be written.
   let createdWorktree = true;
@@ -404,15 +513,28 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
     if (origin && origin.toLowerCase() !== pr.repo.toLowerCase()) {
       return { status: 409, body: { error: `${project.name} is a checkout of ${origin}, not ${pr.repo}. Make a project for ${pr.repo} (or un-archive one), then try again.` } };
     }
-    let got: { adopted?: unknown; existing?: unknown };
+    const reviewBranch = pr.reviewBranch && projectAgentCapabilities(projectHost).includes(WORKTREE_PR_REVIEW_BRANCH_CAPABILITY)
+      ? pr.reviewBranch : undefined;
+    let got: { adopted?: unknown; existing?: unknown; branch?: unknown };
     try {
       got = await sendForProject(projectHost, 'git-worktree-add-pr', {
         projectDir: projDir, worktreeName: name, branch: branchName, number: pr.number, sameRepo: pr.sameRepo, headOid: pr.headOid,
+        ...(reviewBranch ? { reviewBranch } : {}),
       }, PR_CHECKOUT_TIMEOUT_MS);
     } catch (err) {
       return { status: 500, body: { error: `Could not check out the pull request: ${(err as Error).message}` } };
     }
-    if (typeof got?.adopted === 'string') {
+    if (got?.branch !== undefined) {
+      // Only ever the name asked for, or it with -<n> after it: anything else is not this request's answer.
+      const made = typeof got.branch === 'string' && reviewBranch ? got.branch : null;
+      if (!made || !(made === reviewBranch || (made.startsWith(`${reviewBranch}-`) && /^[0-9]+$/.test(made.slice(reviewBranch!.length + 1))))) {
+        return { status: 500, body: { error: 'Could not check out the pull request: the box named a branch it was not asked for' } };
+      }
+      rowBranch = made;
+      // One a retry found there (existing) isn't this request's to remove: another start may have its row.
+      if (got.existing) createdWorktree = false;
+      else madeBranch = made;
+    } else if (typeof got?.adopted === 'string') {
       if (!NAME_REGEX.test(got.adopted) || got.adopted === 'main') {
         return { status: 409, body: { error: `${branchName} is checked out in .worktrees/${got.adopted}, which cannot be a workstream name` } };
       }
@@ -421,6 +543,9 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
       // would filter the workstream as an ask chat (Devin's review).
       if (isAskChatWorkstreamName(got.adopted)) {
         return { status: 409, body: { error: `${branchName} is checked out in .worktrees/${got.adopted}, and ask-<id> names are reserved for ask threads` } };
+      }
+      if (isThreadChatWorkstreamName(got.adopted)) {
+        return { status: 409, body: { error: `${branchName} is checked out in .worktrees/${got.adopted}, and thread-<id> names are reserved for desktop threads` } };
       }
       wsName = got.adopted;
       createdWorktree = false;
@@ -450,7 +575,9 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
         // A person's Full access asks the box to leave the fetched tree as
         // theirs; their Read only asks it never to record the tree as its own
         // (readOnly, above). Both need a box that knows to.
-        const personFull = personFetch && readOnly !== true;
+        // With New session's own choices (sessionChoices), only a session with full access gets an own tree: a fetch
+        // for an untrusted project stays read-only for good, as the picker says.
+        const personFull = personFetch && readOnly !== true && (!choices || sessionFull);
         const canFetch = !!fetch && caps.includes(WORKTREE_FETCH_CAPABILITY)
           && (!personFetch || caps.includes(WORKTREE_FETCH_ATTENDED_CAPABILITY));
         if (personFetch && !canFetch) {
@@ -465,9 +592,26 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
           ...(canFetch ? { fetch: fetch.remoteBranch, ...(personFull ? { attended: true } : {}), ...(personFetch && !personFull ? { readOnly: true } : {}) } : {}),
         // With a fetch the agent spends up to 30 s on it (agent/worktree-fetch.js FETCH_TIMEOUT_MS)
         // before the add itself; the wait covers both with room to spare.
-        }, canFetch ? 90_000 : 10_000) as { fetched?: unknown; baseSha?: unknown } | undefined;
+        }, canFetch ? 90_000 : 10_000) as { fetched?: unknown; baseSha?: unknown; existing?: unknown; recovered?: unknown } | undefined;
+        // The box clears a stale registration, reuses a leftover branch, or
+        // clears a killed add's partial checkout before the add goes through
+        // (agent/git-worktree-add.js). It logs those on the box; keep them
+        // beside the request too, so a recurring recovery is visible where the
+        // workstream was created. The reply's shape is unchanged.
+        if (added && Array.isArray(added.recovered) && added.recovered.length > 0) {
+          console.log(`[WORKSTREAMS] ${project.name}/${wsName}: git worktree add recovered (${added.recovered.join(', ')})`);
+        }
         fetched = canFetch && added?.fetched === true;
         baseSha = typeof added?.baseSha === 'string' ? added.baseSha : null;
+        fetchedReadOnly = canFetch && personFetch && !personFull;
+        // The box reuses a worktree already at the path on this branch (a
+        // concurrent create's, or a second orchestrator's adoption) and says
+        // so with existing: true (agent/agent.js git-worktree-add). Such a
+        // tree is not ours to remove if the row cannot be written — deleting
+        // it would take the winner's live workstream's tree and branch out
+        // from under its sessions — as the PR path's adopted/existing
+        // handling and the workspace path's `made` list already ensure.
+        if (added?.existing === true) createdWorktree = false;
       } else if (!project.instanceId) {
         await gitWorktreeAddLocal(projDir, name, branchName, ref, initRepo);
       } else {
@@ -475,6 +619,9 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
       }
     } catch (err) {
       const message = (err as Error).message;
+      // The box's cause in words, and its errorCode (agent/git-worktree-add.js), which is all the span keeps.
+      const code = (err as { name?: unknown; code?: unknown }).name === 'AgentReplyError' ? (err as { code?: unknown }).code : undefined;
+      console.error(`[WORKSTREAMS] ${project.name}/${wsName}: git worktree add failed${typeof code === 'string' ? ` (${code})` : ''}: ${message}`);
       if (!initRepo && /invalid reference: HEAD/.test(message)) {
         return { status: 409, body: { error: CHECKOUT_NOT_LANDED } };
       }
@@ -488,25 +635,67 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
   let workstream;
   try {
     workstream = await prisma.workstream.create({
-      data: { projectId: project.id, name: wsName, branch: branchName, ...fixedOnCreate(filesSpace ? { spaceId: filesSpace.id } : input.chatSpace) },
+      data: {
+        projectId: project.id, name: wsName, branch: rowBranch, ...fixedOnCreate(filesSpace ? { spaceId: filesSpace.id } : input.chatSpace),
+        ...(choices ? sessionChoiceColumns(choices, { full: sessionFull, fetchedReadOnly, projectTrusted: project.chatTrustedAt != null }) : {}),
+      },
     });
   } catch (err) {
+    // A unique-constraint loss (the only unique on workstreams is projectId+name) is a second
+    // create of the same name that got its row in first: answer it as the pre-check above does,
+    // a 409, once the cleanup below has decided what is ours. Anything else is rethrown.
+    const failed = (): RouteResult => {
+      if (isNameRace(err)) return { status: 409, body: { error: NAME_TAKEN } };
+      throw err;
+    };
     if (workspaceMade) {
       await undoWorkstreamTree(project, workspaceMade, wsName, branchName, workspacePrRepoName ? [workspacePrRepoName] : []).catch(() => {});
-      throw err;
+      return failed();
     }
     // DB write lost a race — try to clean up the worktree + branch we just
     // created so a retry isn't blocked by the half-built state. A PR's
     // branch is not deleted: it is the PR's, and may hold the user's work.
-    if (!createdWorktree) throw err;
+    // A review chat's own branch (madeBranch) is: the box made it for this.
+    if (!createdWorktree) return failed();
+    // A unique-constraint loss is the race resolved against us: the winner's
+    // row is committed — it may have registered the reused checkout — so the
+    // tree is not ours to take, and no lookup is needed to know it.
+    if (isNameRace(err)) {
+      console.error(`[WORKSTREAMS] ${project.name}/${wsName}: the row write lost the name race; leaving its worktree alone`);
+      return failed();
+    }
+    // For any other failure, look the name up before removing: a row that
+    // exists now belongs to the request that won the race, sessions
+    // attached. An unknown (a failed lookup) counts as a winner too:
+    // leaving the tree is the safe failure — a retry reuses it
+    // (git-worktree-add is idempotent) — deleting it is the one that cost a
+    // workstream its checkout.
+    const winner = await prisma.workstream.findUnique({
+      where: { projectId_name: { projectId: project.id, name: wsName } },
+      select: { name: true },
+    }).catch(() => 'unknown' as const);
+    if (winner) {
+      console.error(`[WORKSTREAMS] ${project.name}/${wsName}: the row write failed, but the workstream exists (or could not be checked); leaving its worktree alone`);
+      return failed();
+    }
+    const dropBranch = pr ? madeBranch : branchName;
     if (isProjectAgentConnected(projectHost)) {
       await sendForProject(projectHost, 'git-worktree-remove', {
-        projectDir: projDir, worktreeName: wsName, branch: pr ? undefined : branchName, force: true,
+        projectDir: projDir, worktreeName: wsName, branch: dropBranch, force: true,
       }).catch(() => {});
     } else if (!project.instanceId) {
-      await gitWorktreeRemoveLocal(projDir, wsName, pr ? null : branchName, true).catch(() => {});
+      await gitWorktreeRemoveLocal(projDir, wsName, dropBranch ?? null, true).catch(() => {});
     }
-    throw err;
+    return failed();
+  }
+
+  // The spawn's child by id from here on (AgentSpawn.childWorkstreamId): a later workstream that takes this
+  // name isn't the spawn's. Before any launch, so every reader that matches the spawn by id finds it.
+  if (spawnId) {
+    await prisma.agentSpawn.updateMany({
+      where: { id: spawnId, userId: user.id, childProjectId: project.id, childWorkstreamId: null },
+      data: { childWorkstreamId: workstream.id },
+    }).catch(err => console.warn('[WORKSTREAMS] could not link the spawn to its workstream:', (err as Error).message));
   }
 
   recordProductEvent('workstream.created', { user: user.id, box: project.instanceId }, {
@@ -523,9 +712,10 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
         mainProvider = (await prisma.workflow.findFirst({ where: { projectId: project.id, type: 'agent', workstream: { name: 'main' } }, select: { provider: true } }))?.provider ?? null;
       } catch { /* no provider, then */ }
     }
-    if ((provider ?? mainProvider) === CHAT_PROVIDER_ID) {
+    const chatProvider = provider ?? mainProvider;
+    if (chatProvider === CHAT_PROVIDER_ID || chatProvider === CODEX_CHAT_PROVIDER_ID) {
       // The worktree (and any fetch) is made by now: that's its cloneMs, from when the create was asked for.
-      noteSessionCreated(project.id, wsName, { userId: user.id, boxId: project.instanceId, placement: 'worktree', provider: CHAT_PROVIDER_ID, boxUp: true, setupDone: true }, createStartedAt);
+      noteSessionCreated(project.id, wsName, { userId: user.id, boxId: project.instanceId, placement: 'worktree', provider: chatProvider, boxUp: true, setupDone: true }, createStartedAt);
     }
   }
 
@@ -571,10 +761,11 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
     const workflows = mainWorkflows.map(w => {
       const agentProvider = w.type === 'agent' && provider ? provider : w.provider;
       const same = w.type === 'agent' && agentProvider === w.provider;
-      return { type: w.type, provider: agentProvider, backend: same ? w.backend : null, model: same ? w.model : null };
+      // So does its effort (services/effortChoice.ts), as main's model does.
+      return { type: w.type, provider: agentProvider, backend: same ? w.backend : null, model: same ? w.model : null, effort: same ? w.effort : null };
     });
     if (provider && !workflows.some(w => w.type === 'agent')) {
-      workflows.unshift({ type: 'agent', provider, backend: null, model: null });
+      workflows.unshift({ type: 'agent', provider, backend: null, model: null, effort: null });
     }
     for (const mw of workflows) {
       await prisma.workflow.create({
@@ -585,6 +776,7 @@ export async function createWorkstreamFor(user: Express.User, projectId: string,
           provider: mw.provider,
           backend: mw.backend,
           model: mw.model,
+          effort: mw.effort,
         },
       });
 
@@ -651,8 +843,10 @@ export async function removeWorkstreamFor(
   /**
    * ownsRun: the caller finishes the automation run row itself (a launch that failed before anything ran); the removal leaves it.
    * keepBranch: leave the branch, as t3's own worktree removal does (the desktop, routes/cliLifecycle.ts).
+   * leaveSpawns: the caller retires the spawn of this workstream itself (spawnActions.ts retireSpawn); else its
+   * spawns retire with it (services/spawnRemoved.ts).
    */
-  opts: { force: boolean; ownsRun?: boolean; keepBranch?: boolean },
+  opts: { force: boolean; ownsRun?: boolean; keepBranch?: boolean; leaveSpawns?: boolean },
 ): Promise<RouteResult> {
   const { force } = opts;
 
@@ -675,6 +869,12 @@ export async function removeWorkstreamFor(
   if (workstream.name === 'main') {
     return { status: 400, body: { error: 'Cannot delete the main workstream' } };
   }
+  // A Restart's continuation runs in this session's checkout: removing it would take that checkout away.
+  const continued = await prisma.workstream.count({ where: { handoffFromWorkstreamId: workstreamId, archived: false } });
+  if (continued > 0) {
+    // Remove, not archive: hiding it from Files keeps it, and it still runs here (Devin, #2339).
+    return { status: 409, body: { error: 'A session that continues this one runs in its checkout; remove that one first', code: 'has-continuation' }, transient: true };
+  }
 
   const { project } = workstream;
   const username = project.user.unixUsername;
@@ -690,7 +890,8 @@ export async function removeWorkstreamFor(
     project.id,
     [{ id: workstream.id, name: workstream.name }],
   );
-  if (blocked) return { status: 409, body: { error: blocked } };
+  // A turn that would not stop may end on its own: the removal is worth asking for again (runRetire.ts).
+  if (blocked) return { status: 409, body: { error: blocked }, transient: true };
 
   // Stop tmux sessions for any agent workflows attached to this workstream
   // before tearing down the worktree. Data workflows: kill their pair too.
@@ -731,15 +932,17 @@ export async function removeWorkstreamFor(
   // best-effort cleanup, surfacing any failure as a non-fatal warning.
   let branchDeleteWarning: string | null = null;
   // An ask's chat has no worktree, and its `ask` branch is the clone's, not
-  // the project's (services/askChat.ts): there is nothing in git to remove.
-  if (!workstream.askThread && isWorkspace(project)) {
+  // the project's (services/askChat.ts); a thread chat runs in main's checkout
+  // on main's branch (services/threadChat.ts): there is nothing in git to remove.
+  const ownTree = !isPanelessWorkstream(workstream);
+  if (ownTree && isWorkspace(project)) {
     if (!isProjectAgentConnected(projectHost)) return { status: 503, body: { error: 'Box agent is not connected' } };
     if (!projectAgentCapabilities(projectHost).includes(WORKSPACE_CLONE_CAPABILITY)) return { status: 409, body: { error: WORKSPACE_UNSUPPORTED } };
     const repos = await prisma.projectRepo.findMany({ where: { projectId: project.id }, orderBy: { position: 'asc' } });
     const removed = await removeWorkstreamTree(project, repos, workstream, { force, keepBranch: opts.keepBranch });
-    if (!removed.ok) return { status: removed.status, body: { error: removed.error } };
+    if (!removed.ok) return { status: removed.status, body: { error: removed.error }, transient: removed.transient };
     branchDeleteWarning = removed.warnings.length > 0 ? removed.warnings.join('; ') : null;
-  } else if (!workstream.askThread) try {
+  } else if (ownTree) try {
     if (isProjectAgentConnected(projectHost)) {
       const result = await sendForProject(projectHost, 'git-worktree-remove', {
         projectDir: projDir,
@@ -756,7 +959,9 @@ export async function removeWorkstreamFor(
       return { status: 503, body: { error: 'Box agent is not connected' } };
     }
   } catch (err) {
-    return { status: 409, body: { error: `git worktree remove failed: ${(err as Error).message}` } };
+    // An agent that timed out or dropped mid-removal may still have removed it: the next attempt settles that, so the
+    // failure doesn't count against the worktree the way git's own refusal of it does (runRetire.ts MAX_RETIRE_FAILURES).
+    return { status: 409, body: { error: `git worktree remove failed: ${(err as Error).message}` }, transient: err instanceof AgentTransportError };
   }
 
   // A live automation run in this workstream ends here: the chat was
@@ -790,6 +995,16 @@ export async function removeWorkstreamFor(
 
   // Cascade-deletes attached workflows via the schema FK.
   await prisma.workstream.delete({ where: { id: workstream.id } });
+  // Only now, with the removal through: a Codex pane's thread record goes with it.
+  for (const wf of workstream.workflows) {
+    if (wf.type !== 'agent') continue;
+    await forgetCodexPaneThread({
+      userId: project.userId, unixUsername: username, projectName: project.name,
+      provider: resolveAgentProvider(wf.provider, null), instanceId: project.instanceId, workstream: workstream.name,
+    });
+  }
+  // A spawned session removed by hand retires its spawn, which would otherwise stay listed under its parent.
+  if (!opts.leaveSpawns) await retireSpawnsOfRemoved(project.userId, project.id, { id: workstream.id, name: workstream.name });
   // The worktree is gone, so retire its channel (best effort, non-blocking).
   if (workstream.slackChannelId) archiveChannel(workstream.slackChannelId).catch(() => {});
   return { status: 200, body: { ok: true, branchDeleteWarning } };
@@ -814,12 +1029,14 @@ export function workstreamsRouter(): Router {
   };
 
   // POST /api/projects/:projectId/workstreams — create a new workstream
-  // Body: { name, branch?, baseRef?, fetch?: { remoteBranch, fullAccess? } } (createWorkstreamBody, createWorkstreamFor)
+  // Body: { name, branch?, baseRef?, fetch?: { remoteBranch, fullAccess? }, session?: { readOnly?, orchestrator? } }
+  // (createWorkstreamBody, browserSessionChoices, createWorkstreamFor)
   const create: RequestHandler = async (req, res) => {
     const allowFetch = await browserFetchAllowed(req.user!, req.body);
     const chatSpace = await browserChatSpace(req.user!, req.body);
+    const sessionChoices = browserSessionChoices(req.body);
     sendResult(res, await createWorkstreamFor(req.user!, req.params.projectId, {
-      ...createWorkstreamBody(req.body, { allowFetch }), ...(chatSpace ? { chatSpace } : {}),
+      ...createWorkstreamBody(req.body, { allowFetch }), ...(chatSpace ? { chatSpace } : {}), ...(sessionChoices ? { sessionChoices } : {}),
       ...((req.body as { newSession?: unknown } | undefined)?.newSession === true ? { newSession: true } : {}),
     }));
   };
@@ -875,6 +1092,14 @@ export function workstreamsRouter(): Router {
     }
     if (workstream.askThread) {
       res.status(400).json({ error: 'An ask\'s conversation keeps the name of its thread' }); return;
+    }
+    // Its name is its thread's (services/threadChat.ts), and it has no worktree to move; its title renames as any chat's.
+    if (isThreadChatWorkstreamName(workstream.name)) {
+      res.status(400).json({ error: 'A desktop thread\'s session keeps the name of its thread' }); return;
+    }
+    // A Restart's continuation has no worktree or pane to move: it runs in its source's checkout (Bugbot, #2339).
+    if (workstream.handoffFromWorkstreamId) {
+      res.status(400).json({ error: 'A session continued from a handoff keeps its name; rename its title instead' }); return;
     }
     const v = validateWorkstreamRename(workstream.name, (req.body ?? {}).name);
     if (!v.ok) { res.status(400).json({ error: v.error }); return; }
@@ -969,7 +1194,7 @@ export function workstreamsRouter(): Router {
     }
 
     // The spawn rows that name it: child, parent, foster, orphan home.
-    await renameSpawnWorkstream({ id: project.userId, unixUsername: username }, project, from, to);
+    await renameSpawnWorkstream({ id: project.userId, unixUsername: username }, project, from, to, { since: workstream.createdAt });
 
     // 3. The tmux sessions.
     const plan = planSessionRenames(username, project.name, from, to, workstream.workflows.map(w => w.type));
@@ -987,13 +1212,17 @@ export function workstreamsRouter(): Router {
         if (connected) {
           // The agent's tmux-rename-session wraps `from` with `=` itself (an
           // exact match), so `from` goes as the plain name here.
-          const r2 = await sendForProject(projectHost, 'tmux-rename-session', { from: r.from, to: r.to });
+          // The checkouts too: a Codex pane's thread record stays bound to its
+          // worktree across the move (agent/codex-pane-threads.js); an older
+          // agent ignores them.
+          const r2 = await sendForProject(projectHost, 'tmux-rename-session', { from: r.from, to: r.to, fromDir: projectDirFor(project, from), toDir: projectDirFor(project, to) });
           outcome = r2?.renamed === false ? 'absent' : 'renamed';
         } else if (!(await tmux.hasSession(r.from))) {
           outcome = 'absent';
         } else {
           await tmux.renameSession(r.from, r.to);
           outcome = 'renamed';
+          renamePollerSession(r.from, r.to, username, r.role === 'agent' ? workstream.id : undefined); // its Cursor estimate follows (tmuxPoller.ts)
         }
       } catch (err) {
         console.warn(`[WORKSTREAMS] rename: tmux rename ${r.from} → ${r.to} failed: ${(err as Error).message}`);
@@ -1004,7 +1233,7 @@ export function workstreamsRouter(): Router {
         // before the status entry moves, or a post in between would recreate
         // the old key as a ghost. Stopped only now, after tmux agreed to the
         // rename, so a refused rename leaves the old bridge serving the pane.
-        await sendForProject(projectHost, 'codex-session-stop', { sessionName: r.from }).catch(() => {});
+        await sendForProject(projectHost, 'codex-session-stop', { sessionName: r.from }, CODEX_SESSION_STOP_TIMEOUT_MS).catch(() => {});
       }
       if (outcome === 'renamed') {
         moveStatus(r.from, r.to, project.instanceId);
@@ -1020,8 +1249,8 @@ export function workstreamsRouter(): Router {
     // 4. Bridge-backed providers (Codex) bake the session name into the
     // bridge's argv, so the renamed pane needs a fresh bridge under the new
     // name (the old one was stopped above). Its start takes the pane over
-    // (C-c, clear, relaunch), so Codex restarts; plain-pane providers keep
-    // running. Started directly rather than via ensureAgentSessionsAndLaunch,
+    // (C-c, clear, relaunch), so Codex restarts on the same thread; plain-pane
+    // providers keep running. Started directly rather than via ensureAgentSessionsAndLaunch,
     // whose probe would see Codex in the foreground and skip the launch.
     if (connected && needsBridge && agentOutcome === 'renamed') {
       await sendForProject(projectHost, 'codex-session-start', {
@@ -1029,7 +1258,11 @@ export function workstreamsRouter(): Router {
         cwd: projectDirFor(project, to),
         project: project.name,
         workstream: to,
-      }).catch(e => console.error('[WORKSTREAMS] rename: bridge relaunch failed:', (e as Error).message));
+        // The same conversation: the box's record of the pane's thread followed
+        // the tmux rename (agent/codex-pane.js). An older agent starts fresh,
+        // and so does every pane with codex-pane-thread-resume-enabled off.
+        ...(await codexThreadFields(project.userId, project.instanceId, workstream.id)),
+      }, CODEX_SESSION_START_TIMEOUT_MS).catch(e => console.error('[WORKSTREAMS] rename: bridge relaunch failed:', (e as Error).message));
     }
 
     const updated = await prisma.workstream.findUnique({ where: { id: workstream.id } });
@@ -1065,15 +1298,21 @@ export function workstreamsRouter(): Router {
       res.status(400).json({ error: `${PROVIDERS[requested].displayName} cannot run on that model backend` }); return;
     }
     const rawModel = (req.body ?? {}).model;
-    const model: string | null = rawModel == null || rawModel === '' ? null : rawModel;
+    let model: string | null = rawModel == null || rawModel === '' ? null : rawModel;
     // Fireworks only while the viewer is offered it, with or without a model named (the flag's default).
+    if (backend === 'vercel' && !await vercelOfferedTo(req.user!)) {
+      res.status(403).json({ error: 'Vercel AI Gateway is off for you.' }); return;
+    }
     const fireworks = backend === 'fireworks' ? await fireworksOfferedTo(req.user!) : null;
     if (backend === 'fireworks' && !fireworks) {
       res.status(400).json({ error: 'Fireworks models are not on for you' }); return;
     }
-    if (model !== null && (typeof model !== 'string' || !isModelFor(requested, backend, model, fireworks))) {
+    const vercel = backend === 'vercel' && model !== null ? await vercelCatalog() : [];
+    if (model !== null && (typeof model !== 'string' || !isModelFor(requested, backend, model, fireworks, process.env, vercel))) {
       res.status(400).json({ error: `That model is not offered for ${PROVIDERS[requested].displayName} on this backend` }); return;
     }
+    // Store the id Termag sends: Auto's canonical resource id is `auto`.
+    model = normalizeModelChoice(backend, model);
     const workstream = await prisma.workstream.findFirst({
       where: { id: req.params.id, projectId: req.params.projectId },
       include: {
@@ -1089,6 +1328,11 @@ export function workstreamsRouter(): Router {
     if (!workstream || workstream.project.userId !== req.user!.id) {
       res.status(404).json({ error: 'Workstream not found' }); return;
     }
+    // A Restart's continuation has no pane of its own: an agent switch would make one, and a worktree under its
+    // name beside the checkout it shares. It picks its agent or model per message, as any chat (Bugbot, #2339).
+    if (workstream.handoffFromWorkstreamId) {
+      res.status(400).json({ error: 'A session continued from a handoff picks its agent or model in its composer' }); return;
+    }
     const { project } = workstream;
     if (!projectKindTraits(project.kind).canSwitchAgent) {
       res.status(400).json({ error: project.kind === 'metaterm' ? 'MetaTerm always runs Claude' : kindRefusal(project.kind, 'switch agents: its runs are Claude in the chat runner') }); return;
@@ -1096,6 +1340,14 @@ export function workstreamsRouter(): Router {
     // Fireworks reaches an agent only through a box's delivered credentials (services/credentialDelivery.ts).
     if (backend === 'fireworks' && !project.instanceId) {
       res.status(400).json({ error: 'Fireworks models run only on a box' }); return;
+    }
+    const projectHost = { userId: project.userId, instanceId: project.instanceId };
+    if (backend === 'vercel') {
+      if (project.instanceId && !isProjectAgentConnected(projectHost)) {
+        res.status(503).json({ error: 'Box agent is not connected' }); return;
+      }
+      const check = await vercelLaunchFor(project.userId, project.instanceId, projectAgentCapabilities(projectHost), model);
+      if (!check.ok) { res.status(check.status).json(check.body); return; }
     }
     const wf = workstream.workflows.find(w => w.type === 'agent');
     if (!wf) {
@@ -1135,7 +1387,6 @@ export function workstreamsRouter(): Router {
       res.json({ ok: true, provider: requested, backend, model, changed: false }); return;
     }
 
-    const projectHost = { userId: project.userId, instanceId: project.instanceId };
     if (project.instanceId && !isProjectAgentConnected(projectHost)) {
       res.status(503).json({ error: 'Box agent is not connected' }); return;
     }
@@ -1196,12 +1447,12 @@ export function workstreamsRouter(): Router {
     sendResult(res, await removeWorkstreamFor(req.user!, req.params.projectId, req.params.id, { force }));
   };
 
-  router.get('/projects/:projectId/workstreams', requireAuth, list);
-  router.post('/projects/:projectId/workstreams', requireAuth, refuseParkedBox('projectId'), refuseUnreadySetup('projectId'), create);
-  router.delete('/projects/:projectId/workstreams/:id', requireAuth, refuseParkedBox('projectId'), remove);
-  router.post('/projects/:projectId/workstreams/:id/rename', requireAuth, refuseParkedBox('projectId'), renameWorkstream);
-  router.post('/projects/:projectId/workstreams/:id/explorer-archive', requireAuth, explorerArchive);
-  router.post('/projects/:projectId/workstreams/:id/agent', requireAuth, refuseParkedBox('projectId'), refuseUnreadySetup('projectId'), switchAgent);
+  router.get('/projects/:projectId/workstreams', requireAuth, asyncHandler(list));
+  router.post('/projects/:projectId/workstreams', requireAuth, refuseParkedBox('projectId'), refuseUnreadySetup('projectId'), asyncHandler(create));
+  router.delete('/projects/:projectId/workstreams/:id', requireAuth, refuseParkedBox('projectId'), asyncHandler(remove));
+  router.post('/projects/:projectId/workstreams/:id/rename', requireAuth, refuseParkedBox('projectId'), asyncHandler(renameWorkstream));
+  router.post('/projects/:projectId/workstreams/:id/explorer-archive', requireAuth, asyncHandler(explorerArchive));
+  router.post('/projects/:projectId/workstreams/:id/agent', requireAuth, refuseParkedBox('projectId'), refuseUnreadySetup('projectId'), asyncHandler(switchAgent));
 
   return router;
 }

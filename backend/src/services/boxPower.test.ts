@@ -21,6 +21,7 @@ const matches = (row: Record<string, any>, where: Record<string, any>): boolean 
 });
 vi.mock('../db', () => ({
   prisma: {
+    user: { findUnique: async ({ where }: any) => (where.id === 'offboarded' ? { suspendedAt: new Date() } : { suspendedAt: null }) },
     instance: {
       updateMany: async ({ where, data }: any) => {
         let count = 0;
@@ -32,6 +33,16 @@ vi.mock('../db', () => ({
       findUnique: async ({ where }: any) => (rows.has(where.id) ? { ...rows.get(where.id) } : null),
       count: async ({ where }: any) => [...rows.values()].filter(r => matches(r, where)).length,
     },
+  },
+}));
+// box-stop-usage-scan-enabled, as the flag source serves it: on unless a test turns it off, or holds it (a read that hangs).
+const stopScanFlag = vi.hoisted(() => ({ on: true, hang: false, reads: [] as Array<{ key: string; context: any }> }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
+  boolVariationForContext: async (key: string, context: any, fallback: boolean) => {
+    if (key !== 'box-stop-usage-scan-enabled') return fallback;
+    stopScanFlag.reads.push({ key, context });
+    if (stopScanFlag.hang) return new Promise<boolean>(() => {});
+    return stopScanFlag.on;
   },
 }));
 
@@ -69,8 +80,21 @@ vi.mock('@aws-sdk/client-ec2', () => {
   };
 });
 const dropped: string[] = [];
+// The agents connected now, for the pre-stop scan (services/boxStopScan.ts); none unless a test connects one.
+const connected = vi.hoisted(() => ({ agents: [] as Array<{ userId: string; unixUsername: string; instanceId: string | null }> }));
 vi.mock('./agentRegistry', () => ({
   dropInstanceAgent: (id: string, reason: string) => { dropped.push(`${id}: ${reason}`); return true; },
+  getConnectedAgents: () => connected.agents,
+}));
+// The sampler's run, recorded in EC2's call list so a test can see it came before the stop.
+const scans = vi.hoisted(() => ({ users: [] as string[], statusAtScan: [] as unknown[], hang: false, gate: null as Promise<void> | null }));
+vi.mock('./tokenUsageSampler', () => ({
+  runUserScan: (userId: string) => {
+    scans.users.push(userId);
+    scans.statusAtScan.push(rows.get('inst_1')?.status);
+    ec2.sent.push(`scan(${userId})`);
+    return scans.hang ? new Promise<void>(() => {}) : scans.gate ?? Promise.resolve();
+  },
 }));
 vi.mock('./boxProvisioner', () => ({
   getBoxConfig: () => ({ region: 'us-east-2' }),
@@ -117,6 +141,9 @@ beforeEach(() => {
   events.length = 0;
   Object.assign(ec2, { state: 'running', reason: undefined, refuse: null, refuseHibernate: null, sent: [] });
   Object.assign(fallback, { calls: [], startsOn: null });
+  connected.agents = [];
+  Object.assign(scans, { users: [], statusAtScan: [], hang: false, gate: null });
+  Object.assign(stopScanFlag, { on: true, hang: false, reads: [] });
   delete process.env.BOX_STOP_TIMEOUT_SECONDS;
   delete process.env.BOX_START_TIMEOUT_SECONDS;
   delete process.env.BOX_HIBERNATION_REFRESH_DAYS;
@@ -129,6 +156,15 @@ describe('requestPower', () => {
     expect(statusOf()).toBe('stopping');
     expect(rows.get('inst_1')!.provisioningError).toBe(null);
     expect(ec2.sent).toEqual(['StopInstances']);
+  });
+
+  it("refuses to start an offboarded owner's box, and still lets it stop", async () => {
+    const stopped = { ...seed('stopped'), userId: 'offboarded' };
+    await expect(requestPower(stopped, 'start')).rejects.toBeInstanceOf(PowerRequestConflict);
+    expect(statusOf()).toBe('stopped');
+    expect(ec2.sent).toEqual([]);
+    const ready = { ...seed('ready'), userId: 'offboarded' };
+    await expect(requestPower(ready, 'stop')).resolves.toBe('stopping');
   });
 
   it('refuses to start a quarantined box, whoever asks, and leaves the row and EC2 alone', async () => {
@@ -298,6 +334,149 @@ describe('requestPower', () => {
     await expect(requestPower(stale, 'stop')).rejects.toBeInstanceOf(PowerRequestConflict);
     expect(statusOf()).toBe('terminated');
     expect(ec2.sent).toEqual([]);
+  });
+});
+
+describe('requestPower: the last token-usage scan before a stop', () => {
+  const own = () => { connected.agents = [{ userId: 'u1', unixUsername: 'zane', instanceId: 'inst_1' }]; };
+
+  it("scans a connected box exactly once, as its owner's, before asking EC2 to stop it", async () => {
+    own();
+    const box = seed('ready');
+    await expect(requestPower(box, 'stop', { byOwner: true })).resolves.toBe('stopping');
+    expect(scans.users).toEqual(['u1']);
+    expect(ec2.sent).toEqual(['scan(u1)', 'StopInstances']);
+  });
+
+  it('scans before a hibernate, and before any stop whose caller did not scan already', async () => {
+    own();
+    await requestPower(seed('ready'), 'hibernate');
+    expect(ec2.sent).toEqual(['scan(u1)', 'StopInstances(Hibernate)']);
+    rows.clear(); ec2.sent = [];
+    await requestPower(seed('ready', { lastActivityAt: null }), 'stop', { expectLastActivityAt: null, sleepBy: 'idle' });
+    expect(ec2.sent).toEqual(['scan(u1)', 'StopInstances']);
+  });
+
+  it('scans while the box is still ready, so its activity counts and the sweep leaves it alone', async () => {
+    own();
+    await requestPower(seed('ready'), 'stop');
+    expect(scans.statusAtScan).toEqual(['ready']);
+    expect(statusOf()).toBe('stopping');
+  });
+
+  it("an idle park: activity during the scan turns the park into a conflict, and EC2 is never asked (Devin on #2590)", async () => {
+    own();
+    let release!: () => void;
+    scans.gate = new Promise<void>(r => { release = r; });
+    const box = seed('ready', { lastActivityAt: new Date(0) });
+    const pending = requestPower(box, 'stop', { expectLastActivityAt: new Date(0), sleepBy: 'idle' });
+    await vi.waitFor(() => expect(scans.users).toEqual(['u1']));
+    // The owner comes back to an open terminal: noteBoxActivity writes the clock of a ready box.
+    rows.get('inst_1')!.lastActivityAt = new Date(5_000);
+    release();
+    await expect(pending).rejects.toBeInstanceOf(PowerRequestConflict);
+    expect(statusOf()).toBe('ready');
+    expect(ec2.sent).toEqual(['scan(u1)']);
+  });
+
+  it('a power sweep past the stop timeout, mid-scan, leaves the box alone; the stop clock starts at the write (Devin on #2590)', async () => {
+    own();
+    process.env.BOX_STOP_TIMEOUT_SECONDS = '10';
+    let release!: () => void;
+    scans.gate = new Promise<void>(r => { release = r; });
+    const t0 = Date.now();
+    const pending = requestPower(seed('ready'), 'stop');
+    await vi.waitFor(() => expect(scans.users).toEqual(['u1']));
+    await sweepPowerStates(t0 + 15_000);
+    expect(statusOf()).toBe('ready');
+    expect(rows.get('inst_1')!.provisioningError).toBe(null);
+    release();
+    await expect(pending).resolves.toBe('stopping');
+    expect(ec2.sent.filter(c => c !== 'DescribeInstances')).toEqual(['scan(u1)', 'StopInstances']);
+    // A sweep just after the stop was sent doesn't count the scan's time against it.
+    await sweepPowerStates(Date.now() + 1_000);
+    expect(statusOf()).toBe('stopping');
+  });
+
+  it("a resize's own stop isn't scanned: its cloud-session check came first, and the box is back within minutes", async () => {
+    own();
+    await requestPower(seed('ready'), 'stop', { forResize: true, sleepBy: 'resize' });
+    expect(scans.users).toEqual([]);
+    expect(ec2.sent).toEqual(['StopInstances']);
+  });
+
+  it("an idle park that ran the scan in its own recheck isn't scanned twice", async () => {
+    own();
+    await requestPower(seed('ready'), 'stop', { sleepBy: 'idle', stopScanDone: true });
+    expect(scans.users).toEqual([]);
+    expect(ec2.sent).toEqual(['StopInstances']);
+  });
+
+  it('stops a box whose agent never answers once the scan times out, and logs the timeout', async () => {
+    own();
+    scans.hang = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      const pending = requestPower(seed('ready'), 'stop');
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(ec2.sent).toEqual(['scan(u1)']);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(pending).resolves.toBe('stopping');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(ec2.sent).toEqual(['scan(u1)', 'StopInstances']);
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/box-1: pre-stop scan timed out after 30s; stopping anyway/);
+    warn.mockRestore();
+  });
+
+  it('goes straight to the stop for a box whose agent is not connected', async () => {
+    // Another of the owner's boxes is connected; this one is not, so nothing is scanned.
+    connected.agents = [{ userId: 'u1', unixUsername: 'zane', instanceId: 'inst_other' }];
+    await requestPower(seed('ready'), 'stop');
+    expect(scans.users).toEqual([]);
+    expect(stopScanFlag.reads).toEqual([]);
+    expect(ec2.sent).toEqual(['StopInstances']);
+  });
+
+  it("never scans for anyone but the box's owner", async () => {
+    connected.agents = [{ userId: 'u2', unixUsername: 'yara', instanceId: 'inst_1' }];
+    await requestPower(seed('ready'), 'stop');
+    expect(scans.users).toEqual([]);
+    expect(ec2.sent).toEqual(['StopInstances']);
+  });
+
+  it('off, box-stop-usage-scan-enabled leaves a stop as it was; the flag is read by the owner and box keys, no lookup', async () => {
+    own();
+    stopScanFlag.on = false;
+    await requestPower(seed('ready'), 'stop');
+    expect(scans.users).toEqual([]);
+    expect(ec2.sent).toEqual(['StopInstances']);
+    expect(stopScanFlag.reads).toEqual([{ key: 'box-stop-usage-scan-enabled', context: { kind: 'multi', key: 'u1:inst_1', user: 'u1', box: 'inst_1' } }]);
+  });
+
+  it('a flag read that hangs still lets the stop go at the deadline, and starts no scan after it (Devin on #2590)', async () => {
+    own();
+    stopScanFlag.hang = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      const pending = requestPower(seed('ready'), 'stop');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(pending).resolves.toBe('stopping');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(ec2.sent).toEqual(['StopInstances']);
+    expect(scans.users).toEqual([]);
+    warn.mockRestore();
+  });
+
+  it('a start never scans', async () => {
+    own();
+    await requestPower(seed('stopped'), 'start', { markInUse: true });
+    expect(scans.users).toEqual([]);
   });
 });
 

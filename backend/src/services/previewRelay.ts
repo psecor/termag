@@ -7,11 +7,17 @@
  *
  * - **One pool per viewer session (SR7).** Each session gets its own
  *   keep-alive http.Agent (16 connections, a free one dropped a second before
- *   the app's own Keep-Alive timeout, else after 30 s idle) whose
+ *   the app's own Keep-Alive timeout, or after 4 s when its answer named
+ *   none) whose
  *   createConnection opens a tunnel, so a tunnel opens once per kept-alive
  *   connection rather than once per request, and no two viewers' requests
  *   ever share a connection to the app: a request-smuggling desync in a dev
  *   server can't hand one viewer another's response.
+ * - **A closed kept-alive connection** a GET or HEAD was sent on is tried
+ *   once more (Node's `reusedSocket`), after the pool's free connections are
+ *   dropped, so on a fresh tunnel unless the pool is full: the app may hang up
+ *   on one the pool still held. Nothing else is sent twice, nothing is tried
+ *   again on a closed or retired pool, and a closed pool dials no tunnel.
  * - **WebSockets** (HMR) each get a tunnel of their own, counted against the
  *   same per-owner cap, and are terminated on both sides so a revoke can close
  *   them with 1008. Every open one is in a per-session registry.
@@ -30,10 +36,36 @@ import {
   PREVIEW_BODY_LIMIT, previewRequestHeaders, previewResponseHeaders, type RelayTarget,
 } from './previewHostRules';
 import { sendPage, type PreviewPageKind } from '../previewPages';
-import { answered, bytesRelayed, refused, tunnelClosed, tunnelOpened } from './previewLinkTelemetry';
+import { answered, bytesRelayed, refused, retriedRequest, tunnelClosed, tunnelOpened } from './previewLinkTelemetry';
 
 export const POOL_MAX_SOCKETS = 16;
 export const POOL_IDLE_MS = 30_000;
+/**
+ * How long a free connection is kept when the app's answer named no `Keep-Alive: timeout=`: a second under
+ * Node's default keepAliveTimeout (5 s), the one most dev servers keep. A dev server's proxy that copies its
+ * upstream's `Connection` header drops the hint, though the server still hangs up after its own timeout.
+ * An answer that names one keeps Node's rule: a second under the hint, at most the pool's idle time.
+ */
+export const POOL_FREE_MS = 4_000;
+/** Methods the relay may send again when the kept-alive connection it used turns out closed (RFC 9110 9.2.2). */
+const RETRY_METHODS = new Set(['GET', 'HEAD']);
+/** Headers some frameworks read as the request's real method: a GET that carries one isn't sent twice. */
+const METHOD_OVERRIDES = ['x-http-method-override', 'x-http-method', 'x-method-override'];
+
+/** Whether a request may be sent again on another connection: an idempotent method, no body, no method override. */
+export function retryableRequest(method: string | undefined, headers: http.IncomingHttpHeaders): boolean {
+  if (!RETRY_METHODS.has(method ?? '')) return false;
+  const length = headers['content-length'];
+  if (length !== undefined && length !== '0') return false;
+  if (headers['transfer-encoding'] !== undefined) return false;
+  return !METHOD_OVERRIDES.some(h => headers[h] !== undefined);
+}
+
+/** Whether the app's answer named a Keep-Alive timeout, which Node's agent then keeps to (`keepSocketAlive`). */
+function namesKeepAliveTimeout(socket: Duplex): boolean {
+  const res = (socket as unknown as { _httpMessage?: { res?: IncomingMessage } })._httpMessage?.res;
+  return /^timeout=\d+/.test(String(res?.headers['keep-alive'] ?? ''));
+}
 /** The largest WebSocket message either side may send: HMR's are small, a dev tool's can be a few MB. */
 export const PREVIEW_WS_MAX_PAYLOAD = 32 * 1024 * 1024;
 /** The close code for a socket whose session was revoked or no longer holds (A3). */
@@ -74,6 +106,26 @@ interface Pool {
   lastUsed: number;
   /** Replaced by a pool for a new target: closes once its last request is done. */
   retired?: boolean;
+  /** Its agent is destroyed (session ended, idle, retired and done): no request may open a tunnel on it again. */
+  closed?: boolean;
+  /** One per viewer request not yet answered, queued for a connection or not: closing the pool calls each. */
+  cancels: Set<() => void>;
+}
+
+/** Drop an agent's free connections: when one turns out closed, the app has likely hung up on its idle siblings too. */
+function dropFreeSockets(agent: http.Agent): void {
+  for (const list of Object.values(agent.freeSockets)) for (const s of [...(list ?? [])]) s.destroy();
+}
+
+/**
+ * Close a pool: its requests, connections and tunnels end, and a request failing because of it isn't sent
+ * again. Each viewer request is answered here, because `agent.destroy()` leaves those queued for a
+ * connection waiting, and a request destroyed before it has a socket emits nothing.
+ */
+function closePool(p: Pool): void {
+  p.closed = true;
+  for (const cancel of [...p.cancels]) cancel();
+  p.agent.destroy();
 }
 
 function targetKey(ctx: RelayContext): string {
@@ -151,7 +203,7 @@ export class PreviewRelay {
     if (existing) {
       this.pools.delete(ctx.sessionIdHash);
       existing.retired = true;
-      if (existing.inflight === 0) existing.agent.destroy();
+      if (existing.inflight === 0) closePool(existing);
       else {
         const set = this.retired.get(ctx.sessionIdHash) ?? new Set<Pool>();
         set.add(existing);
@@ -160,12 +212,29 @@ export class PreviewRelay {
     }
     // `timeout` lets Node apply the app's `Keep-Alive: timeout=` hint: a free connection is dropped a second
     // before the app would hang up on it (Node ignores the hint on an agent without one), and else after
-    // the pool's idle time. It never cuts a request in flight.
+    // the pool's idle time. An answer with no hint gets POOL_FREE_MS instead (keepSocketAlive below). It
+    // never cuts a request in flight: Node's agent only destroys a free socket on its timeout.
     const agent = new http.Agent({ keepAlive: true, maxSockets: this.maxSockets, maxFreeSockets: this.maxSockets, timeout: this.idleMs });
-    (agent as unknown as { createConnection: unknown }).createConnection = (_opts: unknown, cb: (err: Error | null, s?: Duplex) => void) => {
-      this.open(ctx).then(s => cb(null, s), err => cb(err as Error));
+    // @types/node says void; Node returns whether the socket may be kept (lib/_http_agent.js).
+    type KeepSocketAlive = (socket: Duplex & { setTimeout(ms: number): unknown }) => boolean;
+    const keepSocketAlive = (agent.keepSocketAlive as unknown as KeepSocketAlive).bind(agent);
+    const keep: KeepSocketAlive = (socket) => {
+      const kept = keepSocketAlive(socket);
+      if (kept && !namesKeepAliveTimeout(socket)) socket.setTimeout(Math.min(this.idleMs, POOL_FREE_MS));
+      return kept;
     };
-    const pool: Pool = { agent, linkId: ctx.linkId, sessionIdHash: ctx.sessionIdHash, target, inflight: 0, lastUsed: this.now() };
+    (agent as unknown as { keepSocketAlive: KeepSocketAlive }).keepSocketAlive = keep;
+    const pool: Pool = { agent, linkId: ctx.linkId, sessionIdHash: ctx.sessionIdHash, target, inflight: 0, lastUsed: this.now(), cancels: new Set() };
+    // A closed pool dials nothing and hands out nothing: destroying an agent leaves its queued requests, which
+    // Node gives a new connection as the destroyed ones close, and a tunnel still opening when the session ends.
+    const closedError = () => new TunnelError(503, 'pool_closed', 'The preview session ended');
+    (agent as unknown as { createConnection: unknown }).createConnection = (_opts: unknown, cb: (err: Error | null, s?: Duplex) => void) => {
+      if (pool.closed) { cb(closedError()); return; }
+      this.open(ctx).then(
+        (s) => { if (pool.closed) { s.destroy(); cb(closedError()); } else cb(null, s); },
+        err => cb(err as Error),
+      );
+    };
     this.pools.set(ctx.sessionIdHash, pool);
     return pool;
   }
@@ -174,7 +243,7 @@ export class PreviewRelay {
   dropIdle(): void {
     const cutoff = this.now() - this.idleMs;
     for (const [id, p] of this.pools) {
-      if (p.inflight === 0 && p.lastUsed <= cutoff) { p.agent.destroy(); this.pools.delete(id); }
+      if (p.inflight === 0 && p.lastUsed <= cutoff) { closePool(p); this.pools.delete(id); }
     }
   }
 
@@ -186,7 +255,7 @@ export class PreviewRelay {
   }
 
   private closeRetired(pool: Pool): void {
-    pool.agent.destroy();
+    closePool(pool);
     const set = this.retired.get(pool.sessionIdHash);
     if (set) { set.delete(pool); if (set.size === 0) this.retired.delete(pool.sessionIdHash); }
   }
@@ -194,9 +263,9 @@ export class PreviewRelay {
   /** A session ended (revoked, removed, its basis gone): its connections and sockets close now, sockets with 1008. */
   dropSession(idHash: string, reason = 'preview session ended'): void {
     const p = this.pools.get(idHash);
-    if (p) { p.agent.destroy(); this.pools.delete(idHash); }
+    if (p) { closePool(p); this.pools.delete(idHash); }
     // A retired pool's in-flight response (a stream from the link's old target) ends with the session too.
-    for (const r of this.retired.get(idHash) ?? []) r.agent.destroy();
+    for (const r of this.retired.get(idHash) ?? []) closePool(r);
     this.retired.delete(idHash);
     const set = this.sockets.get(idHash);
     if (set) {
@@ -207,9 +276,9 @@ export class PreviewRelay {
 
   /** Every pool and socket, at shutdown or drain. */
   closeAll(code: number, reason: string): void {
-    for (const p of this.pools.values()) p.agent.destroy();
+    for (const p of this.pools.values()) closePool(p);
     this.pools.clear();
-    for (const set of this.retired.values()) for (const r of set) r.agent.destroy();
+    for (const set of this.retired.values()) for (const r of set) closePool(r);
     this.retired.clear();
     for (const set of this.sockets.values()) for (const ws of set) closeSafely(ws, code, reason);
     this.sockets.clear();
@@ -235,12 +304,13 @@ export class PreviewRelay {
     res.once('close', done);
     res.once('finish', () => answered(res.statusCode));
 
-    const upstream = http.request({
+    const options: http.RequestOptions = {
       agent: pool.agent,
       method: req.method,
       path: req.url,
       headers: previewRequestHeaders(req.headers, ctx.target),
-    });
+    };
+    let upstream = http.request(options);
     let up = 0;
     let tooLarge = false;
     req.on('data', (c: Buffer) => {
@@ -256,7 +326,7 @@ export class PreviewRelay {
       }
     });
     req.once('end', () => bytesRelayed('up', up));
-    upstream.on('response', (appRes) => {
+    const onResponse = (appRes: IncomingMessage) => {
       res.writeHead(appRes.statusCode ?? 502, appRes.statusMessage, previewResponseHeaders(appRes.headers, ctx.target));
       // SSE and other streams: headers now, each chunk as it comes.
       res.flushHeaders();
@@ -269,17 +339,56 @@ export class PreviewRelay {
         // The app's answer cut short: cut the viewer's short too, so it sees the truncation.
         if (!appRes.complete) res.destroy();
       });
-    });
-    upstream.on('error', (err) => {
-      if (tooLarge) return;
-      if (!res.headersSent) {
-        const page = err instanceof TunnelError ? tunnelErrorPage(err) : 'not_running';
-        refused(err instanceof TunnelError ? err.code : 'app_failed');
-        sendPage(res, page, req.method);
+    };
+    // A kept-alive connection can be one the app has already hung up on, whose close hasn't reached the
+    // relay yet, and its free siblings with it. A bodiless GET or HEAD sent on one goes once more, after the
+    // pool's free connections are dropped, so on a fresh tunnel unless all 16 are busy. Nothing else is sent
+    // twice. Nothing goes again on a closed pool (a session that ended destroys its agent, which fails what
+    // was in flight) or a retired one (the link has moved to another target).
+    const retryable = retryableRequest(req.method, req.headers);
+    let retried = false;
+    const send = () => {
+      upstream = http.request(options);
+      upstream.on('response', onResponse);
+      upstream.on('error', onError);
+    };
+    const onError = (err: Error) => {
+      if (tooLarge || res.writableEnded) return;
+      if (res.headersSent) { res.destroy(); return; }
+      if (res.destroyed) return;
+      if (!(err instanceof TunnelError) && upstream.reusedSocket && !pool.closed) {
+        if (retryable && !retried && !pool.retired) {
+          retried = true;
+          retriedRequest();
+          dropFreeSockets(pool.agent);
+          send();
+          upstream.end();
+          return;
+        }
+        refused('reused_closed');
+        sendPage(res, 'try_again', req.method);
+        return;
+      }
+      const page = err instanceof TunnelError ? tunnelErrorPage(err) : 'not_running';
+      refused(err instanceof TunnelError ? err.code : 'app_failed');
+      sendPage(res, page, req.method);
+    };
+    upstream.on('response', onResponse);
+    upstream.on('error', onError);
+    // `done` can close a retired pool from this response's own 'close', before the listener below drops this
+    // cancel: an answer that has already ended is left as it is.
+    const cancel = () => {
+      if (res.writableEnded) return;
+      if (!res.headersSent && !res.destroyed) {
+        refused('pool_closed');
+        sendPage(res, 'try_again', req.method);
       } else {
         res.destroy();
       }
-    });
+      upstream.destroy();
+    };
+    pool.cancels.add(cancel);
+    res.once('close', () => pool.cancels.delete(cancel));
     // The viewer left (or the answer is done): an unfinished request to the app goes too.
     res.once('close', () => { if (!upstream.destroyed && !res.writableFinished) upstream.destroy(); });
     req.pipe(upstream);

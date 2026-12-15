@@ -16,7 +16,7 @@ vi.mock('../agentRegistry', () => ({
 vi.mock('../boxPower', () => ({ PowerRequestConflict: class extends Error {}, requestPower: vi.fn(async () => 'starting') }));
 vi.mock('../boxLifecycle', () => ({ registerBoxBusyCheck: vi.fn() }));
 vi.mock('../boxActivity', () => ({ noteAutomationRunActivity: vi.fn(async () => undefined) }));
-vi.mock('../featureFlags', () => ({ boolVariation: vi.fn(async () => true), jsonVariation: vi.fn(async () => null) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), boolVariation: vi.fn(async () => true), jsonVariation: vi.fn(async () => null) }));
 vi.mock('../../routes/workstreams', () => ({ removeWorkstreamFor: vi.fn(async () => ({ status: 200, body: {} })) }));
 vi.mock('./complete', () => ({ reportRun: vi.fn(async () => undefined), pushNotesForRun: vi.fn(async () => undefined), queueNotesPushForRun: vi.fn(async () => ({ done: Promise.resolve() })), settleInterruptedRun: vi.fn(async () => undefined) }));
 vi.mock('./alerts', () => ({ pauseAutomation: vi.fn(async () => undefined), noteFailedRun: vi.fn(async () => undefined) }));
@@ -69,25 +69,27 @@ describe('the scheduler\'s pauses and health alerts', () => {
     vi.mocked(isInstanceAgentConnected).mockReturnValue(false);
     expect(await decideAndStart(parked as never, 'r1', DEFAULT_AUTOMATION_LIMITS, now)).toEqual({ kind: 'skip', reason: 'box_unavailable' });
     // The skip raises its run.box_unavailable event with the write; delivery tells the first of a streak.
-    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r1', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ state: 'skipped', reason: 'box_unavailable' }));
+    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r1', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ state: 'skipped', reason: 'box_unavailable' }), undefined);
     expect(pauseAutomation).not.toHaveBeenCalled();
   });
 
-  it('a pending run that waited past pendingMinutes is a box_unavailable alert too', async () => {
+  it('a pending run that waited past pendingMinutes for a box that is not up is a box_unavailable alert too', async () => {
+    vi.mocked(isInstanceAgentConnected).mockReturnValue(false);
     prisma.automationRun.findMany.mockResolvedValue([{ id: 'r1', automationId: 'a1', createdAt: new Date(now.getTime() - 24 * 60 * 60_000) }]);
     prisma.automation.findUnique.mockResolvedValue(automation);
     await resolvePending(now);
-    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r1', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ state: 'skipped', reason: 'box_unavailable' }));
+    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r1', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ state: 'skipped', reason: 'box_unavailable' }), undefined);
   });
 
   it('one run whose sweep step throws does not keep the sweep from the next', async () => {
+    vi.mocked(isInstanceAgentConnected).mockReturnValue(false);
     prisma.automationRun.findMany.mockResolvedValue([
       { id: 'r1', automationId: 'a1', createdAt: new Date(now.getTime() - 24 * 60 * 60_000) },
       { id: 'r2', automationId: 'a1', createdAt: new Date(now.getTime() - 24 * 60 * 60_000) },
     ]);
     prisma.automation.findUnique.mockRejectedValueOnce(new Error('db down')).mockResolvedValue(automation);
     await resolvePending(now);
-    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r2', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ reason: 'box_unavailable' }));
+    expect(finishRunWithEvent).toHaveBeenCalledWith({ id: 'r2', automationId: 'a1' }, { state: 'pending' }, expect.objectContaining({ reason: 'box_unavailable' }), undefined);
   });
 
   it('a timeout whose step throws does not keep the sweep from the next run', async () => {

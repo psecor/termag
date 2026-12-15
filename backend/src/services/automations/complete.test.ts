@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prisma = vi.hoisted(() => {
   const p: Record<string, any> = {
-    automationRun: { findUnique: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
+    automationRun: { findUnique: vi.fn(), findFirst: vi.fn(async () => null), updateMany: vi.fn(), update: vi.fn() },
     automation: { update: vi.fn() },
     automationNotice: { createMany: vi.fn(async () => ({ count: 0 })) },
     instance: { findUnique: vi.fn() },
@@ -35,7 +35,7 @@ vi.mock('./notices', () => ({
 }));
 vi.mock('../tmux', () => ({ projectDirFor: vi.fn(() => '/home/me/termag/projects/triage/.worktrees/run-x') }));
 
-import { completeRun, finishFields, noteEvent, pendingResultFor, pushNotesForRun, settleInterruptedRun } from './complete';
+import { completeRun, finishFields, noteEvent, noteRunTurnBegan, pendingResultFor, pushNotesForRun, settleInterruptedRun } from './complete';
 import { noteSpaceSyncError, pushAfterRun, pushRunLog, spaceFoldersEnabledFor } from './spaceSync';
 import { postRunReport, summarizeBranch } from './report';
 import { noteFailedRun } from './alerts';
@@ -65,7 +65,8 @@ describe('noteEvent', () => {
 });
 
 describe('completeRun', () => {
-  const ref = (workstreamId: string, projectId = 'p1', instanceId = 'box1') => ({ projectId, instanceId, workstreamId });
+  // The turn the relay's events carry (seen above), as the production ref is the event itself.
+  const ref = (workstreamId: string, projectId = 'p1', instanceId = 'box1') => ({ projectId, instanceId, workstreamId, turnId: 't1' });
   const run = (state: string) => ({
     id: 'r1', state, workstreamId: 'w1', instanceId: 'box1', scheduledFor: new Date('2026-10-20T09:00:00Z'), chatSessionId: null,
     reason: null, summary: null, prUrl: null, costUsd: null, commitsAhead: null, pushed: null, dirty: null, reportedAt: null, workstream: { name: 'run-x' },
@@ -304,6 +305,86 @@ describe('completeRun', () => {
     prisma.automationRun.findUnique.mockResolvedValueOnce(null);
     await completeRun(ref('w9'), { exitCode: 0 });
     expect(pushAfterRun).not.toHaveBeenCalled();
+  });
+});
+
+describe("a turn-end from another run's turn", () => {
+  const live = (id: string) => ({
+    id, state: 'running', workstreamId: 'w1', instanceId: 'box1', scheduledFor: new Date('2026-10-20T09:00:00Z'), chatSessionId: null,
+    reason: null, summary: null, prUrl: null, costUsd: null, commitsAhead: null, pushed: null, dirty: null, reportedAt: null, workstream: { name: 'run-x' },
+    automation: { id: 'a1', userId: 'u1', projectId: 'p1', spaceName: null, notifySlack: false, timezone: 'UTC', consecutiveFailures: 0, project: { name: 'ap-x', userId: 'u1', instanceId: 'box1', slackChannelId: null, instance: { hostHome: '/home/me' }, user: { unixUsername: 'me' } } },
+  });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma.automationRun.updateMany.mockResolvedValue({ count: 1 });
+  });
+
+  it("doesn't finish the run that took the workstream over: an interrupted turn's late end is its own run's", async () => {
+    // The old run's turn began on w1; the run was interrupted, and the next step's run took w1 over.
+    prisma.automationRun.findFirst.mockResolvedValueOnce({ id: 'r-old' });
+    await noteRunTurnBegan({ projectId: 'p1', instanceId: 'box1', workstream: 'run-20261124-0900', workstreamId: 'w1', turnId: 't-old' }, 's1');
+    prisma.automationRun.findUnique.mockResolvedValue(live('r-new'));
+    prisma.automationRun.updateMany.mockClear();
+    await completeRun({ projectId: 'p1', instanceId: 'box1', workstreamId: 'w1', turnId: 't-old' }, { exitCode: 143 });
+    expect(prisma.automationRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'r-new' }) }));
+    // The new run's own turn ends it.
+    prisma.automationRun.findFirst.mockResolvedValueOnce({ id: 'r-new' });
+    await noteRunTurnBegan({ projectId: 'p1', instanceId: 'box1', workstream: 'run-20261124-0900', workstreamId: 'w1', turnId: 't-new' }, 's1');
+    await completeRun({ projectId: 'p1', instanceId: 'box1', workstreamId: 'w1', turnId: 't-new' }, { exitCode: 0 });
+    expect(prisma.automationRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'r-new', state: 'running' }) }));
+  });
+
+  it("leaves the next run alone for every end of an interrupted turn, a retried one too, and keeps its result out of the next run's", async () => {
+    const ev = (turnId: string, event: unknown) => ({ projectId: 'p1', workstream: 'run-20261124-0900', workstreamId: 'w1', instanceId: 'box1', turnId, event });
+    // The run each turn began for, as noteRunTurnBegan wrote it on the row.
+    const owners: Record<string, string> = { 't-old': 'r-old', 't-new': 'r-new' };
+    prisma.automationRun.findFirst.mockImplementation(async ({ where }: { where: { turnId?: string } }) => (where.turnId && owners[where.turnId] ? { id: owners[where.turnId] } : null));
+    await noteRunTurnBegan(ev('t-old', null), 's1');
+    await noteRunTurnBegan(ev('t-new', null), 's2');
+    noteEvent(ev('t-old', { type: 'result', result: 'STATUS: done from the old turn', total_cost_usd: 9 }));
+    noteEvent(ev('t-new', { type: 'result', result: 'STATUS: done from the new turn', total_cost_usd: 1 }));
+    prisma.automationRun.findUnique.mockResolvedValue(live('r-new'));
+    prisma.automationRun.updateMany.mockClear();
+    const ref = (turnId: string) => ({ projectId: 'p1', instanceId: 'box1', workstreamId: 'w1', turnId });
+    await completeRun(ref('t-old'), { exitCode: 143 });
+    await completeRun(ref('t-old'), { exitCode: 143 });
+    expect(prisma.automationRun.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'r-new' }) }));
+    // The new run's own end still has its own result.
+    await completeRun(ref('t-new'), { exitCode: 0 });
+    expect(prisma.automationRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: 'r-new', state: 'running' }),
+      data: expect.objectContaining({ summary: 'from the new turn', costUsd: 1 }),
+    }));
+    prisma.automationRun.findFirst.mockImplementation(async () => null);
+  });
+
+  it('finishes the running run on a turn it never saw begin (another orchestrator saw it)', async () => {
+    prisma.automationRun.findUnique.mockResolvedValue(live('r1'));
+    await completeRun({ projectId: 'p1', instanceId: 'box1', workstreamId: 'w1', turnId: 't-unseen' }, { exitCode: 0 });
+    expect(prisma.automationRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: 'r1', state: 'running' }) }));
+  });
+});
+
+describe('noteRunTurnBegan', () => {
+  it("writes the brief's session id on a live run of its own project's box, once", async () => {
+    prisma.automationRun.updateMany.mockResolvedValueOnce({ count: 1 });
+    await noteRunTurnBegan({ projectId: 'p1', instanceId: 'box1', workstream: 'run-20261124-0900', workstreamId: 'w1' }, 's1');
+    expect(prisma.automationRun.updateMany).toHaveBeenLastCalledWith({
+      where: { workstreamId: 'w1', state: 'running', chatSessionId: null, instanceId: 'box1', OR: [{ executionProjectId: 'p1' }, { executionProjectId: null, automation: { projectId: 'p1' } }] },
+      data: { chatSessionId: 's1' },
+    });
+  });
+
+  it('writes the turn on the run it began for, so its end is that run\'s from any orchestrator', async () => {
+    prisma.automationRun.updateMany.mockResolvedValueOnce({ count: 1 });
+    await noteRunTurnBegan({ projectId: 'p1', instanceId: 'box1', workstream: 'run-20261124-0900', workstreamId: 'w1', turnId: 't1' }, 's1');
+    expect(prisma.automationRun.updateMany).toHaveBeenLastCalledWith(expect.objectContaining({ data: { chatSessionId: 's1', turnId: 't1' } }));
+  });
+
+  it("writes nothing for another chat's turn", async () => {
+    prisma.automationRun.updateMany.mockClear();
+    await noteRunTurnBegan({ projectId: 'p1', instanceId: 'box1', workstream: 'main', workstreamId: 'w1' }, 's1');
+    expect(prisma.automationRun.updateMany).not.toHaveBeenCalled();
   });
 });
 

@@ -37,9 +37,9 @@ describe('parseSpaceFileLink', () => {
 
 describe('spaceFolderPagePath', () => {
   it('is the simple UI\'s page for the space, with the folder to show in its explorer', () => {
-    expect(spaceFolderPagePath('/termag', 'assets', 'docs/deep/')).toBe('/termag/chat/files/assets?dir=docs%2Fdeep%2F');
-    expect(spaceFolderPagePath('/termag', 'assets', 'My Docs/')).toBe('/termag/chat/files/assets?dir=My%20Docs%2F');
-    expect(spaceFolderPagePath('', 'assets', '')).toBe('/chat/files/assets?dir=');
+    expect(spaceFolderPagePath('/termag', 'assets', 'docs/deep/')).toBe('/termag/files/assets?dir=docs%2Fdeep%2F');
+    expect(spaceFolderPagePath('/termag', 'assets', 'My Docs/')).toBe('/termag/files/assets?dir=My%20Docs%2F');
+    expect(spaceFolderPagePath('', 'assets', '')).toBe('/files/assets?dir=');
   });
 });
 

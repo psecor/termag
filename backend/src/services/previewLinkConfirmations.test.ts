@@ -6,7 +6,7 @@ import type { Instance, User } from '@prisma/client';
 
 vi.mock('../db', () => ({ prisma: {} }));
 vi.mock('./agentRegistry', () => ({ isProjectAgentConnected: vi.fn(), projectAgentCapabilities: vi.fn(), sendForProject: vi.fn() }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariation: vi.fn(async () => 24) }));
 
 const c = await import('./previewLinkConfirmations');
 const svc = await import('./previewLinks');

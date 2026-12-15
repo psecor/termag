@@ -6,7 +6,7 @@ import { verifyAlbIdentity } from '../auth/albOidc';
 import { validateAgentToken } from './agentTokens';
 import { prisma } from '../db';
 
-vi.mock('../db', () => ({ prisma: { user: { findMany: vi.fn(), update: vi.fn(), create: vi.fn() } } }));
+vi.mock('../db', () => ({ prisma: { user: { findMany: vi.fn(), findUnique: vi.fn(async () => ({ suspendedAt: null })), update: vi.fn(), updateMany: vi.fn(), create: vi.fn() } } }));
 vi.mock('../auth/albOidc', () => ({ verifyAlbIdentity: vi.fn(), albVerifierConfigFromEnv: vi.fn() }));
 vi.mock('./agentTokens', () => ({ validateAgentToken: vi.fn() }));
 vi.mock('../services/hostSetup', () => ({ ensureHostSetup: vi.fn() }));
@@ -36,6 +36,13 @@ function useUsers(seed: Express.User[]) {
     rows.push(row);
     return row;
   }) as never);
+  // A conditional write as the database runs it: only a row that still matches the where is changed.
+  vi.mocked(prisma.user.updateMany).mockImplementation((async (args: { where: { id: string; googleId: string; suspendedAt: null }; data: object }) => {
+    const row = rows.find(u => u.id === args.where.id && u.googleId === args.where.googleId && !(u as { suspendedAt?: Date | null }).suspendedAt);
+    if (row) Object.assign(row, args.data);
+    return { count: row ? 1 : 0 };
+  }) as never);
+  vi.mocked(prisma.user.findUnique).mockImplementation((async (args: { where: { id: string } }) => rows.find(u => u.id === args.where.id) ?? null) as never);
   return rows;
 }
 
@@ -151,6 +158,82 @@ describe('albSessionBridge in okta mode', () => {
     expect(next).toHaveBeenCalledWith();
     expect(req.user).toMatchObject({ id: victim.id });
     expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it("replaces a SCIM-created row's synthetic provider id with the Okta subject at its first sign-in", async () => {
+    const scimRow = { ...victim, googleId: 'okta:scim:victim@example.com' };
+    const rows = useUsers([scimRow]);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    await bridge(req);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].googleId).toBe(`okta:${identityOf(victim).sub}`);
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses a suspended user before writing anything, so a SCIM row keeps its synthetic provider id", async () => {
+    const rows = useUsers([{ ...victim, googleId: 'okta:scim:victim@example.com', suspendedAt: new Date() } as Express.User]);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    const { res } = await bridge(req);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(rows[0].googleId).toBe('okta:scim:victim@example.com');
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it("takes the real subject and the profile in one conditional write", async () => {
+    const rows = useUsers([{ ...victim, googleId: 'okta:scim:victim@example.com' } as Express.User]);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    await bridge(req);
+    expect(prisma.user.updateMany).toHaveBeenCalledWith({
+      where: { id: victim.id, googleId: 'okta:scim:victim@example.com', suspendedAt: null },
+      data: expect.objectContaining({ googleId: `okta:${identityOf(victim).sub}`, unixUsername: 'victim' }),
+    });
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    expect(rows[0].googleId).toBe(`okta:${identityOf(victim).sub}`);
+    expect(req.user).toMatchObject({ id: victim.id });
+  });
+
+  it('refuses, binding no subject, when the suspension commits after the sign-in lookup', async () => {
+    const rows = useUsers([{ ...victim, googleId: 'okta:scim:victim@example.com' } as Express.User]);
+    const write = vi.mocked(prisma.user.updateMany).getMockImplementation()!;
+    vi.mocked(prisma.user.updateMany).mockImplementation((async (args: never) => {
+      Object.assign(rows[0], { suspendedAt: new Date() }); // SCIM suspends between the lookup and the write
+      return write(args);
+    }) as never);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    const { res } = await bridge(req);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(req.user).toBeUndefined();
+    expect(rows[0].googleId).toBe('okta:scim:victim@example.com');
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('fails the sign-in closed, with no session, when a SCIM rename changed the row after the lookup', async () => {
+    const rows = useUsers([{ ...victim, googleId: 'okta:scim:victim@example.com' } as Express.User]);
+    const write = vi.mocked(prisma.user.updateMany).getMockImplementation()!;
+    vi.mocked(prisma.user.updateMany).mockImplementation((async (args: never) => {
+      Object.assign(rows[0], { googleEmail: 'admin@example.com', googleId: 'okta:scim:admin@example.com' });
+      return write(args);
+    }) as never);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    const { res } = await bridge(req);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(req.user).toBeUndefined();
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('never logs in a row whose stored email is not the verified identity', async () => {
+    useUsers([{ ...victim } as Express.User]);
+    vi.mocked(prisma.user.update).mockResolvedValue({ ...victim, googleEmail: 'admin@example.com' } as never);
+    vi.mocked(verifyAlbIdentity).mockResolvedValue(identityOf(victim));
+    const req = fakeReq();
+    const { res } = await bridge(req);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(req.user).toBeUndefined();
   });
 
   it('does not treat `_` in the header email as a wildcard', async () => {

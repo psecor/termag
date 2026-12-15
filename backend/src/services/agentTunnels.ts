@@ -30,7 +30,13 @@ import { createWebSocketStream, type WebSocket } from 'ws';
 
 export const TUNNEL_TTL_MS = 15_000;
 /** Open or opening tunnels one user may have to one box, per kind. */
-export const TUNNEL_CAPS: Readonly<Record<TunnelKind, number>> = { t3: 64, port: 128, preview: 128 };
+export const TUNNEL_CAPS: Readonly<Record<TunnelKind, number>> = { t3: 64, port: 128, preview: 128, git: 16 };
+/**
+ * The kinds the lifecycle sweep's `tunnels` check counts as a person at the box (index.ts):
+ * a port forward, and a git transfer through the orchestrator, which a park would cut. Never
+ * `preview` (a viewer is no one at the box) nor `t3` (the desktop holds one while connected).
+ */
+export const BUSY_TUNNEL_KINDS: readonly TunnelKind[] = ['port', 'git'];
 const TUNNEL_RPC_TIMEOUT_MS = 20_000;
 const ID_RE = /^[0-9a-f]{64}$/;
 // An agent's refusal reason is shown to the user (port_refused); bounded.
@@ -47,7 +53,9 @@ const REASON_MAX = 300;
 export type TunnelTarget =
   | { kind: 't3' }
   | { kind: 'port'; port: number }
-  | { kind: 'preview'; port: number; confine: { checkout: string } | null };
+  | { kind: 'preview'; port: number; confine: { checkout: string } | null }
+  /** The sync's git transport (agent/webapp-git.js): the service, the project's checkout, GIT_PROTOCOL or null. */
+  | { kind: 'git'; service: 'upload-pack' | 'receive-pack'; dir: string; protocol: string | null };
 export type TunnelKind = TunnelTarget['kind'];
 
 export class TunnelError extends Error {
@@ -92,6 +100,7 @@ export interface AgentTunnelDeps {
 function wireTarget(target: TunnelTarget): unknown {
   if (target.kind === 't3') return 't3';
   if (target.kind === 'preview') return { kind: 'preview', port: target.port, confine: target.confine ? { checkout: target.confine.checkout } : null };
+  if (target.kind === 'git') return { kind: 'git', service: target.service, dir: target.dir, protocol: target.protocol };
   return { kind: 'port', port: target.port };
 }
 
@@ -264,7 +273,8 @@ export class AgentTunnels {
     // A port's server may speak first (SSH, Postgres): hold its bytes in the
     // socket until the forward relay listens and resumes it, since ws drops a
     // message nobody listens for. A t3 tunnel's stream resumes on first read.
-    if (p.kind === 'port') ws.pause();
+    // git's upload-pack speaks first too (its ref advertisement), and both ride the forward's relay.
+    if (p.kind === 'port' || p.kind === 'git') ws.pause();
     // Counted as open from here, in the same step that took it out of
     // pending: the agent dials back before it replies, so a socket counted
     // only once the reply lands would be in neither while it is live, and

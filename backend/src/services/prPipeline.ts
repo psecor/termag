@@ -419,26 +419,49 @@ export interface PipelineInput {
   workstreams: LinkableWorkstream[];
   /** `${repo lowercased}:${branch}` heads that already had a PR merged (prPipelineGithub.mergedHeads). */
   mergedHeads?: Set<string>;
+  /**
+   * The authored search did not answer: whether a pushed branch already has an
+   * open PR is unknown, so it is not put in Needs a PR (which offers to open a
+   * duplicate). Its rows come back on the next read.
+   */
+  openPrsUnread?: boolean;
+  /** The merged search did not answer (in full): it may be missing the merge that covered a branch. */
+  mergedSearchUnread?: boolean;
+  /**
+   * `${repo lowercased}:${branch}` heads the merged-head lookup actually answered for.
+   * With `mergedSearchUnread`, a pushed branch not in it has unknown merged coverage: it
+   * is not put in Needs a PR (which would offer to open a PR that already merged).
+   */
+  mergedHeadsChecked?: Set<string>;
 }
 
 export const prKey = (repo: string, number: number) => `${repo}#${number}`;
+
+/**
+ * The `${repo lowercased}:${branch}` and `:${branch}` keys an authored or merged PR covers:
+ * a branch whose head one of them carries is not shown again as a branch row (assignLanes).
+ */
+export function coveredBranches(authored: OpenPr[], merged: MergedPr[]): Set<string> {
+  const covered = new Set<string>();
+  const cover = (repo: string, branch: string) => {
+    covered.add(`${repo.toLowerCase()}:${branch}`);
+    covered.add(`:${branch}`);
+  };
+  for (const pr of authored) cover(pr.repo, pr.headRefName);
+  for (const pr of merged) cover(pr.repo, pr.headRefName);
+  return covered;
+}
 
 /** Every row in its lane, newest first within a lane. */
 export function assignLanes(input: PipelineInput): PrRow[] {
   const rows: PrRow[] = [];
   const seen = new Set<string>();
-  const covered = new Set<string>(); // `${repo}:${branch}` and `:${branch}` for branch-row suppression
-
-  const cover = (repo: string, branch: string) => {
-    covered.add(`${repo.toLowerCase()}:${branch}`);
-    covered.add(`:${branch}`);
-  };
+  const covered = coveredBranches(input.authored, input.merged); // branch-row suppression
 
   for (const pr of input.authored) {
     const key = prKey(pr.repo, pr.number);
     if (seen.has(key)) continue;
     seen.add(key);
-    cover(pr.repo, pr.headRefName);
     rows.push(openRow(pr, authoredLane(pr)));
   }
   for (const pr of input.reviewRequested) {
@@ -453,7 +476,6 @@ export function assignLanes(input: PipelineInput): PrRow[] {
     const key = prKey(pr.repo, pr.number);
     if (seen.has(key)) continue;
     seen.add(key);
-    cover(pr.repo, pr.headRefName);
     rows.push(mergedRow(pr, input.deploys.get(key) ?? null));
   }
   for (const row of rows) {
@@ -466,6 +488,12 @@ export function assignLanes(input: PipelineInput): PrRow[] {
     const coveredKey = b.repo ? `${b.repo.toLowerCase()}:${b.branch}` : `:${b.branch}`;
     if (covered.has(coveredKey) || input.mergedHeads?.has(coveredKey)) continue;
     const lane = branchLane(b);
+    // Needing a PR is a claim that GitHub has none: without the authored search, that
+    // is unknown, and the row's "Open a PR" would offer a duplicate. So is the merged
+    // coverage of a branch the merged-head lookup did not answer for when the merged
+    // search itself was incomplete.
+    if (lane === 'needs_pr' && (input.openPrsUnread
+      || (input.mergedSearchUnread && !input.mergedHeadsChecked?.has(coveredKey)))) continue;
     if (lane) rows.push(branchRow(b, lane));
   }
 

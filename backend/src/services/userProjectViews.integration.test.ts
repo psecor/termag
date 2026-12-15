@@ -83,4 +83,20 @@ describe.skipIf(!adminUrl)('the project record reads against Postgres', () => {
     expect(await views.listUserProjectViews('pal')).toEqual([]);
     expect(await views.userProjectViewFor('pal', p.id)).toBeNull();
   });
+
+  it('marks the oldest live project with no repositories as where repo-less sessions go, in the list and alone', async () => {
+    await prisma.user.create({ data: { id: 'solo', googleId: 'g-solo', googleEmail: 'solo@example.com', unixUsername: 'solo', displayName: 'solo' } });
+    const made = (name: string, minute: number, over: Record<string, unknown> = {}) => prisma.userProject.create({
+      data: { userId: 'solo', name, nameKey: name.toLowerCase(), repoSetKey: '', createdAt: new Date(Date.UTC(2026, 0, 1, 0, minute)), ...over },
+    });
+    await made('Gone', 0, { archivedAt: new Date('2026-01-02T00:00:00Z') });
+    const scratch = await made('Scratch', 1);
+    const named = await made('Notes', 2);
+    const repo = await made('termag', 0, { repoSetKey: 'example-org/termag' });
+    const list = await views.listUserProjectViews('solo');
+    expect(Object.fromEntries(list.map(v => [v.name, v.collectsRepoless]))).toEqual({ Gone: false, Scratch: true, Notes: false, termag: false });
+    expect((await views.userProjectViewFor('solo', scratch.id))?.collectsRepoless).toBe(true);
+    expect((await views.userProjectViewFor('solo', named.id))?.collectsRepoless).toBe(false);
+    expect((await views.userProjectViewFor('solo', repo.id))?.collectsRepoless).toBe(false);
+  });
 });

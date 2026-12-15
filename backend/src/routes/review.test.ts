@@ -198,7 +198,7 @@ describe('review routes: which repository', () => {
   });
 });
 
-describe('review routes: several panes (docs/parallel-reviews.md)', () => {
+describe('review routes: several panes', () => {
   let server: Server;
   let base: string;
   let parallel = true;
@@ -358,7 +358,7 @@ describe('review start on a parked box (box-wake-on-action-enabled)', () => {
   beforeAll(async () => {
     const app = express();
     app.use(express.json());
-    app.use('/api', reviewRouter({ parallelOn: async () => false, wakeOn: async () => wakeOn, startBox, held, boxStatus: async () => db.instance.status }));
+    app.use('/api', reviewRouter({ parallelOn: async () => false, wakeOn: async () => wakeOn, startBox, held, boxStatus: async () => db.instance.status, ownerName: async id => (id === 'someone-else' ? 'Sam Rivera' : null) }));
     server = app.listen(0);
     await new Promise(r => server.once('listening', r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/projects/p1/review`;
@@ -407,7 +407,7 @@ describe('review start on a parked box (box-wake-on-action-enabled)', () => {
     db.instance.userId = 'someone-else';
     const r = await post(ask);
     expect(r.status).toBe(409);
-    expect((await r.json()).error).toBe('termag-20 is stopped, and only its owner can start it. Ask them to, then Review again.');
+    expect(await r.json()).toMatchObject({ error: 'termag-20 is stopped. Only Sam Rivera can start this box.', code: 'box-owner-only' });
     expect(startBox).not.toHaveBeenCalled();
   });
 

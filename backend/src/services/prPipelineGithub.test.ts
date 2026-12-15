@@ -1,6 +1,11 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { GithubApiError } from './githubCredential';
-import { BY_NUMBER_BATCH, FRAGMENTS, GithubRetryableError, GithubTimeoutError, MAX_PER_SEARCH, PAGE, _resetContainmentCache, commitContains, fetchPrLite, fetchPrsByNumber, mergedHeads, parseSearch, searchPrs, searchQueries, viewerLogin } from './prPipelineGithub';
+import { BY_NUMBER_BATCH, FRAGMENTS, GithubRetryableError, GithubTimeoutError, GithubUnreachableError, MAX_PER_SEARCH, PAGE, _resetContainmentCache, commitContains, compareCommits, fetchPrLite, flushCommitFacts, fetchPrsByNumber, mergedHeads, mergedHeadsChecked, parseSearch, searchPrs, searchQueries, useCommitFactStore, viewerLogin } from './prPipelineGithub';
+import { FACT_TTL_DAYS, memoryCommitFacts } from './githubCommitFacts';
+import { GithubPausedError, GithubRateLimitError, _resetGithubGates } from './githubGate';
+
+// The token's gate is shared across calls: a rate limit in one test would pause the next.
+beforeEach(() => { _resetGithubGates(Infinity); });
 
 const TOKEN = 'gho_' + 'x'.repeat(36);
 const A = 'a'.repeat(40);
@@ -111,6 +116,81 @@ describe('searchPrs', () => {
     const gh = fakeFetch(() => ({ body: { errors: [{ message: 'bad query' }] } }));
     await expect(searchPrs(TOKEN, new Date(), gh.fetchImpl)).rejects.toThrow('bad query');
   });
+
+  // 2026-12-02: api.github.com stopped accepting connections for half an hour. undici rejects
+  // fetch with a bare `TypeError: fetch failed` (the reason in `cause`), which failed the whole
+  // list with a 500 although the other searches had answered.
+  const connectTimeout = () => new TypeError('fetch failed', {
+    cause: Object.assign(new Error('Connect Timeout Error (attempted address: api.github.com:443, timeout: 10000ms)'), { name: 'ConnectTimeoutError', code: 'UND_ERR_CONNECT_TIMEOUT' }),
+  });
+  const timingOut = (failing: string, answers: Record<string, unknown>) => {
+    const ok = fakeFetch(bySearch(answers as Record<'Authored' | 'Review' | 'Merged', unknown>));
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string, init?: RequestInit) => {
+      const op = /query (\w+)/.exec(JSON.parse(String(init?.body)).query)![1];
+      calls.push(op);
+      if (op === failing) throw connectTimeout();
+      return ok.fetchImpl(url, init);
+    }) as unknown as typeof fetch;
+    return { fetchImpl, calls };
+  };
+  const answers = {
+    Authored: { data: { viewer: { login: 'me' }, search: { nodes: [openNode] } } },
+    Review: { data: { viewer: { login: 'me' }, search: { nodes: [{ ...openNode, number: 10 }] } } },
+    Merged: { data: { viewer: { login: 'me' }, search: { nodes: [mergedNode] } } },
+    Checks: { data: { nodes: [] } },
+  };
+
+  it('keeps the searches that answered when one times out connecting, and names the one that did not', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const gh = timingOut('Review', answers);
+      const got = await searchPrs(TOKEN, new Date(), gh.fetchImpl);
+      expect(got.failed).toEqual(['review']);
+      expect(got.viewer).toBe('me');
+      expect(got.authored.map(p => p.number)).toEqual([9]);
+      expect(got.reviewRequested).toEqual([]);
+      expect(got.merged.map(p => p.number)).toEqual([8]);
+      // A connect timeout is not retried with smaller pages: a smaller page connects no sooner.
+      expect(gh.calls.filter(c => c === 'Review')).toHaveLength(1);
+      // The log line says why, not just "TypeError".
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/review search failed: GitHub did not answer: TypeError fetch failed <- ConnectTimeoutError UND_ERR_CONNECT_TIMEOUT/);
+      expect(String(warn.mock.calls[0]?.[0])).not.toContain(TOKEN);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+  it('takes the viewer from another search when the authored one times out', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const got = await searchPrs(TOKEN, new Date(), timingOut('Authored', answers).fetchImpl);
+      expect(got.failed).toEqual(['authored']);
+      expect(got.viewer).toBe('me');
+      expect(got.reviewRequested.map(p => p.number)).toEqual([10]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+  it('fails as a GitHub timeout, not a TypeError, when every search times out', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const err = await searchPrs(TOKEN, new Date(), (async () => { throw connectTimeout(); }) as unknown as typeof fetch).catch(e => e);
+      expect(err).toBeInstanceOf(GithubUnreachableError);
+      expect(err).toMatchObject({ status: 504, timedOut: true, name: 'GithubUnreachableError' });
+      expect(err.message).toContain('UND_ERR_CONNECT_TIMEOUT');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+  it('still fails the list when GitHub rejects the token, though another search answered', async () => {
+    const gh = fakeFetch((_url, init) => {
+      const op = /query (\w+)/.exec(JSON.parse(String(init?.body)).query)![1];
+      return op === 'Merged' ? { status: 401, body: {} } : { body: (answers as Record<string, unknown>)[op] };
+    });
+    const err = await searchPrs(TOKEN, new Date(), gh.fetchImpl).catch(e => e);
+    expect(err).toBeInstanceOf(GithubApiError);
+    expect(err.status).toBe(401);
+  });
 });
 
 describe('commitContains', () => {
@@ -149,7 +229,8 @@ describe('mergedHeads', () => {
   it('asks for every head in one request, names as variables', async () => {
     const gh = fakeFetch(() => ({ body: { data: { h0: authored('me'), h1: authored() } } }));
     const got = await mergedHeads(TOKEN, 'me', [{ repo: 'example-org/termag', branch: 'old' }, { repo: 'example-org/termag', branch: 'new' }], gh.fetchImpl);
-    expect([...got!]).toEqual(['example-org/termag:old']);
+    expect([...got!.merged]).toEqual(['example-org/termag:old']);
+    expect([...got!.checked]).toEqual(['example-org/termag:old', 'example-org/termag:new']);
     expect(gh.calls).toHaveLength(1);
     const sent = JSON.parse(String(gh.calls[0].init?.body));
     expect(sent.variables).toEqual({ o0: 'example-org', n0: 'termag', h0: 'old', o1: 'example-org', n1: 'termag', h1: 'new' });
@@ -158,13 +239,24 @@ describe('mergedHeads', () => {
   it("counts only the viewer's own merges: a colleague's same-named branch does not hide mine", async () => {
     const gh = fakeFetch(() => ({ body: { data: { h0: authored('colleague'), h1: authored('colleague', 'Me') } } }));
     const got = await mergedHeads(TOKEN, 'me', [{ repo: 'example-org/termag', branch: 'feat-x' }, { repo: 'example-org/termag', branch: 'feat-y' }], gh.fetchImpl);
-    expect([...got!]).toEqual(['example-org/termag:feat-y']);
+    expect([...got!.merged]).toEqual(['example-org/termag:feat-y']);
+  });
+  it('does not call an alias with no usable answer checked: a null repository is not "no merge"', async () => {
+    const gh = fakeFetch(() => ({ body: { data: { h0: authored('me'), h1: null } } }));
+    const got = await mergedHeads(TOKEN, 'me', [{ repo: 'example-org/termag', branch: 'a' }, { repo: 'example-org/gone', branch: 'b' }], gh.fetchImpl);
+    expect([...got!.merged]).toEqual(['example-org/termag:a']);
+    // Only the answered alias: the null one must not read as "checked, not merged".
+    expect([...got!.checked]).toEqual(['example-org/termag:a']);
   });
   it('makes no request for nothing, and answers null on failure', async () => {
     const gh = fakeFetch(() => ({ status: 502, body: {} }));
-    expect(await mergedHeads(TOKEN, 'me', [], gh.fetchImpl)).toEqual(new Set());
+    expect(await mergedHeads(TOKEN, 'me', [], gh.fetchImpl)).toEqual({ merged: new Set(), checked: new Set() });
     expect(gh.calls).toHaveLength(0);
     expect(await mergedHeads(TOKEN, 'me', [{ repo: 'example-org/termag', branch: 'x' }], gh.fetchImpl)).toBeNull();
+  });
+  it('names the heads one request verifies: valid repos, at most 50', () => {
+    const heads = Array.from({ length: 60 }, (_, i) => ({ repo: 'example-org/termag', branch: `b${i}` }));
+    expect(mergedHeadsChecked([...heads, { repo: 'not a repo', branch: 'x' }])).toEqual(heads.slice(0, 50));
   });
 });
 
@@ -295,19 +387,39 @@ describe('paged searches (GitHub times out on big pages)', () => {
     });
     expect((await searchPrs(TOKEN, new Date(), gh.fetchImpl)).authored).toHaveLength(1);
   });
-  it('gives up as a GithubTimeoutError once the page is MIN_PAGE and still times out', async () => {
+  it('gives up on the search once the page is MIN_PAGE and still times out, keeping the others', async () => {
     const gh = fakeFetch(authoredFrom([pr(1)], { failFirstAbove: 0 }));
-    const err = await searchPrs(TOKEN, new Date(), gh.fetchImpl).catch(e => e);
-    expect(err).toBeInstanceOf(GithubTimeoutError);
-    expect(err.status).toBe(504);
+    const got = await searchPrs(TOKEN, new Date(), gh.fetchImpl);
+    expect(got.failed).toEqual(['authored']);
+    expect(got.authored).toEqual([]);
     expect(authoredCalls(gh.calls).map(c => c.first)).toEqual([20, 10, 5]);
   });
   it('does not retry a refusal (401, 403) at a smaller size', async () => {
     const gh = fakeFetch(authoredFrom([pr(1)], { failFirstAbove: 0, status: 403 }));
-    const err = await searchPrs(TOKEN, new Date(), gh.fetchImpl).catch(e => e);
-    expect(err).toBeInstanceOf(GithubApiError);
-    expect(err).not.toBeInstanceOf(GithubTimeoutError);
+    const got = await searchPrs(TOKEN, new Date(), gh.fetchImpl);
+    expect(got.failed).toEqual(['authored']);
     expect(authoredCalls(gh.calls)).toHaveLength(1);
+  });
+  it('keeps the pages already read when a later one fails, naming the search incomplete', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const all = Array.from({ length: 30 }, (_, i) => pr(i + 1));
+      // The first page (20) answers; every retry of the second page fails, down to MIN_PAGE.
+      const gh = fakeFetch((url, init) => {
+        const { query, variables } = JSON.parse(String(init?.body));
+        const op = /query (\w+)/.exec(query)![1];
+        if (op === 'Authored' && variables.after === '20') return { status: 502, body: {} };
+        return authoredFrom(all)(url, init);
+      });
+      const got = await searchPrs(TOKEN, new Date(), gh.fetchImpl);
+      // Read, not dropped: the answer keeps the 20 and says it is short.
+      expect(got.authored.map(p => p.number)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+      expect(got.failed).toEqual(['authored']);
+      expect(got.truncated).toEqual([{ search: 'authored', total: 30, shown: 20 }]);
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/authored search stopped partway: showing 20 of 30/);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('asks for check names only for open PRs that are not green, and fills them in', async () => {
@@ -423,9 +535,11 @@ describe('review round 2 (Bugbot): timeouts that come with data', () => {
     const authored = gh.calls.filter(c => opOf(c.init) === 'Authored').map(c => firstOf(c.init));
     expect(authored).toEqual([20, 10]);
   });
-  it('a missing search with no explaining error is a failure, not an empty list', async () => {
+  it('a missing search with no explaining error is a failed search, not an empty list', async () => {
     const gh = fakeFetch((_u, init) => opOf(init) === 'Review' ? { body: { data: { search: null } } } : ok(opOf(init)));
-    await expect(searchPrs(TOKEN, new Date(), gh.fetchImpl)).rejects.toThrow('no review results');
+    const got = await searchPrs(TOKEN, new Date(), gh.fetchImpl);
+    expect(got.failed).toEqual(['review']);
+    expect(got.authored).toHaveLength(1);
   });
   it('still keeps partial data behind a non-timeout error (an SSO-blocked org)', async () => {
     const gh = fakeFetch((_u, init) => opOf(init) === 'Authored'
@@ -519,6 +633,92 @@ describe('fetchPrLite (suggested groups)', () => {
     const { fetchImpl: f2, calls: c2 } = fakeFetch(() => ({ body: { data: { m0: { pullRequest: null } } } }));
     await fetchPrLite(TOKEN, [refs[0]], false, f2);
     expect(JSON.parse(String(c2[0].init!.body)).query).not.toContain('body');
+  });
+});
+
+
+describe('compareCommits', () => {
+  beforeEach(() => { _resetContainmentCache(); });
+  it('tells a commit GitHub cannot place (null) from no answer (unanswered); commitContains says null for both', async () => {
+    const answer = (status: number) => fakeFetch(() => ({ status, body: { message: 'x' } })).fetchImpl;
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, answer(404))).toBeNull();
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, answer(422))).toBeNull();
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, answer(503))).toBe('unanswered');
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch)).toBe('unanswered');
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, (async () => new Response('<html>', { status: 200 })) as unknown as typeof fetch)).toBe('unanswered');
+    expect(await commitContains(TOKEN, 'example-org/termag', A, B, answer(503))).toBeNull();
+    // Neither is cached: the next ask goes to GitHub.
+    const gh = fakeFetch(() => ({ body: { status: 'behind' } }));
+    expect(await compareCommits(TOKEN, 'example-org/termag', A, B, gh.fetchImpl)).toBe(true);
+    expect(gh.calls).toHaveLength(1);
+  });
+});
+
+describe('GitHub refusals (commitContains)', () => {
+  beforeEach(() => _resetContainmentCache());
+  const answer = (status: number, headers: Record<string, string>, body: unknown) =>
+    vi.fn(async () => new Response(JSON.stringify(body), { status, headers })) as unknown as typeof fetch;
+
+  it('a rate limit rejects with GithubRateLimitError and its pause', async () => {
+    await expect(commitContains(TOKEN, 'example-org/termag', A, B, answer(403, { 'retry-after': '20' }, { message: 'You have exceeded a secondary rate limit.' })))
+      .rejects.toMatchObject({ name: 'GithubRateLimitError', status: 403, pauseMs: 20_000 });
+    // The limit paused the token: the next request is refused without asking GitHub.
+    const unasked = answer(200, {}, { status: 'ahead' });
+    await expect(commitContains(TOKEN, 'example-org/termag', A, B, unasked)).rejects.toBeInstanceOf(GithubPausedError);
+    expect(unasked).not.toHaveBeenCalled();
+    _resetGithubGates(Infinity);
+    await expect(commitContains(TOKEN, 'example-org/termag', A, B, answer(403, { 'x-ratelimit-remaining': '0' }, { message: 'API rate limit exceeded' })))
+      .rejects.toBeInstanceOf(GithubRateLimitError);
+  });
+  it('a 403 that is not a limit rejects as a plain 403, never a rate limit', async () => {
+    const err = await commitContains(TOKEN, 'example-org/termag', A, B, answer(403, { 'x-ratelimit-remaining': '4990' }, { message: 'Resource not accessible' })).catch(e => e);
+    expect(err).toBeInstanceOf(GithubApiError);
+    expect(err).not.toBeInstanceOf(GithubRateLimitError);
+    expect(err.status).toBe(403);
+  });
+});
+
+describe('the caches across a restart (useCommitFactStore)', () => {
+  const FULL = '0f9e8d7c6' + 'a'.repeat(31);
+  afterEach(() => { useCommitFactStore(null); _resetContainmentCache(); });
+
+  it('a stored answer is not asked again after a restart', async () => {
+    const store = memoryCommitFacts();
+    useCommitFactStore(store);
+    _resetContainmentCache();
+    const gh = fakeFetch(() => ({ body: { status: 'behind' } }));
+    expect(await commitContains(TOKEN, 'example-org/termag', A, B, gh.fetchImpl)).toBe(true);
+    await flushCommitFacts();
+    expect(store.rows.size).toBe(1);
+    // A restart: the process's caches are gone, the table is not.
+    _resetContainmentCache();
+    const after = fakeFetch(() => ({ status: 500, body: {} }));
+    expect(await commitContains(TOKEN, 'example-org/termag', A, B, after.fetchImpl)).toBe(true);
+    expect(after.calls).toHaveLength(0);
+  });
+  it('stores only definite answers, and starts empty when the store fails', async () => {
+    const store = memoryCommitFacts();
+    useCommitFactStore(store);
+    _resetContainmentCache();
+    await commitContains(TOKEN, 'example-org/termag', A, B, fakeFetch(() => ({ status: 404, body: {} })).fetchImpl);
+    await flushCommitFacts();
+    expect(store.rows.size).toBe(0);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    useCommitFactStore({ load: async () => { throw new Error('db down'); }, save: async () => {}, prune: async () => {} });
+    const gh = fakeFetch(() => ({ body: { status: 'ahead' } }));
+    expect(await commitContains(TOKEN, 'example-org/termag', A, B, gh.fetchImpl)).toBe(false);
+    expect(gh.calls).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith('[PRS] could not load the stored commit facts:', 'db down');
+    warn.mockRestore();
+  });
+  it('prunes facts past FACT_TTL_DAYS when it loads', async () => {
+    const store = memoryCommitFacts();
+    store.rows.set(`contains:example-org/termag:${A}...${B}`, { value: '1', createdAt: new Date(Date.now() - (FACT_TTL_DAYS + 1) * 86_400_000) });
+    useCommitFactStore(store);
+    _resetContainmentCache();
+    const gh = fakeFetch(() => ({ body: { status: 'ahead' } }));
+    expect(await commitContains(TOKEN, 'example-org/termag', A, B, gh.fetchImpl)).toBe(false);
+    expect(gh.calls).toHaveLength(1);
   });
 });
 

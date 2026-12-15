@@ -11,22 +11,27 @@ import { reviewSessionNames, sessionName, terminalSessionNames } from './tmux';
 import { getAllStatuses } from './status';
 import { statusKey } from './statusKey';
 import { providerForSource } from '../providers/registry';
+import { isSpaceSlackChat } from './spaceSlack/slackChatName';
+import { isPanelessWorkstream } from './threadChat';
 
 export interface InventoryProject {
   id: string;
   name: string;
   userId: string;
   instanceId: string | null;
+  /** The project's kind (services/projectKind.ts): a space orchestrator's Slack chats have no pane either. */
+  kind?: string | null;
   lastActiveAt: Date;
   user: { unixUsername: string };
   /** `askThread` set: the workstream is an ask thread's chat (services/askChat.ts), which has no pane. */
-  workstreams: Array<{ name: string; askThread?: { id: string } | null }>;
+  workstreams: Array<{ name: string; askThread?: { id: string } | null; handoffFromWorkstreamId?: string | null }>;
   workflows: Array<{ provider: string | null }>;
 }
 
 export const inventoryInclude = {
   user: { select: { unixUsername: true } },
-  workstreams: { where: { archived: false }, select: { name: true, askThread: { select: { id: true } } } },
+  // handoffFromWorkstreamId: a Restart's continuation has no pane either (threadChat.ts isPanelessWorkstream).
+  workstreams: { where: { archived: false }, select: { name: true, askThread: { select: { id: true } }, handoffFromWorkstreamId: true } },
   // Fallback provider for rows whose status carries no `source` (hook-driven
   // Claude sends none) — the project's agent workflow says what runs there.
   workflows: { where: { type: 'agent' as const }, select: { provider: true } },
@@ -97,8 +102,10 @@ export async function collectSessionRows(
     const live = await liveSet(host);
     // An ask thread's chat runs its turns in the chat runner, in the thread's clone: it has no
     // tmux pane, agent or ctrl. Listed as a pane
-    // session, it is one that every capture and attach fails on ("can't find pane").
-    const paned = p.workstreams.filter(w => !w.askThread);
+    // session, it is one that every capture and attach fails on ("can't find pane"). Nor
+    // has a desktop thread's chat, whose turns run in the desktop app (services/threadChat.ts), nor a Slack
+    // thread's chat in a space's orchestrator (services/spaceSlack/slackChat.ts).
+    const paned = p.workstreams.filter(w => !isPanelessWorkstream(w) && !isSpaceSlackChat(p, w.name));
     const wsNames = paned.length ? paned.map(w => w.name) : p.workstreams.length ? [] : ['main'];
     for (const ws of wsNames) {
       const panes = SESSION_ROLES.flatMap((role): Array<{ role: SessionRole; session: string; slot?: number }> => (role === 'review'

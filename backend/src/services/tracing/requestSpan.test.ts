@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ROOT_CONTEXT, type Span } from '@opentelemetry/api';
 import { RPCType, setRPCMetadata } from '@opentelemetry/core';
-import { bindServerSpan, setServerSpanAttributes } from './requestSpan';
+import { bindServerSpan, setServerSpanAttributes, userSpanAttributes } from './requestSpan';
 
 const fakeSpan = (recording = true) => ({ isRecording: () => recording, setAttributes: vi.fn() }) as unknown as Span & { setAttributes: ReturnType<typeof vi.fn> };
 const contextFor = (span: Span) => setRPCMetadata(ROOT_CONTEXT, { type: RPCType.HTTP, span });
@@ -35,5 +35,16 @@ describe('request attributes', () => {
     bindServerSpan(req, contextFor(later));
     setServerSpanAttributes(req, { 'termag.surface': 'web' });
     expect(later.setAttributes).toHaveBeenCalledWith({ 'termag.surface': 'web' });
+  });
+});
+
+describe('userSpanAttributes', () => {
+  it("names the user by cuid and unix username, never the email or display name", () => {
+    const user = { id: 'cmuser01', unixUsername: 'alice', googleEmail: 'alice@example.com', displayName: 'Alice' };
+    expect(userSpanAttributes(user)).toEqual({ 'termag.user': 'cmuser01', 'termag.user.name': 'alice' });
+  });
+
+  it('leaves the name out when the user has none', () => {
+    expect(userSpanAttributes({ id: 'cmuser01', unixUsername: '' })).toEqual({ 'termag.user': 'cmuser01' });
   });
 });

@@ -46,10 +46,10 @@ describe('parseWritten', () => {
 describe('providers', () => {
   it('hands off pane agents termag can start on a file, never Codex or the chat runner', () => {
     expect(canHandOffFrom('claude')).toBe(true);
+    expect(canHandOffFrom('cursor')).toBe(true);
     expect(canHandOffFrom('pi')).toBe(true);
-    // No metaterm tools reach Cursor or Devin, so they cannot write a handoff…
+    // No metaterm tools reach Devin, so it cannot write a handoff…
     expect(canHandOffFrom('devin')).toBe(false);
-    expect(canHandOffFrom('cursor')).toBe(false);
     expect(canHandOffFrom('codex')).toBe(false);
     expect(canHandOffFrom('claude-chat')).toBe(false);
     expect(canRestartInto('cursor')).toBe(true);

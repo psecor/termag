@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" id="d_ci_wait" targetNamespace="https://termag.dev/processes">
+  <!-- A record of kind build-request starts an instance (a message start is <process slug>/<kind>); its key sha:<v> becomes the variable sha. -->
+  <bpmn:message id="msg_build" name="ci-wait/build-request" />
+  <!-- The wait resolves to ci-result/sha:<v>: only a ci-result record with that exact key ends it. -->
+  <bpmn:message id="msg_ci" name="ci-result/sha:${sha}" />
+  <bpmn:process id="ci_wait" name="Wait for CI" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start">
+      <bpmn:messageEventDefinition id="start_def" messageRef="msg_build" />
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="f_start" sourceRef="start" targetRef="seen" />
+    <bpmn:serviceTask id="seen" name="Earlier records about this sha" operaton:type="external" operaton:topic="op.lookback">
+      <bpmn:extensionElements>
+        <operaton:properties>
+          <operaton:property name="keys" value="sha" />
+          <operaton:property name="since" value="P30D" />
+        </operaton:properties>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_seen" sourceRef="seen" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" name="CI or timeout" />
+    <bpmn:sequenceFlow id="f_ci" sourceRef="race" targetRef="wait_ci" />
+    <bpmn:sequenceFlow id="f_timer" sourceRef="race" targetRef="deadline" />
+    <bpmn:intermediateCatchEvent id="wait_ci" name="Wait: CI on sha">
+      <bpmn:messageEventDefinition id="wait_ci_def" messageRef="msg_ci" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="deadline" name="30 minutes">
+      <bpmn:timerEventDefinition id="deadline_def">
+        <bpmn:timeDuration>PT30M</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f_ci_done" sourceRef="wait_ci" targetRef="end_ci" />
+    <bpmn:sequenceFlow id="f_timeout" sourceRef="deadline" targetRef="end_timeout" />
+    <bpmn:endEvent id="end_ci" name="CI reported" />
+    <bpmn:endEvent id="end_timeout" name="Timed out" />
+  </bpmn:process>
+</bpmn:definitions>

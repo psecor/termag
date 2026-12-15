@@ -30,6 +30,7 @@ import { ALERTS_FLAG } from './alertsFlag';
 import type { FlagBox, FlagUser } from '../featureFlags';
 import { dmChannelOf, isChannelMember } from './alertChannel';
 import { appBoundedClient, postMessageWithin, type BoundedPost, type BoundedSlack } from './slackPost';
+import { runFinished } from './runFinished';
 import { readWebhook, SEND_DEADLINE_MS, webhookSender, type SendOutcome, type WebhookSend } from './webhook';
 
 export type NoticeChannel = 'slack' | 'webhook' | 'event';
@@ -92,27 +93,48 @@ export async function finishRunWithEvent(
   run: { id: string; automationId: string },
   where: Prisma.AutomationRunWhereInput,
   data: Prisma.AutomationRunUpdateManyMutationInput,
+  /** More writes that go in the same transaction when the row changed (a webhook run's events going back to the queue). */
+  alsoInTx?: (tx: Prisma.TransactionClient) => Promise<void>,
 ): Promise<number> {
   const args = { where: { ...where, id: run.id }, data };
   const event = runEventFor(run.automationId, run.id, data as { state?: unknown; reason?: unknown });
-  if (!event) return (await prisma.automationRun.updateMany(args)).count;
-  let count: number;
-  try {
-    count = await prisma.$transaction(async tx => {
-      const r = await tx.automationRun.updateMany(args);
-      if (r.count > 0) {
+  // The row's write, with whatever else goes in its transaction.
+  const write = async (tx: Prisma.TransactionClient, withEvent: boolean): Promise<number> => {
+    const r = await tx.automationRun.updateMany(args);
+    if (r.count > 0) {
+      if (event && withEvent) {
         // A copy of the automation's alert settings as they are now (a row read, no lookup elsewhere).
         const settings = await tx.automation.findUnique({ where: { id: run.automationId }, select: ALERT_SETTINGS_SELECT });
         await tx.automationNotice.createMany({ data: [{ ...event, payload: { settings } as Prisma.InputJsonValue }], skipDuplicates: true });
       }
-      return r.count;
-    });
-  } catch (err) {
-    console.error(`[AUTOMATION] run ${run.id}: writing its ${event.kind} event failed (${(err as Error).message}); writing the run without it`);
-    return (await prisma.automationRun.updateMany(args)).count;
+      if (alsoInTx) await alsoInTx(tx);
+    }
+    return r.count;
+  };
+  if (!event && !alsoInTx) {
+    const { count } = await prisma.automationRun.updateMany(args);
+    if (count > 0) endedRun(run.automationId, data, run.id);
+    return count;
   }
-  if (count > 0) startDelivery([event.dedupeKey]);
+  let count: number;
+  try {
+    count = await prisma.$transaction(tx => write(tx, true));
+  } catch (err) {
+    console.error(`[AUTOMATION] run ${run.id}: writing its ${event?.kind ?? 'finish'} event failed (${(err as Error).message}); writing the run without it`);
+    count = await prisma.$transaction(tx => write(tx, false));
+    if (count > 0) endedRun(run.automationId, data, run.id);
+    return count;
+  }
+  if (count > 0 && event) startDelivery([event.dedupeKey]);
+  if (count > 0) endedRun(run.automationId, data, run.id);
   return count;
+}
+
+/** Whatever ended a live run (its turn, Stop, the timeout, a skip at admit), the webhook dispatcher hears of it. */
+function endedRun(automationId: string, data: Prisma.AutomationRunUpdateManyMutationInput, runId?: string): void {
+  const state = (data as { state?: unknown }).state;
+  // Every state but the two live ones is an end (blocked and needs_input are finished turns too).
+  if (typeof state === 'string' && state !== 'pending' && state !== 'running') runFinished(automationId, runId);
 }
 
 /**
@@ -321,7 +343,7 @@ export async function deliverNotice(id: string, now: Date = new Date(), deps: No
             project: {
               select: {
                 slackChannelId: true,
-                user: { select: { id: true, slackUserId: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } },
+                user: { select: { id: true, slackUserId: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } },
                 instance: { select: { id: true, name: true, kind: true } },
               },
             },

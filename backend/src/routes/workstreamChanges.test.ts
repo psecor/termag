@@ -3,7 +3,7 @@ import type { RequestHandler } from 'express';
 
 vi.mock('../db', () => ({ prisma: {} }));
 
-const { branchParam, parseChanges, workstreamChangesRouter, worktreeUnder } = await import('./workstreamChanges');
+const { askCloneDir, branchParam, changesDir, parseChanges, workstreamChangesRouter, worktreeUnder } = await import('./workstreamChanges');
 type Deps = NonNullable<Parameters<typeof workstreamChangesRouter>[0]>;
 
 const DIR = '/home/ada/termag/projects/webapp';
@@ -114,7 +114,31 @@ describe('worktreeUnder', () => {
 
 describe('branchParam', () => {
   it('takes a plain branch name', () => {
-    expect(branchParam('jonny/pr-info-refresh')).toBe('jonny/pr-info-refresh');
+    expect(branchParam('jo/pr-info-refresh')).toBe('jo/pr-info-refresh');
     for (const bad of ['', '-x', 'a b', 'a..b', 'a;b', 'x'.repeat(256), 1, null, ['a']]) expect(branchParam(bad)).toBeNull();
+  });
+});
+
+describe('changesDir', () => {
+  const project = { name: 'webapp', user: { unixUsername: 'ada' }, instance: { hostHome: '/home/ada' } };
+
+  it("reads a session's own checkout", () => {
+    expect(changesDir(project, 'main', null)).toBe('/home/ada/termag/projects/webapp');
+    expect(changesDir(project, 'topic', null)).toBe('/home/ada/termag/projects/webapp/.worktrees/topic');
+  });
+
+  it("reads an ask's chat in its thread's clone, which has no worktree of its own", () => {
+    expect(changesDir(project, 'ask-cmwjvzo2z23siooej484dr2pn', 'cmwjvzo2z23siooej484dr2pn'))
+      .toBe('/home/ada/.termag/subagent/threads/cmwjvzo2z23siooej484dr2pn/repo');
+    // The box's own home when it reported one, else /home/<user>.
+    expect(changesDir({ ...project, instance: { hostHome: '/srv/ada/' } }, 'ask-t1', 't1')).toBe('/srv/ada/.termag/subagent/threads/t1/repo');
+    expect(changesDir({ ...project, instance: null }, 'ask-t1', 't1')).toBe('/home/ada/.termag/subagent/threads/t1/repo');
+  });
+
+  it('never builds a path from a thread id that could leave the threads directory', () => {
+    expect(askCloneDir('/home/ada', '../x')).toBeNull();
+    expect(askCloneDir('/home/ada', 'a/b')).toBeNull();
+    expect(askCloneDir('/home/ada', '')).toBeNull();
+    expect(changesDir(project, 'ask-x', '..')).toBeNull();
   });
 });

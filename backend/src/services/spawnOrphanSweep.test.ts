@@ -7,7 +7,7 @@ const prisma = vi.hoisted(() => ({
   instance: { findMany: vi.fn() },
 }));
 vi.mock('../db', () => ({ prisma }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('./spawnEvents', () => ({ recordSpawnEvent: vi.fn(async () => {}) }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => true),

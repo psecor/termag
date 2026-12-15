@@ -19,6 +19,7 @@ import { getGithubBrokerUrl } from './githubBroker';
 import type { BranchState, LinkableWorkstream } from './prPipeline';
 import { isWorkspace, repoSlug } from './projectRepos';
 import { projectDirFor } from './tmux';
+import { isThreadChatWorkstreamName } from './threadChat';
 
 // The agent's git calls are capped at 5 s for `status` and 2 s for the rest,
 // which run together, so a slow repo answers (or fails) inside this.
@@ -52,6 +53,9 @@ export interface RawBranchState {
   dirty?: unknown;
   lastCommitAt?: unknown;
   origin?: unknown;
+  /** The box could not read the directory for an expected reason (agent/git-branch-state.js `unavailable`). */
+  unavailable?: unknown;
+  reason?: unknown;
 }
 
 /**
@@ -139,13 +143,18 @@ export async function sweepBranches(
     if (!deps.connected(t.host)) { note(t, 'offline'); out.workstreams.push(fallback); return; }
     if (outdated.has(hostKey(t.host))) { note(t, 'outdatedAgent'); out.workstreams.push(fallback); return; }
     try {
-      const raw = await deps.send(t.host, 'git-branch-state', { cwd: t.cwd }, RPC_TIMEOUT_MS) as RawBranchState;
+      // unavailable: a removed worktree or an uncloned repository answers `{ unavailable, reason }` rather
+      // than an error, so a box with a few such workstreams does not fail an RPC for each on every load.
+      // An agent that predates it ignores the field and still throws.
+      const raw = await deps.send(t.host, 'git-branch-state', { cwd: t.cwd, unavailable: true }, RPC_TIMEOUT_MS) as RawBranchState;
+      // Noted as a failed read, as the error it replaces was: the lane still shows the workstream by branch.
+      if (raw?.unavailable === true) { note(t, 'failed'); out.workstreams.push(fallback); return; }
       const state = toBranchState(t, raw ?? {});
       if (!state) { out.workstreams.push(fallback); return; }
       out.branches.push(state);
       out.workstreams.push({ ...fallback, branch: state.branch, repo: state.repo });
     } catch (err) {
-      if (/Unknown command/i.test((err as Error).message)) { outdated.add(hostKey(t.host)); note(t, 'outdatedAgent'); }
+      if (/Unknown command/i.test(err instanceof Error ? err.message : String(err))) { outdated.add(hostKey(t.host)); note(t, 'outdatedAgent'); }
       else note(t, 'failed');
       // Either way the workstream still links by branch.
       out.workstreams.push(fallback);
@@ -162,8 +171,9 @@ export async function sweepBranches(
 /** Every live workstream of the user's own (non-MetaTerm) projects, with where it lives. */
 export async function workstreamTargets(userId: string): Promise<WorkstreamTarget[]> {
   const rows = await prisma.workstream.findMany({
-    // An ask's chat has no checkout of its own (services/askChat.ts).
-    where: { archived: false, askThread: null, project: { userId, archived: false, kind: { in: WORK_PROJECT_KINDS } } },
+    // An ask's chat has no checkout of its own (services/askChat.ts), nor has a Restart's continuation, whose
+    // checkout is its source's, listed as the source.
+    where: { archived: false, askThread: null, handoffFromWorkstreamId: null, project: { userId, archived: false, kind: { in: WORK_PROJECT_KINDS } } },
     select: {
       name: true,
       branch: true,
@@ -179,8 +189,9 @@ export async function workstreamTargets(userId: string): Promise<WorkstreamTarge
     },
   });
   // A stopped box has no agent connected, so the sweep counts it offline and
-  // its workstreams still link by branch.
-  return rows.flatMap(w => workstreamTargetsOf(w.project, { name: w.name, branch: w.branch }));
+  // its workstreams still link by branch. A desktop thread's chat is in main's
+  // checkout, which main itself stands for (services/threadChat.ts).
+  return rows.filter(w => !isThreadChatWorkstreamName(w.name)).flatMap(w => workstreamTargetsOf(w.project, { name: w.name, branch: w.branch }));
 }
 
 /**

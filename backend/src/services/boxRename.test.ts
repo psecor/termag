@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn() }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn() }));
 
 const { BOX_NAME_ERROR } = await import('./boxNames');
 const { boxTokenName, checkBoxRename } = await import('./boxRename');

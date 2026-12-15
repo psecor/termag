@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: a catch event after an event-based gateway has a second incoming flow.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       Invalid incoming sequenceflow for intermediateCatchEvent with id 'got' connected to an event-based gateway. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_event_gateway_catch_reentered" targetNamespace="https://termag/processes/deploy_fail_event_gateway_catch_reentered">
+  <bpmn:message id="msg" name="retry_requested" />
+  <bpmn:process id="deploy_fail_event_gateway_catch_reentered" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" />
+    <bpmn:sequenceFlow id="f2" sourceRef="race" targetRef="got" />
+    <bpmn:sequenceFlow id="f3" sourceRef="race" targetRef="late" />
+    <bpmn:intermediateCatchEvent id="got"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="late" name="4h"><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f4" sourceRef="late" targetRef="got" />
+    <bpmn:sequenceFlow id="f5" sourceRef="got" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

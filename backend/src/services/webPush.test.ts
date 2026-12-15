@@ -196,7 +196,7 @@ describe('buildChatTurnPayload', () => {
       notification: {
         title: 'orchestrator',
         body: 'Idle · The ask is waiting in the background.',
-        navigate: 'https://example.com/termag/chat/p/proj1',
+        navigate: 'https://example.com/termag/p/proj1',
         tag: 'chat-turn:proj1:main',
         data: { key: 'chat-turn:proj1:main', kind: 'chat-turn' },
       },
@@ -207,7 +207,7 @@ describe('buildChatTurnPayload', () => {
   it('names a workstream, and says Idle without a message', () => {
     const p = buildChatTurnPayload({ ...base, workstream: 'run-20261021-0900', message: '  ' });
     expect(p.notification.title).toBe('run-20261021-0900');
-    expect(p.notification.navigate).toBe('https://example.com/termag/chat/p/proj1?ws=run-20261021-0900');
+    expect(p.notification.navigate).toBe('https://example.com/termag/p/proj1?ws=run-20261021-0900');
     expect(p.notification.body).toBe('Idle · your turn');
     expect(p.notification.tag).toBe('chat-turn:proj1:run-20261021-0900');
   });
@@ -277,12 +277,12 @@ describe('buildWaitingPayload', () => {
       .toBe('https://example.com/termag/m/p/..%2Fx');
   });
 
-  it('opens the session\'s chat with `chat` (chat-phone-home-enabled), else its phone conversation', () => {
-    expect(buildWaitingPayload({ ...base, workstream: 'main', chat: true }).notification.navigate).toBe('https://example.com/termag/chat/p/proj1');
+  it('opens the session\'s chat with `chat`, else its phone conversation', () => {
+    expect(buildWaitingPayload({ ...base, workstream: 'main', chat: true }).notification.navigate).toBe('https://example.com/termag/p/proj1');
     expect(buildWaitingPayload({ ...base, workstream: 'fix/login bug', chat: true }).notification.navigate)
-      .toBe('https://example.com/termag/chat/p/proj1?ws=fix%2Flogin%20bug');
+      .toBe('https://example.com/termag/p/proj1?ws=fix%2Flogin%20bug');
     expect(buildWaitingPayload({ ...base, projectId: '../x', workstream: 'main', chat: true }).notification.navigate)
-      .toBe('https://example.com/termag/chat/p/..%2Fx');
+      .toBe('https://example.com/termag/p/..%2Fx');
     expect(buildWaitingPayload({ ...base, workstream: 'main', chat: false }).notification.navigate).toBe('https://example.com/termag/m/p/proj1');
     // The rest of the payload is the same either way: the tag, the badge, the record the worker keeps.
     const { notification: a, ...restA } = buildWaitingPayload({ ...base, workstream: 'main', chat: true });
@@ -310,17 +310,12 @@ describe('waitingOpensChat', () => {
 });
 
 describe('buildTestPayload', () => {
-  it('opens the chat under chat-phone-home-enabled', () => {
-    expect(buildTestPayload('https://example.com/termag', true).notification.navigate).toBe('https://example.com/termag/chat');
-    expect(buildTestPayload('https://example.com/termag', false).notification.navigate).toBe('https://example.com/termag/m');
-  });
-
-  it('opens the phone inbox', () => {
+  it('opens the chat', () => {
     expect(buildTestPayload('https://example.com/termag')).toEqual({
       web_push: 8030,
       mutable: true,
       notification: {
-        title: 'termag', body: 'Notifications are on for this device', navigate: 'https://example.com/termag/m', tag: 'termag-test',
+        title: 'termag', body: 'Notifications are on for this device', navigate: 'https://example.com/termag/', tag: 'termag-test',
         data: { key: 'termag-test' },
       },
     });

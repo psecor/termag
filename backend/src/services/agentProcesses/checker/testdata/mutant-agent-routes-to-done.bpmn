@@ -1,0 +1,219 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Compiled from WORKFLOW.md (security-patches-core) design §2.3-2.6. Hand-"compiled" by the model, no DI;
+     DI is added by bpmn-auto-layout (tools/layout.mjs). Deadlines are the production values. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_security_patches" targetNamespace="https://termag/workflows/security-patches-core">
+
+  <bpmn:message id="msg_patched" name="patched_version" />
+  <bpmn:message id="msg_ci" name="ci_result" />
+  <bpmn:message id="msg_review" name="review_approved" />
+  <bpmn:message id="msg_deploy" name="deployed" />
+
+  <bpmn:process id="security_patch" name="Security patch (Dependabot)" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Dependabot alert" />
+    <bpmn:sequenceFlow id="f_start" sourceRef="start" targetRef="intake_rules" />
+
+    <!-- 1. Intake rules: a DMN first-hit table, no model -->
+    <bpmn:businessRuleTask id="intake_rules" name="Intake rules (DMN, first hit)"
+        operaton:decisionRef="intake_rules" operaton:mapDecisionResult="singleResult" operaton:resultVariable="intake" />
+    <bpmn:sequenceFlow id="f_rules" sourceRef="intake_rules" targetRef="gw_lane" />
+    <bpmn:exclusiveGateway id="gw_lane" name="Rule fired?" />
+    <bpmn:sequenceFlow id="f_r1" name="R1 task exists" sourceRef="gw_lane" targetRef="attach_alert">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'attach'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r2" name="R2 no patched version" sourceRef="gw_lane" targetRef="wait_patched">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'watch'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r3" name="R3 expedite" sourceRef="gw_lane" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'expedite'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_r4" name="R4 weekly batch" sourceRef="gw_lane" targetRef="wait_monday">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${intake.lane == 'batch'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+
+    <bpmn:serviceTask id="attach_alert" name="Attach alert to task" operaton:type="external" operaton:topic="op.attach-alert" />
+    <bpmn:sequenceFlow id="f_attach" sourceRef="attach_alert" targetRef="end_attached" />
+    <bpmn:endEvent id="end_attached" name="Attached" />
+
+    <!-- R2: wait for a patched version, keyed by ghsa, 90 days -->
+    <bpmn:receiveTask id="wait_patched" name="Wait: patched version (ghsa)" messageRef="msg_patched" />
+    <bpmn:boundaryEvent id="t_patched" name="90d" attachedToRef="wait_patched" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>P90D</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_patched" name="published" sourceRef="wait_patched" targetRef="intake_rules" />
+    <bpmn:sequenceFlow id="f_patched_to" sourceRef="t_patched" targetRef="end_expired" />
+    <bpmn:endEvent id="end_expired" name="Watch expired" />
+
+    <!-- R4: the repo's weekly batch starts Monday (batchStartsAt is set by the intake adapter) -->
+    <bpmn:intermediateCatchEvent id="wait_monday" name="Batch starts Monday">
+      <bpmn:timerEventDefinition><bpmn:timeDate>${batchStartsAt}</bpmn:timeDate></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f_monday" sourceRef="wait_monday" targetRef="gw_build_in" />
+
+    <bpmn:exclusiveGateway id="gw_build_in" />
+    <bpmn:sequenceFlow id="f_build_in" sourceRef="gw_build_in" targetRef="upgrader" />
+
+    <!-- 2. Agent step: upgrader -->
+    <bpmn:serviceTask id="upgrader" name="Agent: upgrader@4" operaton:type="external" operaton:topic="agent.upgrader">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.role" value="upgrader@4" />
+        <operaton:property name="termag.outcomes" value="pr_opened,needs_decision,cannot_fix" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_upg" sourceRef="upgrader" targetRef="gw_upgrader" />
+    <bpmn:exclusiveGateway id="gw_upgrader" name="outcome?" />
+    <bpmn:sequenceFlow id="f_pr_opened" name="pr_opened" sourceRef="gw_upgrader" targetRef="wait_ci">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'pr_opened'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_needs_decision" name="needs_decision" sourceRef="gw_upgrader" targetRef="ask_decision">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'needs_decision'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_says_done" name="done" sourceRef="gw_upgrader" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'done'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_cannot_fix" name="cannot_fix" sourceRef="gw_upgrader" targetRef="lead">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'cannot_fix'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+
+    <!-- 3. Question to owner, tier 3: default + deadline -->
+    <bpmn:userTask id="ask_decision" name="Question (tier 3): owner decides" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties><operaton:property name="termag.tier" value="3" /></operaton:properties>
+        <operaton:formData><operaton:formField id="answer" label="Answer" type="enum" defaultValue="yes">
+          <operaton:value id="yes" name="yes" /><operaton:value id="no" name="no" /></operaton:formField></operaton:formData>
+      </bpmn:extensionElements></bpmn:userTask>
+    <bpmn:boundaryEvent id="t_decision" name="4h" attachedToRef="ask_decision" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_decision_to" sourceRef="t_decision" targetRef="default_decision" />
+    <bpmn:intermediateThrowEvent id="default_decision" name="Take default">
+      <bpmn:extensionElements><operaton:inputOutput>
+        <operaton:outputParameter name="answer">${questionDefault}</operaton:outputParameter>
+        <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+      </operaton:inputOutput></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_back" sourceRef="default_decision" targetRef="gw_build_in" />
+    <bpmn:sequenceFlow id="f_answered" name="answered" sourceRef="ask_decision" targetRef="gw_build_in" />
+
+    <!-- 4. Agent step: lead -->
+    <bpmn:serviceTask id="lead" name="Agent: lead" operaton:type="external" operaton:topic="agent.lead">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.role" value="lead" />
+        <operaton:property name="termag.outcomes" value="detach_item,escalate" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_lead" sourceRef="lead" targetRef="gw_lead" />
+    <bpmn:exclusiveGateway id="gw_lead" name="outcome?" />
+    <bpmn:sequenceFlow id="f_detach" name="detach_item" sourceRef="gw_lead" targetRef="open_followup">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'detach_item'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_escalate" name="escalate" sourceRef="gw_lead" targetRef="owner_blocks">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'escalate'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:serviceTask id="open_followup" name="Open follow-up task" operaton:type="external" operaton:topic="op.open-followup" />
+    <bpmn:sequenceFlow id="f_followup" sourceRef="open_followup" targetRef="end_detached" />
+    <bpmn:endEvent id="end_detached" name="Detached" />
+
+    <!-- tier 4: blocking, escalates on its deadline (non-interrupting, repeating) -->
+    <bpmn:userTask id="owner_blocks" name="Block (tier 4): owner decides" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties><operaton:property name="termag.tier" value="4" /></operaton:properties>
+        <operaton:formData><operaton:formField id="answer" label="Answer" type="enum">
+          <operaton:value id="retry" name="retry" /><operaton:value id="abandon" name="abandon" /></operaton:formField></operaton:formData>
+      </bpmn:extensionElements></bpmn:userTask>
+    <bpmn:boundaryEvent id="t_block" name="every 8h" attachedToRef="owner_blocks" cancelActivity="false">
+      <bpmn:timerEventDefinition><bpmn:timeCycle>R/PT8H</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_block_to" sourceRef="t_block" targetRef="escalate_block" />
+    <bpmn:serviceTask id="escalate_block" name="Escalate (lead picks who)" operaton:type="external" operaton:topic="op.escalate" />
+    <bpmn:sequenceFlow id="f_esc_end" sourceRef="escalate_block" targetRef="end_escalated" />
+    <bpmn:endEvent id="end_escalated" name="Escalation sent" />
+    <bpmn:sequenceFlow id="f_block_ans" sourceRef="owner_blocks" targetRef="gw_block" />
+    <bpmn:exclusiveGateway id="gw_block" name="answer?" />
+    <bpmn:sequenceFlow id="f_block_retry" name="retry" sourceRef="gw_block" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'retry'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_block_abandon" name="abandon" sourceRef="gw_block" targetRef="end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+
+    <!-- 5. Wait: CI on head SHA, 30m, retry x3 then fail -->
+    <bpmn:receiveTask id="wait_ci" name="Wait: CI on headSha" messageRef="msg_ci">
+      <bpmn:extensionElements><operaton:properties><operaton:property name="matchKey" value="sha:${headSha}" /></operaton:properties></bpmn:extensionElements></bpmn:receiveTask>
+    <bpmn:boundaryEvent id="t_ci" name="30m" attachedToRef="wait_ci" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT30M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_ci" sourceRef="wait_ci" targetRef="gw_ci" />
+    <bpmn:exclusiveGateway id="gw_ci" name="conclusion?" />
+    <bpmn:sequenceFlow id="f_ci_green" name="green" sourceRef="gw_ci" targetRef="wait_review">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${ciConclusion == 'green'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_red" name="red" sourceRef="gw_ci" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${ciConclusion != 'green'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_to" sourceRef="t_ci" targetRef="gw_ci_retry" />
+    <bpmn:exclusiveGateway id="gw_ci_retry" name="tries left?" />
+    <bpmn:sequenceFlow id="f_ci_retry" name="ciTries &lt; 3" sourceRef="gw_ci_retry" targetRef="count_ci_try">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${(execution.getVariable('ciTries') == null ? 0 : ciTries) &lt; 3}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_ci_fail" name="out of tries" sourceRef="gw_ci_retry" targetRef="end_failed">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${(execution.getVariable('ciTries') == null ? 0 : ciTries) &gt;= 3}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:intermediateThrowEvent id="count_ci_try" name="Retry the wait">
+      <bpmn:extensionElements><operaton:inputOutput>
+        <operaton:outputParameter name="ciTries">${(execution.getVariable('ciTries') == null ? 0 : ciTries) + 1}</operaton:outputParameter>
+      </operaton:inputOutput></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_ci_again" sourceRef="count_ci_try" targetRef="wait_ci" />
+    <bpmn:endEvent id="end_failed" name="Failed: CI never reported" />
+
+    <!-- 6. Wait: required approval on the PR, 24h, else ask owner -->
+    <bpmn:receiveTask id="wait_review" name="Wait: required approval (pr)" messageRef="msg_review" />
+    <bpmn:boundaryEvent id="t_review" name="24h" attachedToRef="wait_review" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT24H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_review" name="approved" sourceRef="wait_review" targetRef="merge" />
+    <bpmn:sequenceFlow id="f_review_to" sourceRef="t_review" targetRef="ask_review_overdue" />
+    <bpmn:userTask id="ask_review_overdue" name="Question (tier 3): review overdue" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties><operaton:property name="termag.tier" value="3" /></operaton:properties>
+        <operaton:formData><operaton:formField id="answer" label="Answer" type="enum" defaultValue="keep_waiting">
+          <operaton:value id="keep_waiting" name="keep waiting" /><operaton:value id="abandon" name="abandon" /></operaton:formField></operaton:formData>
+      </bpmn:extensionElements></bpmn:userTask>
+    <bpmn:boundaryEvent id="t_review_q" name="4h" attachedToRef="ask_review_overdue" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_review_q_to" sourceRef="t_review_q" targetRef="default_review" />
+    <bpmn:intermediateThrowEvent id="default_review" name="Take default: keep_waiting">
+      <bpmn:extensionElements><operaton:inputOutput>
+        <operaton:outputParameter name="answer">keep_waiting</operaton:outputParameter>
+        <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+      </operaton:inputOutput></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_review" sourceRef="default_review" targetRef="gw_review_ans" />
+    <bpmn:sequenceFlow id="f_review_q" sourceRef="ask_review_overdue" targetRef="gw_review_ans" />
+    <bpmn:exclusiveGateway id="gw_review_ans" name="answer?" />
+    <bpmn:sequenceFlow id="f_keep_waiting" name="keep_waiting" sourceRef="gw_review_ans" targetRef="wait_review">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'keep_waiting'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_review_abandon" name="abandon" sourceRef="gw_review_ans" targetRef="end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:endEvent id="end_abandoned" name="Abandoned" />
+
+    <!-- 7. Merge when branch protection passes -->
+    <bpmn:serviceTask id="merge" name="Merge when branch protection passes" operaton:type="external" operaton:topic="op.merge" />
+    <bpmn:sequenceFlow id="f_merge" sourceRef="merge" targetRef="wait_deploy" />
+
+    <!-- 8. Wait: deployed to prod (mergeSha), 24h, else ask owner -->
+    <bpmn:receiveTask id="wait_deploy" name="Wait: deployed to prod (mergeSha)" messageRef="msg_deploy" />
+    <bpmn:boundaryEvent id="t_deploy" name="24h" attachedToRef="wait_deploy" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT24H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_deploy" name="deployed" sourceRef="wait_deploy" targetRef="check_fixed" />
+    <bpmn:sequenceFlow id="f_deploy_to" sourceRef="t_deploy" targetRef="ask_deploy_overdue" />
+    <bpmn:userTask id="ask_deploy_overdue" name="Question (tier 3): deploy overdue" operaton:candidateGroups="owners">
+      <bpmn:extensionElements>
+        <operaton:properties><operaton:property name="termag.tier" value="3" /></operaton:properties>
+        <operaton:formData><operaton:formField id="answer" label="Answer" type="enum" defaultValue="keep_waiting">
+          <operaton:value id="keep_waiting" name="keep waiting" /><operaton:value id="abandon" name="abandon" /></operaton:formField></operaton:formData>
+      </bpmn:extensionElements></bpmn:userTask>
+    <bpmn:boundaryEvent id="t_deploy_q" name="4h" attachedToRef="ask_deploy_overdue" cancelActivity="true">
+      <bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f_deploy_q_to" sourceRef="t_deploy_q" targetRef="default_deploy" />
+    <bpmn:intermediateThrowEvent id="default_deploy" name="Take default: keep_waiting">
+      <bpmn:extensionElements><operaton:inputOutput>
+        <operaton:outputParameter name="answer">keep_waiting</operaton:outputParameter>
+        <operaton:outputParameter name="answeredBy">deadline</operaton:outputParameter>
+      </operaton:inputOutput></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f_default_deploy" sourceRef="default_deploy" targetRef="gw_deploy_ans" />
+    <bpmn:sequenceFlow id="f_deploy_q" sourceRef="ask_deploy_overdue" targetRef="gw_deploy_ans" />
+    <bpmn:exclusiveGateway id="gw_deploy_ans" name="answer?" />
+    <bpmn:sequenceFlow id="f_deploy_keep" name="keep_waiting" sourceRef="gw_deploy_ans" targetRef="wait_deploy">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'keep_waiting'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_deploy_abandon" name="abandon" sourceRef="gw_deploy_ans" targetRef="end_abandoned">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'abandon'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+
+    <!-- 9. Outside check (R-9): Dependabot alert state == fixed -->
+    <bpmn:serviceTask id="check_fixed" name="Check: alert state = fixed" operaton:type="external" operaton:topic="check.alert-fixed">
+      <bpmn:extensionElements><operaton:properties><operaton:property name="termag.outsideCheck" value="true" /></operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f_check" sourceRef="check_fixed" targetRef="gw_fixed" />
+    <bpmn:exclusiveGateway id="gw_fixed" name="fixed?" />
+    <bpmn:sequenceFlow id="f_fixed" name="fixed" sourceRef="gw_fixed" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${alertState == 'fixed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_still_open" name="still open" sourceRef="gw_fixed" targetRef="gw_build_in">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${alertState != 'fixed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:endEvent id="end_done" name="Done (rescan clean)" />
+  </bpmn:process>
+</bpmn:definitions>

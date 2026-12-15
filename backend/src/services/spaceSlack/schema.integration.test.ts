@@ -26,6 +26,8 @@ vi.hoisted(() => { if (process.env.TERMAG_TEST_PG_URL) process.env.DATABASE_URL 
 const backendDir = join(__dirname, '../../..');
 const prismaBin = join(backendDir, 'node_modules/.bin/prisma');
 const migrationSql = readFileSync(join(backendDir, 'prisma/migrations/20261104200000_space_slack/migration.sql'), 'utf8');
+// And the later space-slack migrations, in order (the queue's claim, review 4590602278).
+const laterSql = ['20261116030000_space_slack_pending_claim'].map(m => readFileSync(join(backendDir, `prisma/migrations/${m}/migration.sql`), 'utf8'));
 
 // The schema before the migration: what it creates, taken away again.
 const BEFORE = `
@@ -58,6 +60,7 @@ describe.skipIf(!adminUrl)('migration 20261104200000_space_slack against Postgre
     await db.query(`INSERT INTO spaces (id, name, "createdById") VALUES ('s1', 'assets', 'u1')`);
     await db.query(`INSERT INTO space_events (id, "spaceId", "actorUserId", action) VALUES ('ev-old', 's1', 'u1', 'space.create')`);
     await db.query(migrationSql);
+    for (const sql of laterSql) await db.query(sql);
     await db.end();
     ({ prisma } = await import('../../db'));
   }, 120_000);

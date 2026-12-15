@@ -6,11 +6,14 @@ import { DEFAULT_THEME } from '../theme/schema';
 import { forgetUserTimeZones } from '../services/userTimeZone';
 
 vi.mock('../db', () => ({ prisma: { user: { upsert: vi.fn(), update: vi.fn() } } }));
-const ld = vi.hoisted(() => ({ on: false, nudge: false, placement: false, policy: 'reuse-first' }));
+const ld = vi.hoisted(() => ({ on: false, placement: false, idle: false, idleDefault: false, idleFull: false, startInLab: false, policy: 'reuse-first' }));
 vi.mock('../services/featureFlags', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/featureFlags')>()),
-  boolVariation: vi.fn(async (key: string) => (key === 'onboarding-refresh-enabled' && ld.on) || (key === 'chat-ui-nudge-enabled' && ld.nudge)
-    || (key === 'box-placement-enabled' && ld.placement)),
+  boolVariation: vi.fn(async (key: string) => (key === 'onboarding-refresh-enabled' && ld.on)
+    || (key === 'box-placement-enabled' && ld.placement)
+    || (key === 'chat-idle-compaction-enabled' && ld.idle) || (key === 'chat-idle-compaction-default' && ld.idleDefault)
+    || (key === 'chat-idle-compaction-full-access-enabled' && ld.idleFull)
+    || (key === 'start-in-lab-enabled' && ld.startInLab)),
   stringVariation: vi.fn(async (key: string, _u: unknown, fallback: string) => (key === 'box-placement-policy' ? ld.policy : fallback)),
 }));
 
@@ -26,7 +29,8 @@ const storedUser = {
   id: 'u1', googleId: 'g1', googleEmail: 'e2e@termag.local', unixUsername: 'e2e', displayName: 'E2E',
   defaultAgentProvider: 'codex', claudeGatewayEnabled: true, dotfilesRepoUrl: null,
   slackUserId: null, discordUserId: null, createdAt: new Date(0), theme: {}, pushMutesChat: false, uiMode: null as string | null,
-  chatNudgeDismissedAt: null as Date | null, boxPlacement: null as string | null,
+  chatNudgeDismissedAt: null as Date | null, boxPlacement: null as string | null, chatSendMode: null as string | null,
+  idleCompaction: null as boolean | null, startInLab: null as boolean | null,
 };
 
 // `user: null` means no session (a default parameter would swallow an explicit undefined).
@@ -49,8 +53,11 @@ describe('PUT /auth/me/preferences', () => {
     put = handler(router, '/me/preferences');
     me = handler(router, '/me');
     ld.on = false;
-    ld.nudge = false;
     ld.placement = false;
+    ld.idle = false;
+    ld.idleDefault = false;
+    ld.idleFull = false;
+    ld.startInLab = false;
     ld.policy = 'reuse-first';
     vi.mocked(prisma.user.update).mockReset();
     vi.mocked(prisma.user.update).mockImplementation(async ({ data }) => ({ ...storedUser, ...(data as object) }) as never);
@@ -77,17 +84,7 @@ describe('PUT /auth/me/preferences', () => {
     expect(after.res.json).toHaveBeenCalledWith(expect.objectContaining({ uiMode: 'full' }));
   });
 
-  it('leaves the chat nudge out of /me, and refuses to answer it, with chat-ui-nudge-enabled off', async () => {
-    const { res } = await call(me, undefined);
-    expect(res.json.mock.calls[0][0]).not.toHaveProperty('chatNudgeDismissed');
-    const put1 = await call(put, { chatNudgeDismissed: true });
-    expect(put1.res.status).toHaveBeenCalledWith(403);
-    expect(put1.res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'chat_nudge_disabled' }));
-    expect(prisma.user.update).not.toHaveBeenCalled();
-  });
-
-  it('keeps an answered chat nudge on the user with the flag on, and offers it again on false', async () => {
-    ld.nudge = true;
+  it('keeps an answered chat nudge on the user, and offers it again on false', async () => {
     const before = await call(me, undefined);
     expect(before.res.json).toHaveBeenCalledWith(expect.objectContaining({ chatNudgeDismissed: false }));
     const { req, res } = await call(put, { chatNudgeDismissed: true });
@@ -141,8 +138,112 @@ describe('PUT /auth/me/preferences', () => {
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ boxPlacement: null, boxPlacementOrg: 'reuse-first' }));
   });
 
+  it('keeps steer or queue on the user, steer when unset', async () => {
+    const before = await call(me, undefined);
+    expect(before.res.json).toHaveBeenCalledWith(expect.objectContaining({ chatSendMode: 'steer' }));
+    const { req, res } = await call(put, { chatSendMode: 'queue' });
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { chatSendMode: 'queue' } });
+    expect(req.user?.chatSendMode).toBe('queue');
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ chatSendMode: 'queue' }));
+    const after = await call(me, undefined, req.user!);
+    expect(after.res.json).toHaveBeenCalledWith(expect.objectContaining({ chatSendMode: 'queue' }));
+    await call(put, { chatSendMode: 'steer' });
+    expect(prisma.user.update).toHaveBeenLastCalledWith({ where: { id: 'u1' }, data: { chatSendMode: 'steer' } });
+  });
+
+  it('leaves Idle compaction out of /me, and refuses to set it, with chat-idle-compaction-enabled off', async () => {
+    ld.idleDefault = true;
+    const { res } = await call(me, undefined, { ...storedUser, idleCompaction: true } as never);
+    expect(res.json.mock.calls[0][0]).not.toHaveProperty('idleCompaction');
+    expect(res.json.mock.calls[0][0]).not.toHaveProperty('idleCompactionFullAccess');
+    expect(res.json.mock.calls[0][0]).not.toHaveProperty('idleCompactionChosen');
+    const put1 = await call(put, { idleCompaction: true });
+    expect(put1.res.status).toHaveBeenCalledWith(403);
+    expect(put1.res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'chat_idle_compaction_disabled' }));
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('shows Idle compaction as the default flag until the person chooses, then their choice', async () => {
+    ld.idle = true;
+    const off = await call(me, undefined);
+    expect(off.res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: false, idleCompactionChosen: false }));
+    ld.idleDefault = true;
+    const on = await call(me, undefined);
+    expect(on.res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: true, idleCompactionChosen: false }));
+    // Choosing off beats a default of on, and it sticks.
+    const { req, res } = await call(put, { idleCompaction: false });
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { idleCompaction: false } });
+    expect(req.user?.idleCompaction).toBe(false);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: false }));
+    const after = await call(me, undefined, req.user!);
+    expect(after.res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: false, idleCompactionChosen: true }));
+  });
+
+  it('says the setting was chosen when it was chosen on, too', async () => {
+    ld.idle = true;
+    const { res } = await call(me, undefined, { ...storedUser, idleCompaction: true } as never);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: true, idleCompactionChosen: true }));
+  });
+
+  it('says whether Full access chats are compacted too (chat-idle-compaction-full-access-enabled), beside the setting', async () => {
+    ld.idle = true;
+    const off = await call(me, undefined);
+    expect(off.res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompaction: false, idleCompactionFullAccess: false }));
+    ld.idleFull = true;
+    const on = await call(me, undefined);
+    expect(on.res.json).toHaveBeenCalledWith(expect.objectContaining({ idleCompactionFullAccess: true }));
+  });
+
+  it('takes Idle compaction only as a boolean', async () => {
+    ld.idle = true;
+    for (const bad of [null, 'on', 1]) {
+      const { res } = await call(put, { idleCompaction: bad });
+      expect(res.status).toHaveBeenCalledWith(400);
+    }
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('leaves Start in Lab out of /me, and refuses to set it, with start-in-lab-enabled off', async () => {
+    const { res } = await call(me, undefined, { ...storedUser, startInLab: true } as never);
+    expect(res.json.mock.calls[0][0]).not.toHaveProperty('startInLab');
+    const put1 = await call(put, { startInLab: true });
+    expect(put1.res.status).toHaveBeenCalledWith(403);
+    expect(put1.res.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'start_in_lab_disabled' }));
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('shows Start in Lab off until the person turns it on, then keeps their choice', async () => {
+    ld.startInLab = true;
+    const before = await call(me, undefined);
+    expect(before.res.json).toHaveBeenCalledWith(expect.objectContaining({ startInLab: false }));
+    const { req, res } = await call(put, { startInLab: true });
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { startInLab: true } });
+    expect(req.user?.startInLab).toBe(true);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ startInLab: true }));
+    const after = await call(me, undefined, req.user!);
+    expect(after.res.json).toHaveBeenCalledWith(expect.objectContaining({ startInLab: true }));
+  });
+
+  it('takes Start in Lab only as a boolean', async () => {
+    ld.startInLab = true;
+    for (const bad of [null, 'lab', 1]) {
+      const { res } = await call(put, { startInLab: bad });
+      expect(res.status).toHaveBeenCalledWith(400);
+    }
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('takes only steer or queue, and reads anything else stored as steer', async () => {
+    for (const bad of [null, 'later', true, 3]) {
+      const { res } = await call(put, { chatSendMode: bad });
+      expect(res.status).toHaveBeenCalledWith(400);
+    }
+    expect(prisma.user.update).not.toHaveBeenCalled();
+    const { res } = await call(me, undefined, { ...storedUser, chatSendMode: 'something-old' } as never);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ chatSendMode: 'steer' }));
+  });
+
   it('takes only a boolean for the chat nudge', async () => {
-    ld.nudge = true;
     const { res } = await call(put, { chatNudgeDismissed: 'yes' });
     expect(res.status).toHaveBeenCalledWith(400);
     expect(prisma.user.update).not.toHaveBeenCalled();
@@ -233,6 +334,21 @@ describe('PUT /auth/me/preferences', () => {
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ theme: DEFAULT_THEME }));
   });
 
+  // Try early: the browser's flag context carries what the server's does.
+  it('gives /me the opt-ins, only for flags marked optIn, and empty lists for someone with none', async () => {
+    const optedIn = { ...storedUser, earlyAccess: ['terminal-tabs-enabled', 'box-sharing-enabled'], earlyAccessOff: ['chat-file-attachments-enabled'] };
+    const { res } = await call(me, undefined, optedIn as unknown as Express.User);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ earlyAccess: ['terminal-tabs-enabled'], earlyAccessOff: ['chat-file-attachments-enabled'] }));
+    const none = await call(me, undefined);
+    expect(none.res.json).toHaveBeenCalledWith(expect.objectContaining({ earlyAccess: [], earlyAccessOff: [] }));
+  });
+
+  it('saves Match my computer as palette system', async () => {
+    const { res } = await call(put, { theme: { ...DEFAULT_THEME, palette: 'system' } });
+    expect(res.status).not.toHaveBeenCalledWith(400);
+    expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ theme: { ...DEFAULT_THEME, palette: 'system' } }) }));
+  });
+
   it('serves a stored light palette from /me', async () => {
     const lightUser = { ...storedUser, theme: { version: 1, background: { mode: 'hyperspace' }, palette: 'light' } };
     const { res } = await call(me, undefined, lightUser as unknown as Express.User);
@@ -243,7 +359,7 @@ describe('PUT /auth/me/preferences', () => {
     const { res } = await call(put, { theme: { ...DEFAULT_THEME, fonts: 'serif' } });
     expect(res.status).toHaveBeenCalledWith(400);
     expect(res.json).toHaveBeenCalledWith({ error: expect.stringMatching(/unknown keys: fonts/) });
-    const { res: res2 } = await call(put, { theme: { ...DEFAULT_THEME, palette: 'system' } });
+    const { res: res2 } = await call(put, { theme: { ...DEFAULT_THEME, palette: 'auto' } });
     expect(res2.status).toHaveBeenCalledWith(400);
     expect(res2.json).toHaveBeenCalledWith({ error: expect.stringMatching(/palette/) });
     expect(prisma.user.update).not.toHaveBeenCalled();

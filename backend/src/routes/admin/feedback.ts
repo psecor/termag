@@ -4,10 +4,11 @@
  * log already ran. Reads work with an admin token; marking feedback seen
  * needs a signed-in session, like the other admin writes.
  *
- *   GET   /feedback            ?status=&kind=&q=&limit=, newest first, with the
- *                              reporter, box and project names: the whole list
+ *   GET   /feedback            ?status=&kind=&feature=&q=&limit=, newest first, with
+ *                              the reporter, box and project names: the whole list
  *                              is the page, there is no detail route;
- *                              `more` says whether older ones matched too
+ *                              `more` says whether older ones matched too, and
+ *                              `features` counts all feedback by its Try early flag
  *   GET   /feedback/counts     feedback per status (the nav badge reads `new`)
  *   PATCH /feedback/:id        { status: 'seen' | 'new' }
  */
@@ -25,6 +26,8 @@ function item(r: FeedbackRow, names: Names) {
     id: r.id,
     body: r.body,
     kind: r.kind,
+    // The opt-in flag it is about, sent from Try early; null for the rest.
+    feature: r.feature ?? null,
     status: r.status,
     createdAt: r.createdAt.toISOString(),
     seenAt: r.seenAt?.toISOString() ?? null,
@@ -70,8 +73,8 @@ export function feedbackHandlers(store: FeedbackStore, now: () => Date = () => n
     // the list stopped without claiming so when exactly `limit` match.
     const fetched = await store.list({ ...filter.ok, limit: filter.ok.limit + 1 });
     const rows = fetched.slice(0, filter.ok.limit);
-    const names = await namesFor(store, rows);
-    res.json({ feedback: rows.map(r => item(r, names)), more: fetched.length > rows.length });
+    const [names, features] = await Promise.all([namesFor(store, rows), store.countsByFeature()]);
+    res.json({ feedback: rows.map(r => item(r, names)), more: fetched.length > rows.length, features });
   });
 
   const counts = asyncHandler(async (_req, res) => {

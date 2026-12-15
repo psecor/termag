@@ -65,6 +65,28 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+describe('the root volume KMS key at launch', () => {
+  const KEY = 'arn:aws:kms:us-east-2:123456789012:alias/termag-box-ebs';
+  const launchWithKey = (ec2: EC2Client, rootVolumeKmsKeyId?: string) =>
+    runInstanceWithFallback(ec2, 'b1', false, {
+      ami, name: 'termag-box-1', securityGroupId: 'sg-1', instanceProfileName: 'termag-box-1', userData: '#!/bin/sh', cfg, tags: [],
+      rootVolumeKmsKeyId,
+    });
+
+  it('reaches RunInstances on the root volume when the launch has one', async () => {
+    const { ec2, runs } = fakeEc2(placed);
+    await launchWithKey(ec2, KEY);
+    expect(rootEbs(runs[0])).toMatchObject({ Encrypted: true, KmsKeyId: KEY });
+  });
+
+  it('is absent when the launch has none, as before', async () => {
+    const { ec2, runs } = fakeEc2(placed);
+    await launchWithKey(ec2, undefined);
+    expect(rootEbs(runs[0])).toMatchObject({ Encrypted: true });
+    expect(rootEbs(runs[0])).not.toHaveProperty('KmsKeyId');
+  });
+});
+
 describe('the root volume initialization rate at launch', () => {
   it('asks for no rate while the flag is off, as before', async () => {
     const { ec2, runs } = fakeEc2(placed);

@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const size = vi.hoisted(() => ({ value: 5 }));
 
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: boolean) => fallback),
   numberVariationForContext: vi.fn(async () => size.value),
   stringVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: string) => fallback),

@@ -9,6 +9,8 @@
 
 import type { BoxAgentHelloEvent } from './agentRegistry';
 import { DescribeInstancesCommand, StopInstancesCommand } from '@aws-sdk/client-ec2';
+import { recordPrivateIp } from './boxPrivateIp';
+import { primaryPrivateIp } from './ec2PrivateIp';
 import type { Instance, Prisma } from '@prisma/client';
 import { prisma } from '../db';
 import { getBoxConfig } from './boxProvisioner';
@@ -33,6 +35,8 @@ import {
   sleepKeepsDownClock,
 } from './boxPowerPolicy';
 import { QUARANTINED, QUARANTINED_OWNER_ERROR } from './boxQuarantinePolicy';
+import { OWNER_SUSPENDED_MESSAGE } from './ownerAccess';
+import { preStopScan } from './boxStopScan';
 
 /** Run a box's held checkouts as its agent's hello would (services/projectClone.ts, services/workspaceSetup.ts). */
 async function redispatchHeldCheckouts(boxId: string, userId: string): Promise<void> {
@@ -133,6 +137,11 @@ export interface RequestPowerOptions {
    * the resize stopped to retype, or parks one it is bringing back.
    */
   forResize?: boolean;
+  /**
+   * The caller ran the pre-stop token-usage scan itself (services/boxStopScan.ts), before its own last recheck:
+   * the lifecycle sweep's idle park. requestPower doesn't scan again.
+   */
+  stopScanDone?: boolean;
 }
 
 /**
@@ -158,6 +167,22 @@ export async function requestPower(instance: Instance, action: PowerAction, opts
   // wakes) comes through here; the guarded write below would otherwise
   // happily move a quarantined row to `starting`.
   if (instance.status === QUARANTINED) throw new PowerRequestConflict(QUARANTINED_OWNER_ERROR);
+  // A suspended owner's box (services/suspension.ts) stays down: no ask, automation or sweep wakes it.
+  if (action === 'start' && instance.userId) {
+    const owner = await prisma.user.findUnique({ where: { id: instance.userId }, select: { suspendedAt: true } });
+    if (owner?.suspendedAt) throw new PowerRequestConflict(OWNER_SUSPENDED_MESSAGE);
+  }
+  // Every stop and hibernate of a connected box (the refresh's here; the owner's route and the idle park scan
+  // before their own last checks and say so with stopScanDone) takes one last bounded token-usage scan first, or up to 5 minutes of tokens wait for its next start to
+  // reach the ledger (services/boxStopScan.ts). Before the guarded write, so the box is still `ready` meanwhile: its
+  // activity still counts, and the sweep's stop timeout starts only at the write. Null (nothing awaited) for a box
+  // whose agent isn't connected as its owner's.
+  // Not a resize's own stop: its callers checked for cloud sessions before it, a scan here would widen that check's
+  // window, and the box is back within minutes to be scanned then.
+  if (action !== 'start' && !opts.stopScanDone && !opts.forResize) {
+    const scan = preStopScan(instance);
+    if (scan) await scan;
+  }
   const to = POWER_TRANSITIONS[action].to;
   const data: Prisma.InstanceUpdateManyMutationInput = {
     status: to,
@@ -219,7 +244,6 @@ export async function requestPower(instance: Instance, action: PowerAction, opts
   // Whatever socket a hibernated box still holds predates the hibernate, and
   // only a fresh connect after the resume makes the box ready.
   if (action === 'start' && instance.status === 'hibernated') dropInstanceAgent(instance.id, 'resuming from hibernation');
-
   try {
     await sendPower(instance, action, opts);
   } catch (err) {
@@ -301,6 +325,11 @@ async function fallBackToStop(instance: Instance, hibernateErr: unknown): Promis
 async function describeState(instance: Instance): Promise<{ state?: string; reasonCode?: string }> {
   const res = await ec2For(instance).send(new DescribeInstancesCommand({ InstanceIds: [instance.ec2InstanceId!] }));
   const inst = res.Reservations?.[0]?.Instances?.[0];
+  // The same answer carries the address the gateway's checks bind the box's
+  // token to (services/boxPrivateIp.ts); a box that came back elsewhere is
+  // recorded there before its agent dials in.
+  const ip = primaryPrivateIp(inst);
+  if (ip && ip !== instance.privateIp) await recordPrivateIp(instance.id, ip);
   return { state: inst?.State?.Name, reasonCode: inst?.StateReason?.Code };
 }
 

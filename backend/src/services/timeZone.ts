@@ -48,7 +48,18 @@ export function addDaysToKey(key: string, n: number): string {
 export function midnightIn(key: string, tz: string): Date {
   const [y, m, d] = key.split('-').map(Number);
   const wall = Date.UTC(y, m - 1, d);
-  // The offset at the wall time read as UTC is off by the offset itself near a transition; one more pass settles it.
-  const first = wall - tzOffsetMs(new Date(wall), tz);
-  return new Date(wall - tzOffsetMs(new Date(first), tz));
+  const dayMs = 86_400_000;
+  const candidates = [-dayMs, dayMs].map(delta => wall - tzOffsetMs(new Date(wall + delta), tz)).sort((a, b) => a - b);
+  // A repeated midnight starts at its first occurrence.
+  for (const t of candidates) {
+    if (t + tzOffsetMs(new Date(t), tz) === wall) return new Date(t);
+  }
+  // When clocks skip midnight, find the first instant on or after the day.
+  let [before, after] = candidates;
+  while (after - before > 1) {
+    const mid = Math.floor((before + after) / 2);
+    if (dayKeyIn(new Date(mid), tz) < key) before = mid;
+    else after = mid;
+  }
+  return new Date(after);
 }

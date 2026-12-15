@@ -40,7 +40,7 @@ const hostVersion = vi.hoisted(() => ({ v: '2.1.308' }));
 const orchPolicy = vi.hoisted(() => ({ value: { mode: 'auto', target: '2.1.316' } as unknown }));
 const toolMode = vi.hoisted(() => ({ mode: 'auto' as unknown }));
 // boolVariation and boolVariationForContext are there only to show they are never called: no on/off flag is read.
-vi.mock('../featureFlags', () => ({
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()),
   boolVariation: vi.fn(async () => true),
   boolVariationForContext: vi.fn(async () => true),
   jsonVariation: vi.fn(async () => ({ mode: toolMode.mode, floor: '2.1.310', target: 'latest' })),

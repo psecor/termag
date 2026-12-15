@@ -81,7 +81,7 @@ describe('recordCreatedLink', () => {
       const store = { record: vi.fn(async () => false), list: vi.fn(), detach: vi.fn() };
       const resolve = vi.fn(async () => ({ userId: 'u1', instanceId: 'i1', projectId: 'p1', workstream: 'ws' }));
       expect(await recordCreatedLink('s', 'i1', URL, { resolve, store })).toBe(false);
-      expect(seen).toEqual([{ userId: 'u1', projectId: 'p1', workstream: 'ws', pr: { repo: 'example-org/termag', number: 363 } }]);
+      expect(seen).toEqual([{ userId: 'u1', projectId: 'p1', workstream: 'ws', pr: { repo: 'example-org/termag', number: 363 }, via: 'hook' }]);
       // Nothing resolved, nothing told.
       await recordCreatedLink('s', null, URL, { resolve: vi.fn(async () => null), store });
       expect(seen).toHaveLength(1);
@@ -99,6 +99,19 @@ describe('recordCreatedLinkAt', () => {
       expect(await recordCreatedLinkAt(ev, { record, list: vi.fn(), detach: vi.fn() })).toBe(true);
       expect(record).toHaveBeenCalledWith('u1', { repo: 'example-org/termag', number: 844 }, { projectId: 'p1', workstream: 'main' }, 'created');
       expect(seen).toEqual([ev]);
+    } finally { off(); }
+  });
+
+  it('tells the listeners whether this event stored the link, from a store that can say (Security Agent, #2043)', async () => {
+    const seen: { newLink?: boolean }[] = [];
+    const off = onPrCreated(ev => { seen.push(ev); });
+    try {
+      const ev = { userId: 'u1', projectId: 'p1', workstream: 'main', pr: { repo: 'example-org/termag', number: 844 }, via: 'chat' as const };
+      const store = (r: 'new' | 'exists' | false) => ({ record: vi.fn(), list: vi.fn(), detach: vi.fn(), recordCreated: vi.fn(async () => r) });
+      expect(await recordCreatedLinkAt(ev, store('new'))).toBe(true);
+      expect(await recordCreatedLinkAt(ev, store('exists'))).toBe(true);
+      expect(await recordCreatedLinkAt(ev, store(false))).toBe(false);
+      expect(seen.map(e => e.newLink)).toEqual([true, false, false]);
     } finally { off(); }
   });
 });

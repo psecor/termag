@@ -2,6 +2,9 @@ import { describe, it, expect } from 'vitest';
 import {
   API_KEY_HELPER_PLACEHOLDER,
   autoCompactWindow,
+  claudeCodexTransport,
+  promptCacheTtl,
+  codexAutoCompactTokens,
   getClaudeGatewayConfig,
   gatewaySettings,
   parseModelPins,
@@ -14,6 +17,18 @@ const ENV = {
   CLAUDE_DEFAULT_MODEL: 'opus',
   CLAUDE_FAST_MODEL: 'haiku',
 };
+
+it('gives Codex the selected Claude profile and the existing native proxy origin', () => {
+  const env = { ...ENV, CLAUDE_GATEWAY_URL: 'https://gateway.example/' };
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    expect(claudeCodexTransport(tier, env)).toEqual({
+      model: `us.anthropic.claude-${tier}-x`, codexGateway: 'https://gateway.example',
+    });
+  }
+  expect(claudeCodexTransport('auto', env)).toBeNull();
+  expect(claudeCodexTransport('opus', ENV)).toBeNull();
+  expect(claudeCodexTransport('opus', { ...env, CLAUDE_BEDROCK_MODELS: 'opus=global.anthropic.claude-opus-x,sonnet=a,haiku=b' })).toBeNull();
+});
 
 describe('getClaudeGatewayConfig', () => {
   it('parses a full config', () => {
@@ -87,5 +102,59 @@ describe('gatewaySettings: the auto-compact window', () => {
     expect((gatewaySettings(cfg, { compactWindow: 200_000 }).env as Record<string, string>).CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
     expect(gatewaySettings(cfg, { compactWindow: null }).env).not.toHaveProperty('CLAUDE_CODE_AUTO_COMPACT_WINDOW');
     expect(gatewaySettings(cfg).env).not.toHaveProperty('CLAUDE_CODE_AUTO_COMPACT_WINDOW');
+  });
+});
+
+describe('codexAutoCompactTokens', () => {
+  it("is null at 0, below, or not a number: Codex's own 90% of the window", () => {
+    for (const v of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) expect(codexAutoCompactTokens(v)).toBeNull();
+  });
+
+  it('rounds and clamps to 64000..1000000', () => {
+    expect(codexAutoCompactTokens(150_000)).toBe(150_000);
+    expect(codexAutoCompactTokens(150_000.6)).toBe(150_001);
+    expect(codexAutoCompactTokens(10)).toBe(64_000);
+    expect(codexAutoCompactTokens(5_000_000)).toBe(1_000_000);
+  });
+
+  it('reaches the settings as TERMAG_CODEX_AUTO_COMPACT_TOKENS, and nothing without', () => {
+    const cfg = getClaudeGatewayConfig(ENV)!;
+    expect((gatewaySettings(cfg, { codexCompact: 150_000 }).env as Record<string, string>).TERMAG_CODEX_AUTO_COMPACT_TOKENS).toBe('150000');
+    expect(gatewaySettings(cfg, { codexCompact: null }).env).not.toHaveProperty('TERMAG_CODEX_AUTO_COMPACT_TOKENS');
+    expect(gatewaySettings(cfg).env).not.toHaveProperty('TERMAG_CODEX_AUTO_COMPACT_TOKENS');
+  });
+});
+
+describe('promptCacheTtl', () => {
+  it('passes 5m and 1h, whatever the case or padding', () => {
+    expect(promptCacheTtl('1h')).toBe('1h');
+    expect(promptCacheTtl(' 1H ')).toBe('1h');
+    expect(promptCacheTtl('5m')).toBe('5m');
+  });
+
+  it('is null for empty or anything Claude Code would reject', () => {
+    expect(promptCacheTtl('')).toBeNull();
+    expect(promptCacheTtl('60m')).toBeNull();
+    expect(promptCacheTtl('1 hour')).toBeNull();
+  });
+});
+
+describe('gatewaySettings: the prompt cache TTL', () => {
+  it('sets CLAUDE_CODE_PROMPT_CACHE_TTL when given one, and nothing without', () => {
+    const cfg = getClaudeGatewayConfig(ENV)!;
+    expect((gatewaySettings(cfg, { cacheTtl: '1h' }).env as Record<string, string>).CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('1h');
+    expect(gatewaySettings(cfg, { cacheTtl: null }).env).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+    expect(gatewaySettings(cfg).env).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+  });
+
+  it("sets the subagents' CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL on its own, and nothing without", () => {
+    const cfg = getClaudeGatewayConfig(ENV)!;
+    const env = gatewaySettings(cfg, { subagentCacheTtl: '1h' }).env as Record<string, string>;
+    expect(env.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL).toBe('1h');
+    expect(env).not.toHaveProperty('CLAUDE_CODE_PROMPT_CACHE_TTL');
+    const both = gatewaySettings(cfg, { cacheTtl: '1h', subagentCacheTtl: '5m' }).env as Record<string, string>;
+    expect([both.CLAUDE_CODE_PROMPT_CACHE_TTL, both.CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL]).toEqual(['1h', '5m']);
+    expect(gatewaySettings(cfg, { cacheTtl: '1h', subagentCacheTtl: null }).env).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL');
+    expect(gatewaySettings(cfg).env).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL');
   });
 });

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../access', () => ({ slackUserSuspended: vi.fn(async () => false) }));
 import { ClaudeRunStopped } from '../executor';
 import { agentRuns, resetAgentThreadsForTests, setThreadBinding } from '../agentSession';
 import { capFor, capRefusal, SPACE_TURNS_AT_ONCE } from './caps';
@@ -162,5 +163,46 @@ describe('runTurn and the stream budget', () => {
     const operator = fakeClient();
     await runTurn(turn(operator), driver(async (ctx) => { ctx.onText('Done.'); return { text: 'Done.' }; }));
     expect(operator.streamed()).toBe('Done.');
+  });
+});
+
+describe('runTurn after a suspension that landed before it registered', () => {
+  it('aborts the driver\'s signal at once and ends with the suspension note, not "Stopped."', async () => {
+    const { slackUserSuspended } = await import('../access');
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    const client = fakeClient();
+    let aborted = false;
+    await runTurn(turn(client), driver(async (ctx) => { aborted = ctx.signal.aborted; throw new ClaudeRunStopped(); }));
+    expect(aborted).toBe(true);
+    expect(client.streamed()).toContain('Your termag access is suspended.');
+    expect(client.streamed()).not.toContain('_Stopped._');
+  });
+
+  it('releases the thread when the suspension re-check fails, so a later message is not met with "Still working"', async () => {
+    const { slackUserSuspended } = await import('../access');
+    vi.mocked(slackUserSuspended).mockRejectedValueOnce(new Error('db down'));
+    const client = fakeClient();
+    const t = turn(client);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ran = vi.fn();
+    await runTurn(t, driver(async () => { ran(); return { text: 'ok' }; }));
+    errors.mockRestore();
+    expect(ran).not.toHaveBeenCalled();
+    expect(agentRuns.size).toBe(0);
+    const again = fakeClient();
+    await runTurn({ ...t, client: again as any }, driver(async () => ({ text: 'fine' })));
+    expect(again.streamed()).toBe('fine');
+  });
+
+  it('in a channel, ends the shared thread with a plain stop and tells only the requester the suspension', async () => {
+    const { slackUserSuspended } = await import('../access');
+    vi.mocked(slackUserSuspended).mockResolvedValueOnce(true);
+    const client = fakeClient();
+    const t = turn(client, { recipient: { userId: 'U-CH', teamId: 'T1' }, userId: 'U-CH' });
+    await runTurn(t, driver(async () => { throw new ClaudeRunStopped(); }));
+    expect(client.streamed()).not.toContain('suspended');
+    expect(client.streamed()).toContain('_Stopped._');
+    const eph = client.calls.find(c => c.method === 'chat.postEphemeral');
+    expect(eph?.args).toMatchObject({ user: 'U-CH', text: 'Your termag access is suspended.' });
   });
 });

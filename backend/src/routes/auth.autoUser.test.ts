@@ -4,7 +4,7 @@ import { prisma } from '../db';
 import passport from 'passport';
 
 vi.mock('../db', () => {
-  const prisma = { user: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), create: vi.fn(), delete: vi.fn(), upsert: vi.fn() }, instance: { count: vi.fn(async () => 0) }, $transaction: vi.fn() };
+  const prisma = { user: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn(), create: vi.fn(), delete: vi.fn(), upsert: vi.fn() }, instance: { count: vi.fn(async () => 0) }, $transaction: vi.fn() };
   // The transaction hands back the same mocked client; the test asserts it was asked for.
   prisma.$transaction.mockImplementation((async (fn: (tx: unknown) => unknown) => fn(prisma)) as never);
   return { prisma };
@@ -47,9 +47,14 @@ describe('sign-in adopts an auto-created user', () => {
       rows.filter(u => u.googleEmail.toLowerCase() === args.where.googleEmail.equals.toLowerCase())) as never);
     vi.mocked(prisma.user.update).mockImplementation((async (args: { where: { id: string }; data: Partial<Row> }) =>
       Object.assign(rows.find(u => u.id === args.where.id)!, args.data)) as never);
+      vi.mocked(prisma.user.updateMany).mockImplementation((async (args: { where: { id: string; googleId: string }; data: Partial<Row> }) => {
+      const row = rows.find(u => u.id === args.where.id && u.googleId === args.where.googleId);
+      if (row) Object.assign(row, args.data);
+      return { count: row ? 1 : 0 };
+    }) as never);
     vi.mocked(prisma.user.create).mockImplementation((async () => { throw new Error('must not create'); }) as never);
-    vi.mocked(prisma.user.findUnique).mockImplementation((async (args: { where: { googleId?: string } }) =>
-      rows.find(u => u.googleId === args.where.googleId) ?? null) as never);
+    vi.mocked(prisma.user.findUnique).mockImplementation((async (args: { where: { googleId?: string; id?: string } }) =>
+      rows.find(u => (args.where.id ? u.id === args.where.id : u.googleId === args.where.googleId)) ?? null) as never);
     vi.mocked(prisma.user.delete).mockImplementation((async (args: { where: { id: string } }) => {
       const i = rows.findIndex(u => u.id === args.where.id);
       return rows.splice(i, 1)[0];
@@ -128,6 +133,15 @@ describe('sign-in adopts an auto-created user', () => {
     expect(user).toMatchObject({ id: 'u-ada', googleId: '1234567890', displayName: 'Ada G', unixUsername: 'ada' });
     expect(rows).toHaveLength(2);
     expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
+  it('Google: a placeholder row that changed between the lookup and the adoption refuses the sign-in rather than failing it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // The row stops matching the write's guard (a suspension or another sign-in committed first) and is not suspended.
+    vi.mocked(prisma.user.updateMany).mockResolvedValueOnce({ count: 0 } as never);
+    const user = await googleSignIn({ id: '1234567890', displayName: 'Ada G', email: 'ada@example.com' });
+    expect(user).toBe(false);
+    expect(rows.find(u => u.id === 'u-ada')!.googleId).toBe('claude:user_01HXYZ');
   });
 
   it('Google: any other unique violation on a first sign-in still fails it', async () => {

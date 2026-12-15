@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { User } from '@prisma/client';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false), numberVariationForContext: vi.fn(async () => 24) }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 vi.mock('../services/briefing/slack', () => ({ slackIdFor: vi.fn() }));
 vi.mock('../services/boxPower', () => ({ instanceStatus: vi.fn(async () => 'ready') }));
@@ -225,8 +225,10 @@ describe('the share link', () => {
     const store = fakeStore([shareRow()]);
     a.use('/termag/p', previewLinkRouter('/termag', {
       store, isCollaborator: vi.fn(async () => !!over.collaborator), userId: () => userId,
+      isProject: async id => id === 'project-chat',
       signIn: 'signIn' in over ? over.signIn : vi.fn(async () => '/termag/auth/login'),
     }));
+    a.get('/termag/p/project-chat', (_req, res) => { res.status(200).send('SPA'); });
     const server = await new Promise<ReturnType<typeof a.listen>>(resolve => { const s = a.listen(0, '127.0.0.1', () => resolve(s)); });
     try {
       const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, { redirect: 'manual' });
@@ -241,6 +243,11 @@ describe('the share link', () => {
     expect((await get('/termag/p/cshare0000000001', null, { signIn: undefined })).status).toBe(401);
   });
 
+  it('leaves project chat URLs to the SPA for signed-in and signed-out visitors', async () => {
+    expect((await get('/termag/p/project-chat', owner.id)).status).toBe(200);
+    expect((await get('/termag/p/project-chat', null)).status).toBe(200);
+  });
+
   it('sends anyone signed in to the guest page, keeping a safe at and dropping an unsafe one', async () => {
     expect((await get('/termag/p/cshare0000000001?at=%2Fdefault%2Fflags', guest.id)).location).toBe('/termag/preview/cshare0000000001?at=%2Fdefault%2Fflags');
     // The page decides what a stranger sees: the same 404.
@@ -249,8 +256,8 @@ describe('the share link', () => {
   });
 
   it('sends the owner or a full collaborator to their own pane at that page', async () => {
-    expect((await get('/termag/p/cshare0000000001?at=%2Fflags', owner.id)).location).toBe('/termag/?project=p1&ws=feature-x&browser=open&browserShare=cshare0000000001&browserAt=%2Fflags');
-    expect((await get('/termag/p/cshare0000000001', stranger.id, { collaborator: true })).location).toBe('/termag/?project=p1&ws=feature-x&browser=open&browserShare=cshare0000000001');
+    expect((await get('/termag/p/cshare0000000001?at=%2Fflags', owner.id)).location).toBe('/termag/labs?project=p1&ws=feature-x&browser=open&browserShare=cshare0000000001&browserAt=%2Fflags');
+    expect((await get('/termag/p/cshare0000000001', stranger.id, { collaborator: true })).location).toBe('/termag/labs?project=p1&ws=feature-x&browser=open&browserShare=cshare0000000001');
   });
 
   it('redirects only to a path on this site, whatever the sign-in step hands back', async () => {

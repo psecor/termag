@@ -22,7 +22,8 @@ vi.mock('./sshKeySync', () => ({ syncBoxAuthorizedKeys: async () => {} }));
 const dotfiles = vi.hoisted(() => ({ personalize: vi.fn(async () => {}) }));
 vi.mock('./newBoxDotfiles', () => ({ personalizeNewBox: dotfiles.personalize }));
 
-const { registerAgent, instanceAgentTransport, instanceAgentSettled, onBoxAgentHello, onBoxAgentFrame } = await import('./agentRegistry');
+const { registerAgent, instanceAgentTransport, instanceAgentSettled, onBoxAgentHello, onBoxAgentFrame, reapplyCapabilityBound } = await import('./agentRegistry');
+const { MAX_CAPABILITIES } = await import('./agentHello');
 type BoxAgentHelloEvent = Parameters<Parameters<typeof onBoxAgentHello>[0]>[0];
 type BoxAgentFrame = Parameters<Parameters<typeof onBoxAgentFrame>[1]>[0];
 
@@ -106,6 +107,78 @@ describe('what the hello records about a box agent', () => {
     ws.fromAgent({ type: 'hello', unixUser: 'ada', agentCommit: SHA, capabilities: ['box-update-v1'] }); // no home
     await flush();
     expect(instanceAgentTransport('h4')).toMatchObject({ capabilities: [], agentCommit: null, helloReceived: false });
+  });
+});
+
+// The bound on a hello's capabilities (agentHello.ts, helloCapabilitiesLimit.ts):
+// outgrown silently twice, so a cut is now named in the logs, the hello is
+// still applied in the same tick, and a changed bound reaches connected agents.
+describe("a hello's capability bound", () => {
+  const caps = (n: number) => Array.from({ length: n }, (_, i) => `cap-${i}-v1`);
+
+  it('applies the hello before the next frame on the socket is handled', () => {
+    const ws = new FakeAgentSocket();
+    registerAgent(ada, ws as any, ownedBox('b0'));
+    ws.fromAgent(hello(['box-update-v1']));
+    // No flush: a reply or status frame that follows the hello sees its capabilities.
+    expect(instanceAgentTransport('b0')).toMatchObject({ capabilities: ['box-update-v1'], helloReceived: true });
+  });
+
+  it('names the capabilities a hello past the bound loses', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const ws = new FakeAgentSocket();
+      registerAgent(ada, ws as any, ownedBox('b1'));
+      const announced = [...caps(MAX_CAPABILITIES), 'port-forward-v1', 'preview-link-v1'];
+      ws.fromAgent(hello(announced));
+      expect(instanceAgentTransport('b1')?.capabilities).toEqual(announced.slice(0, MAX_CAPABILITIES));
+      const line = warn.mock.calls.map(c => String(c[0])).find(l => l.includes('past the bound'));
+      expect(line).toContain(`announced ${MAX_CAPABILITIES + 2} capabilities, past the bound of ${MAX_CAPABILITIES}`);
+      expect(line).toContain('these read as missing: port-forward-v1,preview-link-v1');
+      expect(line).toContain('agent-hello-max-capabilities');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('says nothing for a hello within the bound', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const ws = new FakeAgentSocket();
+      registerAgent(ada, ws as any, ownedBox('b2'));
+      ws.fromAgent(hello(caps(140)));
+      expect(warn.mock.calls.filter(c => String(c[0]).includes('capabilities'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('reapplies a changed bound to an agent already connected, from what it announced', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const ws = new FakeAgentSocket();
+      registerAgent(ada, ws as any, ownedBox('b3'));
+      const announced = caps(MAX_CAPABILITIES + 40);
+      ws.fromAgent(hello(announced));
+      expect(instanceAgentTransport('b3')?.capabilities).toHaveLength(MAX_CAPABILITIES);
+
+      reapplyCapabilityBound(MAX_CAPABILITIES + 100);
+      expect(instanceAgentTransport('b3')?.capabilities).toEqual(announced);
+      reapplyCapabilityBound(300);
+      expect(instanceAgentTransport('b3')?.capabilities).toEqual(announced.slice(0, 300));
+      reapplyCapabilityBound(MAX_CAPABILITIES);
+    } finally {
+      log.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it('leaves an agent that has not said hello alone', () => {
+    const ws = new FakeAgentSocket();
+    registerAgent(ada, ws as any, ownedBox('b4'));
+    reapplyCapabilityBound(1000);
+    expect(instanceAgentTransport('b4')).toMatchObject({ capabilities: [], helloReceived: false });
   });
 });
 

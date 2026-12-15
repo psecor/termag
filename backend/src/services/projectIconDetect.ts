@@ -8,6 +8,7 @@
  * bytes and paths; projectIcons.ts checks each image before it's stored.
  */
 import { ICON_MAX_BYTES, pngSize, sniffIcon } from './projectIcons';
+import { svgRootAttributes } from './projectIconSvg';
 
 /**
  * Where icons live, in the order they're looked at. A directory is listed only when its parent's listing
@@ -20,8 +21,7 @@ const REQUEST_MS = 10_000;
 /** A manifest or index.html read for its icons. */
 const PAGE_MAX_BYTES = 64 * 1024;
 
-// Not .svg until step 6 takes SVGs: fetching one only to drop it would spend the request budget rasters need.
-const ICON_NAME = /^(favicon|icon|logo|app-icon|apple-touch-icon|android-chrome|mstile)([-_.@][\w.@-]*)?\.(ico|png|jpe?g|webp|gif)$/i;
+const ICON_NAME = /^(favicon|icon|logo|app-icon|apple-touch-icon|android-chrome|mstile)([-_.@][\w.@-]*)?\.(svg|ico|png|jpe?g|webp|gif)$/i;
 const MANIFEST_NAME = /^(manifest\.json|site\.webmanifest|manifest\.webmanifest)$/i;
 const INDEX_NAME = /^index\.html?$/i;
 
@@ -105,15 +105,34 @@ export function nameScore(path: string): number {
 }
 
 /**
- * A fetched image's rank for automatic, or null when it can't be the icon: one
- * of a type it doesn't take (an SVG, until step 6), a wordmark (not roughly
- * square), or a raster under 16 px. A square app icon of 64 px or more first,
- * then a PNG favicon, favicon.ico, a logo.
+ * An SVG's width over its height, from its root tag's viewBox, else its width and height; null when it
+ * says neither. The root is found past any preamble, and its attributes are read whole (never stroke-width,
+ * never a viewBox written inside another attribute's value).
+ */
+export function svgAspect(data: Uint8Array): number | null {
+  const attrs = svgRootAttributes(data);
+  if (!attrs) return null;
+  const vb = attrs.get('viewbox')?.trim().split(/[\s,]+/).map(Number);
+  if (vb && vb.length === 4 && vb[2] > 0 && vb[3] > 0) return vb[2] / vb[3];
+  const w = parseFloat(attrs.get('width') ?? '');
+  const h = parseFloat(attrs.get('height') ?? '');
+  return w > 0 && h > 0 ? w / h : null;
+}
+
+/**
+ * A fetched image's rank for automatic, or null when it can't be the icon: a
+ * wordmark (not roughly square), or a raster under 16 px. An SVG favicon first,
+ * then a square app icon of 64 px or more, a PNG favicon, favicon.ico, a logo.
  */
 export function iconScore(path: string, data: Uint8Array, linked = false): number | null {
   const mime = sniffIcon(data);
   if (!mime) return null;
   const base = nameScore(path) + (linked ? 5 : 0);
+  if (mime === 'image/svg+xml') {
+    const aspect = svgAspect(data);
+    if (aspect !== null && (aspect > 1.25 || aspect < 0.8)) return null;
+    return base;
+  }
   const size = pngSize(data);
   if (size) {
     if (size.width < 16 || size.height < 16) return null;
@@ -247,7 +266,7 @@ export async function detectRepoIcons(repoKey: string, token: string, deps: Dete
     const known = new Set(files.map(f => f.path));
     const order = [
       ...files.map(f => ({ path: f.path, linked: linked.has(f.path) })),
-      ...[...linked].filter(p => !known.has(p) && /\.(ico|png|jpe?g|webp|gif)$/i.test(p)).map(path => ({ path, linked: true })),
+      ...[...linked].filter(p => !known.has(p) && /\.(svg|ico|png|jpe?g|webp|gif)$/i.test(p)).map(path => ({ path, linked: true })),
     ].sort((a, b) => nameScore(b.path) + (b.linked ? 5 : 0) - nameScore(a.path) - (a.linked ? 5 : 0) || a.path.localeCompare(b.path));
     const icons: FoundIcon[] = [];
     const seen = new Set<string>();

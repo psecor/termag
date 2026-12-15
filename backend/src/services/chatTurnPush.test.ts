@@ -7,7 +7,7 @@ import type { PushStore } from './webPush';
 import type { AgentStatus } from '../types/index';
 
 vi.mock('../db', () => ({ prisma: {} }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => false) }));
 
 const RESULT = { type: 'result', result: 'All green.' };
 
@@ -16,8 +16,9 @@ describe('isChatTurnEnd', () => {
     ['working', 'idle', RESULT, true],
     ['working', 'idle', { type: 'turn-end', exitCode: 0, signal: null }, true],
     ['working', 'idle', { type: 'turn-end', exitCode: 1 }, true],
-    // Someone pressed Stop: they know.
+    // Someone pressed Stop: they know. The usage-only verdict a Codex stop writes is no answer either.
     ['working', 'idle', { type: 'turn-end', exitCode: null, signal: 'SIGTERM' }, false],
+    ['working', 'idle', { type: 'result', result: 'Interrupted', is_error: true, usageOnly: true }, false],
     // turn-end after the result: already idle, no transition.
     ['idle', 'idle', { type: 'turn-end', exitCode: 0 }, false],
     ['idle', 'working', { type: 'turn-start' }, false],
@@ -107,7 +108,7 @@ describe('pushOnChatTurn', () => {
     const n = sent[0].payload.notification as Record<string, unknown>;
     expect(n.title).toBe('orchestrator');
     expect(n.body).toBe('Idle · All green.');
-    expect(String(n.navigate)).toMatch(/\/chat\/p\/p1$/);
+    expect(String(n.navigate)).toMatch(/\/p\/p1$/);
     expect(n.data).toEqual({ key: 'chat-turn:p1:main', kind: 'chat-turn' });
   });
 

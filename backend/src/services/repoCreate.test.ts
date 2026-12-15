@@ -73,7 +73,10 @@ describe('recordedBranch', () => {
 
 describe('archivedLookups', () => {
   it('tries the requested box before any box for a plain create', () => {
-    expect(archivedLookups(false, 'box-1')).toEqual([{ archived: true, instanceId: 'box-1' }, { archived: true }]);
+    expect(archivedLookups(false, 'box-1')).toEqual([
+      { archived: true, instanceId: 'box-1' },
+      { archived: true, NOT: { userProject: { is: { teamAt: { not: null }, archivedAt: { not: null } } } } },
+    ]);
   });
 
   it('limits a repo pick to the requested box', () => {

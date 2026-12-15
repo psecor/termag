@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+// These tests pin a box pane's launch, not the checkout guard: the keys are kept as an unmarked checkout runs them.
+import { unguardedSend } from './fixtures/unguardedLaunch';
 
 // A tool update's restart notice (services/toolUpdate/notice.ts) in both launch
 // paths: echoed ahead of a typed launch, handed to the agent for a bridge pane
@@ -24,7 +26,7 @@ const prisma = {
 };
 
 const sendForProject = vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}) => {
-  state.sent.push({ type, payload });
+  state.sent.push(unguardedSend({ type, payload }));
   if (type === 'tmux-foreground-cmd') return { cmd: state.foreground };
   if (type === 'tmux-send-keys' && state.failSend) throw new Error('tmux gone');
   if (type === 'tmux-send-keys') state.foreground = 'claude';
@@ -35,6 +37,7 @@ vi.mock('../db', () => ({ prisma }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => true),
   instanceAgentTransport: vi.fn(() => ({ conn: {}, capabilities: [], agentCommit: null, agentCommitAt: null, helloReceived: true })),
+  projectAgentCapabilities: vi.fn(() => []),
   sendForProject,
 }));
 vi.mock('./agentSpawnStore', () => ({ claimSpawnLaunch: vi.fn(async () => null), releaseSpawnLaunch: vi.fn(async () => {}), isParkedSpawn: vi.fn(async () => false), unparkOnLaunch: vi.fn(async () => {}), spawnTelemetryFor: vi.fn(async () => null) }));
@@ -43,7 +46,7 @@ vi.mock('./agentHandoffStore', () => ({ claimHandoffLaunch: vi.fn(async () => nu
 const fireworksFlag = vi.hoisted(() => ({ value: null as unknown }));
 vi.mock('./fireworksFlag', async () => {
   const { parseFireworksModels } = await import('./fireworksGateway');
-  return { fireworksModelsForBox: vi.fn(async () => parseFireworksModels(fireworksFlag.value)) };
+  return { fireworksModelsForBox: vi.fn(async () => parseFireworksModels(fireworksFlag.value)), fireworksToolSearchForBox: vi.fn(async () => false) };
 });
 
 const { ensureAgentSessionsAndLaunch, setPaneLaunchSettleForTests } = await import('./agentRuntime');

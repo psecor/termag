@@ -1,8 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
 import { validateAgentToken } from '../routes/agentTokens';
 import { acceptsScope } from '../services/agentTokenScopes';
+import { bindDirectRequest } from '../services/boxSourceBinding';
 import { touchLastSeen } from '../services/admin/adminAccess';
-import { setServerSpanAttributes } from '../services/tracing/requestSpan';
+import { setServerSpanAttributes, userSpanAttributes } from '../services/tracing/requestSpan';
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (req.user) {
@@ -33,9 +34,13 @@ export async function requireAuthOrAgentToken(req: Request, res: Response, next:
       // (middleware/admin.ts); they never act as a user. Laptop clients (the
       // CLI and `termag tui`) use /api/cli/v1, not these routes.
       if (result?.user && acceptsScope('agentRoutes', result.token.scope)) {
+        // A box token works only from its own box, where the peer can say
+        // (services/boxSourceBinding.ts).
+        const bound = await bindDirectRequest('AGENT-ROUTES', req, result.instance, result.user);
+        if (!bound.ok) { res.status(403).json({ error: bound.message }); return; }
         req.user = result.user;
         req.agentInstanceId = result.instance?.id ?? null;
-        setServerSpanAttributes(req, { 'termag.user': result.user.id });
+        setServerSpanAttributes(req, userSpanAttributes(result.user));
         next();
         return;
       }

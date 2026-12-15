@@ -20,13 +20,17 @@
  * `sendToInstanceAgent(instanceId, ...)`.
  */
 
-import { WebSocket } from 'ws';
+import { noteChatDispatch } from './runningChatTurns';
+import { WebSocket, type RawData } from 'ws';
+import { chatHistorySpanAttributes } from './chatSpanAttributes';
 import { forgetBoxOwner, rememberBoxOwner } from './boxOwners';
 import { hostSampleData } from './hostSamples';
 import { Instance, User } from '@prisma/client';
 import { prisma } from '../db';
+import { withCodexPaneMemory } from './codexPaneMemory';
 import { reconstructUserSessions, reconstructInstanceSessions } from './agentRuntime';
-import { parseAgentHello } from './agentHello';
+import { MAX_CAPABILITIES_CEILING, parseAgentHello, wellFormedCapabilities } from './agentHello';
+import { MAX_CAPABILITIES_FLAG, maxCapabilitiesNow } from './helloCapabilitiesLimit';
 import {
   AgentConnection,
   connectUpdate,
@@ -46,22 +50,28 @@ import { isTerminalReport, noteBoxActivity } from './boxActivity';
 import { QUARANTINED } from './boxQuarantinePolicy';
 import { personalizeNewBox } from './newBoxDotfiles';
 import { notifyWorkspaceChange } from './workspaceEvents';
-import { withSpan } from './tracing/spans';
+import { AGENT_TRACE_CONTEXT_CAPABILITY, agentTraceparent, withSpan } from './tracing/spans';
 
 
 interface ConnectedAgent {
   ws: WebSocket;
   conn: AgentConnection;
   capabilities: string[];
+  // Every well-formed capability the hello announced, before the bound
+  // (agentHello.ts wellFormedCapabilities): what a changed bound is
+  // reapplied from (reapplyCapabilityBound).
+  announcedCapabilities: string[];
   // From the hello (agentHello.ts); null until it arrives or from an older agent.
   agentCommit: string | null;
   agentCommitAt: Date | null;
   // Until the hello, empty capabilities mean "not said yet", not "can't".
   helloReceived: boolean;
   pendingRequests: Map<string, {
-    resolve: (data: any) => void;
+    resolve: (data: any, bytes?: number) => void;
     reject: (err: Error) => void;
     timer: NodeJS.Timeout;
+    /** The RPC's type, so a chat-history reply's own size can be measured as it arrives. */
+    type: string;
   }>;
 }
 
@@ -78,7 +88,51 @@ const instanceAgents = new Map<string, ConnectedAgent>();  // instanceId → age
  * do what was asked.
  */
 export class AgentReplyError extends Error {
-  constructor(message: string) { super(message); this.name = 'AgentReplyError'; }
+  /** A fixed word for a failure agentReplyCode knows, else undefined: the span's description (`AgentReplyError git_dirty`). */
+  readonly code: string | undefined;
+  constructor(message: string) { super(message); this.name = 'AgentReplyError'; this.code = agentReplyCode(message); }
+}
+
+/**
+ * The agent's error text never reaches a span (services/tracing/scrub.ts keeps a type and a code only), so a reply
+ * error that recurs is told apart by a fixed word for what the text says, carried as the error's `code`, which the
+ * span's exception description and `termag.rpc.error_code` keep. Without it every failed `git-worktree-remove` read
+ * as a bare `AgentReplyError` (Dec 2026). Mostly git's messages; anything else has none.
+ */
+const AGENT_REPLY_CODES: ReadonlyArray<[RegExp, string]> = [
+  // git-worktree-add's (agent/git-worktree-add.js): what is left once it has pruned and retried. Before the generic
+  // ones below, which would read most of them as `already_exists`.
+  [/is a missing but (already registered|locked) worktree/, 'git_stale_worktree'],
+  [/already exists with commits that/, 'git_branch_diverged'],
+  [/a branch named '.*' already exists/, 'git_branch_exists'],
+  [/is already (checked out|used by worktree) at|already checked out in another worktree/, 'git_branch_checked_out'],
+  [/the project directory .* does not exist/, 'git_no_dir'],
+  [/detected dubious ownership/, 'git_dubious_ownership'],
+  [/Unable to create '.*\.lock': File exists|cannot lock ref/, 'git_locked'],
+  [/invalid reference: HEAD\b/, 'git_unborn_head'],
+  [/invalid reference|not a valid object name/, 'git_invalid_ref'],
+  // The agent's own words for an add it could not finish, including the two it
+  // raises before the add starts. All end in "try again", which no generic
+  // pattern below matches, but they are here with the rest of the add's.
+  [/git did not finish adding .* within \d+s/, 'git_add_timeout'],
+  [/changed while it was being recovered; try again/, 'git_branch_changed'],
+  [/was interrupted and cannot be verified yet; try again/, 'git_add_unverified'],
+  [/not enough of the caller's wait left to add .*; try again/, 'git_add_no_time'],
+  [/contains modified or untracked files/, 'git_dirty'],
+  [/is not a working tree/, 'git_not_a_worktree'],
+  [/locked working tree|is locked/, 'git_locked'],
+  [/not fully merged/, 'git_unmerged'],
+  [/cannot change to/, 'git_no_dir'],
+  [/not a git repository/, 'git_not_a_repo'],
+  [/already exists/, 'already_exists'],
+  [/EACCES|[Pp]ermission denied/, 'permission_denied'],
+  [/ENOSPC|No space left/, 'no_space'],
+  [/ENOENT|No such file or directory/, 'not_found'],
+];
+
+export function agentReplyCode(message: string): string | undefined {
+  for (const [pattern, code] of AGENT_REPLY_CODES) if (pattern.test(message)) return code;
+  return undefined;
 }
 
 /**
@@ -133,6 +187,27 @@ export interface AgentHelloEvent {
 }
 
 const agentHelloListeners = new Set<(ev: AgentHelloEvent) => void>();
+
+/** At most ten names of a list, and how many more, for a log line. */
+function namesOf(list: readonly string[]): string {
+  return list.slice(0, 10).join(',') + (list.length > 10 ? `, and ${list.length - 10} more` : '');
+}
+
+/**
+ * Applies a changed capability bound (helloCapabilitiesLimit.ts) to every
+ * agent that has said hello: its kept capabilities become its announced ones
+ * up to the bound. Capability checks read the live list, so they see it at
+ * once; the hello's listeners ran on the list as it was then.
+ */
+export function reapplyCapabilityBound(bound: number): void {
+  for (const agent of [...userAgents.values(), ...instanceAgents.values()]) {
+    if (!agent.helloReceived) continue;
+    const next = agent.announcedCapabilities.slice(0, bound);
+    if (next.length === agent.capabilities.length) continue;
+    console.log(`[AGENT] capability bound now ${bound}: ${registryKeyOf(agent.conn).label} keeps ${next.length} of ${agent.announcedCapabilities.length} (was ${agent.capabilities.length})`);
+    agent.capabilities = next;
+  }
+}
 
 function emitAgentHello(ev: AgentHelloEvent, label: string): void {
   for (const listener of agentHelloListeners) {
@@ -266,6 +341,7 @@ export function registerAgent(user: User | null, ws: WebSocket, instance: Instan
     ws,
     conn,
     capabilities: [],
+    announcedCapabilities: [],
     agentCommit: null,
     agentCommitAt: null,
     helloReceived: false,
@@ -286,15 +362,37 @@ export function registerAgent(user: User | null, ws: WebSocket, instance: Instan
         if (msg.error) {
           pending.reject(new AgentReplyError(msg.error));
         } else {
-          pending.resolve(msg.data);
+          // The tunnel is not compressed, so the message's size is the reply's size on it.
+          pending.resolve(msg.data, pending.type === 'chat-history' ? wireBytes(raw) : undefined);
         }
         return;
       }
 
-      // Agent identifying itself on connect
+      // Agent identifying itself on connect. Handled synchronously: a frame
+      // that follows the hello on this socket must already see its
+      // capabilities, so the bound is the one held in memory
+      // (helloCapabilitiesLimit.ts), not a flag read here.
       if (msg.type === 'hello') {
-        const hello = parseAgentHello(msg);
+        const maxCapabilities = maxCapabilitiesNow();
+        const hello = parseAgentHello(msg, maxCapabilities);
         if (!hello) return;
+        // A capability past the bound reads as missing on every capability
+        // check, and the log line below prints only the kept list. Both
+        // outgrowths of the bound were silent for weeks, so name what was cut,
+        // and what was ignored for its shape.
+        const wellFormed = wellFormedCapabilities(msg.capabilities);
+        const cut = wellFormed.slice(hello.capabilities.length);
+        if (cut.length > 0) {
+          console.warn(
+            `[AGENT] Hello: ${label} announced ${wellFormed.length} capabilities, past the bound of ${maxCapabilities}; ` +
+            `these read as missing: ${namesOf(cut)}. The agent's list outgrew the bound: raise ${MAX_CAPABILITIES_FLAG}`,
+          );
+        }
+        const ignored = Array.isArray(msg.capabilities) ? msg.capabilities.length - wellFormed.length : 0;
+        if (ignored > 0) {
+          console.warn(`[AGENT] Hello: ${label} sent ${ignored} capabilities that are not well formed, or past the ceiling of ${MAX_CAPABILITIES_CEILING}; ignored`);
+        }
+        agent.announcedCapabilities = wellFormed;
         agent.capabilities = hello.capabilities;
         agent.agentCommit = hello.agentCommit;
         agent.agentCommitAt = hello.agentCommitAt;
@@ -740,6 +838,31 @@ export function dropInstanceAgent(instanceId: string, reason: string): boolean {
   return true;
 }
 
+/**
+ * Closes every agent socket this process holds for the user: their box agents
+ * and their legacy agent. Found by the owner each socket connected as, so it
+ * needs no list of the user's boxes. Returns how many it closed.
+ */
+export function dropAgentsOwnedBy(userId: string, reason: string): number {
+  let n = 0;
+  for (const [key, agent] of [...instanceAgents, ...userAgents]) {
+    if (agent.conn.kind === 'warm-box' || agent.conn.user.id !== userId) continue;
+    console.log(`[AGENT] Dropping ${key}'s socket: ${reason}`);
+    agent.ws.terminate();
+    n++;
+  }
+  return n;
+}
+
+/** The owners of the agent sockets this process holds. */
+export function connectedOwnerIds(): string[] {
+  const ids = new Set<string>();
+  for (const agent of [...instanceAgents.values(), ...userAgents.values()]) {
+    if (agent.conn.kind !== 'warm-box') ids.add(agent.conn.user.id);
+  }
+  return [...ids];
+}
+
 /** The environment a box was made from, by its first project's (Project.environmentFile), for box.ready; null for none. Never throws. */
 export async function boxEnvironmentName(instanceId: string): Promise<string | null> {
   try {
@@ -842,6 +965,7 @@ function sendOnAgent(agent: ConnectedAgent, type: string, payload: Record<string
   return withSpan('termag.box.rpc', rpcSpanAttributes(agent.conn, type), (span) => {
     const requestId = nextRequestId();
     let timedOut = false;
+    let replyBytes: number | undefined;
     const reply = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         agent.pendingRequests.delete(requestId);
@@ -849,14 +973,51 @@ function sendOnAgent(agent: ConnectedAgent, type: string, payload: Record<string
         reject(new AgentTransportError(`Agent request timed out: ${type}`));
       }, timeoutMs);
 
-      agent.pendingRequests.set(requestId, { resolve, reject, timer });
-      agent.ws.send(JSON.stringify({ requestId, type, ...payload }));
+      agent.pendingRequests.set(requestId, {
+        resolve: (data, bytes) => { replyBytes = bytes; resolve(data); },
+        reject, timer, type,
+      });
+      const startsTracedWork = type === 'codex-session-start'
+        || (type === 'chat-send' && (payload.engine == null || payload.engine === 'claude' || payload.engine === 'pi'));
+      const traceparent = startsTracedWork && agent.capabilities.includes(AGENT_TRACE_CONTEXT_CAPABILITY) ? agentTraceparent() : undefined;
+      agent.ws.send(JSON.stringify({ requestId, type, ...payload, traceparent }));
     });
     return reply.then(
-      (data) => { span.setAttribute('termag.rpc.outcome', 'ok'); return data; },
-      (err: unknown) => { span.setAttribute('termag.rpc.outcome', timedOut ? 'timeout' : 'error'); throw err; },
+      (data) => {
+        span.setAttribute('termag.rpc.outcome', 'ok');
+        // How big a chat load was: entries, JSONL bytes read and reply bytes, more/stored, and the engine
+        // (docs/agents/observability.md, "Chat loads"). A chat-history RPC is always the box's live transcript,
+        // so `stored` is false; a body without an engine is Claude's (agent/chat-runner.js engineTag).
+        if (type === 'chat-history' && data && typeof data === 'object') {
+          const reply = data as Record<string, unknown>;
+          const attrs = chatHistorySpanAttributes({
+            ...reply,
+            stored: false,
+            // The reply carries `delta: true` only for a delta; every other one is a whole read. A version match
+            // (`notModified`) read nothing, so it records no delta at all.
+            delta: reply.delta === true,
+            notModified: reply.notModified === true,
+            engine: typeof reply.engine === 'string' ? reply.engine : 'claude',
+            replyBytes,
+          });
+          for (const [key, value] of Object.entries(attrs)) span.setAttribute(key, value);
+        }
+        return data;
+      },
+      (err: unknown) => {
+        span.setAttribute('termag.rpc.outcome', timedOut ? 'timeout' : 'error');
+        if (err instanceof AgentReplyError && err.code) span.setAttribute('termag.rpc.error_code', err.code);
+        throw err;
+      },
     );
   });
+}
+
+/** A websocket message's size: the tunnel has no deflate, so this is what crossed it. */
+function wireBytes(raw: RawData): number {
+  if (Buffer.isBuffer(raw)) return raw.length;
+  if (Array.isArray(raw)) return raw.reduce((sum, part) => sum + part.length, 0);
+  return raw.byteLength;
 }
 
 /** An RPC's type is a fixed word from agent.js's handlers; anything else is reported as `other`. */
@@ -865,7 +1026,10 @@ const RPC_METHOD = /^[a-z][a-z0-9:_-]{0,47}$/;
 /** termag.box.rpc's attributes: ids and the method only. */
 export function rpcSpanAttributes(conn: AgentConnection, type: string): Record<string, string> {
   const attrs: Record<string, string> = { 'termag.rpc.method': RPC_METHOD.test(type) ? type : 'other' };
-  if (conn.kind === 'user-agent') attrs['termag.user'] = conn.user.id;
+  if (conn.kind === 'user-agent') {
+    attrs['termag.user'] = conn.user.id;
+    if (conn.user.unixUsername) attrs['termag.user.name'] = conn.user.unixUsername;
+  }
   else attrs['termag.box'] = conn.instance.id;
   return attrs;
 }
@@ -912,9 +1076,12 @@ export function sendForProject(
   payload: Record<string, unknown> = {},
   timeoutMs: number = 10000,
 ): Promise<any> {
-  return project.instanceId
-    ? sendToInstanceAgent(project.instanceId, type, payload, timeoutMs)
-    : sendToAgent(project.userId, type, payload, timeoutMs);
+  if ((type === 'chat-send' || type === 'chat-compact') && typeof payload.chatKey === 'string') noteChatDispatch(payload.chatKey, payload.permissionMode);
+  const send = (body: Record<string, unknown>) => project.instanceId
+    ? sendToInstanceAgent(project.instanceId, type, body, timeoutMs)
+    : sendToAgent(project.userId, type, body, timeoutMs);
+  // Every Codex pane start, wherever it comes from, says whether the pane loads space memory (services/codexPaneMemory.ts).
+  return type === 'codex-session-start' ? withCodexPaneMemory(project, payload).then(send) : send(payload);
 }
 
 /**
@@ -1065,8 +1232,8 @@ export function requestBrowserSuggestions(host: ProjectHost, cwd: string | null)
 }
 
 /**
- * Does the project's box have a Chromium now (`browser-chromium`,
- * docs/browser-pane.md)? With `install`, the agent starts installing one
+ * Does the project's box have a Chromium now (`browser-chromium`)?
+ * With `install`, the agent starts installing one
  * when it doesn't. It answers at once; a Chromium it finds also asks the
  * guest launcher (up to 10 s), hence the wait.
  *

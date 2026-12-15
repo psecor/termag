@@ -16,6 +16,13 @@ const PHASES = ['started', 'finished'] as const;
  * Go binary. Absent from CLIs older than the marker, all of them Node.
  */
 export const CLI_RUNTIMES = ['node', 'go'] as const;
+/**
+ * A failed run's error code: the orchestrator's own (`quota_exceeded`,
+ * `file_not_found`, `rate_limited`) or the CLI's classification (`usage`,
+ * `timeout`, `failed`). An enum-like token, never an error's message, which
+ * can carry a path; the CLIs hold theirs to the same pattern.
+ */
+const ERROR_CODE = /^[a-z][a-z0-9_-]{0,47}$/;
 /** A day: longer is a clock jump, not a run. */
 const MAX_DURATION_MS = 24 * 60 * 60 * 1000;
 
@@ -35,6 +42,12 @@ export function parseCliUsage(body: unknown): CliUsageResult {
   if (b.runtime !== undefined && !CLI_RUNTIMES.includes(b.runtime as typeof CLI_RUNTIMES[number])) {
     return { error: 'runtime must be node or go' };
   }
+  if (b.errorCode !== undefined && (typeof b.errorCode !== 'string' || !ERROR_CODE.test(b.errorCode))) {
+    return { error: 'errorCode must be an error code' };
+  }
+  if (b.httpStatus !== undefined && !(Number.isInteger(b.httpStatus) && (b.httpStatus as number) >= 100 && (b.httpStatus as number) <= 599)) {
+    return { error: 'httpStatus must be an HTTP status' };
+  }
   for (const key of ['interactive', 'claudeCode'] as const) {
     if (b[key] !== undefined && typeof b[key] !== 'boolean') return { error: `${key} must be a boolean` };
   }
@@ -48,6 +61,8 @@ export function parseCliUsage(body: unknown): CliUsageResult {
       interactive: b.interactive as boolean | undefined,
       claudeCode: b.claudeCode as boolean | undefined,
       runtime: b.runtime as string | undefined,
+      errorCode: b.errorCode as string | undefined,
+      httpStatus: b.httpStatus as number | undefined,
     },
   };
 }

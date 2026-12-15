@@ -1,0 +1,207 @@
+{
+  "_about": "Responses recorded from Operaton 2.2.2 (operaton/compose.yaml, #2635) on 2026-12-08 by curl, unchanged except that links are dropped. client.test.ts replays them.",
+  "deploymentCreate": {
+    "id": "b99a949e-f2d4-11f1-8aba-fa2224f3c620",
+    "name": "rec",
+    "source": "q1",
+    "deploymentTime": "2026-12-08T06:58:08.606+0000",
+    "tenantId": "t_rec",
+    "deployedProcessDefinitions": {
+      "security_patch:1:b9b26262-f2d4-11f1-8aba-fa2224f3c620": {
+        "id": "security_patch:1:b9b26262-f2d4-11f1-8aba-fa2224f3c620",
+        "key": "security_patch",
+        "category": "https://termag/workflows/security-patches-core",
+        "description": null,
+        "name": "Security patch (Dependabot)",
+        "version": 1,
+        "resource": "security_patch.bpmn",
+        "deploymentId": "b99a949e-f2d4-11f1-8aba-fa2224f3c620",
+        "diagram": null,
+        "suspended": false,
+        "tenantId": "t_rec",
+        "versionTag": null,
+        "historyTimeToLive": 180,
+        "startableInTasklist": true
+      }
+    },
+    "deployedCaseDefinitions": null,
+    "deployedDecisionDefinitions": {
+      "intake_rules:1:b9cc04ed-f2d4-11f1-8aba-fa2224f3c620": {
+        "id": "intake_rules:1:b9cc04ed-f2d4-11f1-8aba-fa2224f3c620",
+        "key": "intake_rules",
+        "category": "https://termag/workflows/security-patches-core",
+        "name": "Intake rules (design \u00a72.4)",
+        "version": 1,
+        "resource": "intake_rules.dmn",
+        "deploymentId": "b99a949e-f2d4-11f1-8aba-fa2224f3c620",
+        "tenantId": "t_rec",
+        "decisionRequirementsDefinitionId": null,
+        "decisionRequirementsDefinitionKey": null,
+        "historyTimeToLive": 180,
+        "versionTag": null
+      }
+    },
+    "deployedDecisionRequirementsDefinitions": null
+  },
+  "processDefinitionStart": {
+    "id": "b9fed4c1-f2d4-11f1-8aba-fa2224f3c620",
+    "definitionId": "security_patch:1:b9b26262-f2d4-11f1-8aba-fa2224f3c620",
+    "businessKey": "GHSA-1",
+    "caseInstanceId": null,
+    "ended": false,
+    "suspended": false,
+    "tenantId": "t_rec",
+    "definitionKey": "security_patch",
+    "variables": {
+      "severity": {
+        "type": "String",
+        "value": "high",
+        "valueInfo": {}
+      },
+      "patched": {
+        "type": "Null",
+        "value": null,
+        "valueInfo": {}
+      },
+      "meta": {
+        "type": "Json",
+        "value": "{\"a\":1}",
+        "valueInfo": {}
+      },
+      "exposed": {
+        "type": "Boolean",
+        "value": false,
+        "valueInfo": {}
+      },
+      "kev": {
+        "type": "Boolean",
+        "value": false,
+        "valueInfo": {}
+      },
+      "intake": {
+        "type": "Object",
+        "value": "rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH2sHDFmDRAwACRgAKbG9hZEZhY3RvckkACXRocmVzaG9sZHhwP0AAAAAAAAx3CAAAABAAAAACdAAEcnVsZXQAAlIydAAEbGFuZXQABXdhdGNoeA==",
+        "valueInfo": {
+          "objectTypeName": "java.util.HashMap",
+          "serializationDataFormat": "application/x-java-serialized-object"
+        }
+      },
+      "existingTaskId": {
+        "type": "Null",
+        "value": null,
+        "valueInfo": {}
+      }
+    }
+  },
+  "fetchAndLock": [
+    {
+      "activityId": "upgrader",
+      "activityInstanceId": "upgrader:bfcabfcf-f2d4-11f1-8aba-fa2224f3c620",
+      "errorMessage": null,
+      "errorDetails": null,
+      "executionId": "bfcabfce-f2d4-11f1-8aba-fa2224f3c620",
+      "id": "bfcabfd0-f2d4-11f1-8aba-fa2224f3c620",
+      "lockExpirationTime": "2026-12-08T06:59:19.250+0000",
+      "createTime": "2026-12-08T06:58:18.992+0000",
+      "processDefinitionId": "security_patch:1:b9b26262-f2d4-11f1-8aba-fa2224f3c620",
+      "processDefinitionKey": "security_patch",
+      "processDefinitionVersionTag": null,
+      "processInstanceId": "b9fed4c1-f2d4-11f1-8aba-fa2224f3c620",
+      "retries": null,
+      "suspended": false,
+      "workerId": "termag-orchestrator",
+      "topicName": "agent.upgrader",
+      "tenantId": "t_rec",
+      "variables": {
+        "severity": {
+          "type": "String",
+          "value": "critical",
+          "valueInfo": {}
+        },
+        "meta": {
+          "type": "Json",
+          "value": "{\"a\":1}",
+          "valueInfo": {}
+        },
+        "patched": {
+          "type": "String",
+          "value": "1.2.3",
+          "valueInfo": {}
+        },
+        "exposed": {
+          "type": "Boolean",
+          "value": false,
+          "valueInfo": {}
+        },
+        "kev": {
+          "type": "Boolean",
+          "value": false,
+          "valueInfo": {}
+        },
+        "intake": {
+          "type": "Object",
+          "value": "rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH2sHDFmDRAwACRgAKbG9hZEZhY3RvckkACXRocmVzaG9sZHhwP0AAAAAAAAx3CAAAABAAAAACdAAEcnVsZXQAAlIzdAAEbGFuZXQACGV4cGVkaXRleA==",
+          "valueInfo": {
+            "objectTypeName": "java.util.HashMap",
+            "serializationDataFormat": "application/x-java-serialized-object"
+          }
+        },
+        "existingTaskId": {
+          "type": "Null",
+          "value": null,
+          "valueInfo": {}
+        }
+      },
+      "priority": 0,
+      "businessKey": "GHSA-1",
+      "extensionProperties": {}
+    }
+  ],
+  "messageMismatch": {
+    "status": 400,
+    "body": {
+      "type": "RestException",
+      "message": "org.operaton.bpm.engine.MismatchingMessageCorrelationException: Cannot correlate message 'patched_version': No process definition or execution matches the parameters",
+      "code": 0
+    }
+  },
+  "messageCorrelated": [
+    {
+      "resultType": "Execution",
+      "execution": {
+        "id": "ba19afe4-f2d4-11f1-8aba-fa2224f3c620",
+        "processInstanceId": "b9fed4c1-f2d4-11f1-8aba-fa2224f3c620",
+        "ended": true,
+        "tenantId": "t_rec"
+      },
+      "processInstance": null
+    }
+  ],
+  "processInstanceNotFound": {
+    "status": 404,
+    "body": {
+      "type": "InvalidRequestException",
+      "message": "Process instance with id nope does not exist",
+      "code": null
+    }
+  },
+  "extendLockWrongWorker": {
+    "status": 400,
+    "body": {
+      "type": "RestException",
+      "message": "The lock of the External Task bfcabfd0-f2d4-11f1-8aba-fa2224f3c620 cannot be extended by worker 'other'. It is locked by worker 'termag-orchestrator'.",
+      "code": 0
+    }
+  },
+  "version": {
+    "version": "2.2.2"
+  },
+  "messageAmbiguous": {
+    "status": 400,
+    "body": {
+      "type": "RestException",
+      "message": "org.operaton.bpm.engine.MismatchingMessageCorrelationException: ENGINE-13031 Cannot correlate a message with name 'patched_version' to a single execution. 2 executions match the correlation keys: CorrelationSet [businessKey=null, processInstanceId=null, processDefinitionId=null, correlationKeys=null, localCorrelationKeys=null, tenantId=t_bb, isTenantIdSet=true, isExecutionsOnly=false]",
+      "code": 0
+    }
+  }
+}

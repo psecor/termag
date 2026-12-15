@@ -7,7 +7,7 @@ import { RawAesKeyringNode, RawAesWrappingSuiteIdentifier } from '@aws-crypto/cl
 // queries the store makes. $transaction runs an array or a callback; a
 // callback's throw leaves the tables as they were.
 const db = vi.hoisted(() => {
-  type T = { projectId: string; workstreamId: string; sessionId: string; rawBytes: bigint; rawCapped: boolean; current: boolean };
+  type T = { projectId: string; workstreamId: string; sessionId: string; rawBytes: bigint; rawCapped: boolean; current: boolean; latestGoal?: unknown };
   type C = { projectId: string; workstreamId: string; sessionId: string; byteStart: bigint; byteEnd: bigint; sealed: boolean; raw: Buffer | null; entries: Buffer; entryCount: number };
   const state = { transcripts: [] as T[], chunks: [] as C[] };
   const sameChat = (a: { projectId: string; workstreamId: string }, w: { projectId?: string; workstreamId?: string }) =>
@@ -19,8 +19,9 @@ const db = vi.hoisted(() => {
     && (w.current === undefined || t.current === w.current)
     && (w.rawBytes === undefined || t.rawBytes === w.rawBytes)
     && (w.NOT === undefined || t.sessionId !== (w.NOT as { sessionId: string }).sessionId);
-  const matchC = (c: C, w: Record<string, unknown>) => sameChat(c, w)
-    && (w.sessionId === undefined || c.sessionId === w.sessionId)
+  const sessionMatches = (c: C, w: Record<string, unknown>) => w.sessionId === undefined
+    || (typeof w.sessionId === 'object' ? (w.sessionId as { not?: string }).not !== c.sessionId : c.sessionId === w.sessionId);
+  const matchC = (c: C, w: Record<string, unknown>) => sameChat(c, w) && sessionMatches(c, w)
     && (w.byteStart === undefined || c.byteStart >= (w.byteStart as { gte: bigint }).gte);
   const key = (w: { projectId_workstreamId_sessionId: { projectId: string; workstreamId: string; sessionId: string } }) => w.projectId_workstreamId_sessionId;
   const prisma = {
@@ -59,6 +60,10 @@ const db = vi.hoisted(() => {
       },
       count: async ({ where }: { where: Record<string, unknown> & { raw?: { not: null } } }) =>
         state.chunks.filter(c => matchC(c, where) && (where.raw === undefined || c.raw != null)).length,
+      findFirst: async ({ where, select }: { where: Record<string, unknown>; select?: Record<string, boolean> }) => {
+        const c = state.chunks.find(r => matchC(r, where));
+        return c ? pick(c, select) : null;
+      },
       findUnique: async ({ where, select }: { where: { projectId_workstreamId_sessionId_byteStart: { projectId: string; workstreamId: string; sessionId: string; byteStart: bigint } }; select?: Record<string, boolean> }) => {
         const k = where.projectId_workstreamId_sessionId_byteStart;
         const c = state.chunks.find(r => sameChat(r, k) && r.sessionId === k.sessionId && r.byteStart === k.byteStart);
@@ -80,7 +85,7 @@ vi.mock('../db', () => ({ prisma: db.prisma }));
 
 import { cachingMaterials } from './sealedMessages';
 import {
-  appendChunk, encryptionContextFor, getTranscriptStoreConfig, pageChunks, readStoredView, resetSession, storedRawChunks, storedRawOf, transcriptHead,
+  appendChunk, encryptionContextFor, getTranscriptStoreConfig, pageChunks, readStoredView, resetSession, storedRawChunks, storedRawCompleteOf, storedRawOf, transcriptHead,
   type TranscriptStoreConfig,
 } from './chatTranscriptStore';
 
@@ -137,6 +142,16 @@ describe('appendChunk and readStoredView', () => {
     const view = await readStoredView(cfg, chat.projectId, chat.workstreamId);
     expect(view?.sessionId).toBe(S1);
     expect(view?.entries.map(e => e.message.content)).toEqual(['one', 'two', 'three']);
+    expect(view?.incomplete).toBeUndefined();
+  });
+
+  it('reports incomplete when a displayed prompt was cut to fit the stored view', async () => {
+    // The send limit allows 100,000 characters; elideEntry keeps 64 KiB of any text block.
+    const a = Buffer.from(`${JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'x'.repeat(70 * 1024) } })}\n`);
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, a);
+    const view = await readStoredView(cfg, chat.projectId, chat.workstreamId);
+    expect(String(view?.entries[0].message.content)).toMatch(/… \[\d+ bytes elided\]$/);
+    expect(view?.incomplete).toBe(true);
   });
 
   it('keeps the raw bytes, gzipped and sealed', async () => {
@@ -159,7 +174,10 @@ describe('appendChunk and readStoredView', () => {
     await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, lines('old'));
     await appendChunk(cfg, { ...chat, sessionId: S2, byteStart: 0 }, lines('new'));
     expect(db.state.transcripts.map(t => [t.sessionId, t.current])).toEqual([[S1, false], [S2, true]]);
-    expect((await readStoredView(cfg, chat.projectId, chat.workstreamId))?.entries.map(e => e.message.content)).toEqual(['new']);
+    const view = await readStoredView(cfg, chat.projectId, chat.workstreamId);
+    expect(view?.entries.map(e => e.message.content)).toEqual(['new']);
+    // The clear left the older session stored, which this view does not read: the chat is missing it.
+    expect(view?.incomplete).toBe(true);
   });
 
   it('covers a line the box skipped with a placeholder, no raw, and a capped session, and stores on after it', async () => {
@@ -206,6 +224,59 @@ describe('appendChunk and readStoredView', () => {
     await expect(readStoredView(cfg, chat.projectId, chat.workstreamId)).rejects.toThrow(/not encrypted for this chat and offset/);
   });
 
+  it('keeps the newest goal apart from the paged entries, so a goal older than the window still comes back', async () => {
+    const goalLine = `${JSON.stringify({ type: 'chat-goal', goal: { objective: 'Run the tests', status: 'active' } })}\n`;
+    const first = Buffer.from(goalLine);
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, first);
+    // 700 entries after it: the stored view's newest 600 start long after the goal line.
+    let at = first.length;
+    for (let i = 0; i < 7; i++) {
+      const data = Buffer.from(Array.from({ length: 100 }, (_, j) => `${JSON.stringify({ type: 'user', uuid: `${i}-${j}`, message: { role: 'user', content: `${i}-${j}` } })}\n`).join(''));
+      await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: at }, data);
+      at += data.length;
+    }
+    const view = await readStoredView(cfg, chat.projectId, chat.workstreamId);
+    expect(view?.entries).toHaveLength(600);
+    expect(view?.entries.some(e => e.type === 'chat-goal')).toBe(false);
+    expect(view?.goal).toEqual({ objective: 'Run the tests', status: 'active' });
+  });
+
+  it('reads an explicit clear as a null goal, and a later set as the goal again', async () => {
+    const line = (goal: unknown) => Buffer.from(`${JSON.stringify({ type: 'chat-goal', goal })}\n`);
+    const a = line({ objective: 'Run the tests', status: 'active' });
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, a);
+    const b = line(null);
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: a.length }, b);
+    expect((await readStoredView(cfg, chat.projectId, chat.workstreamId))?.goal).toBeNull();
+    const c = line({ objective: 'Write the notes', status: 'active' });
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: a.length + b.length }, c);
+    expect((await readStoredView(cfg, chat.projectId, chat.workstreamId))?.goal).toEqual({ objective: 'Write the notes', status: 'active' });
+  });
+
+  it('reads no goal at all when no stored line carried one', async () => {
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, lines('one'));
+    expect((await readStoredView(cfg, chat.projectId, chat.workstreamId))?.goal).toBeUndefined();
+  });
+
+  it('seals the stored goal, so its text is not readable from the row', async () => {
+    const goalLine = `${JSON.stringify({ type: 'chat-goal', goal: { objective: 'Ship the secret plan', status: 'active', reason: 'because' } })}\n`;
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, Buffer.from(goalLine));
+    const row = db.state.transcripts[0];
+    expect(row.latestGoal).toBeInstanceOf(Uint8Array);
+    const atRest = Buffer.from(row.latestGoal as Uint8Array);
+    expect(atRest.includes(Buffer.from('Ship the secret plan'))).toBe(false, 'the objective is not readable without the key');
+    expect((await readStoredView(cfg, chat.projectId, chat.workstreamId))?.goal).toEqual({ objective: 'Ship the secret plan', status: 'active', reason: 'because' });
+  });
+
+  it('stores an unsealed goal only where transcripts are unsealed, and a sealing deployment refuses to read it', async () => {
+    const plain = { materials: null, rawCap: cfg.rawCap };
+    const goalLine = `${JSON.stringify({ type: 'chat-goal', goal: { objective: 'Run the tests', status: 'active' } })}\n`;
+    await appendChunk(plain, { ...chat, sessionId: S1, byteStart: 0 }, Buffer.from(goalLine));
+    expect((await readStoredView(plain, chat.projectId, chat.workstreamId))?.goal).toEqual({ objective: 'Run the tests', status: 'active' });
+    // As for a chunk, unsealed bytes in a deployment that seals do not open: the caller falls back to the box.
+    await expect(readStoredView(cfg, chat.projectId, chat.workstreamId)).rejects.toThrow();
+  });
+
   it('refuses unsealed chunks in a deployment that seals', async () => {
     await appendChunk({ materials: null, rawCap: cfg.rawCap }, { ...chat, sessionId: S1, byteStart: 0 }, lines('one'));
     await expect(readStoredView(cfg, chat.projectId, chat.workstreamId)).rejects.toThrow(/unsealed/);
@@ -242,7 +313,7 @@ describe('pageChunks', () => {
   });
 });
 
-describe('storedRawOf and storedRawChunks (docs/chat-resume.md)', () => {
+describe('storedRawOf and storedRawChunks', () => {
   const all = async (it: AsyncIterable<Buffer>) => { const out: Buffer[] = []; for await (const b of it) out.push(b); return Buffer.concat(out); };
 
   it('gives back the session byte for byte, opened and unzipped, chunk by chunk', async () => {
@@ -276,5 +347,52 @@ describe('storedRawOf and storedRawChunks (docs/chat-resume.md)', () => {
 
   it('is null when nothing is stored', async () => {
     expect(await storedRawOf(chat.projectId, chat.workstreamId)).toBeNull();
+  });
+
+  it('storedRawCompleteOf says whether the chunks tile the session', async () => {
+    expect(await storedRawCompleteOf(chat.projectId, chat.workstreamId)).toBe(false);
+    const a = lines('one', 'two'), b = lines('three');
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, a);
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: a.length }, b);
+    expect(await storedRawCompleteOf(chat.projectId, chat.workstreamId)).toBe(true);
+    // A chunk missing leaves a gap the counts show.
+    const [first] = db.state.chunks;
+    db.state.chunks = [first];
+    expect(await storedRawCompleteOf(chat.projectId, chat.workstreamId)).toBe(false);
+    // A chunk without its raw bytes is not a whole copy either.
+    db.state.chunks = []; db.state.transcripts = [];
+    await appendChunk(cfg, { ...chat, sessionId: S1, byteStart: 0 }, a);
+    db.state.chunks[0].raw = null;
+    expect(await storedRawCompleteOf(chat.projectId, chat.workstreamId)).toBe(false);
+  });
+
+  // The equivalence its docstring claims, over sets the store cannot produce
+  // itself: a gap, an overlap (a true duplicate cannot exist — byteStart is in
+  // the key), a chunk past rawBytes, a chunk without raw, and a capped session.
+  it('agrees with storedRawOf on every shape of chunk set', async () => {
+    const chunk = (start: number, end: number, raw: Buffer | null = Buffer.from('x')) => ({
+      projectId: chat.projectId, workstreamId: chat.workstreamId, sessionId: S1,
+      byteStart: BigInt(start), byteEnd: BigInt(end), sealed: false, raw, entries: Buffer.from('[]'), entryCount: 0,
+    });
+    const seed = (rawBytes: number, chunks: ReturnType<typeof chunk>[], rawCapped = false) => {
+      db.state.transcripts = [{ ...chat, sessionId: S1, rawBytes: BigInt(rawBytes), rawCapped, current: true }];
+      db.state.chunks = chunks;
+    };
+    const cases: Array<[number, ReturnType<typeof chunk>[], boolean, boolean?]> = [
+      [20, [chunk(0, 8), chunk(8, 20)], true],
+      [20, [chunk(0, 8), chunk(12, 20)], false], // a gap
+      [20, [chunk(0, 12), chunk(8, 20)], false], // overlapping
+      // A gap and an overlap of the same size cancel in a sum of lengths but
+      // leave bytes 12-15 out: lengths 8+8+4 = 20, span 0..20, yet incomplete.
+      [20, [chunk(0, 8), chunk(4, 12), chunk(16, 20)], false],
+      [10, [chunk(0, 10), chunk(10, 15)], false], // ends past rawBytes
+      [16, [chunk(0, 8), chunk(8, 16, null)], false], // a chunk without raw
+      [16, [chunk(0, 16)], false, true], // capped
+    ];
+    for (const [rawBytes, chunks, complete, rawCapped] of cases) {
+      seed(rawBytes, chunks, rawCapped);
+      expect((await storedRawOf(chat.projectId, chat.workstreamId))!.complete).toBe(complete);
+      expect(await storedRawCompleteOf(chat.projectId, chat.workstreamId), JSON.stringify(chunks.map(c => [Number(c.byteStart), Number(c.byteEnd), c.raw != null]))).toBe(complete);
+    }
   });
 });

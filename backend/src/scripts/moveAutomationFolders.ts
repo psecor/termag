@@ -45,7 +45,7 @@ async function main(): Promise<number> {
           return paths;
         },
         exists: async path => !!(await objects.head(key(path))),
-        copy: (from, to) => objects.copy(key(from), key(to)),
+        copy: async (from, to) => { await objects.copy(key(from), key(to)); },
         remove: async paths => (await objects.deleteKeys(paths.map(key))).map(k => pathOfKey(space.id, k) ?? k),
       };
       return { id: space.id, objects: o };

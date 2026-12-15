@@ -33,16 +33,18 @@ const WATCHED: Record<string, ReadonlySet<string>> = {
     'userProjectId', 'userProject',
   ]),
   // chatHolder, t3ThreadId and chatSessionId: the desktop's sidebar shows who drives a chat (services/chatHolder.ts).
-  Workstream: new Set(['name', 'branch', 'archived', 'sessionTitle', 'spaceId', 'space', 'projectId', 'project', 'workflows', 'chatHolder', 't3ThreadId', 'chatSessionId']),
+  // keptAsSessionAt: Keep as a session moves an agent into the sidebar's list.
+  Workstream: new Set(['name', 'branch', 'archived', 'sessionTitle', 'spaceId', 'space', 'projectId', 'project', 'workflows', 'chatHolder', 't3ThreadId', 'chatSessionId', 'keptAsSessionAt']),
   Workflow: new Set(['type', 'provider', 'projectId', 'project', 'workstreamId', 'workstream']),
   ProjectShare: new Set(['projectId', 'project', 'userId', 'user']),
   // An ask's chat is named by its thread's title, and only once the thread links it (askChat.ensureAskChat).
   AgentThread: new Set(['title', 'chatWorkstreamId', 'chatWorkstream']),
   // A workspace's repositories, for the list's repoKeys; a clone's setupStatus isn't in the list.
   ProjectRepo: new Set(['url', 'position', 'projectId', 'project']),
-  // A person's project: the chat sidebar shows its name, and
-  // one with no session yet, and re-reads GET /api/user-projects on this push. Its owner's alone.
-  UserProject: new Set(['name', 'archivedAt', 'userId', 'user']),
+  // A person's project: the chat sidebar shows its name, its icon,
+  // and one with no session yet, and re-reads GET /api/user-projects on this push. Every member's
+  // (a team project's, T9), its creator's for a project with no member rows yet.
+  UserProject: new Set(['name', 'archivedAt', 'userId', 'user', 'teamAt', 'iconChoice', 'iconId', 'iconEmoji']),
 };
 
 /** Writes Prisma middleware sees; reads and anything else pass straight through. */
@@ -52,6 +54,8 @@ const WRITES = new Set(['create', 'createMany', 'createManyAndReturn', 'update',
 export interface AudienceReader {
   /** The owner and collaborators of these projects. */
   projectAudience(projectIds: string[]): Promise<string[]>;
+  /** The members of these user projects (UserProjectMember). */
+  userProjectAudience?(userProjectIds: string[]): Promise<string[]>;
   /** The rows a bulk write or delete is about to touch (read before it runs). */
   rowsMatching(model: string, where: unknown, unique: boolean): Promise<Row[]>;
   /** One row by id, when a write's result left out the fields we need. */
@@ -91,6 +95,10 @@ export function prismaAudienceReader(client: PrismaLike): AudienceReader {
       }) as Array<{ userId: string; shares: Array<{ userId: string }> }>;
       return rows.flatMap(r => [r.userId, ...r.shares.map(s => s.userId)]);
     },
+    async userProjectAudience(userProjectIds) {
+      const rows = await delegate(client, 'UserProjectMember').findMany({ where: { userProjectId: { in: userProjectIds } }, select: { userId: true } });
+      return rows.map(r => r.userId as string);
+    },
     async rowsMatching(model, where, unique) {
       const d = delegate(client, model);
       if (unique) {
@@ -115,15 +123,17 @@ export function touchesList(model: string, action: string, args: Row | undefined
 }
 
 /** Project ids and directly named users (a share's collaborator, a project's owner) in these rows. */
-function idsOf(model: string, rows: Row[]): { projectIds: string[]; userIds: string[] } {
+function idsOf(model: string, rows: Row[]): { projectIds: string[]; userIds: string[]; userProjectIds: string[] } {
   const projectIds: string[] = [];
   const userIds: string[] = [];
+  const userProjectIds: string[] = [];
   for (const r of rows) {
     const pid = model === 'Project' ? r.id : model === 'UserProject' ? undefined : r.projectId;
     if (typeof pid === 'string') projectIds.push(pid);
+    if (model === 'UserProject' && typeof r.id === 'string') userProjectIds.push(r.id);
     if ((model === 'Project' || model === 'ProjectShare' || model === 'UserProject') && typeof r.userId === 'string') userIds.push(r.userId);
   }
-  return { projectIds, userIds };
+  return { projectIds, userIds, userProjectIds };
 }
 
 /** The rows a single-row write's result stands for, reading by id when its select left out what we need. */
@@ -144,9 +154,10 @@ async function rowsAfter(model: string, result: unknown, args: Row | undefined, 
 }
 
 async function audienceOf(model: string, rows: Row[], reader: AudienceReader): Promise<Set<string>> {
-  const { projectIds, userIds } = idsOf(model, rows);
+  const { projectIds, userIds, userProjectIds } = idsOf(model, rows);
   const audience = new Set(userIds);
   if (projectIds.length) for (const u of await reader.projectAudience([...new Set(projectIds)])) audience.add(u);
+  if (userProjectIds.length && reader.userProjectAudience) for (const u of await reader.userProjectAudience([...new Set(userProjectIds)])) audience.add(u);
   return audience;
 }
 

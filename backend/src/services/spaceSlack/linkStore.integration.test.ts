@@ -59,22 +59,35 @@ describe.skipIf(!adminUrl)('linkStore against Postgres', () => {
   it('links a channel once when links from two spaces race, and again after an unlink', async () => {
     const a = (await store.spaceSlack('s1'))!;
     const b = (await store.spaceSlack('s2'))!;
-    const claims = await Promise.all([a, b, a, b].map(s => store.claimChannel(linkOf(s.id))));
-    expect(claims.filter(Boolean)).toHaveLength(1);
-    expect(await store.activeChannelCount(claims.find(Boolean)!.spaceSlackId)).toBe(1);
+    const claims = await Promise.all([a, b, a, b].map(s => store.claimChannel(linkOf(s.id), { maxActive: 5 })));
+    expect(claims.filter(c => c.kind === 'claimed')).toHaveLength(1);
+    expect(claims.filter(c => c.kind === 'taken')).toHaveLength(3);
+    const won = claims.find(c => c.kind === 'claimed');
+    expect(await store.activeChannelCount(won!.kind === 'claimed' ? won!.row.spaceSlackId : '')).toBe(1);
 
     expect(await store.markUnlinked('C1', 'owner', new Date())).toMatchObject({ unlinkReason: 'owner' });
     expect(await store.markUnlinked('C1', 'owner', new Date())).toBeNull();
 
-    const again = await Promise.all([a, b].map(s => store.claimChannel(linkOf(s.id))));
-    expect(again.filter(Boolean)).toHaveLength(1);
-    expect(again.find(Boolean)).toMatchObject({ unlinkedAt: null, unlinkReason: null, confirmTs: null });
+    const again = await Promise.all([a, b].map(s => store.claimChannel(linkOf(s.id), { maxActive: 5 })));
+    expect(again.filter(c => c.kind === 'claimed')).toHaveLength(1);
+    expect(again.find(c => c.kind === 'claimed')).toMatchObject({ row: { unlinkedAt: null, unlinkReason: null, confirmTs: null } });
+    await store.markUnlinked('C1', 'owner', new Date());
+  });
+
+  it('holds channelsPerSpace when different channels race for the last slots', async () => {
+    const a = (await store.spaceSlack('s1'))!;
+    await store.claimChannel(linkOf(a.id, 'CA0'), { maxActive: 3 });
+    const ids = ['CA1', 'CA2', 'CA3', 'CA4', 'CA5', 'CA6'];
+    const claims = await Promise.all(ids.map(id => store.claimChannel(linkOf(a.id, id), { maxActive: 3 })));
+    expect(claims.filter(c => c.kind === 'claimed')).toHaveLength(2);
+    expect(claims.filter(c => c.kind === 'cap')).toHaveLength(4);
+    expect(await store.activeChannelCount(a.id)).toBe(3);
   });
 
   it('releases an activation only while it has never had a channel', async () => {
     await prisma.space.create({ data: { id: 's3', name: 'spare', createdById: 'u1' } });
     const { row } = await store.enableSpaceSlack({ spaceId: 's3', enabledById: 'u1', runnerUserId: 'u1', instanceId: null });
-    await store.claimChannel(linkOf(row.id, 'C-S3'));
+    await store.claimChannel(linkOf(row.id, 'C-S3'), { maxActive: 5 });
     expect(await store.releaseSpaceSlack(row.id)).toBe(false);
     await prisma.spaceChannel.delete({ where: { channelId: 'C-S3' } });
     expect(await store.releaseSpaceSlack(row.id)).toBe(true);

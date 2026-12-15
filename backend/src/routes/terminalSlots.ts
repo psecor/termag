@@ -10,6 +10,7 @@ import { assertSessionAccess, parseSlot, SessionAccessError, type SessionAccess 
 import { boolVariation } from '../services/featureFlags';
 import { chooseTerminalSlot, FIRST_EXTRA_TERMINAL_SLOT, terminalTabLabel } from '../services/terminalSlots';
 import { exactPaneTarget, MAX_TERMINAL_SLOTS, projectDirFor, terminalSessionNames } from '../services/tmux';
+import { checkoutNameOf } from '../services/checkoutOf';
 
 // Terminal slots: the workspace's terminal tab list —
 // the ctrl pane (slot 1) plus the shells the user adds with + and closes with
@@ -70,7 +71,8 @@ async function workstreamDir(access: SessionAccess): Promise<string> {
     select: { name: true, user: { select: { unixUsername: true } }, instance: { select: { hostHome: true } } },
   });
   if (!p) throw new SessionAccessError(404, 'Project not found');
-  return projectDirFor(p, access.workstream);
+  // A Restart's continuation has no worktree of its own: its terminals open where its turns run.
+  return projectDirFor(p, await checkoutNameOf(access.project.id, access.workstream));
 }
 
 /** The live slot names from one tmux-list. A failed RPC throws; the callers turn that into a 503 — offline is unknown, not "no tabs", so a deploy-time agent restart does not close anyone's tabs. */

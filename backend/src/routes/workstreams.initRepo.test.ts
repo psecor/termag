@@ -8,6 +8,7 @@ vi.mock('../db', () => ({
     project: { findFirst: vi.fn() },
     workstream: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), update: vi.fn(async () => ({})) },
     workflow: { findMany: vi.fn(async () => []), create: vi.fn() },
+    agentSpawn: { updateMany: vi.fn(async () => ({ count: 1 })) },
   },
 }));
 vi.mock('../services/agentRegistry', () => ({
@@ -22,10 +23,10 @@ const { prisma } = await import('../db');
 const registry = await import('../services/agentRegistry');
 const { createWorkstreamFor, CHECKOUT_NOT_LANDED } = await import('./workstreams');
 
-const USER = { id: 'u1', unixUsername: 'psecor' } as Express.User;
+const USER = { id: 'u1', unixUsername: 'ada' } as Express.User;
 const PROJECT = {
   id: 'p1', userId: 'u1', name: 'termag', kind: 'normal', instanceId: 'box1', setupStatus: 'none', repoUrl: null,
-  user: { unixUsername: 'psecor' }, instance: { hostHome: '/home/psecor', status: 'ready' },
+  user: { unixUsername: 'ada' }, instance: { hostHome: '/home/ada', status: 'ready' },
 };
 const send = vi.mocked(registry.sendForProject);
 const create = vi.mocked(prisma.workstream.create);
@@ -58,6 +59,22 @@ describe('createWorkstreamFor ask-thread names', () => {
   it('still lets a human take a name that is not quite the shape', async () => {
     const got = await createWorkstreamFor(USER, 'p1', { name: 'ask-Fix' });
     expect(got.status).toBe(201);
+  });
+});
+
+describe('createWorkstreamFor for a spawn', () => {
+  it('records the new workstream as the spawn\'s child by id', async () => {
+    const got = await createWorkstreamFor(USER, 'p1', { name: 'ws1', spawnId: 'sp1' });
+    expect(got.status).toBe(201);
+    expect(prisma.agentSpawn.updateMany).toHaveBeenCalledWith({
+      where: { id: 'sp1', userId: 'u1', childProjectId: 'p1', childWorkstreamId: null },
+      data: { childWorkstreamId: 'w1' },
+    });
+  });
+
+  it('links nothing for a workstream no spawn asked for', async () => {
+    await createWorkstreamFor(USER, 'p1', { name: 'ws1' });
+    expect(prisma.agentSpawn.updateMany).not.toHaveBeenCalled();
   });
 });
 

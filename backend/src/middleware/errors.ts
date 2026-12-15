@@ -21,9 +21,12 @@
 import { ErrorRequestHandler, RequestHandler } from 'express';
 
 export function asyncHandler(fn: RequestHandler): RequestHandler {
-  return (req, res, next) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
-  };
+  // Returns the settled promise (Express ignores it) so a test that awaits a
+  // route layer's `handle` still waits for the handler, and keeps `fn`'s name
+  // so a router's stack still says which handler a route has.
+  const wrapped: RequestHandler = (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next) as unknown as void;
+  Object.defineProperty(wrapped, 'name', { value: fn.name });
+  return wrapped;
 }
 
 export interface HttpError {
@@ -37,6 +40,14 @@ export interface HttpError {
 const PRISMA_STATUS: Record<string, HttpError> = {
   P2002: { status: 409, error: 'Already exists' },
   P2025: { status: 404, error: 'Not found' },
+  // An interactive transaction that timed out waiting for its connection or
+  // lock (P2028), or lost a write conflict / deadlock (P2034): the transaction
+  // was rolled back, and the same request can simply be sent again. A handler
+  // that provisions something before such a transaction must undo that on
+  // failure, or this advice would make the retry do it twice
+  // (services/chatNewBox.ts).
+  P2028: { status: 503, error: 'Busy, try again' },
+  P2034: { status: 503, error: 'Busy, try again' },
 };
 
 /** Map an arbitrary thrown value to the HTTP status + message to send. */

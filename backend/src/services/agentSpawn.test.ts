@@ -129,6 +129,8 @@ describe('names', () => {
     expect(nameFromBranch('run/20261020/0900/2')).toBe('');
     expect(nameFromBranch('ask/cmvpvr0by19t1ex4aevd9iv3e')).toBe('');
     expect(nameFromBranch('ask/20261020/0900')).toBe('ask-20261020-0900');
+    expect(nameFromBranch('thread/0123456789abcdef')).toBe('');
+    expect(nameFromBranch('thread/fix')).toBe('thread-fix');
   });
 
   it('makes a name unique against taken ones, case-insensitively', () => {

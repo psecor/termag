@@ -39,6 +39,34 @@ describe('parseCliUsage', () => {
     if ('detail' in older) expect(productEventRecord('cli.command', { user: 'u1' }, older.detail).attributes).not.toHaveProperty('termag.runtime');
   });
 
+  it('keeps a failed run\'s error code and HTTP status as termag.errorCode and termag.httpStatus', () => {
+    const parsed = parseCliUsage({ command: 'space put', phase: 'finished', exitCode: 1, errorCode: 'quota_exceeded', httpStatus: 413, runtime: 'go' });
+    expect(parsed).toEqual({ detail: expect.objectContaining({ errorCode: 'quota_exceeded', httpStatus: 413 }) });
+    if ('detail' in parsed) {
+      expect(productEventRecord('cli.command', { user: 'u1' }, parsed.detail).attributes).toMatchObject({ 'termag.errorCode': 'quota_exceeded', 'termag.httpStatus': 413 });
+    }
+    // A local error has a code and no status; a success neither, and its event has no such attributes.
+    const local = parseCliUsage({ command: 'space put', phase: 'finished', exitCode: 2, errorCode: 'usage' });
+    if ('detail' in local) expect(productEventRecord('cli.command', { user: 'u1' }, local.detail).attributes).not.toHaveProperty('termag.httpStatus');
+    expect(local).toEqual({ detail: expect.objectContaining({ errorCode: 'usage' }) });
+    const ok = parseCliUsage({ command: 'space put', phase: 'finished', exitCode: 0 });
+    if ('detail' in ok) {
+      const attributes = productEventRecord('cli.command', { user: 'u1' }, ok.detail).attributes;
+      expect(attributes).not.toHaveProperty('termag.errorCode');
+      expect(attributes).not.toHaveProperty('termag.httpStatus');
+    }
+  });
+
+  it('refuses an error code that is not a token, so a message never becomes a record', () => {
+    const ok = { command: 'space put', phase: 'finished' };
+    for (const bad of [
+      { errorCode: 'team is over its quota' }, { errorCode: '/home/a/notes.txt' }, { errorCode: 'Quota' }, { errorCode: '' }, { errorCode: 413 },
+      { errorCode: 'x'.repeat(49) }, { httpStatus: 99 }, { httpStatus: 600 }, { httpStatus: '413' }, { httpStatus: 413.5 },
+    ]) {
+      expect(parseCliUsage({ ...ok, ...bad })).toHaveProperty('error');
+    }
+  });
+
   it('refuses a bad phase, version, exit code, duration or flag', () => {
     const ok = { command: 'whoami', phase: 'finished' };
     for (const bad of [

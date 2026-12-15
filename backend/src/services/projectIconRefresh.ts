@@ -9,14 +9,16 @@
  * shows it. With no GitHub token connected nothing is read, and nothing is
  * stamped, so connecting one later finds them.
  */
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../db';
+import { memberOf } from './projectAccess';
 import { onGithubCredentialChange, readGithubAccess } from './credentialStore';
 import { detectRepoIcons, type Detected, type DetectDeps } from './projectIconDetect';
 import { saveIcon } from './projectIconStore';
 import { notifyWorkspaceChange } from './workspaceEvents';
 
 export const ICONS_REFRESH_MS = 7 * 24 * 60 * 60 * 1000;
-/** After GitHub failed (or no token was connected), the soonest this process asks again. */
+/** After GitHub failed, the soonest this process asks again; a look that found nothing is reused this long. */
 const RETRY_MS = 60 * 60 * 1000;
 const NO_TOKEN_MS = 10 * 60 * 1000;
 /** A look this recent is reused for a repository whose project was made since (New project's picker looked first). */
@@ -76,13 +78,19 @@ export function forgetLooksOf(userId: string): void {
 }
 
 /**
+ * The projects whose repositories' icons a person's looks keep: theirs, and the team projects they are an editor or
+ * an owner of (services/projectAccess.ts), as those are the ones who may change a project's icon.
+ */
+const looksAfter = (userId: string): Prisma.UserProjectWhereInput => memberOf(userId, 'editor');
+
+/**
  * Connecting or replacing a GitHub token: forget the person's looks, and make every repository of theirs
  * whose last look found nothing due again (a 403 or 404 under the old token may read under the new one),
  * so the next list read or picker looks at once.
  */
 export async function credentialChanged(userId: string): Promise<void> {
   forgetLooksOf(userId);
-  await prisma.userProjectRepo.updateMany({ where: { userProject: { userId }, iconId: null }, data: { iconsCheckedAt: null } });
+  await prisma.userProjectRepo.updateMany({ where: { userProject: looksAfter(userId), iconId: null }, data: { iconsCheckedAt: null } });
 }
 
 onGithubCredentialChange(userId => {
@@ -110,11 +118,11 @@ export function forgetIconLooks(): void { lastLook.clear(); inFlight.clear(); la
  */
 async function inheritFromSiblings(userId: string, repoKey: string): Promise<boolean> {
   const sibling = await prisma.userProjectRepo.findFirst({
-    where: { repoKey, userProject: { userId }, iconId: { not: null } }, select: { iconId: true },
+    where: { repoKey, userProject: looksAfter(userId), iconId: { not: null } }, select: { iconId: true },
   });
   if (!sibling) return false;
   const { count } = await prisma.userProjectRepo.updateMany({
-    where: { repoKey, userProject: { userId }, iconId: null, iconsCheckedAt: null },
+    where: { repoKey, userProject: looksAfter(userId), iconId: null, iconsCheckedAt: null },
     data: { iconId: sibling.iconId },
   });
   return count > 0;
@@ -122,13 +130,20 @@ async function inheritFromSiblings(userId: string, repoKey: string): Promise<boo
 
 /** Stamp every one of the person's rows for the repository (one per project with it) with its detected icon and the time. */
 async function stamp(userId: string, repoKey: string, bestId: string | null, at: Date): Promise<void> {
-  await prisma.userProjectRepo.updateMany({ where: { repoKey, userProject: { userId } }, data: { iconId: bestId, iconsCheckedAt: at } });
+  // A look that found nothing (a token without access to the repository, say) leaves a team project's shared row
+  // that shows another member's detected icon as it is: what this person can't see isn't gone for the others.
+  // Such a row isn't stamped looked-at either, so the member whose icon it shows still looks again when it's due; this
+  // person's next looks reuse the one just made (lastLook, for the hour) rather than reading GitHub again.
+  const others = { userProject: { teamAt: { not: null } }, icon: { is: { userId: { not: userId } } } };
+  const where = { repoKey, userProject: looksAfter(userId) };
+  // AND, not a spread: both filter on userProject, and the person's own projects (looksAfter) must hold.
+  await prisma.userProjectRepo.updateMany({ where: bestId === null ? { AND: [where, { NOT: others }] } : where, data: { iconId: bestId, iconsCheckedAt: at } });
 }
 
 type Result = { outcome: Outcome; changed: boolean };
 
 async function changedSince(userId: string, repoKey: string, before: ReadonlyArray<{ iconId: string | null }>): Promise<boolean> {
-  const after = await prisma.userProjectRepo.findMany({ where: { repoKey, userProject: { userId } }, select: { iconId: true } });
+  const after = await prisma.userProjectRepo.findMany({ where: { repoKey, userProject: looksAfter(userId) }, select: { iconId: true } });
   return before.map(r => r.iconId).sort().join() !== after.map(r => r.iconId).sort().join();
 }
 
@@ -142,11 +157,13 @@ export async function refreshRepoIcons(userId: string, repoKey: string, deps: Re
   const gen = generationOf(userId);
   // A credential change since this look began: what it learned is of the old token, so it isn't remembered.
   const remember = (look: { at: number; outcome: Outcome; bestId: string | null }) => { if (generationOf(userId) === gen) lastLook.set(key, look); };
-  const before = await prisma.userProjectRepo.findMany({ where: { repoKey, userProject: { userId } }, select: { iconId: true } });
+  const before = await prisma.userProjectRepo.findMany({ where: { repoKey, userProject: looksAfter(userId) }, select: { iconId: true } });
   const recent = lastLook.get(key);
-  if (recent && (recent.outcome === 'found' || recent.outcome === 'none') && now - recent.at < REUSE_MS) {
+  // A look that found nothing is reused for the hour: a team project's row it left showing another member's icon (stamp)
+  // stays due for that member, and without this every sweep of this person's would read GitHub again for it.
+  if (recent && (recent.outcome === 'found' || recent.outcome === 'none') && now - recent.at < (recent.outcome === 'none' ? RETRY_MS : REUSE_MS)) {
     await stamp(userId, repoKey, recent.bestId, new Date(recent.at));
-    return { outcome: recent.outcome, changed: before.some(r => r.iconId !== recent.bestId) };
+    return { outcome: recent.outcome, changed: await changedSince(userId, repoKey, before) };
   }
   const token = await (deps.token ?? (async (u: string) => (await readGithubAccess(u))?.token ?? null))(userId);
   if (!token) {
@@ -172,11 +189,12 @@ export async function refreshRepoIcons(userId: string, repoKey: string, deps: Re
   const bestId = ids[0] ?? null;
   if (generationOf(userId) !== gen) return { outcome: 'error', changed: false };
   await stamp(userId, repoKey, bestId, new Date(now));
-  // What it no longer has, unless a project shows it; the repositories' pointers were just moved off it.
-  await prisma.projectIcon.deleteMany({ where: { userId, repoKey, id: { notIn: ids }, projects: { none: {} } } });
+  // What it no longer has, unless a project or session shows it; the repositories' pointers were just moved off it.
+  await prisma.projectIcon.deleteMany({ where: { userId, repoKey, id: { notIn: ids }, projects: { none: {} }, workstreams: { none: {} } } });
   const outcome: Outcome = bestId ? 'found' : 'none';
   remember({ at: now, outcome, bestId });
-  return { outcome, changed: before.some(r => r.iconId !== bestId) };
+  // From what the rows hold now: a team project's row another member's icon kept (stamp) didn't change.
+  return { outcome, changed: await changedSince(userId, repoKey, before) };
 }
 
 /** One look per person and repository at a time, at most CONCURRENCY at once. */
@@ -205,7 +223,7 @@ function heldBack(userId: string, repoKey: string, now: number): boolean {
 async function dueRepoKeys(userId: string, only: readonly string[] | null, now: number): Promise<{ due: string[]; held: string[] }> {
   const rows = await prisma.userProjectRepo.findMany({
     where: {
-      userProject: { userId, archivedAt: null },
+      userProject: { AND: [looksAfter(userId), { archivedAt: null }] },
       ...(only ? { repoKey: { in: [...only] } } : {}),
       OR: [{ iconsCheckedAt: null }, { iconsCheckedAt: { lt: new Date(now - ICONS_REFRESH_MS) } }],
     },
@@ -250,9 +268,14 @@ export async function refreshForPicker(userId: string, repoKeys: readonly string
   const found = await dueRepoKeys(userId, repoKeys, now);
   const due = new Set(found.due);
   if (await inheritHeld(userId, found.held)) notifyWorkspaceChange(userId, 'projects');
-  const owned = new Set((await prisma.userProjectRepo.findMany({
-    where: { repoKey: { in: [...repoKeys] }, userProject: { userId } }, select: { repoKey: true },
+  // A repository counts as looked after only with candidates of the person's own: a team project's repository row is
+  // shared, so another member's look makes it fresh without giving this person's picker anything to offer.
+  const theirs = new Set((await prisma.projectIcon.findMany({
+    where: { userId, repoKey: { in: [...repoKeys] } }, select: { repoKey: true }, distinct: ['repoKey'],
   })).map(r => r.repoKey));
+  const owned = new Set((await prisma.userProjectRepo.findMany({
+    where: { repoKey: { in: [...repoKeys] }, userProject: looksAfter(userId) }, select: { repoKey: true },
+  })).map(r => r.repoKey).filter(k => theirs.has(k)));
   for (const k of repoKeys) {
     const last = lastLook.get(keyOf(userId, k));
     if (!owned.has(k) && !heldBack(userId, k, now) && !(last && now - last.at < REUSE_MS)) due.add(k);

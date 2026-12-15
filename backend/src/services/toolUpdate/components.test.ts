@@ -5,7 +5,7 @@ import { TOOL_COMPONENTS, TOOL_REGISTRY, isToolComponent, toolDescriptor } from 
 import { TOOL_UPDATE_CAPABILITY } from './run';
 
 // boolVariation is there only to show it is never called: no tool reads an on/off flag.
-vi.mock('../featureFlags', () => ({ boolVariation: vi.fn(async () => true), jsonVariation: vi.fn(async () => ({ floor: '2.1.400', target: 'nope' })) }));
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()), boolVariation: vi.fn(async () => true), jsonVariation: vi.fn(async () => ({ floor: '2.1.400', target: 'nope' })) }));
 
 const ada = { id: 'u1', unixUsername: 'ada', googleEmail: 'ada@example.test', displayName: 'Ada', defaultAgentProvider: 'claude' };
 const box = { id: 'box-a', name: 'a', kind: 'ec2' };
@@ -43,11 +43,12 @@ describe('the tool registry', () => {
     for (const c of TOOL_COMPONENTS) for (const p of TOOL_REGISTRY[c].providers) expect(PROVIDERS[p]?.resumeCommand || PROVIDERS[p]?.resumeById).toBeTruthy();
   });
 
-  it('resumes a Cursor chat only by a chat id, never by anything a shell would read', () => {
+  it('resumes a Cursor chat by a chat id (never by anything a shell would read) and falls back to --continue', () => {
     const byId = PROVIDERS.cursor.resumeById!;
     expect(byId('3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b')).toBe('cursor-agent --resume 3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b');
     for (const bad of ['', 'latest', '3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b; rm -rf ~', '--continue']) expect(byId(bad)).toBeNull();
-    expect(PROVIDERS.cursor.resumeCommand).toBeUndefined();
+    expect(PROVIDERS.cursor.resumeCommand).toBe('cursor-agent --continue');
+    expect(PROVIDERS.cursor.resumeNeedsConversation).toBe(true);
   });
 
   it('resumes a Devin session only by a session id; reconnect keeps launching it fresh', () => {

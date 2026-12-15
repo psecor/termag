@@ -27,7 +27,7 @@ export type StartOutcome = 'ready' | 'failed' | 'still-starting';
 /** A caller of `requestPower`, or the power sweep's own 60-day refresh. */
 export type StartSource = 'user' | 'sweep';
 /** Who a start is for, where the caller says (RequestPowerOptions.startedBy). */
-export type StartedBy = 'owner' | 'automation' | 'cloud' | 'ask' | 'refresh' | 'guest' | 'resize';
+export type StartedBy = 'owner' | 'automation' | 'cloud' | 'ask' | 'refresh' | 'guest' | 'resize' | 'space-slack';
 
 export interface StartLatency {
   /** Whole seconds from the start request to this observation. */

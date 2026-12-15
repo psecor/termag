@@ -1,7 +1,7 @@
 /**
  * /api/admin — read-only org-wide views (phase 0) plus admin management
  * (tokens, admins, audit) from ./manage.ts, growing a box's disk from ./disk.ts,
- * resizing a box from ./resize.ts, bug-report triage from ./bugs.ts and box
+ * resizing a box from ./resize.ts, bug-report triage from ./bugs.ts, preview adoption from ./previews.ts and box
  * quarantine from ./quarantine.ts, and the environment pool's GitHub
  * credential from ./poolCredential.ts. Every route sits behind
  * requireAdmin (session role or admin bearer) and a per-caller rate limit.
@@ -12,7 +12,7 @@ import { Router, type Request, type Response } from 'express';
 import { requireAdmin } from '../../middleware/admin';
 import { asyncHandler } from '../../middleware/errors';
 import { rateLimit } from '../../middleware/rateLimit';
-import { parseRange } from '../../services/admin/range';
+import { parseChartTimeZone, parseRange } from '../../services/admin/range';
 import { listInstances, fleetOverview, provisioningStats, getInstance } from '../../services/admin/fleetQueries';
 import { listUsers, getUser, activeUsers } from '../../services/admin/userQueries';
 import { userGrowth, parseGrowthQuery } from '../../services/admin/userGrowth';
@@ -30,9 +30,12 @@ import { diskRouter } from './disk';
 import { resizeRouter } from './resize';
 import { manageRouter } from './manage';
 import { previewLinksAdminRouter } from './previewLinkEnd';
+import { previewsRouter } from './previews';
 import { prsRouter } from './prs';
+import { runLedgerRouter } from './runLedger';
 import { poolCredentialRouter } from './poolCredential';
 import { quarantineRouter } from './quarantine';
+import { userSuspensionRouter } from './userSuspension';
 import { segmentsRouter } from './segments';
 import { softwareRouter } from './software';
 import { spendRouter } from './spend';
@@ -94,7 +97,7 @@ export function adminRouter(): Router {
   router.get('/users/growth', asyncHandler(async (req, res) => {
     const q = parseGrowthQuery(req.query as Record<string, unknown>);
     if ('error' in q) { res.status(400).json({ error: q.error }); return; }
-    res.json(await userGrowth(q.bucket, q.limit));
+    res.json(await userGrowth(q.bucket, q.limit, parseChartTimeZone(req.query.tz)));
   }));
   router.get('/users/:id', asyncHandler(async (req, res) => {
     const range = rangeOr400(req, res); if (!range) return;
@@ -153,12 +156,15 @@ export function adminRouter(): Router {
   router.use(diskRouter());
   router.use(feedbackRouter(prismaFeedback));
   router.use(resizeRouter());
+  router.use(previewsRouter());
   router.use(prsRouter());
+  router.use(runLedgerRouter());
   router.use(segmentsRouter());
   router.use(softwareRouter());
   router.use(spendRouter());
   router.use(manageRouter());
   router.use(quarantineRouter());
+  router.use(userSuspensionRouter());
   router.use(poolCredentialRouter());
   router.use(previewLinksAdminRouter());
   return router;

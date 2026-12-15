@@ -8,7 +8,7 @@ const prisma = vi.hoisted(() => ({
 const slack = vi.hoisted(() => ({ client: { users: { lookupByEmail: vi.fn() } } as any }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('../middleware/auth', () => ({ requireAuthOrAgentToken: vi.fn() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('../services/briefing/slack', () => ({ slackIdFor: vi.fn(async () => 'USENDER1') }));
 vi.mock('../slack/app', () => ({ getSlackApp: vi.fn(() => slack) }));
 vi.mock('../slack/collab', () => ({

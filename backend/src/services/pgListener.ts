@@ -1,7 +1,8 @@
 /**
  * The one LISTEN connection each orchestrator process holds, shared by every
- * channel it listens on: ask replies (services/askReplyListener.ts) and space
- * file changes (services/spaces/spaceFileBus.ts).
+ * channel it listens on: ask replies (services/askReplyListener.ts), space
+ * file changes (services/spaces/spaceFileBus.ts) and offboardings
+ * (services/suspendBus.ts).
  *
  * Every process runs it, not only the lease holder: a draining process still
  * holds asks' long polls and browsers' status sockets. It is a dedicated
@@ -33,7 +34,7 @@ const CHANNEL = /^[a-z_][a-z0-9_]{0,62}$/;
 
 function listenerConfig(env: NodeJS.ProcessEnv): ClientConfig {
   if (iamAuthEnabled(env)) {
-    const { max: _max, idleTimeoutMillis: _idle, ...config } = iamPoolConfig(env);
+    const { max: _max, min: _min, idleTimeoutMillis: _idle, allowExitOnIdle: _exit, ...config } = iamPoolConfig(env);
     return config;
   }
   return { connectionString: env.DATABASE_URL };

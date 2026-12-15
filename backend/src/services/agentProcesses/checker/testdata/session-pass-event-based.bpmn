@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Passes: review and chase share "dev" on two branches of an event-based gateway; only the branch whose event fires first runs. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_session_event_based" targetNamespace="https://termag/processes/session_event_based">
+  <bpmn:message id="msg_ci" name="ci_result" />
+  <bpmn:process id="session_event_based" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" />
+    <bpmn:sequenceFlow id="f2" sourceRef="race" targetRef="got_ci" />
+    <bpmn:sequenceFlow id="f3" sourceRef="race" targetRef="ci_late" />
+    <bpmn:intermediateCatchEvent id="got_ci"><bpmn:messageEventDefinition messageRef="msg_ci" /></bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="ci_late"><bpmn:timerEventDefinition><bpmn:timeDuration>PT30M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f4" sourceRef="got_ci" targetRef="review" />
+    <bpmn:sequenceFlow id="f5" sourceRef="ci_late" targetRef="chase" />
+    <bpmn:serviceTask id="review" name="Agent: reviewer" operaton:type="external" operaton:topic="agent.reviewer">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f6" sourceRef="review" targetRef="merge" />
+    <bpmn:serviceTask id="chase" name="Agent: chaser" operaton:type="external" operaton:topic="agent.chaser">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+        <operaton:property name="termag.sessionKey" value="dev" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f8" sourceRef="chase" targetRef="merge" />
+    <bpmn:exclusiveGateway id="merge" />
+    <bpmn:sequenceFlow id="f10" sourceRef="merge" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

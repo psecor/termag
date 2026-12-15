@@ -4,7 +4,7 @@ vi.mock('./handoffCommand', () => ({
   isHandoffCommand: (text: string) => /^handoff(\s+(clear|compact|restart))?$/i.test(text.trim()),
 }));
 
-import { helpTopic, parseSlashCommand, slashCommandDetail, slashHelp } from './slashCommand';
+import { helpTopic, parseSlashCommand, slashCommandDetail, slashCommandNames, slashHelp } from './slashCommand';
 
 const send = (text: string, literal = false) => ({ kind: 'send', text, literal });
 
@@ -87,7 +87,77 @@ describe('parseSlashCommand', () => {
   });
 });
 
+describe('parseSlashCommand: the project words (tech spec §4.3, §18.1)', () => {
+  it('claims link, unlink and project only in their exact forms', () => {
+    expect(parseSlashCommand('link payments')).toEqual({ kind: 'link', target: 'payments' });
+    expect(parseSlashCommand('link ana/payments')).toEqual({ kind: 'link', target: 'ana/payments' });
+    expect(parseSlashCommand('unlink')).toEqual({ kind: 'unlink' });
+    expect(parseSlashCommand('project')).toEqual({ kind: 'project' });
+    expect(parseSlashCommand('project link payments')).toEqual({ kind: 'link', target: 'payments' });
+    expect(parseSlashCommand('project unlink')).toEqual({ kind: 'unlink' });
+  });
+
+  it('types every other form into the agent, /t space included (it never shipped)', () => {
+    for (const text of [
+      'link', 'link the PR to the issue', 'unlink the old remote', 'unlink payments',
+      'project it out a bit', 'project link', 'project link a b', 'project unlink now', 'project status', 'linked payments',
+      'space', 'space link payments', 'space unlink', 'spaces',
+    ]) {
+      expect(parseSlashCommand(text)).toEqual(send(text));
+    }
+  });
+
+  it('matches the words in any casing, and keeps the name as typed (it resolves case-insensitively)', () => {
+    expect(parseSlashCommand('Link Payments')).toEqual({ kind: 'link', target: 'Payments' });
+    expect(parseSlashCommand('Project Unlink')).toEqual({ kind: 'unlink' });
+    expect(parseSlashCommand('PROJECT')).toEqual({ kind: 'project' });
+  });
+
+  it('still types them literally after --', () => {
+    expect(parseSlashCommand('-- link payments')).toEqual(send('link payments', true));
+    expect(parseSlashCommand('-- project')).toEqual(send('project', true));
+  });
+
+  it('leaves every existing word as it was, /t projects (plural) included', () => {
+    const before: Array<[string, unknown]> = [
+      ['help', { kind: 'help', topic: null }], ['projects', { kind: 'projects' }], ['ls', { kind: 'sessions' }],
+      ['sessions', { kind: 'sessions' }], ['switch web', { kind: 'switch', target: 'web' }], ['attach a-b-agent', { kind: 'attach', session: 'a-b-agent' }],
+      ['create web2', { kind: 'create', name: 'web2' }], ['ctrl ls', { kind: 'ctrl', text: 'ls' }], ['handoff', { kind: 'handoff' }],
+      ['local', { kind: 'local', local: { action: 'list' } }], ['local laptop', { kind: 'local', local: { action: 'register', name: 'laptop' } }],
+      ['-- help', send('help', true)], ['!2', send('!2')], ['', send('')], ['fix the link in the README', send('fix the link in the README')],
+    ];
+    for (const [text, parsed] of before) expect(parseSlashCommand(text)).toEqual(parsed);
+  });
+
+  it('gives a help topic for each, apart from projects, and their detail carries no project name', () => {
+    expect(parseSlashCommand('help link')).toEqual({ kind: 'help', topic: 'link' });
+    expect(parseSlashCommand('help project')).toEqual({ kind: 'help', topic: 'project' });
+    expect(parseSlashCommand('help projects')).toEqual({ kind: 'help', topic: 'projects' });
+    expect(slashCommandDetail(parseSlashCommand('link acme-merger'))).toEqual({ command: 'link' });
+  });
+});
+
+describe('slashCommandNames', () => {
+  it('is /t and /termag, renamed for a dev app by SLACK_COMMAND and SLACK_COMMAND_ALIAS', () => {
+    expect(slashCommandNames({})).toEqual(['/t', '/termag']);
+    expect(slashCommandNames({ SLACK_COMMAND: '/tdev', SLACK_COMMAND_ALIAS: ' /termagdev ' })).toEqual(['/tdev', '/termagdev']);
+    expect(slashCommandNames({ SLACK_COMMAND: '/x', SLACK_COMMAND_ALIAS: '/x' })).toEqual(['/x']);
+  });
+});
+
 describe('slashHelp', () => {
+  it('lists the project words only where space channels are on, project and projects on separate lines, and names /termag', () => {
+    expect(slashHelp(null, { unscoped: false })).not.toContain('/t link');
+    const on = slashHelp(null, { unscoped: false, spaceChannels: true });
+    for (const word of ['link <project>', 'unlink', 'project`', 'projects`']) expect(on).toContain(`\`/t ${word}`);
+    expect(on.split('\n').filter(l => /`\/t projects?`/.test(l))).toHaveLength(2);
+    // Slack says project: no line of the help names a space, nor a role.
+    for (const line of on.split('\n').filter(l => /\/t (link|unlink|project)\b/.test(l))) expect(line.replace(/`owner\/project`/g, '')).not.toMatch(/\bspace\b|owner|editor/i);
+    expect(on).toContain('`/termag` is the same command');
+    expect(slashHelp('link', { unscoped: false })).toContain('`termag space link` is something else');
+    expect(slashHelp('link', { unscoped: false })).toContain('a project whose name has a space in it is reached through that list, or by its files\' space name');
+  });
+
   it('lists every command, the operators\' only for them', () => {
     const scoped = slashHelp(null, { unscoped: false });
     for (const word of ['ctrl', 'handoff', 'projects', 'switch', 'attach', 'ls', 'create', 'help']) {

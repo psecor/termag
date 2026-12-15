@@ -13,11 +13,12 @@ import { parseAskRef } from '../services/agentMessages';
 import { automationFor } from '../services/automations/store';
 import type { CliUser } from '../services/cliStore';
 import { resolveStartFrom } from '../services/projectTemplates';
+import { fireworksOfferedTo } from '../services/fireworksFlag';
 import {
-  automationDetailFor, createAutomationFor, deleteAutomationFor, listAutomationsFor, memoryFor,
-  previewScheduleFor, retireRunFor, runNowFor, stopRunFor, updateAutomationFor,
+  addTriggerFor, automationDetailFor, createAutomationFor, deleteAutomationFor, deleteTriggerFor, eventsListFor, listAutomationsFor, memoryFor,
+  previewScheduleFor, retireRunFor, revokeTriggerFor, rotateTriggerFor, runNowFor, stopRunFor, triggerUrlFor, updateAutomationFor,
 } from './automations';
-import type { BoxScope, CliAutomations } from './cliAutomations';
+import { modelArgChoice, type BoxScope, type CliAutomations } from './cliAutomations';
 import { cliErrorResult } from './cliLifecycle';
 import { prismaCliLifecycle } from './cliLifecyclePrisma';
 import type { RouteResult } from './routeResult';
@@ -40,11 +41,21 @@ const BOX_SCOPE: RouteResult = {
 async function outOfScope(user: CliUser, scope: BoxScope, id: string): Promise<RouteResult | null> {
   if (scope === null) return null;
   const a = await automationFor(user.id, id);
-  return a && a.project.instanceId === scope ? null : NOT_FOUND;
+  return a && a.project.instanceId === scope && (a.runBox ?? a.project.instanceId) === scope ? null : NOT_FOUND;
 }
 
 function shaped(result: RouteResult): RouteResult {
   return result.status < 300 ? result : cliErrorResult(result);
+}
+
+/** `modelArg` (`--model`) as the handler's own fields (routes/cliAutomations.ts modelArgChoice). Absent, the body goes as it is. */
+async function withModel(user: CliUser, body: Record<string, unknown>, mode: 'create' | 'edit'): Promise<Record<string, unknown> | RouteResult> {
+  const { modelArg, ...rest } = body;
+  if (modelArg === undefined) return rest;
+  const fireworks = typeof modelArg === 'string' && /^fireworks(?=$|:)/.test(modelArg.trim()) ? await fireworksOfferedTo(await fullUser(user)) : null;
+  const choice = modelArgChoice(modelArg, mode, fireworks);
+  if (!choice.ok) return { status: choice.status, body: { error: choice.error, code: choice.code } };
+  return { ...rest, ...choice.fields };
 }
 
 /**
@@ -71,12 +82,16 @@ export const prismaCliAutomations: CliAutomations = {
   async list(user, scope) {
     const result = await listAutomationsFor(await fullUser(user));
     if (scope === null || result.status !== 200) return shaped(result);
-    return { status: 200, body: (result.body as Array<{ instanceId: string | null }>).filter(a => a.instanceId === scope) };
+    const rows = result.body as Array<{ instanceId: string | null; runBox?: string | null; lastRun?: { instanceId: string | null } | null }>;
+    return { status: 200, body: rows.filter(a => a.instanceId === scope && (a.runBox ?? a.instanceId) === scope)
+      .map(a => a.lastRun?.instanceId && a.lastRun.instanceId !== scope ? { ...a, lastRun: null } : a) };
   },
 
   async create(user, scope, raw) {
-    if (scope !== null && raw.instanceId !== undefined && raw.instanceId !== scope) return BOX_SCOPE;
-    const body = await withRepo(user, scope !== null && raw.instanceId === undefined ? { ...raw, instanceId: scope } : raw);
+    if (scope !== null && ((raw.instanceId !== undefined && raw.instanceId !== scope) || (raw.runBox !== undefined && raw.runBox !== scope))) return BOX_SCOPE;
+    const repo = await withRepo(user, scope !== null && raw.instanceId === undefined ? { ...raw, instanceId: scope } : raw);
+    if (isResult(repo)) return cliErrorResult(repo);
+    const body = await withModel(user, repo, 'create');
     if (isResult(body)) return cliErrorResult(body);
     const result = await createAutomationFor(await fullUser(user), body);
     if (result.status !== 201) return shaped(result);
@@ -89,17 +104,37 @@ export const prismaCliAutomations: CliAutomations = {
   },
 
   async detail(user, scope, id) {
-    return (await outOfScope(user, scope, id)) ?? shaped(await automationDetailFor(await fullUser(user), id));
+    const refused = await outOfScope(user, scope, id);
+    if (refused) return refused;
+    const result = await automationDetailFor(await fullUser(user), id);
+    if (scope === null || result.status !== 200) return shaped(result);
+    const detail = result.body as { instanceId: string | null; runBox?: string | null; runs: Array<{ instanceId: string | null }>; lastRun?: { instanceId: string | null } | null };
+    if ((detail.runBox ?? detail.instanceId) !== scope) return NOT_FOUND;
+    return { status: 200, body: { ...detail,
+      runs: detail.runs.filter(r => r.instanceId == null || r.instanceId === scope),
+      ...(detail.lastRun?.instanceId && detail.lastRun.instanceId !== scope ? { lastRun: null } : {}),
+    } };
   },
 
-  async update(user, scope, id, body) {
-    return (await outOfScope(user, scope, id)) ?? shaped(await updateAutomationFor(await fullUser(user), id, body));
+  async update(user, scope, id, raw) {
+    const refused = await outOfScope(user, scope, id);
+    if (refused) return refused;
+    if (scope !== null && raw.runBox !== undefined && raw.runBox !== scope) return BOX_SCOPE;
+    const body = await withModel(user, raw, 'edit');
+    if (isResult(body)) return cliErrorResult(body);
+    const result = await updateAutomationFor(await fullUser(user), id, body, scope);
+    if (scope === null || result.status !== 200) return shaped(result);
+    // As detail: a box's credentials see only the runs that ran on it, even when the row was moved back home.
+    const view = result.body as { lastRun?: { instanceId: string | null } | null };
+    return { ...result, body: { ...view,
+      ...(view.lastRun?.instanceId && view.lastRun.instanceId !== scope ? { lastRun: null } : {}),
+    } };
   },
 
   async runNow(user, scope, id) {
     const refused = await outOfScope(user, scope, id);
     if (refused) return refused;
-    const result = await runNowFor(await fullUser(user), id);
+    const result = await runNowFor(await fullUser(user), id, scope);
     const body = result.body as { run?: { reasonLabel?: string | null } | null; decision?: { kind: string; reason?: string } };
     if (result.status === 409 && body.decision) {
       // Skipped is the owner's situation, as the web UI shows it: the run row and why.
@@ -113,21 +148,46 @@ export const prismaCliAutomations: CliAutomations = {
   },
 
   async stopRun(user, scope, id, runId) {
-    return (await outOfScope(user, scope, id)) ?? shaped(await stopRunFor(await fullUser(user), id, runId));
+    return (await outOfScope(user, scope, id)) ?? shaped(await stopRunFor(await fullUser(user), id, runId, scope));
   },
 
   async retireRun(user, scope, id, runId) {
-    return (await outOfScope(user, scope, id)) ?? shaped(await retireRunFor(await fullUser(user), id, runId));
+    return (await outOfScope(user, scope, id)) ?? shaped(await retireRunFor(await fullUser(user), id, runId, scope));
   },
 
   async memory(user, scope, id) {
-    return (await outOfScope(user, scope, id)) ?? shaped(await memoryFor(await fullUser(user), id));
+    return (await outOfScope(user, scope, id)) ?? shaped(await memoryFor(await fullUser(user), id, scope));
   },
 
   async remove(user, scope, id) {
     const refused = await outOfScope(user, scope, id);
     if (refused) return refused;
-    const result = await deleteAutomationFor(await fullUser(user), id);
+    const result = await deleteAutomationFor(await fullUser(user), id, scope);
     return result.status < 300 ? { status: 200, body: { ok: true } } : cliErrorResult(result);
   },
+
+  async addTrigger(user, scope, id, body) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await addTriggerFor(await fullUser(user), id, body));
+  },
+
+  async rotateTrigger(user, scope, id, triggerId) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await rotateTriggerFor(await fullUser(user), id, triggerId));
+  },
+
+  async revokeTrigger(user, scope, id, triggerId) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await revokeTriggerFor(await fullUser(user), id, triggerId));
+  },
+
+  async triggerUrl(user, scope, id, triggerId) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await triggerUrlFor(await fullUser(user), id, triggerId));
+  },
+
+  async removeTrigger(user, scope, id, triggerId) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await deleteTriggerFor(await fullUser(user), id, triggerId));
+  },
+
+  async events(user, scope, id, query) {
+    return (await outOfScope(user, scope, id)) ?? shaped(await eventsListFor(await fullUser(user), id, query));
+  },
+
 };

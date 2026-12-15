@@ -12,7 +12,7 @@ import { prisma } from '../db';
 
 import { executeClaudeCommand, resolveWorkingDir } from './executor';
 import {
-  isAgentApp, threadKey, setSessionStatus, agentRuns, suggestedPrompts, publishSuggestedPrompts,
+  isAgentApp, threadKey, setSessionStatus, agentRuns, trackPlainRun, SUSPENDED_NOTE, SUSPENDED_REASON, suggestedPrompts, publishSuggestedPrompts,
   CHOICE_ACTION, parseChoiceValue, resetAgentConversation, mayStopRun,
 } from './agentSession';
 import { runAgentTurn } from './agentTurn';
@@ -22,11 +22,14 @@ import { StreamingMessageUpdater } from './streaming';
 import { formatError, formatWelcome } from './formatting';
 import { publishHomeView } from './homeView';
 import { resolveTermagUser } from './userMapping';
-import { slackChatAllowed, slackProjectAccess, slackRefusalText, slackUserRefusal, type SlackProjectAccess } from './access';
+import { slackChatAllowed, slackChatPermitted, slackUserSuspended, slackProjectAccess, slackRefusalText, slackUserRefusal, type SlackProjectAccess } from './access';
 import { clearActiveTarget, getActiveTarget, guessActiveTarget, setActiveTarget, type ChatPlatform } from './activeTargets';
 import { handleCollabThreadMessage } from './collab';
 import { slackHandoff } from './handoffCommand';
-import { parseSlashCommand, slashCommandDetail, slashHelp } from './slashCommand';
+import { parseSlashCommand, slashCommandDetail, slashCommandNames, slashHelp } from './slashCommand';
+import { registerLinkingModals } from './linkingModals';
+import { registerChannelEvents } from './channelEvents';
+import { defaultLinkingDeps, handleSpaceSlash, isSpaceSlashCommand, registerLinkingHandlers, type LinkingDeps } from './linking';
 import { recordProductEvent } from '../services/productEvents';
 import { ensureMainWorkstream } from '../services/workstreams';
 import { sessionName, projectDir, formatPaneForSlack } from '../services/tmux';
@@ -142,7 +145,7 @@ const RATE_LIMIT_MS = (parseInt(process.env.RATE_LIMIT_SECONDS ?? '2', 10)) * 10
  * at all (slackChatAllowed), when the Slack app is an agent and the flag is on for them.
  */
 async function useAgentPath(client: import('@slack/web-api').WebClient, slackUserId: string): Promise<boolean> {
-  if (!slackChatAllowed(slackUserId) || !(await isAgentApp(client))) return false;
+  if (!(await slackChatPermitted(slackUserId, client)) || !(await isAgentApp(client))) return false;
   return slackAgentEnabled(await resolveTermagUser(slackUserId, client));
 }
 
@@ -380,6 +383,10 @@ async function processMessage(opts: {
 
   const reactionEmoji = 'hourglass_flowing_sand';
   let reactionAdded = false;
+  let releaseRun: (() => void) | null = null;
+  // Suspending the user aborts this signal (abortSlackRunsFor), which ends the claude child.
+  const controller = new AbortController();
+  let updater: StreamingMessageUpdater | null = null;
 
   try {
     try {
@@ -388,19 +395,32 @@ async function processMessage(opts: {
     } catch { /* not critical */ }
 
     const thinkingMsg = await say({ text: '🤔 _Thinking..._', thread_ts: threadTs });
-    const updater = new StreamingMessageUpdater(client as unknown as import('@slack/web-api').WebClient, channelId, thinkingMsg.ts);
+    updater = new StreamingMessageUpdater(client as unknown as import('@slack/web-api').WebClient, channelId, thinkingMsg.ts);
+    const live = updater;
 
+    releaseRun = trackPlainRun(userId, controller);
+    // A suspension that landed before this run was registered found nothing to abort.
+    if (await slackUserSuspended(userId, webClient)) controller.abort(SUSPENDED_REASON);
+    if (controller.signal.aborted) throw new Error(SUSPENDED_NOTE);
     const response = await executeClaudeCommand(
       message,
-      { workingDir, continueSession: msgCount > 0 },
-      (data) => { updater.appendChunk(data.chunk).catch(() => {}); },
+      { workingDir, continueSession: msgCount > 0, signal: controller.signal },
+      (data) => { live.appendChunk(data.chunk).catch(() => {}); },
     );
 
     sessionMessageCount.set(userId, msgCount + 1);
     await updater.finalize(response);
   } catch (error) {
-    await say({ text: formatError(error as Error), thread_ts: threadTs });
+    if (controller.signal.reason === SUSPENDED_REASON) {
+      // The placeholder is finished so it does not stay "in progress"; a channel's thread is shared, so only the sender hears why.
+      const finished = await (updater?.finalize(inDM ? SUSPENDED_NOTE : '_Stopped._').then(() => true, () => false) ?? false);
+      // A DM whose placeholder could not be updated still gets the note, as a message.
+      if (inDM) { if (!finished) await say({ text: SUSPENDED_NOTE, thread_ts: threadTs }); } else await replyPrivately(SUSPENDED_NOTE);
+    } else {
+      await say({ text: formatError(error as Error), thread_ts: threadTs });
+    }
   } finally {
+    releaseRun?.();
     if (reactionAdded) {
       try { await client.reactions.remove({ channel: channelId, timestamp: threadTs || messageTs, name: reactionEmoji }); } catch { /* ok */ }
     }
@@ -410,7 +430,7 @@ async function processMessage(opts: {
 /**
  * Register all Slack event handlers
  */
-export function registerEventHandlers(app: App): void {
+export function registerEventHandlers(app: App, linkingDeps: LinkingDeps = defaultLinkingDeps): void {
 
   // @mentions → executor
   app.event('app_mention', async ({ event, say, client, context }: any) => {
@@ -460,11 +480,21 @@ export function registerEventHandlers(app: App): void {
 
   // /t — terminal commands routed to termag projects. What each form means is
   // slashCommand.ts; a command word counts only in the forms it takes.
-  const slashT = async ({ command, client, respond }: any) => {
+  const slashT = async ({ command, client, respond, context }: any) => {
     const userId = command.user_id;
     // Seen only by the caller, and posted through the command's response_url,
     // so it reaches them even where the bot can't post.
     const reply = (text: string) => respond({ response_type: 'ephemeral', text });
+
+    // The space words (slack/linking.ts) are gated by space-channels-enabled,
+    // not by slack-bot-enabled: a space owner needs no access to /t's projects.
+    const parsed = parseSlashCommand(command.text.trim());
+    if (isSpaceSlashCommand(parsed)) {
+      const mapped = await resolveTermagUser(userId, client);
+      recordProductEvent('slack.command', { user: mapped?.id }, { ...slashCommandDetail(parsed), mapped: !!mapped });
+      await handleSpaceSlash(parsed, { command, client, respond, context }, linkingDeps);
+      return;
+    }
 
     const refusal = await slackUserRefusal(userId, client);
     if (refusal) {
@@ -481,7 +511,8 @@ export function registerEventHandlers(app: App): void {
 
     // ── /t help [command] ──────────────────────────────
     if (cmd.kind === 'help') {
-      await reply(slashHelp(cmd.topic, { unscoped: access.unscoped }));
+      const spaceChannels = termagUser ? await linkingDeps.linkDeps(client).channelsEnabled(termagUser.id).catch(() => false) : false;
+      await reply(slashHelp(cmd.topic, { unscoped: access.unscoped, spaceChannels }));
       return;
     }
 
@@ -801,6 +832,8 @@ export function registerEventHandlers(app: App): void {
     // kept and the first word is never a local session's name. It still goes
     // where any text goes, an active local session included: `--` changes how
     // the text is read, not where it is typed.
+    // The space words returned above, before the /t gate.
+    if (cmd.kind !== 'send') return;
     const { text, literal } = cmd;
 
     // ── Check local sessions ───────────────────────────
@@ -910,9 +943,10 @@ export function registerEventHandlers(app: App): void {
     await addReactionHints(client, command.channel_id, msg.ts, finalPane);
   };
 
-  // A dev app installed beside the production one needs its own command name,
-  // or Slack routes /t to either.
-  app.command(process.env.SLACK_COMMAND?.trim() || '/t', async (args: any) => {
+  // A dev app installed beside the production one needs its own command names,
+  // or Slack routes /t to either. /termag is an alias of /t (tech spec §4.3):
+  // the same handler and parser, so every subcommand works under both.
+  const onSlash = async (args: any) => {
     await args.ack();
     try {
       await slashT(args);
@@ -922,7 +956,16 @@ export function registerEventHandlers(app: App): void {
       console.error('[SLACK] /t failed:', error);
       try { await args.respond({ response_type: 'ephemeral', text: slashFailureText(error) }); } catch { /* response_url expired */ }
     }
-  });
+  };
+  const slashCommands = slashCommandNames(process.env);
+  for (const name of slashCommands) app.command(name, onSlash);
+
+  // Link / Unlink / Cancel under the space previews, and the link confirmation's buttons.
+  registerLinkingHandlers(app, linkingDeps);
+  // The link_to_space shortcut and App Home's "Link a channel to a space".
+  registerLinkingModals(app, linkingDeps);
+  // Removed, archived, renamed, shared, and the hint when termag joins (channelEvents.ts).
+  registerChannelEvents(app, linkingDeps);
 
   // A choice button under an agent reply: the click becomes the user's next message.
   app.action(CHOICE_ACTION, async ({ ack, body, action, client }: any) => {

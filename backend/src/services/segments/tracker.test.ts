@@ -86,6 +86,30 @@ describe('rebuildSegments', () => {
     expect(early.find(u => u.date === '2026-10-10')?.segment).toBe('Passive');
   });
 
+  it('reads tokens through tokenSourceSql, so cloud usage posts count, and cloud sessions feed Power', async () => {
+    const days = ['2026-10-08', '2026-10-09', '2026-10-10', '2026-10-11', '2026-10-12'];
+    const signalRows = days.map(day => ({ user_id: 'u-early', day, agent_ms: 0, human_ms: 0, token_rows: 1, visited: false }));
+    const queries: string[] = [];
+    vi.mocked(prisma.$queryRaw).mockImplementation((query: unknown, ...values: unknown[]) => {
+      // The nested tokenSourceSql fragment arrives as a value, not in the strings.
+      const q = String(query) + values.map(v => (v as { sql?: string }).sql ?? '').join(' ');
+      queries.push(q);
+      if (q.includes('work_time_entries')) return Promise.resolve(signalRows) as never;
+      if (q.includes('instances')) {
+        return Promise.resolve([{ user_id: 'u-early', day: '2026-10-09', boxes: 0, projects: 0, workstreams: 0, cloud_sessions: 5 }]) as never;
+      }
+      return Promise.resolve([]) as never;
+    });
+    await rebuildSegments();
+    const signals = queries.find(q => q.includes('work_time_entries'))!;
+    expect(signals).toContain('claude_runner_sessions');
+    expect(signals).toContain('token_usage_days');
+    const creations = queries.find(q => q.includes('instances'))!;
+    expect(creations).toContain('claude_runner_sessions');
+    const early = upserts.filter(u => u.userId === 'u-early');
+    expect(early.find(u => u.date === '2026-10-12')?.segment).toBe('Power');
+  });
+
   it('status reflects a completed run', async () => {
     vi.mocked(prisma.$queryRaw).mockResolvedValue([] as never);
     await rebuildSegments();

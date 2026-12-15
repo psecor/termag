@@ -33,6 +33,7 @@ export const TOKEN_SITES = {
   githubBroker: ['agent'],
   claudeGateway: ['agent'],
   fireworksGateway: ['agent'],
+  vercelGateway: ['agent'],
   mcpGateway: ['agent'],
 } as const satisfies Record<string, readonly AgentTokenScope[]>;
 

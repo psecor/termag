@@ -27,6 +27,7 @@ import { dropQueuedAutoRuns, expireStaleRuns, fleetInFlight, pumpFleet, queueAut
 import { isInFlight } from './run';
 import { resumeMarker } from './coldStart';
 import { DEFAULT_NIGHTLY_SCHEDULE, SCHEDULE_FLAG, UNABLE, autoUpdateDecision, parseNightlySchedule, scheduleOverrides, scheduleText, type NightlySchedule, breachAfter, failedFloorRun, byPriority, liveBreachSince, nightlyClockStart, reasonText, resumePending, type Breach, type BreachEvent, type AutoDecision, type AutoFacts, type AutoReason, type AutoSkip, type FloorRunRow, type UnreachedAttempt } from './auto';
+import { failRoot, traceSweep } from '../tracing/spans';
 
 /**
  * The tools the sweep updates on its own, each when its descriptor's `auto`
@@ -425,9 +426,8 @@ export function startToolAutoUpdateSweep(opts: { sweepMs?: number; settleMs?: nu
   if (sweepTimer) return;
   const settleMs = opts.settleMs ?? HELLO_SETTLE_MS;
   unsubscribeHello = onBoxAgentHello(ev => onHello(ev, settleMs));
-  sweepTimer = setInterval(() => {
-    runAutoUpdateSweep().catch(err => console.error('[TOOL-AUTO] sweep failed:', errMsg(err)));
-  }, opts.sweepMs ?? AUTO_UPDATE_SWEEP_MS);
+  sweepTimer = setInterval(traceSweep('tool-auto-update', () => runAutoUpdateSweep()
+    .catch(err => { failRoot(err); console.error('[TOOL-AUTO] sweep failed:', errMsg(err)); })), opts.sweepMs ?? AUTO_UPDATE_SWEEP_MS);
   sweepTimer.unref?.();
 }
 

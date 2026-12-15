@@ -79,6 +79,9 @@ const logExporter = new InMemoryLogRecordExporter();
 logs.setGlobalLoggerProvider(new LoggerProvider({ processors: [new SimpleLogRecordProcessor({ exporter: logExporter })] }));
 const productEvents = () => logExporter.getFinishedLogRecords().map(r => r.attributes);
 
+// effort-choice-enabled for the creator and box (services/effortChoice.ts).
+const effortFlag = vi.hoisted(() => ({ value: true }));
+vi.mock('../services/effortChoice', async (orig) => ({ ...(await orig<typeof import('../services/effortChoice')>()), effortChoiceOn: vi.fn(async () => effortFlag.value) }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn(), requireAuthOrAgentToken: vi.fn() }));
 vi.mock('../slack/channels', () => ({ createProjectChannel: vi.fn(async () => null) }));
@@ -97,6 +100,7 @@ vi.mock('../services/boxLifecycle', async importOriginal => ({ ...(await importO
 vi.mock('../services/agentRegistry', () => ({
   isAgentConnected: vi.fn(() => state.connected),
   isProjectAgentConnected: vi.fn(() => state.connected),
+  projectAgentCapabilities: vi.fn(() => (state.connected ? ['project-clone-v1'] : [])),
   instanceAgentTransport: vi.fn(() => (state.connected
     ? { conn: {}, capabilities: ['project-clone-v1'], agentCommit: null, helloReceived: true }
     : null)),
@@ -270,16 +274,34 @@ describe('a project asked for with a new box', () => {
     }
   });
 
-  it('creates a claude-chat project, and refuses pi-chat until the runner has a pi engine', async () => {
+  it('creates a Claude chat and requires the managed gateway for a new Self-hosted chat', async () => {
     state.box = box('ready');
     state.connected = true;
     const chat = (provider: string) => ({ ...empty, initialAgent: { enabled: true, provider } });
     expect(await createProjectFor(user, chat('pi-chat'))).toEqual({
-      status: 400, body: { error: 'pi-chat cannot run yet: the chat runner has no pi engine' },
+      status: 409, body: { error: 'Self-hosted chat requires the Termag inference gateway and a managed box.', code: 'selfhost-unavailable' },
     });
     expect(prisma.project.create).not.toHaveBeenCalled();
     expect((await createProjectFor(user, chat('claude-chat'))).status).toBe(201);
     expect(state.workflows.map(w => w.provider)).toEqual(['claude-chat']);
+  });
+
+  it('keeps initialAgent.effort on main\'s row, and refuses one the agent takes none of (services/effortChoice.ts)', async () => {
+    state.box = box('ready');
+    state.connected = true;
+    const chat = (provider: string, effort: string) => ({ ...empty, initialAgent: { enabled: true, provider, effort } });
+    expect(await createProjectFor(user, chat('cursor', 'high'))).toMatchObject({ status: 400, body: { code: 'effort_not_offered' } });
+    expect(await createProjectFor(user, chat('claude-chat', 'ultra'))).toMatchObject({ status: 400 });
+    expect(prisma.project.create).not.toHaveBeenCalled();
+    expect((await createProjectFor(user, chat('claude-chat', 'xhigh'))).status).toBe(201);
+    expect(vi.mocked(prisma.workflow.create).mock.calls.at(-1)?.[0].data).toMatchObject({ provider: 'claude-chat', effort: 'xhigh' });
+    // `default` keeps none (never the word), and so does effort-choice-enabled off, whoever calls.
+    expect((await createProjectFor(user, chat('claude-chat', 'default'))).status).toBe(201);
+    expect(vi.mocked(prisma.workflow.create).mock.calls.at(-1)?.[0].data).toMatchObject({ effort: null });
+    effortFlag.value = false;
+    expect((await createProjectFor(user, chat('claude-chat', 'xhigh'))).status).toBe(201);
+    expect(vi.mocked(prisma.workflow.create).mock.calls.at(-1)?.[0].data).toMatchObject({ effort: null });
+    effortFlag.value = true;
   });
 
   it('records the create and the agent launch as product events, keyed by the user and the box', async () => {

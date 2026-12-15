@@ -12,17 +12,27 @@ const h = vi.hoisted(() => ({
   resumes: [] as unknown[],
   createBox: vi.fn(async () => ({ status: 201, body: { instance: { id: 'box-new', name: 'box-1' } } })),
   others: [] as Array<{ id: string; name: string }>,
+  /** How many rows the move's updateMany says it matched (0: another Continue moved the chat first). */
+  moveCount: 1,
+  retired: [] as unknown[],
+  /** What the retire's updateMany matches: 0 is a box terminated already, quarantined, or in use by a project. */
+  retireCount: 1,
 }));
 
 vi.mock('../db', () => {
   const tx = {
-    project: { updateMany: vi.fn(async (q: unknown) => { h.moved.push(q); return { count: 1 }; }) },
+    project: { updateMany: vi.fn(async (q: unknown) => { h.moved.push(q); return { count: h.moveCount }; }) },
     chatResume: { create: vi.fn(async (q: unknown) => { h.resumes.push(q); return {}; }) },
   };
   return {
     prisma: {
       project: { findUnique: vi.fn(async () => h.project) },
-      instance: { findFirst: vi.fn(async () => null) },
+      instance: {
+        findFirst: vi.fn(async () => null),
+        findUnique: vi.fn(async () => ({ id: 'box-new', name: 'box-1', kind: 'ec2' })),
+        updateMany: vi.fn(async (q: unknown) => { h.retired.push(q); return { count: h.retireCount }; }),
+      },
+      agentToken: { updateMany: vi.fn(async () => ({ count: 1 })) },
       chatTranscript: {
         findUnique: vi.fn(async () => ({ gitState: { branch: 'X', at: '2026-10-27T12:00:00.000Z' } })),
         findFirst: vi.fn(async ({ where }: { where: { workstreamId: string } }) => (where.workstreamId === 'ws-docs'
@@ -45,9 +55,14 @@ vi.mock('./chatTranscriptStore', () => ({
   storedRawOf: vi.fn(async () => h.raw),
   storedRawChunks: vi.fn(),
 }));
-vi.mock('./featureFlags', () => ({ boolVariation: async () => false }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: async () => false }));
 vi.mock('./agentRegistry', () => ({ instanceAgentTransport: () => null, onBoxAgentHello: () => () => {}, sendToInstanceAgent: vi.fn() }));
 vi.mock('../routes/instances', () => ({ createBox: h.createBox }));
+const teardown = vi.hoisted(() => ({ configured: true, terminated: [] as string[] }));
+vi.mock('./boxProvisioner', () => ({
+  isBoxProvisioningConfigured: () => teardown.configured,
+  terminateBox: vi.fn(async (row: { id: string }) => { teardown.terminated.push(row.id); return true; }),
+}));
 const locks = vi.hoisted(() => ({ rows: new Map<string, { token: string; at: number }>(), n: 0 }));
 vi.mock('./chatContinueLock', () => ({
   CONTINUE_LOCK_STALE_MS: 300_000,
@@ -181,7 +196,8 @@ describe('restore', () => {
 
 describe('continueOnNewBoxFor', () => {
   beforeEach(() => {
-    h.moved = []; h.resumes = []; h.createBox.mockClear(); h.others = [];
+    h.moved = []; h.resumes = []; h.createBox.mockClear(); h.others = []; h.moveCount = 1; h.retired = []; h.retireCount = 1;
+    teardown.configured = true; teardown.terminated = [];
     warm.present = false; warm.delivery = null; warm.order = [];
     locks.rows.clear();
     h.createBox.mockImplementation(async () => ({ status: 201, body: { instance: { id: 'box-new', name: 'box-1' } } }));
@@ -292,6 +308,59 @@ describe('continueOnNewBoxFor', () => {
     await expect(continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).rejects.toThrow(/EC2 down/);
     expect(locks.rows.size).toBe(0);
     expect((await continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).status).toBe(202);
+  });
+
+  // Devin on #2624: a move that times out answers a retryable 503, but the box
+  // was already made before the move, so a retry must not make a second one
+  // while the first runs on with no chat.
+  it('a move that times out retires the box it made, so a retry makes one box and leaves none behind', async () => {
+    h.project = projectOn({ id: 'box-old', name: 'box-1', status: 'terminated', kind: 'ec2' });
+    const prisma = (await import('../db')).prisma as unknown as { $transaction: { mockImplementationOnce: (f: () => Promise<unknown>) => void } };
+    prisma.$transaction.mockImplementationOnce(async () => { throw Object.assign(new Error('Transaction API error'), { code: 'P2028' }); });
+    await expect(continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).rejects.toMatchObject({ code: 'P2028' });
+    expect(h.retired).toEqual([{
+      // Only a box in the statuses the terminate route ends, and with nothing
+      // else on it (Bugbot/Devin on #2624: a project placed on it, or the
+      // quarantine hold, must survive the failed move).
+      where: { id: 'box-new', status: { notIn: ['terminated', 'quarantined'] }, projects: { none: { archived: false } } },
+      data: { status: 'terminated', terminatedAt: expect.any(Date) },
+    }]);
+    expect(teardown.terminated).toEqual(['box-new']);
+    // The send again is the one that moves the chat; the failed attempt left nothing running.
+    expect((await continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).status).toBe(202);
+    expect(h.retired).toHaveLength(1);
+    expect(h.createBox).toHaveBeenCalledTimes(2);
+  });
+
+  it('a box quarantined or taken by another project before the retire runs is left alone', async () => {
+    h.project = projectOn({ id: 'box-old', name: 'box-1', status: 'terminated', kind: 'ec2' });
+    h.retireCount = 0;
+    const prisma = (await import('../db')).prisma as unknown as { $transaction: { mockImplementationOnce: (f: () => Promise<unknown>) => void } };
+    prisma.$transaction.mockImplementationOnce(async () => { throw Object.assign(new Error('Transaction API error'), { code: 'P2028' }); });
+    await expect(continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).rejects.toMatchObject({ code: 'P2028' });
+    // The row was not touched (the filter matched nothing): no token revoked, no teardown fired.
+    expect(teardown.terminated).toEqual([]);
+  });
+
+  it('a move whose answer was lost after it committed carries on: the box it made is never retired', async () => {
+    h.project = projectOn({ id: 'box-old', name: 'box-1', status: 'terminated', kind: 'ec2' });
+    const prisma = (await import('../db')).prisma as unknown as { $transaction: { mockImplementationOnce: (f: () => Promise<unknown>) => void } };
+    prisma.$transaction.mockImplementationOnce(async () => {
+      // The write landed; only the answer was lost.
+      h.project = projectOn({ id: 'box-new', name: 'box-1', status: 'provisioning', kind: 'ec2' });
+      throw Object.assign(new Error('connection lost'), { code: 'P2028' });
+    });
+    expect((await continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).status).toBe(202);
+    expect(h.retired).toEqual([]);
+    expect(teardown.terminated).toEqual([]);
+  });
+
+  it('a move that loses to another Continue retires the box it made', async () => {
+    h.project = projectOn({ id: 'box-old', name: 'box-1', status: 'terminated', kind: 'ec2' });
+    h.moveCount = 0;
+    expect(await continueOnNewBoxFor(asUser(owner.id), 'p1', 'main')).toMatchObject({ status: 409, body: { code: 'moved' } });
+    expect(h.retired).toHaveLength(1);
+    expect(teardown.terminated).toEqual(['box-new']);
   });
 
   it('a stale lock from a crashed process is taken over', async () => {

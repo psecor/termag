@@ -19,6 +19,14 @@
  *                                    once when its transcript is stored
  *                                    (`storedHistory` on the archived list),
  *                                    and reads from the store.
+ *   GET    /api/chats/:id/archived-view  an archived chat's stored transcript, read
+ *                                    only, with its box: { workstream, sessionId,
+ *                                    entries, goal?, box }. What the simple UI shows
+ *                                    at once while a reopen wakes the box,
+ *                                    behind box-wake-on-action-enabled. It never
+ *                                    writes and never powers anything; a live
+ *                                    chat answers 409 not_archived (its history
+ *                                    route is GET /projects/:id/chat).
  *   POST   /api/chats/:id/title      { workstream?, title }: a person's name for
  *                                    one of the chat's sessions, as the desktop's
  *                                    rename (cliChatsPrisma.ts title) gives it.
@@ -65,7 +73,13 @@ import { cloudSessionStopRefusal, powerOwnedBox, terminateOwnedBox } from './ins
 import { relaunchChatOrRestore } from './chatReopen';
 import { archiveOwnedProject, ensureDataSessions } from './projects';
 import { sendResult, type RouteResult } from './routeResult';
-import { LISTED_PROJECT_KINDS } from '../services/projectKind';
+import { LISTED_PROJECT_KINDS, kindRefusal, projectKindTraits } from '../services/projectKind';
+import { getTranscriptStoreConfig, readStoredView } from '../services/chatTranscriptStore';
+import { boolVariation } from '../services/featureFlags';
+import { planIconChoice } from '../services/projectIcons';
+import { setSessionIcon } from '../services/projectIconStore';
+import { sessionIconOf } from '../services/sessionIcons';
+import { teamArchiveHold, unarchiveUnlessHeld } from '../services/teamArchiveHold';
 
 const BOX_SELECT = { id: true, name: true, kind: true, status: true, hibernationConfigured: true } as const;
 
@@ -91,7 +105,9 @@ export async function archivedChatsFor(user: Express.User): Promise<RouteResult>
       instance: { select: BOX_SELECT },
       workflows: { select: { type: true, provider: true, backend: true, model: true, workstreamId: true } },
       // Its main session's title, for the redesigned sidebar's card (chat/sessionTitle.ts decides which name shows).
-      workstreams: { where: { name: 'main' }, select: { id: true, sessionTitle: true, sessionTitleSource: true } },
+      workstreams: { where: { name: 'main' }, select: { id: true, sessionTitle: true, sessionTitleSource: true,
+        iconChoice: true, iconEmoji: true, iconId: true, icon: { select: { mimeType: true, data: true } },
+      } },
     },
     orderBy: { updatedAt: 'desc' },
   });
@@ -105,6 +121,7 @@ export async function archivedChatsFor(user: Express.User): Promise<RouteResult>
       return {
         id: p.id, name: p.name, repoUrl: p.repoUrl, archivedAt: p.updatedAt, box: p.instance,
         sessionTitle: main?.sessionTitle ?? null, sessionTitleSource: main?.sessionTitleSource ?? null,
+        icon: sessionIconOf(main ?? {}),
         // What it ran on, for the card's model mark (chat/modelMark.ts).
         agent: { provider: agent.provider, backend: agent.backend, model: agent.model },
       };
@@ -152,13 +169,16 @@ export async function archivePlanFor(user: Express.User, id: string): Promise<Ro
   if (!await userProjectsEnabled(user)) return actionsOff();
   const chat = await ownedChat(user.id, id);
   if (!chat) return { status: 404, body: { error: 'Chat not found' } };
+  // A kind termag manages (a space's orchestrator) is never archived or brought back here: its own settings do
+  // that, which check what it is linked to (review 4606289562).
+  if (!projectKindTraits(chat.kind).canArchive) return { status: 400, body: { error: kindRefusal(chat.kind, 'be archived or reopened') } };
   if (chat.archived) return { status: 409, body: { error: 'This chat is archived already' } };
   const power = await archivePowerOf(chat);
   if (!power.action) return { status: 200, body: { box: { action: null, reason: power.reason } } };
   // The archive's stop goes through the box's own guard, which refuses it while a cloud session runs there: the
   // chat is archived and its box stays up, so the dry run says so rather than promising a stop.
   const box = chat.instance!;
-  if (await cloudSessionStopRefusal(user, box)) {
+  if (await cloudSessionStopRefusal(box)) {
     return { status: 200, body: { box: { action: null, reason: 'a Claude Code cloud session still runs on this box' } } };
   }
   return { status: 200, body: { box: { action: power.action, id: box.id, name: box.name } } };
@@ -183,9 +203,29 @@ export async function renameChatFor(user: Express.User, projectId: string, body:
   return { status: 200, body: { ...renamed, titleSource: 'person' } };
 }
 
+export async function setChatIconFor(user: Express.User, projectId: string, body: unknown): Promise<RouteResult> {
+  if (!await userProjectsEnabled(user)) return actionsOff();
+  if (!await boolVariation('project-icon-emoji-enabled', user, false)) {
+    return { status: 404, body: { code: 'project_icon_emoji_disabled', error: 'Emoji icons are not enabled' } };
+  }
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  if (!['auto', 'emoji', 'image'].includes(String(b.choice))) {
+    return { status: 400, body: { error: "choice is 'auto', 'emoji' or 'image'" } };
+  }
+  const plan = planIconChoice(b);
+  if (!plan.ok) return { status: 400, body: { error: plan.error } };
+  const name = typeof b.workstream === 'string' && b.workstream ? b.workstream : 'main';
+  const result = await setSessionIcon(user.id, projectId, name, plan);
+  if (result.status === 200) notifyWorkspaceChange(user.id, 'projects');
+  return result;
+}
+
 export async function archiveChatFor(user: Express.User, id: string, opts: { powerBox?: boolean } = {}): Promise<RouteResult> {
   const chat = await ownedChat(user.id, id);
   if (!chat) return { status: 404, body: { error: 'Chat not found' } };
+  // A kind termag manages (a space's orchestrator) is never archived or brought back here: its own settings do
+  // that, which check what it is linked to (review 4606289562).
+  if (!projectKindTraits(chat.kind).canArchive) return { status: 400, body: { error: kindRefusal(chat.kind, 'be archived or reopened') } };
   if (chat.archived) return { status: 409, body: { error: 'This chat is archived already' } };
   // revokeChats runs inside archiveOwnedProject, before the row is archived.
   // A connected box that leaves the turn running comes back as 409; the box
@@ -205,10 +245,53 @@ export async function archiveChatFor(user: Express.User, id: string, opts: { pow
   return { status: 200, body: { archived: true, box } };
 }
 
+const WAKE_FLAG = 'box-wake-on-action-enabled';
+
+/**
+ * An archived chat's stored transcript, for the read-only view the simple UI opens at once while a reopen wakes its
+ * box (RFC "Don't make people wait on a box", row 4). Owner only (ownedChat), archived only: a live chat's one read
+ * path stays the history route, and this one reads just the transcript store (readStoredView), with none of the send
+ * controls a stored history carries. It writes nothing and starts nothing; the reopen does that.
+ */
+export async function archivedChatViewFor(user: Express.User, id: string): Promise<RouteResult> {
+  if (!(await boolVariation(WAKE_FLAG, user, false))) return { status: 404, body: { error: 'Not found', code: 'archived_view_disabled' } };
+  const chat = await ownedChat(user.id, id);
+  if (!chat) return { status: 404, body: { error: 'Chat not found' } };
+  if (!projectKindTraits(chat.kind).canArchive) return { status: 400, body: { error: kindRefusal(chat.kind, 'be archived or reopened') } };
+  if (!chat.archived) return { status: 409, body: { error: 'This chat is not archived', code: 'not_archived' } };
+  // The main conversation only, the one a reopen opens: never an ask thread's (projectsWithStoredHistory's rule).
+  const workflow = chat.workflows.find(w => w.type === 'agent' && isChatRunnerProvider(w.provider) && w.workstream.name === 'main');
+  const cfg = getTranscriptStoreConfig();
+  let view: Awaited<ReturnType<typeof readStoredView>> = null;
+  if (cfg && workflow) {
+    try {
+      view = await readStoredView(cfg, chat.id, workflow.workstream.id);
+    } catch (err) {
+      console.error('[TRANSCRIPT] %s: the archived view would not open: %s', chat.id, err instanceof Error ? err.message : String(err));
+    }
+  }
+  return {
+    status: 200,
+    body: {
+      workstream: workflow?.workstream.name ?? 'main',
+      sessionId: view?.sessionId ?? null,
+      entries: view?.entries ?? [],
+      ...(view?.goal !== undefined ? { goal: view.goal } : {}),
+      box: chat.instance,
+    },
+  };
+}
+
 export async function reopenChatFor(user: Express.User, id: string, opts: { startBox?: boolean } = {}): Promise<RouteResult> {
   const chat = await ownedChat(user.id, id);
   if (!chat) return { status: 404, body: { error: 'Chat not found' } };
+  // A kind termag manages (a space's orchestrator) is never archived or brought back here: its own settings do
+  // that, which check what it is linked to (review 4606289562).
+  if (!projectKindTraits(chat.kind).canArchive) return { status: 400, body: { error: kindRefusal(chat.kind, 'be archived or reopened') } };
   if (!chat.archived) return { status: 200, body: { reopened: true, box: chat.instance } };
+  // Under an archived team project it stays archived, and no box is woken for it.
+  const held = await teamArchiveHold(chat.id);
+  if (held) return { status: held.status, body: { error: held.error, code: held.code } };
   const gone = !chat.instance || chat.instance.status === 'terminated' || chat.instance.status === 'failed';
   const plan = reopenPlanFor(chat.instance, gone && (await projectsWithStoredHistory([chat.id])).has(chat.id));
   if ('refused' in plan) return { status: plan.refused.status, body: { error: plan.refused.error } };
@@ -224,7 +307,8 @@ export async function reopenChatFor(user: Express.User, id: string, opts: { star
       : null;
     const storedRelease = storedReopenRelease(canConnect, storedConnected, storedBlocked);
     if (!storedRelease.unarchive) return { status: 409, body: { error: storedRelease.error } };
-    await prisma.project.update({ where: { id }, data: { archived: false } });
+    const heldNow = await unarchiveUnlessHeld(id, { archived: false });
+    if (heldNow) return { status: heldNow.status, body: { error: heldNow.error, code: heldNow.code } };
     return { status: 200, body: { reopened: true, stored: true, box: chat.instance } };
   }
   // The desktop's unarchive never starts a box: a stopped one has to be started first.
@@ -259,7 +343,8 @@ export async function reopenChatFor(user: Express.User, id: string, opts: { star
     if ('pending' in release) return { status: 200, body: { reopened: false, pending: true, box: await boxNow() } };
     return { status: 409, body: { error: release.error } };
   }
-  await prisma.project.update({ where: { id }, data: { archived: false } });
+  const heldNow = await unarchiveUnlessHeld(id, { archived: false });
+  if (heldNow) return { status: heldNow.status, body: { error: heldNow.error, code: heldNow.code } };
   // A box that is already up gets every leftover workflow's panes back now,
   // the same plan as a project un-archive. A box we just started gets them
   // when its agent connects (reconstructInstanceSessions). A launch that
@@ -329,6 +414,8 @@ export function chatsRouter(): Router {
   router.get('/:id/archive-plan', requireAuth, asyncHandler(async (req, res) => sendResult(res, await archivePlanFor(req.user!, req.params.id))));
   router.post('/:id/archive', requireAuth, asyncHandler(async (req, res) => sendResult(res, await archiveChatFor(req.user!, req.params.id))));
   router.post('/:id/title', requireAuth, asyncHandler(async (req, res) => sendResult(res, await renameChatFor(req.user!, req.params.id, req.body))));
+  router.put('/:id/icon', requireAuth, asyncHandler(async (req, res) => sendResult(res, await setChatIconFor(req.user!, req.params.id, req.body))));
+  router.get('/:id/archived-view', requireAuth, asyncHandler(async (req, res) => sendResult(res, await archivedChatViewFor(req.user!, req.params.id))));
   router.post('/:id/reopen', requireAuth, asyncHandler(async (req, res) => sendResult(res, await reopenChatFor(req.user!, req.params.id))));
   router.delete('/:id', requireAuth, asyncHandler(async (req, res) => {
     sendResult(res, await deleteChatFor(req.user!, req.params.id, (req.body as { confirmed?: unknown })?.confirmed === true));

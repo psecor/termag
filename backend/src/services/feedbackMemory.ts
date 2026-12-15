@@ -24,7 +24,7 @@ export function memoryFeedback(now: () => Date = () => new Date()): MemoryFeedba
 
     async create(input, reporter) {
       const { projectId: _p, workstream: _w, ...fields } = input;
-      const row: FeedbackRow = { ...fields, ...reporter, id: `fb${++seq}`, status: 'new', seenAt: null, seenById: null, createdAt: new Date(now().getTime() + seq) };
+      const row: FeedbackRow = { ...fields, feature: fields.feature ?? null, ...reporter, id: `fb${++seq}`, status: 'new', seenAt: null, seenById: null, createdAt: new Date(now().getTime() + seq) };
       m.rows.push(row);
       return row;
     },
@@ -34,6 +34,7 @@ export function memoryFeedback(now: () => Date = () => new Date()): MemoryFeedba
       return m.rows
         .filter(r => (!f.statuses || f.statuses.includes(r.status))
           && (!f.kinds || f.kinds.includes(r.kind))
+          && (!f.features || (r.feature !== null && f.features.includes(r.feature)))
           && (!q || r.id === f.search || r.body.toLowerCase().includes(q)))
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
         .slice(0, f.limit);
@@ -52,6 +53,12 @@ export function memoryFeedback(now: () => Date = () => new Date()): MemoryFeedba
     async countsByStatus() {
       const out: Record<string, number> = {};
       for (const r of m.rows) out[r.status] = (out[r.status] ?? 0) + 1;
+      return out;
+    },
+
+    async countsByFeature() {
+      const out: Record<string, number> = {};
+      for (const r of m.rows) if (r.feature) out[r.feature] = (out[r.feature] ?? 0) + 1;
       return out;
     },
   };

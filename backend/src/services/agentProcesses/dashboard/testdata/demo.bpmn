@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Q8's demo and test definition, deterministic steps only: log, wait two minutes, an outside check, done when it passes.
+     It passes the checker (dashboard/definition.test.ts), so it deploys through create, propose and approve. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_demo" targetNamespace="https://termag/processes/demo">
+  <bpmn:process id="demo" name="Dashboard demo" isExecutable="true">
+    <bpmn:documentation>Log, wait two minutes, check, done: a process whose dashboard card moves on its own.</bpmn:documentation>
+    <bpmn:startEvent id="start" name="Started" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="log" />
+    <bpmn:serviceTask id="log" name="Log it" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="dashboard demo started" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="log" targetRef="wait" />
+    <bpmn:intermediateCatchEvent id="wait">
+      <bpmn:timerEventDefinition><bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT2M</bpmn:timeDuration></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f3" sourceRef="wait" targetRef="check" />
+    <bpmn:serviceTask id="check" name="Check: done?" operaton:type="external" operaton:topic="check.always">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outsideCheck" value="true" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f4" sourceRef="check" targetRef="gw_check" />
+    <bpmn:exclusiveGateway id="gw_check" name="passed?" default="f_not_done" />
+    <bpmn:sequenceFlow id="f_done" sourceRef="gw_check" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'passed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_not_done" sourceRef="gw_check" targetRef="end_not_done" />
+    <bpmn:endEvent id="end_done" name="Done" />
+    <bpmn:endEvent id="end_not_done" name="Not done" />
+  </bpmn:process>
+</bpmn:definitions>

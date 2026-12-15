@@ -34,7 +34,9 @@ import { boolVariation } from './featureFlags';
 import type { FlagBox, FlagUser } from './featureFlags';
 import { recordProductEvent } from './productEvents';
 import { MAX_INHERITANCE_HOPS } from './spaces/spaceInheritance';
-import type { SpaceCaller } from './spaces/spaceAccess';
+import { roleAtLeast, type SpaceCaller } from './spaces/spaceAccess';
+import { lockProject, ownedProject } from './projectAccess';
+import { releaseFromSpace, writeMembersToSpace } from './projectMembers';
 import { userProjectsEnabled } from './userProjects';
 
 export const PROJECT_FILES_FLAG = 'project-files-enabled' as const;
@@ -229,20 +231,27 @@ const SPACE_SELECT = { select: { id: true, name: true, deletedAt: true } } as co
 
 /**
  * The project's Project files, made now if it has none (or its space was
- * deleted). Null for a project that isn't `userId`'s. Idempotent under
- * concurrent calls: the make runs under the person's lock and reads again
- * first, so two at once make one space.
+ * deleted). Any member gets the space it has; only an editor or an owner
+ * makes one (services/projectAccess.ts). Null for a project `userId` isn't a
+ * member of, or that has none and they are a viewer. Its name stays its
+ * creator's (`<creator unix>-<slug>`). Idempotent under concurrent calls: the
+ * make runs under the project's lock (then the person's) and reads again
+ * first, so two at once, by two members too, make one space.
  */
 export async function ensureProjectFiles(userProjectId: string, userId: string): Promise<FilesSpace | null> {
-  const row = await prisma.userProject.findFirst({ where: { id: userProjectId, userId }, select: { filesSpace: SPACE_SELECT } });
-  if (!row) return null;
-  const have = live(row.filesSpace);
+  const reach = await ownedProject(userId, userProjectId, 'viewer');
+  if (!reach.ok) return null;
+  const row = await prisma.userProject.findUnique({ where: { id: userProjectId }, select: { filesSpace: SPACE_SELECT } });
+  const have = live(row?.filesSpace);
   if (have) return have;
+  if (!roleAtLeast(reach.project.role, 'editor')) return null;
   return retryingNameClash(() => prisma.$transaction(async tx => {
+    await lockProject(tx, userProjectId);
     await lockUser(tx, userId);
-    const project = await tx.userProject.findFirst({
-      where: { id: userProjectId, userId },
-      select: { name: true, filesSpace: SPACE_SELECT, user: { select: { unixUsername: true } } },
+    if (!(await ownedProject(userId, userProjectId, 'editor', tx)).ok) return null;
+    const project = await tx.userProject.findUnique({
+      where: { id: userProjectId },
+      select: { name: true, teamAt: true, filesSpace: SPACE_SELECT, user: { select: { unixUsername: true } } },
     });
     if (!project) return null;
     const now = live(project.filesSpace);
@@ -250,6 +259,8 @@ export async function ensureProjectFiles(userProjectId: string, userId: string):
     const name = await freeName(tx, n => projectFilesName(project.user.unixUsername, project.name, n));
     const space = await makeSpace(tx, name, userId, `Project files for ${project.name}`.slice(0, 500));
     await tx.userProject.update({ where: { id: userProjectId }, data: { filesSpaceId: space.id } });
+    // A team project's space starts with all its members: the project writes them (services/projectMembers.ts).
+    if (project.teamAt) await writeMembersToSpace(tx, userProjectId, space.id, userId);
     return space;
   }, TX_OPTIONS));
 }
@@ -285,12 +296,14 @@ async function spaceStore() {
 
 /**
  * Grant `space` to `box` as its owner, unless it already holds it. Only while
- * the owner may add a box to the space (editor or owner) and the box is theirs.
+ * the box is theirs and they are a member of the space, at any role: a box
+ * acts in a space with its owner's role (services/spaces/spaceAccess.ts), so a
+ * team project's viewer's box gets its Project files read-only.
  */
 async function grantOnce(space: FilesSpace, box: FilesBox, ownerId: string): Promise<boolean> {
   if (box.userId !== ownerId) return false;
   if (await prisma.spaceBox.findFirst({ where: { spaceId: space.id, instanceId: box.id }, select: { id: true } })) return true;
-  const member = await prisma.spaceMember.findFirst({ where: { spaceId: space.id, userId: ownerId, role: { in: ['owner', 'editor'] } }, select: { userId: true } });
+  const member = await prisma.spaceMember.findFirst({ where: { spaceId: space.id, userId: ownerId }, select: { userId: true } });
   if (!member) return false;
   const store = await spaceStore();
   await store.addGrant(space.id, box.id, ownerId);
@@ -543,7 +556,7 @@ export async function paneFilesFor(checkoutId: string | null | undefined, capabi
 
 const CHECKOUT_FILES_SELECT = {
   userProjectId: true,
-  user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } },
+  user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } },
   instance: { select: { id: true, name: true, kind: true, userId: true } },
 } as const;
 
@@ -586,10 +599,10 @@ async function holdersOf(tx: Tx, spaceId: string): Promise<{ projectId: string |
 /**
  * Use one of the caller's spaces as a project's files ("Use an existing space
  * for files…", PATCH /api/user-projects/:id `filesSpace`) or as their My files
- * (PUT /auth/me/preferences `myFilesSpace`). It must be theirs to own, and
- * not already another project's files or anyone's My files (409
- * `space_in_use`), checked and written under the person's lock and the
- * space's. The space it replaces is kept, in Other spaces, with its files,
+ * (PUT /auth/me/preferences `myFilesSpace`). It must be theirs to own (and,
+ * for a project, they must be one of its owners), and not already another
+ * project's files or anyone's My files (409 `space_in_use`), checked and
+ * written under the project's lock, the person's and the space's. The space it replaces is kept, in Other spaces, with its files,
  * grants and sessions: deleting even an empty one termag made could race an
  * upload signed in the moment between the check and the delete (and an empty
  * file counts no bytes), so its owner deletes it if they want it gone.
@@ -603,23 +616,63 @@ export async function useExistingSpace(
   if ('ok' in found) return found;
   const space = found;
   let previous: string | null;
+  const released: { space: string; people: string[] }[] = [];
   try {
     const answer = await prisma.$transaction(async (tx): Promise<UseSpaceResult | { ok: true; previous: string | null }> => {
-      await lockUser(tx, user.id);
-      await lockSpace(tx, space.id);
-      let current: string | null;
+      if (target.kind === 'project') await lockProject(tx, target.userProjectId);
+      let current: string | null = null;
+      let teamProject = false;
       if (target.kind === 'project') {
-        const project = await tx.userProject.findFirst({ where: { id: target.userProjectId, userId: user.id }, select: { filesSpaceId: true } });
-        if (!project) return { ok: false, status: 404, code: 'user_project_not_found', error: 'No such project' };
-        current = project.filesSpaceId;
-      } else {
+        // A project's owner's (services/projectAccess.ts): 404 for a non-member, 403 below owner. Under the project's
+        // lock, which every change to its files takes.
+        const reach = await ownedProject(user.id, target.userProjectId, 'owner', tx);
+        if (!reach.ok) return { ok: false, status: reach.status, code: reach.code, error: reach.error };
+        current = reach.project.filesSpaceId;
+        teamProject = reach.project.teamAt !== null;
+      }
+      // The spaces' row locks, which the space store's member and invite writes take (spaceStorePrisma.ts lockUnmanaged):
+      // a removal, demotion or invite on either space in flight decides before the checks below read them. After the
+      // project's lock and before the person's, as make team takes them; in one order, so two swaps can't wait on each other.
+      // NO KEY UPDATE still waits for those writers' FOR UPDATE, but not for the key-share locks a listing's or a member's
+      // insert takes on the space row (the space sweep inserts listings for several spaces in one statement).
+      const spaceIds = [space.id, ...(teamProject && current && current !== space.id ? [current] : [])].sort();
+      for (const id of spaceIds) await tx.$queryRaw`SELECT id FROM spaces WHERE id = ${id} FOR NO KEY UPDATE`;
+      await lockUser(tx, user.id);
+      if (target.kind === 'mine') {
         current = (await tx.user.findUnique({ where: { id: user.id }, select: { myFilesSpaceId: true } }))?.myFilesSpaceId ?? null;
       }
       if (current === space.id) return { ok: true, previous: null };
+      // A team project's files are its owners' to swap: the old space goes to the one who swaps it out (releaseFromSpace).
+      if (teamProject && target.kind === 'project') {
+        const mine = await tx.userProjectMember.findUnique({ where: { userProjectId_userId: { userProjectId: target.userProjectId, userId: user.id } }, select: { role: true } });
+        if (mine?.role !== 'owner') return { ok: false, status: 403, code: 'user_project_forbidden', error: 'Only a project owner can do that' };
+      }
+      for (const id of spaceIds) await lockSpace(tx, id);
+      // Still its owner under the lock: a swap or removal since ownedSpace's read may have taken that away.
+      const role = (await tx.spaceMember.findUnique({ where: { spaceId_userId: { spaceId: space.id, userId: user.id } }, select: { role: true } }))?.role;
+      if (role !== 'owner') return { ok: false, status: 403, code: 'space_not_owned', error: `You need to own ${space.name} to use it for files` };
       const why = spaceInUseReason(target.kind === 'project' ? target : { kind: 'mine', userId: user.id }, await holdersOf(tx, space.id));
       if (why) return { ok: false, status: 409, code: SPACE_IN_USE, error: why };
-      if (target.kind === 'project') await tx.userProject.update({ where: { id: target.userProjectId }, data: { filesSpaceId: space.id } });
-      else await tx.user.update({ where: { id: user.id }, data: { myFilesSpaceId: space.id } });
+      if (target.kind === 'project' && teamProject) {
+        // A team project's space is its members, no more and no fewer (services/projectMembers.ts): a space with other people,
+        // or invites, is refused rather than silently adding or removing anyone.
+        const others = await tx.spaceMember.count({ where: { spaceId: space.id, userId: { not: user.id }, user: { projectMemberships: { none: { userProjectId: target.userProjectId } } } } });
+        const invites = await tx.spaceInvite.count({ where: { spaceId: space.id } });
+        if (others + invites > 0) return { ok: false, status: 409, code: 'space_has_other_members', error: `${space.name} has people who aren't members of this project: remove them from it first` };
+      }
+      if (target.kind === 'project') {
+        await tx.userProject.update({ where: { id: target.userProjectId }, data: { filesSpaceId: space.id } });
+        if (teamProject) {
+          await writeMembersToSpace(tx, target.userProjectId, space.id, user.id);
+          if (current) {
+            const people = await releaseFromSpace(tx, target.userProjectId, current, user.id);
+            const old = await tx.space.findUnique({ where: { id: current }, select: { name: true } });
+            if (old && people.length) released.push({ space: old.name, people });
+          }
+        }
+      } else {
+        await tx.user.update({ where: { id: user.id }, data: { myFilesSpaceId: space.id } });
+      }
       return { ok: true, previous: current };
     }, TX_OPTIONS);
     if (!answer.ok) return answer;
@@ -630,14 +683,35 @@ export async function useExistingSpace(
     throw err;
   }
   await grantAfterUse(user, target).catch(err => console.warn(`[PROJECT-FILES] ${user.id}: grants after use: ${(err as Error).message}`));
+  // As a removal from the space does: an automation mirroring notes there and shared with one of them is unwound.
+  for (const { space: old, people } of released) {
+    const { recheckMirrorsForMember } = await import('./automations/spaceSync');
+    for (const userId of people) {
+      await recheckMirrorsForMember(old, userId).catch(err => console.warn(`[PROJECT-FILES] ${old}: mirror recheck for ${userId}: ${(err as Error).message}`));
+    }
+  }
   return { ok: true, space, previous };
 }
 
-/** The boxes that should now hold the new space: those running the project, or (My files) every one of the person's. */
+/**
+ * The boxes that should now hold the new space: those running the project, or (My files) every one of the person's.
+ * A team project's are every member's (writeMembersToSpace made them its members; releaseFromSpace took the old
+ * space off the others' boxes), each granted as that member, so none waits for their next turn or hello.
+ */
 async function grantAfterUse(user: FlagUser & { id: string }, target: { kind: 'project'; userProjectId: string } | { kind: 'mine' }): Promise<void> {
   if (target.kind === 'mine') { await grantMyFilesEverywhere(user); return; }
-  for (const { box, capabilities } of await capableBoxesOf(user.id)) {
-    if ((await projectsOnBox(box.id, user.id)).includes(target.userProjectId)) await grantFilesToBox(user, box, capabilities, [target.userProjectId]);
+  const others = await prisma.userProjectMember.findMany({
+    where: { userProjectId: target.userProjectId, userId: { not: user.id }, userProject: { teamAt: { not: null } } },
+    select: { user: CHECKOUT_FILES_SELECT.user },
+  });
+  for (const member of [user, ...others.map(o => o.user)]) {
+    try {
+      for (const { box, capabilities } of await capableBoxesOf(member.id)) {
+        if ((await projectsOnBox(box.id, member.id)).includes(target.userProjectId)) await grantFilesToBox(member, box, capabilities, [target.userProjectId]);
+      }
+    } catch (err) {
+      console.warn(`[PROJECT-FILES] ${target.userProjectId}: grants after use for ${member.id}: ${(err as Error).message}`);
+    }
   }
 }
 
@@ -660,7 +734,7 @@ export async function recordFilesSaved(upload: { caller: SpaceCaller; spaceId: s
   try {
     const user = await prisma.user.findUnique({
       where: { id: upload.caller.userId },
-      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     if (!user || !await projectFilesEnabled(user)) return;
     const location = await filesLocation(upload.spaceId);
@@ -683,7 +757,7 @@ export async function recordFilesMoved(move: { caller: SpaceCaller; fromSpaceId:
     if (!isFilesCrossover(from, to)) return;
     const user = await prisma.user.findUnique({
       where: { id: move.caller.userId },
-      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     if (!user || !await projectFilesEnabled(user)) return;
     recordProductEvent('files.moved', { user: user.id, box: move.caller.kind === 'box' ? move.caller.instanceId : null }, filesMovedDetail({ from, to, caller: move.caller, saved: move.saved }));
@@ -697,7 +771,7 @@ export async function projectFilesEnabledForCaller(caller: SpaceCaller): Promise
   try {
     const user = await prisma.user.findUnique({
       where: { id: caller.userId },
-      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     return !!user && await projectFilesEnabled(user);
   } catch {

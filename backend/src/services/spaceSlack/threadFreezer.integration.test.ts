@@ -31,6 +31,8 @@ describe.skipIf(!adminUrl)('prismaThreadFreezer against Postgres', () => {
     await admin.connect();
     await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
     await admin.query(`CREATE DATABASE ${dbName}`);
+    // Far from UTC, so a timestamp the database's own clock wrote (not Prisma's) would show up hours off.
+    await admin.query(`ALTER DATABASE ${dbName} SET timezone TO 'Pacific/Kiritimati'`);
     await admin.end();
     const push = spawnSync(join(backendDir, 'node_modules/.bin/prisma'), ['db', 'push', '--skip-generate', '--accept-data-loss'], { cwd: backendDir, env: { ...process.env, DATABASE_URL: dbUrl }, encoding: 'utf8' });
     if (push.status !== 0) throw new Error(`db push failed: ${push.stderr}`);
@@ -100,6 +102,123 @@ describe.skipIf(!adminUrl)('prismaThreadFreezer against Postgres', () => {
     expect(await freezer.freezeAtUnlink('C1', 'payments', at)).toBe(2);
     expect(await frozen('C1')).toEqual({ '1.1': at.toISOString(), '1.2': at.toISOString(), '1.3': null, '1.4': null });
     expect(await freezer.spaceThreadCount('C1')).toBe(0);
+  });
+
+  it('lists the unlinked channels that still have unfrozen space threads, for the reconcile to freeze again', async () => {
+    await prisma.user.create({ data: { id: 'uf1', googleId: 'g-uf1', googleEmail: 'uf1@example.com', unixUsername: 'uf1', displayName: 'uf1' } });
+    await prisma.space.create({ data: { id: 'sf1', name: 'freeze-ledger', createdById: 'uf1' } });
+    await prisma.spaceSlack.create({
+      data: {
+        id: 'ssf1', spaceId: 'sf1', enabledById: 'uf1', runnerUserId: 'uf1',
+        channels: { create: [
+          { channelId: 'CU1', teamId: 'T1', name: 'gone', linkedById: 'uf1', linkedVia: 'web', unlinkedAt: new Date() },
+          { channelId: 'CU2', teamId: 'T1', name: 'gone-frozen', linkedById: 'uf1', linkedVia: 'web', unlinkedAt: new Date() },
+          { channelId: 'CL1', teamId: 'T1', name: 'live', linkedById: 'uf1', linkedVia: 'web' },
+        ] },
+      },
+    });
+    await thread('CU1', '1.1', 'space');
+    await thread('CU1', '1.2', 'personal');
+    // Last active long ago: the retry's freeze must count as activity, or agentStore's prune would drop it.
+    const stale = new Date('2026-01-01T00:00:00Z');
+    await prisma.slackAgentThread.update({ where: { channelId_threadTs: { channelId: 'CU1', threadTs: '1.1' } }, data: { updatedAt: stale } });
+    await thread('CU2', '2.1', 'space', new Date('2026-01-01T00:00:00Z'));
+    await thread('CL1', '3.1', 'space'); // the live link's own
+    expect(await freezer.unfrozenUnlinkedChannels!()).toEqual(['CU1']);
+    const at = new Date('2026-11-21T09:00:00Z');
+    expect(await freezer.refreezeUnlinked!('CU1', at)).toBe(1);
+    expect(await frozen('CU1')).toEqual({ '1.1': at.toISOString(), '1.2': null });
+    const touched = await prisma.slackAgentThread.findUnique({ where: { channelId_threadTs: { channelId: 'CU1', threadTs: '1.1' } } });
+    // Prisma's @updatedAt, in UTC whatever the session's timezone: within a minute of now.
+    expect(Math.abs(touched!.updatedAt.getTime() - Date.now())).toBeLessThan(60_000);
+    expect(claims.threadBindingOf(claims.threadKey('CU1', '1.1')).frozenAt).toEqual(at);
+    expect(await freezer.unfrozenUnlinkedChannels!()).toEqual([]);
+    // A live link's channel is never frozen by the retry.
+    expect(await freezer.refreezeUnlinked!('CL1', at)).toBe(0);
+    expect(await frozen('CL1')).toEqual({ '3.1': null });
+  });
+
+  /** An unlinked channel with one unfrozen space thread, for the lock tests. */
+  const unlinkedChannel = async (id: string) => {
+    await prisma.user.create({ data: { id: `u-${id}`, googleId: `g-${id}`, googleEmail: `${id}@example.com`, unixUsername: `u${id.toLowerCase()}`, displayName: id } });
+    await prisma.space.create({ data: { id: `s-${id}`, name: `space-${id.toLowerCase()}`, createdById: `u-${id}` } });
+    await prisma.spaceSlack.create({
+      data: { id: `ss-${id}`, spaceId: `s-${id}`, enabledById: `u-${id}`, runnerUserId: `u-${id}`,
+        channels: { create: { channelId: id, teamId: 'T1', name: id.toLowerCase(), linkedById: `u-${id}`, linkedVia: 'web', unlinkedAt: new Date() } } },
+    });
+    await thread(id, '9.1', 'space');
+  };
+  /**
+   * Runs `body` while a second connection holds a row lock (`sql`, in an open
+   * transaction). `commit` ends it; whatever happens in `body`, the transaction
+   * is rolled back if still open and the connection closed, so a failed
+   * assertion can't leave a lock or a connection behind.
+   */
+  const withLockHeld = async (sql: string, params: unknown[], body: (held: { pid: number; commit: () => Promise<void> }) => Promise<void>) => {
+    const other = new Client({ connectionString: dbUrl });
+    await other.connect();
+    let open = false;
+    try {
+      const { rows } = await other.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      await other.query('BEGIN');
+      open = true;
+      await other.query(sql, params);
+      await body({ pid: rows[0].pid, commit: async () => { await other.query('COMMIT'); open = false; } });
+    } finally {
+      if (open) await other.query('ROLLBACK').catch(() => {});
+      await other.end();
+    }
+  };
+  /**
+   * Waits until some backend is blocked on a lock `holderPid` holds (pg_stat_activity, pg_blocking_pids): proof the
+   * retry is waiting on it. A retry that fails before it gets there throws its own error here, not a timeout.
+   */
+  const blockedOn = async (holderPid: number, retry: Promise<unknown>, timeoutMs = 2_000) => {
+    let failure: { error: unknown } | undefined;
+    retry.catch(error => { failure = { error }; });
+    const watcher = new Client({ connectionString: dbUrl });
+    await watcher.connect();
+    try {
+      for (const start = Date.now(); Date.now() - start < timeoutMs; await new Promise(r => setTimeout(r, 25))) {
+        if (failure) throw failure.error;
+        const { rows } = await watcher.query(
+          `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND $1 = ANY(pg_blocking_pids(pid))`, [holderPid]);
+        if (rows.length) return true;
+      }
+      return false;
+    } finally {
+      await watcher.end();
+    }
+  };
+
+  it('a relink in flight holds the retry, which then sees the channel linked and freezes nothing', async () => {
+    await unlinkedChannel('CR1');
+    let retry: Promise<number> | undefined;
+    // The retry is awaited only after withLockHeld has released the lock (committed, or rolled back on a failure).
+    await withLockHeld(`UPDATE space_channels SET "unlinkedAt" = NULL WHERE "channelId" = $1`, ['CR1'], async relink => {
+      retry = freezer.refreezeUnlinked!('CR1', new Date());
+      retry.catch(() => {});
+      expect(await blockedOn(relink.pid, retry)).toBe(true); // waiting on the link row's lock
+      await relink.commit();
+    });
+    expect(await retry).toBe(0);
+    expect(await frozen('CR1')).toEqual({ '9.1': null });
+  });
+
+  it('a freeze another writer commits first keeps its time, in the row and in the bindings', async () => {
+    await unlinkedChannel('CR2');
+    const first = new Date('2026-11-21T09:00:00Z');
+    let retry: Promise<number> | undefined;
+    await withLockHeld(`UPDATE slack_agent_threads SET "frozenAt" = $1 WHERE "channelId" = $2`, [first, 'CR2'], async unlinkFreeze => {
+      retry = freezer.refreezeUnlinked!('CR2', new Date('2026-11-21T09:01:00Z'));
+      retry.catch(() => {});
+      expect(await blockedOn(unlinkFreeze.pid, retry)).toBe(true); // waiting on the thread row's lock
+      await unlinkFreeze.commit();
+    });
+    expect(await retry).toBe(0);
+    expect(await frozen('CR2')).toEqual({ '9.1': first.toISOString() });
+    // Not rewritten with the retry's later time.
+    expect(claims.threadBindingOf(claims.threadKey('CR2', '9.1')).frozenAt).toBeNull();
   });
 
   it('is what spaceSlackLinkDeps() wires into link() and unlink()', async () => {

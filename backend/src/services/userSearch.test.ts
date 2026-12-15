@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 vi.mock('../db', () => ({ prisma: {} }));
-import { PEOPLE_MAX, peopleMatching, searchPeople, type FindPeople, type PersonRow } from './userSearch';
+import { KEEP_CANDIDATES, PEOPLE_MAX, knownPeople, peopleMatching, searchPeople, type FindPeople, type PersonRow } from './userSearch';
 
 const row = (over: Partial<PersonRow> & { id: string }): PersonRow => ({
   googleEmail: `${over.id}@x.test`, displayName: over.id, unixUsername: over.id, lastSeenAt: null, ...over,
@@ -80,5 +80,65 @@ describe('searchPeople', () => {
     const find = vi.fn();
     expect(await searchPeople(' s ', 'me', find)).toEqual([]);
     expect(find).not.toHaveBeenCalled();
+  });
+
+  it('keeps only the people `keep` keeps, best first, still up to PEOPLE_MAX', async () => {
+    const rows = Array.from({ length: 20 }, (_, i) => row({ id: `s${i}`, googleEmail: `sam${String(i).padStart(2, '0')}@x.test` }));
+    const find: FindPeople = async () => rows;
+    const keep = vi.fn(async (r: PersonRow) => Number(r.id.slice(1)) % 2 === 1);
+    const found = await searchPeople('sam', 'me', find, keep);
+    expect(found.map(p => p.email)).toEqual(['sam01', 'sam03', 'sam05', 'sam07', 'sam09', 'sam11', 'sam13', 'sam15'].map(e => `${e}@x.test`));
+    // It stops once it has enough.
+    expect(keep).toHaveBeenCalledTimes(16);
+  });
+});
+
+describe('searchPeople with keep', () => {
+  it('reads far past 50 per rank, so 50 newer people it drops cannot hide one it keeps (Devin, Bugbot, #2839)', async () => {
+    const off = Array.from({ length: 50 }, (_, i) => row({ id: `off${i}`, googleEmail: `o${i}@x.test`, displayName: `Sam Off ${i}`, lastSeenAt: new Date(2026, 9, 1, 0, i) }));
+    const sasha = row({ id: 'on', googleEmail: 'sasha@x.test', displayName: 'Sam Sasha', lastSeenAt: new Date(2020, 0, 1) });
+    const takes: number[] = [];
+    const find: FindPeople = async (where, take) => {
+      takes.push(take);
+      const w = where as { googleEmail?: unknown };
+      return w.googleEmail ? [] : [...off, sasha].slice(0, take);
+    };
+    const keep = async (r: PersonRow) => r.id === 'on';
+    expect(await searchPeople('sam', 'me', find, keep)).toEqual([{ email: 'sasha@x.test', displayName: 'Sam Sasha' }]);
+    expect(takes).toEqual([PEOPLE_MAX, KEEP_CANDIDATES, KEEP_CANDIDATES]);
+    // Without one, the plain search keeps its 50.
+    takes.length = 0;
+    await searchPeople('sam', 'me', find);
+    expect(takes).toEqual([PEOPLE_MAX, 50, 50]);
+  });
+});
+
+describe('knownPeople', () => {
+  const find = (rows: PersonRow[]): FindPeople => async () => rows;
+  const all = [
+    row({ id: 'a', googleEmail: 'ada@x.test', displayName: 'Ada' }),
+    row({ id: 'b', googleEmail: 'Bob@x.test', displayName: 'Bob' }),
+    row({ id: 'c', googleEmail: 'cy@x.test', displayName: 'Cy' }),
+    row({ id: 'd1', googleEmail: 'Dee@x.test' }),
+    row({ id: 'd2', googleEmail: 'dEE@x.test' }),
+  ];
+
+  it('answers the accounts the addresses name that keep keeps, in the order given', async () => {
+    const keep = async (r: PersonRow) => r.id !== 'c';
+    expect(await knownPeople(['cy@x.test', 'bob@x.test', 'nobody@x.test', 'ada@x.test'], 'me', keep, find(all)))
+      .toEqual([{ email: 'Bob@x.test', displayName: 'Bob' }, { email: 'ada@x.test', displayName: 'Ada' }]);
+  });
+
+  it('names an account as an invite does: exact, else the only one without casing; never the caller', async () => {
+    const keep = async () => true;
+    expect((await knownPeople(['dee@x.test'], 'me', keep, find(all)))).toEqual([]);
+    expect((await knownPeople(['dEE@x.test'], 'me', keep, find(all))).map(p => p.email)).toEqual(['dEE@x.test']);
+    expect(await knownPeople(['ada@x.test'], 'a', keep, find(all))).toEqual([]);
+  });
+
+  it('asks nothing for no addresses', async () => {
+    const f = vi.fn();
+    expect(await knownPeople([], 'me', async () => true, f)).toEqual([]);
+    expect(f).not.toHaveBeenCalled();
   });
 });

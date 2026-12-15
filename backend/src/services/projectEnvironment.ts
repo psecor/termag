@@ -147,7 +147,7 @@ export async function startEnvironmentAfterClone(row: {
 }): Promise<void> {
   try {
     if (!projectAgentCapabilities({ userId: row.userId, instanceId: row.instanceId }).includes(ENVIRONMENT_CAPABILITY)) return;
-    const owner = await prisma.user.findUnique({ where: { id: row.userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } });
+    const owner = await prisma.user.findUnique({ where: { id: row.userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } });
     if (!owner || !(await boolVariation(ENVIRONMENT_FLAG, owner, true))) {
       console.log(`[ENV] ${row.id}: not started: ${ENVIRONMENT_FLAG} is off for its owner (termag-env up runs it)`);
       return;

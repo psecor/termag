@@ -19,7 +19,7 @@ import type { KeyringNode } from '@aws-crypto/client-node';
 import { prisma } from '../db';
 import { githubLabel } from './githubCredential';
 import { publicOrgStatuses, type OrgAccess } from './githubRepos';
-import { KMS_KEY_ARN, kmsKeyring, openBytes, sealBytes } from './sealedMessages';
+import { KMS_KEY_ARN, kmsKeyring, openBytes, sealBytes, warmMaterials } from './sealedMessages';
 
 export const CREDENTIAL_PURPOSE = 'termag-user-credential';
 const PROVIDER = /^[a-z][a-z0-9-]{0,31}$/;
@@ -53,6 +53,21 @@ export function encryptionContextFor(userId: string, provider: string): Record<s
 
 function keyringFor(cfg: CredentialStoreConfig): KeyringNode {
   return cfg.keyring ?? kmsKeyring(cfg.kmsKeyArn);
+}
+
+/** A user id and provider that pass encryptionContextFor and belong to nobody. */
+const WARMUP_USER = 'warmupuser00';
+const WARMUP_PROVIDER = 'warmup';
+
+/**
+ * Bring the KMS path up at start-up, as warmTranscriptStore does for chunks:
+ * the deploy burst reads credentials (a project's GitHub token, a user's
+ * agent logins) through this key, and its first call paid for the KMS client's
+ * credentials and TLS. A credential is sealed with the raw keyring, so the
+ * data key here is discarded, not cached.
+ */
+export async function warmCredentialStore(cfg: CredentialStoreConfig): Promise<void> {
+  await warmMaterials(keyringFor(cfg), encryptionContextFor(WARMUP_USER, WARMUP_PROVIDER));
 }
 
 export async function sealCredential(cfg: CredentialStoreConfig, userId: string, provider: string, value: unknown): Promise<Buffer> {

@@ -73,6 +73,8 @@ function handler(fn: (req: Request, res: Response) => Promise<void>): RequestHan
 export const REFUSAL_STATUS: Record<LinkRefusal | ManageRefusal, number> = {
   space_channels_off: 404,
   space_not_found: 404,
+  project_not_found: 404,
+  project_ambiguous: 409,
   not_linked: 404,
   not_owner: 403,
   not_in_channel: 403,
@@ -249,6 +251,7 @@ export function spaceSlackRouter(deps: SpaceSlackRouterDeps): Router {
         const space = await d.spaces.findSpace(spaceId);
         return space && (await d.spaces.memberRoles(space.id)).has(userId) ? space.name : null;
       },
+      sessionChannelIds: d.sessionChannelIds,
     }, pickerCache, {
       userId: actor.userId,
       query: typeof req.query.query === 'string' ? req.query.query : undefined,

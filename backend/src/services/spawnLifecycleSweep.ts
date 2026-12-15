@@ -47,6 +47,12 @@ export async function runLifecycleTick(now: number = Date.now()): Promise<{ park
     where: { id: { in: [...new Set(rows.map(r => r.childInstanceId).filter((id): id is string => !!id))] } },
     select: { id: true, name: true, kind: true },
   })).map(b => [b.id, b]));
+  // Each child's live name where its spawn recorded it by id: its pane is under that name, even if a rename
+  // didn't reach agent_spawns, as park and retire find it (spawnActions.ts child).
+  const ids = [...new Set(rows.flatMap(r => (r.childWorkstreamId ? [r.childWorkstreamId] : [])))];
+  const childNames = new Map(ids.length
+    ? (await prisma.workstream.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } })).map(w => [w.id, w.name])
+    : []);
   // The flag and the limits are read per (user, box), once per tick.
   const gate = new Map<string, Promise<{ on: boolean; parkIdleMs: number; retireAfterMs: number }>>();
   const gateFor = (userId: string, boxId: string | null) => {
@@ -68,7 +74,8 @@ export async function runLifecycleTick(now: number = Date.now()): Promise<{ park
     if (!user) continue;
     const g = await gateFor(s.userId, s.childInstanceId);
     if (!g.on) continue;
-    const status = getStatus(tmux.sessionName(user.unixUsername, s.childProjectName, 'agent', s.childWorkstream), s.childInstanceId);
+    const childName = (s.childWorkstreamId && childNames.get(s.childWorkstreamId)) || s.childWorkstream;
+    const status = getStatus(tmux.sessionName(user.unixUsername, s.childProjectName, 'agent', childName), s.childInstanceId);
     const step = lifecycleStep(s, { paneStatus: status.status, paneSince: status.updatedAt.getTime(), parkIdleMs: g.parkIdleMs, now });
     // A stale cooldown must not follow a spawn that left the retire path (resumed, re-parked later).
     if (step !== 'retire') lastChecked.delete(s.id);
@@ -78,6 +85,10 @@ export async function runLifecycleTick(now: number = Date.now()): Promise<{ park
       } else if (step === 'retire') {
         if (now - (lastChecked.get(s.id) ?? 0) < CHECK_EVERY_MS) continue;
         lastChecked.set(s.id, now);
+        // Kept as a session of its own (Workstream.keptAsSessionAt): its owner wants it in the
+        // sidebar, so it isn't removed. Folded back, it retires as before.
+        const childWs = s.childWorkstreamId ? { id: s.childWorkstreamId } : { name: s.childWorkstream };
+        if (await prisma.workstream.count({ where: { projectId: s.childProjectId!, ...childWs, keptAsSessionAt: { not: null } } })) continue;
         const check = await checkoutCheck(s);
         const decision = retireNow(check, { prMerged: false, parkedForMs: now - s.parkedAt!.getTime(), retireAfterMs: g.retireAfterMs });
         if (decision.retire) {

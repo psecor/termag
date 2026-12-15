@@ -1,6 +1,6 @@
 /**
- * POST /api/cli/v1/bug-reports (routes/cliBugReports.ts,
- * docs/bug-reports.md) through the real cliApiRouter and its bearer check:
+ * POST /api/cli/v1/bug-reports (routes/cliBugReports.ts)
+ * through the real cliApiRouter and its bearer check:
  * a box's own credential and a device sign-in both file, the rate limit is
  * per box, secret-shaped strings never reach the store. Reading and triage
  * take an admin's box token only, the owner's role asked on every request,

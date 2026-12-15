@@ -16,6 +16,10 @@
  * - anyone else's turn on the owner's box (a sharee's): none, which also
  *   takes them out of a bypassPermissions turn.
  *
+ * Codex chat runs only at Full access. An agent with chat-codex-mcp-v1 uses
+ * the same owner grant and broker to rebuild native HTTP entries on each turn.
+ * Its isolated config defaults to zero servers.
+ *
  * No field (flag off, an older agent, an ask's turn) is what the turn got
  * before: confined turns load no MCP server, bypass turns load the box's own.
  */
@@ -27,11 +31,14 @@ import { getMcpBrokerUrl } from './mcpConnectors';
 import type { ChatEngine } from '../providers/registry';
 
 export const CHAT_CONFINED_MCP_CAPABILITY = 'chat-confined-mcp-v1';
+export const CHAT_CODEX_MCP_CAPABILITY = 'chat-codex-mcp-v1';
 export const CHAT_CONFINED_MCP_FLAG = 'chat-confined-mcp-enabled';
 
 interface CatalogTools {
   /** Tool names, or a trailing-* prefix of them (a Claude Code permission rule). */
   allow: readonly string[];
+  /** Known exact reads covered by the prefixes, for Codex enabled_tools. */
+  exactReads?: readonly string[];
   /** Reads an allow prefix lets in that a turn may still not make. */
   deny?: readonly string[];
 }
@@ -59,6 +66,7 @@ export type BrokerMcp =
 export function readToolRules(
   connectors: ReadonlyArray<{ name: string; upstream: string }>,
   catalog: ReadonlyArray<{ name: string; upstream: string }>,
+  exactTools = false,
 ): { allow: string[]; deny: string[] } {
   const allow: string[] = [];
   const deny: string[] = [];
@@ -66,7 +74,8 @@ export function readToolRules(
     const entry = catalog.find(d => d.upstream === c.upstream);
     const tools = entry && Object.prototype.hasOwnProperty.call(CATALOG_READ_TOOLS, entry.name) ? CATALOG_READ_TOOLS[entry.name] : null;
     if (!tools) continue;
-    allow.push(...tools.allow.map(t => `mcp__${c.name}__${t}`));
+    const allowed = exactTools ? [...tools.allow.filter(t => !t.endsWith('*')), ...(tools.exactReads ?? [])] : tools.allow;
+    allow.push(...allowed.map(t => `mcp__${c.name}__${t}`));
     deny.push(...(tools.deny ?? []).map(t => `mcp__${c.name}__${t}`));
   }
   return { allow, deny };
@@ -84,6 +93,7 @@ export interface BrokerMcpTarget {
   /** An ask's chat: never (its turns are the ask runner's). */
   ask?: unknown;
   engine?: ChatEngine | null;
+  automationRun?: boolean;
 }
 
 export interface BrokerMcpDeps {
@@ -155,14 +165,14 @@ export function alertsLeaveOwner(a: { alertPrefix: string | null; alertRegex: st
   return (!!a.alertPrefix || !!a.alertRegex) && a.alertTarget !== 'dm';
 }
 
-const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 const defaultDeps: BrokerMcpDeps = {
   flagOn: (user, box) => boolVariationOrUnknown(CHAT_CONFINED_MCP_FLAG, user, false, box),
   owner: async (ownerId, instanceId) => {
     const [user, box] = await Promise.all([
       prisma.user.findUnique({ where: { id: ownerId }, select: LD_USER_SELECT }),
-      prisma.instance.findUnique({ where: { id: instanceId }, select: { id: true, name: true, kind: true } }),
+      prisma.instance.findUnique({ where: { id: instanceId, userId: ownerId }, select: { id: true, name: true, kind: true } }),
     ]);
     return user && box ? { user, box } : null;
   },
@@ -175,12 +185,18 @@ const defaultDeps: BrokerMcpDeps = {
 
 /** BrokerMcpDeps.automation from the database: null when the project is not an automation. */
 export async function automationOutputsOf(projectId: string, workstreamId: string | null): Promise<AutomationOutputs | null> {
-  const a = await prisma.automation.findUnique({
-    where: { projectId },
+  const readAutomation = (id: string) => prisma.automation.findUnique({
+    where: { projectId: id },
     // Pending invites only: an accepted or declined one stays as a row (Bugbot, #1433); an accepted one that still counts is a share.
     select: { spaceName: true, notifySlack: true, alertPrefix: true, alertRegex: true, alertTarget: true, webhookHost: true, project: { select: { slackChannelId: true, _count: { select: { shares: true, invites: { where: { status: 'pending' } } } } } } },
   });
-  if (!a) return null;
+  let a = await readAutomation(projectId);
+  if (!a) {
+    const checkout = await prisma.project.findUnique({ where: { id: projectId }, select: { automationHomeProjectId: true } });
+    if (!checkout?.automationHomeProjectId) return null;
+    a = await readAutomation(checkout.automationHomeProjectId);
+    if (!a) throw new Error('Could not read the automation for its run checkout');
+  }
   const ws = workstreamId
     ? await prisma.workstream.findUnique({ where: { id: workstreamId }, select: { projectId: true, name: true, slackChannelId: true, spaceId: true, space: { select: { name: true } } } })
     : null;
@@ -212,6 +228,8 @@ export async function spaceReadersOf(name: string): Promise<SpaceReaders | null>
  */
 export async function brokerMcpFor(target: BrokerMcpTarget, deps: BrokerMcpDeps = defaultDeps): Promise<BrokerMcp | null> {
   if (target.ask || !target.instanceId || !target.agentCapabilities.includes(CHAT_CONFINED_MCP_CAPABILITY)) return null;
+  const codex = target.engine === 'codex';
+  if (codex && !target.agentCapabilities.includes(CHAT_CODEX_MCP_CAPABILITY)) return null;
   const none = (): BrokerMcp | null => {
     if (target.isOwner) return null;
     const broker = deps.broker();
@@ -220,19 +238,26 @@ export async function brokerMcpFor(target: BrokerMcpTarget, deps: BrokerMcpDeps 
   try {
     const owner = await deps.owner(target.ownerId, target.instanceId);
     if (!owner) return none();
-    const on = await deps.flagOn(owner.user, owner.box);
-    if (on === null) return none();
-    if (!on) return null;
+    // Codex has only Full access. Like Claude's Full access, its connectors don't depend on the confined-tier flag.
+    if (!codex) {
+      const on = await deps.flagOn(owner.user, owner.box);
+      if (on === null) return none();
+      if (!on) return null;
+    }
     if (!target.isOwner) return none();
     const broker = deps.broker();
-    // A pi turn takes only "none": its confined turns load no MCP, and its bypass turns load the owner's own.
-    // Only Claude Code's turns load broker connectors: pi's and Cursor's load no MCP server here.
-    if ((target.engine && target.engine !== 'claude') || !broker) return null;
+    if ((target.engine && target.engine !== 'claude' && !codex) || !broker) return null;
     // An automation's run or follow-up: only when all it produces stays with the owner. A lookup that fails is caught below: nothing.
     const automation = await deps.automation(target.projectId, target.workstreamId);
+    if (target.automationRun && !automation) return null;
     if (automation && !await automationStaysWithOwner(automation, target.ownerId, deps.spaceReaders)) return null;
+    // Codex only runs with Full access. The flag and the exact-read rules below are
+    // the run's: an interactive chat on an automation project's main is not a run,
+    // and keeps its connectors (Devin Review and Cursor Bugbot, #2698).
+    if (codex && target.automationRun && await deps.flagOn(owner.user, owner.box) !== true) return null;
+    if (codex && !target.automationRun) return { connectors: 'owner', broker, allow: [], deny: [] };
     const [connectors, catalog] = await Promise.all([deps.connectors(target.ownerId), deps.catalog(owner.user)]);
-    return { connectors: 'owner', broker, ...readToolRules(connectors, catalog) };
+    return { connectors: 'owner', broker, ...readToolRules(connectors, catalog, codex) };
   } catch (err) {
     console.warn('[CHAT] broker connectors for a turn unreadable; it loads none of them:', (err as Error).message);
     return none();

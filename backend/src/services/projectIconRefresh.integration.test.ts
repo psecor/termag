@@ -111,6 +111,17 @@ describe.skipIf(!adminUrl)('looking for icons against Postgres', () => {
     expect((await repos()).every(r => r.iconId === null)).toBe(true);
   });
 
+  it('keeps a candidate a workstream shows when the repository drops it', async () => {
+    const repoKey = 'e2e-org/session-retain';
+    const saved = await store.saveIcon('own', { data: img('session-retain'), repoKey, path: 'icon.png' });
+    if (!saved.ok) throw new Error('save failed');
+    const checkout = await prisma.project.create({ data: { userId: 'own', name: 'session-retain' } });
+    await prisma.workstream.create({ data: { projectId: checkout.id, name: 'main', branch: 'main', iconChoice: 'image', iconId: saved.id } });
+    found = { status: 'ok', icons: [] };
+    expect((await refresh.refreshRepoIcons('own', repoKey, deps())).outcome).toBe('none');
+    expect(await prisma.projectIcon.findUnique({ where: { id: saved.id } })).not.toBeNull();
+  });
+
   it("leaves what's stored when GitHub fails, and doesn't ask again within the hour", async () => {
     now += 8 * DAY;
     found = { status: 'error', why: 'GitHub answered 502' };
@@ -211,6 +222,17 @@ describe.skipIf(!adminUrl)('looking for icons against Postgres', () => {
     expect((await prisma.userProjectRepo.findUniqueOrThrow({ where: { id: made.repos[0].id } })).iconsCheckedAt).toBeNull();
   });
 
+  it('stores the next candidate when the best one fails its check', async () => {
+    now += 8 * DAY;
+    const refused = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    found = { status: 'ok', icons: [{ path: 'favicon.svg', data: refused, score: 200 }, { path: 'favicon.png', data: img('fallback'), score: 100 }] };
+    expect((await refresh.refreshRepoIcons('own', REPO, deps())).outcome).toBe('found');
+    const stored = await prisma.projectIcon.findFirstOrThrow({ where: { userId: 'own', repoKey: REPO, path: 'favicon.png' } });
+    expect(Buffer.from(stored.data).equals(img('fallback'))).toBe(true);
+    expect(await prisma.projectIcon.count({ where: { userId: 'own', repoKey: REPO, path: 'favicon.svg' } })).toBe(0);
+    expect((await repos()).every(r => r.iconId === stored.id)).toBe(true);
+  });
+
   it('looks at once, past the once-a-minute throttle, when asked to (a project just made)', async () => {
     found = { status: 'ok', icons: [] };
     await refresh.refreshDueIconsInBackground('own', deps());
@@ -222,5 +244,92 @@ describe.skipIf(!adminUrl)('looking for icons against Postgres', () => {
     expect(detect.mock.calls.length).toBe(calls);
     await refresh.refreshDueIconsInBackground('own', deps(), { force: true });
     expect(detect.mock.calls.map(c => c[0])).toContain('e2e-org/fresh');
+  });
+  it("gives a team project's editor their own look when another member's made it fresh, so their picker has candidates (Bugbot)", async () => {
+    await prisma.user.create({ data: { id: 'ed', googleId: 'g-ed', googleEmail: 'ed@example.com', unixUsername: 'ed', displayName: 'ed' } });
+    const one = await prisma.userProject.findFirstOrThrow({ where: { userId: 'own', name: 'One' } });
+    await prisma.userProject.update({ where: { id: one.id }, data: { teamAt: new Date() } });
+    await prisma.userProjectMember.createMany({ data: [
+      { userProjectId: one.id, userId: 'own', role: 'owner', name: 'One', nameKey: 'one', addedById: 'own' },
+      { userProjectId: one.id, userId: 'ed', role: 'editor', name: 'One', nameKey: 'one', addedById: 'own' },
+    ], skipDuplicates: true });
+    found = { status: 'ok', icons: [{ path: 'public/favicon.png', data: img('team'), score: 100 }] };
+    await refresh.refreshRepoIcons('own', REPO, deps());
+    detect.mockClear();
+    await refresh.refreshForPicker('ed', [REPO], { deps: deps() });
+    expect(detect).toHaveBeenCalledTimes(1);
+    const view = await store.projectIconsFor('ed', one.id);
+    expect(view?.repos[0].candidates.map(c => c.path)).toEqual(['public/favicon.png']);
+    expect(view?.repos[0].detectedId).not.toBeNull();
+    // The owner's picker still shows its detected one, whoever's look stamped the shared row last.
+    expect((await store.projectIconsFor('own', one.id))?.repos[0].detectedId).not.toBeNull();
+  });
+  it("keeps another member's detected icon on a team project's shared row when this person's look finds nothing (Devin)", async () => {
+    const one = await prisma.userProject.findFirstOrThrow({ where: { userId: 'own', name: 'One' } });
+    found = { status: 'ok', icons: [{ path: 'public/favicon.png', data: img('kept'), score: 100 }] };
+    now += 30 * DAY;
+    refresh.forgetIconLooks();
+    await refresh.refreshRepoIcons('own', REPO, deps());
+    const owners = (await prisma.userProjectRepo.findFirstOrThrow({ where: { userProjectId: one.id, repoKey: REPO } })).iconId;
+    expect(owners).not.toBeNull();
+    // An editor whose token can't read the repository.
+    await prisma.projectIcon.deleteMany({ where: { userId: 'ed', repoKey: REPO, projects: { none: {} }, workstreams: { none: {} } } });
+    found = { status: 'ok', icons: [] };
+    const ownerLook = now;
+    now += 1000;
+    push.notifyWorkspaceChange.mockClear();
+    expect(await refresh.refreshRepoIcons('ed', REPO, deps())).toEqual({ outcome: 'none', changed: false });
+    const row = await prisma.userProjectRepo.findFirstOrThrow({ where: { userProjectId: one.id, repoKey: REPO } });
+    expect(row.iconId).toBe(owners);
+    // Not stamped fresh by the editor's empty look, so the owner's refresh comes due as before (Devin)…
+    expect(row.iconsCheckedAt?.getTime()).toBe(ownerLook);
+    // …and the editor's next look within REUSE_MS reuses theirs instead of reading GitHub again (Bugbot).
+    detect.mockClear();
+    now += 60_000;
+    await refresh.refreshRepoIcons('ed', REPO, deps());
+    expect(detect).not.toHaveBeenCalled();
+    expect((await prisma.userProjectRepo.findFirstOrThrow({ where: { userProjectId: one.id, repoKey: REPO } })).iconsCheckedAt?.getTime()).toBe(ownerLook);
+  });
+  it("stamps only the person's own projects' rows, never another team project's that happens to share the repository (Bugbot, Devin)", async () => {
+    await prisma.user.create({ data: { id: 'zed', googleId: 'g-zed', googleEmail: 'zed@example.com', unixUsername: 'zed', displayName: 'zed' } });
+    const theirs = await prisma.userProject.create({
+      data: { userId: 'zed', name: 'Zed', nameKey: 'zed', repoSetKey: REPO, teamAt: new Date(), repos: { create: [{ repoKey: REPO, url: `https://github.com/${REPO}` }] },
+        members: { create: [{ userId: 'zed', role: 'owner', name: 'Zed', nameKey: 'zed', addedById: 'zed' }] } },
+    });
+    found = { status: 'ok', icons: [{ path: 'zed.png', data: img('zed'), score: 100 }] };
+    refresh.forgetIconLooks();
+    await refresh.refreshRepoIcons('zed', REPO, deps());
+    const before = await prisma.userProjectRepo.findFirstOrThrow({ where: { userProjectId: theirs.id } });
+    found = { status: 'ok', icons: [] };
+    now += DAY;
+    refresh.forgetIconLooks();
+    await refresh.refreshRepoIcons('ed', REPO, deps());
+    expect(await prisma.userProjectRepo.findFirstOrThrow({ where: { userProjectId: theirs.id } })).toMatchObject({ iconId: before.iconId, iconsCheckedAt: before.iconsCheckedAt });
+  });
+
+  it("doesn't read GitHub again within the hour for a team row another member's icon keeps due, when this person's look found nothing (Bugbot)", async () => {
+    // The kept row stays due for its member (not stamped), so it's this person's look, reused for the hour, that holds.
+    now += 8 * DAY;
+    refresh.forgetIconLooks();
+    found = { status: 'ok', icons: [] };
+    const reads = () => detect.mock.calls.filter(c => c[0] === REPO).length;
+    detect.mockClear();
+    await refresh.refreshDueIconsInBackground('ed', deps());
+    expect(reads()).toBe(1);
+    now += 11 * 60_000;
+    await refresh.refreshDueIconsInBackground('ed', deps());
+    expect(reads()).toBe(1);
+    // A project of their own made in that hour takes that look (stamped, no icon), not the team row's icon (Bugbot).
+    const mine = await prisma.userProject.create({
+      data: { userId: 'ed', name: 'Mine', nameKey: 'mine', repoSetKey: REPO, repos: { create: [{ repoKey: REPO, url: `https://github.com/${REPO}` }] } },
+      select: { repos: { select: { id: true } } },
+    });
+    now += 9 * 60_000;
+    await refresh.refreshDueIconsInBackground('ed', deps());
+    expect(reads()).toBe(1);
+    expect(await prisma.userProjectRepo.findUniqueOrThrow({ where: { id: mine.repos[0].id } })).toMatchObject({ iconId: null, iconsCheckedAt: expect.any(Date) });
+    now += 41 * 60_000;
+    await refresh.refreshDueIconsInBackground('ed', deps());
+    expect(reads()).toBe(2);
   });
 });

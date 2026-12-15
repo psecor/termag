@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+// These tests pin a box pane's launch, not the checkout guard: the keys are kept as an unmarked checkout runs them.
+import { unguardedSend } from './fixtures/unguardedLaunch';
 
 const state = {
   row: null as { id: string; setupStatus: string } | null,
   foreground: '',
+  codexOrphan: undefined as boolean | undefined,
+  timeouts: {} as Record<string, unknown>,
   capabilities: [] as string[],
   sent: [] as { type: string; payload: Record<string, unknown> }[],
 };
@@ -16,22 +20,29 @@ const prisma = {
     findUnique: vi.fn(async () => ({ defaultAgentProvider: 'claude' })),
   },
   workflow: { findFirst: vi.fn(async () => null) },
+  workstream: { findUnique: vi.fn(async () => null as { id: string } | null) },
 };
 
-const sendForProject = vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}) => {
-  state.sent.push({ type, payload });
-  if (type === 'tmux-foreground-cmd') return { cmd: state.foreground };
+const sendForProject = vi.fn(async (_host: unknown, type: string, payload: Record<string, unknown> = {}, timeoutMs?: number) => {
+  state.sent.push(unguardedSend({ type, payload }));
+  state.timeouts[type] = timeoutMs;
+  if (type === 'tmux-foreground-cmd') return { cmd: state.foreground, ...(state.codexOrphan === undefined ? {} : { codexOrphan: state.codexOrphan }) };
   return {};
 });
 
+// codex-pane-thread-resume-enabled (services/codexPaneThreadFlag.ts): on here unless a test turns it off.
+const threadFlag = vi.hoisted(() => ({ on: true, reads: [] as Array<[string, string | null]> }));
+vi.mock('./codexPaneThreadFlag', () => ({ codexPaneThreadResumeOn: vi.fn(async (userId: string, instanceId: string | null) => { threadFlag.reads.push([userId, instanceId]); return threadFlag.on; }) }));
 vi.mock('../db', () => ({ prisma }));
 vi.mock('./agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => true),
   instanceAgentTransport: vi.fn(() => ({ conn: {}, capabilities: state.capabilities, agentCommit: null, agentCommitAt: null, helloReceived: true })),
+  projectAgentCapabilities: vi.fn(() => state.capabilities),
   sendForProject,
 }));
 
-const { ensureAgentSessionsAndLaunch, reconstructInstanceSessions, setPaneLaunchSettleForTests } = await import('./agentRuntime');
+const { ensureAgentSessionsAndLaunch, reconstructInstanceSessions, setPaneLaunchSettleForTests, CODEX_SESSION_START_TIMEOUT_MS, codexThreadFields } = await import('./agentRuntime');
+const agentRegistryMock = await import('./agentRegistry');
 // Launches here follow one another into the same pane; the post-launch settle would only add waits.
 setPaneLaunchSettleForTests(0);
 const { SessionGateError } = await import('./sessionGate');
@@ -51,9 +62,14 @@ const launch = {
 const dir = '/home/alice/termag/projects/research';
 
 beforeEach(() => {
+  threadFlag.on = true;
+  threadFlag.reads = [];
   state.row = null;
   state.foreground = '';
-  state.capabilities = [];
+  state.codexOrphan = undefined;
+  state.timeouts = {};
+  // codex-pane-thread-v1: this agent can resume a pane's own thread (agent/codex-pane.js).
+  state.capabilities = ['codex-pane-thread-v1'];
   state.sent = [];
   vi.clearAllMocks();
   resetClaimUpdateGate();
@@ -183,14 +199,16 @@ describe('ensureAgentSessionsAndLaunch session gate', () => {
     }]);
   });
 
-  it('resumes a Codex pane by id only when a tool update names the conversation; a bare resume starts fresh as before', async () => {
+  it('resumes a Codex pane by id when a tool update names the conversation, and the pane\'s recorded thread on a bare resume', async () => {
     const id = '01a18c85-d963-7800-93d4-991c84da09d5';
     expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true, resumeSessionId: id })).toBe('launched');
     expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
     expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resumeSessionId: id })).toBe('launched');
     expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
       { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeSessionId: id },
-      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main' },
+      // No id: the box resumes the thread it recorded for this pane, or starts fresh (agent/codex-pane-threads.js).
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeThread: true },
+      // No resume: a fresh start, which also forgets the pane's old thread.
       { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main' },
     ]);
   });
@@ -204,6 +222,90 @@ describe('ensureAgentSessionsAndLaunch session gate', () => {
     expect(keys).toHaveLength(3);
     expect(keys[0]).toContain(`cursor-agent --resume ${chat}`);
     for (const k of keys.slice(1)) { expect(k).toContain('cursor-agent'); expect(k).not.toContain('--resume'); expect(k).not.toContain('rm -rf'); }
+  });
+
+  it('relaunches a dead Codex client the box says it runs no bridge for (it sits at "Reconnect failed"), on its own thread', async () => {
+    state.foreground = 'codex';
+    state.codexOrphan = true;
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
+    expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeThread: true },
+    ]);
+    // The start may stop old bridges and wait 20 s for the new server: more than the 10 s default (Devin on #2465).
+    expect(state.timeouts['codex-session-start']).toBe(CODEX_SESSION_START_TIMEOUT_MS);
+    expect(CODEX_SESSION_START_TIMEOUT_MS).toBeGreaterThanOrEqual(40_000);
+  });
+
+  it('relaunches a dead Codex client with the flag off too, on a fresh thread; an agent without codex-pane-thread-v1 is never asked for one (Devin on #2465)', async () => {
+    threadFlag.on = false;
+    state.foreground = 'codex';
+    state.codexOrphan = true;
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
+    // Fresh, but the box keeps the record: a rollout with the flag off never wipes it (Bugbot on #2465).
+    expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', keepThread: true },
+    ]);
+    // Flag on, but the box's agent predates the capability: neither field.
+    threadFlag.on = true;
+    state.capabilities = [];
+    state.sent = [];
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
+    expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main' },
+    ]);
+  });
+
+  it('binds a resumed Codex pane to its workstream row (paneKey), so a later workstream reusing the name never resumes it (Bugbot on #2465)', async () => {
+    state.row = { id: 'p1', setupStatus: 'ready' };
+    prisma.workstream.findUnique.mockResolvedValueOnce({ id: 'ws-main' });
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
+    expect(prisma.workstream.findUnique).toHaveBeenCalledWith({ where: { projectId_name: { projectId: 'p1', name: 'main' } }, select: { id: true } });
+    expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeThread: true, paneKey: 'ws-main' },
+    ]);
+    // A row it cannot read: no key, as before.
+    state.sent = [];
+    prisma.workstream.findUnique.mockRejectedValueOnce(new Error('db down'));
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('launched');
+    expect(state.sent.find(s => s.type === 'codex-session-start')?.payload).toEqual({ sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeThread: true });
+    expect(await codexThreadFields('u1', 'box1', 'ws-x')).toEqual({ resumeThread: true, paneKey: 'ws-x' });
+    // A first launch and a named resume carry the key too, so no record is left without one (Bugbot on #2465).
+    state.sent = [];
+    const id = '01a18c85-d963-7800-93d4-991c84da09d5';
+    prisma.workstream.findUnique.mockResolvedValue({ id: 'ws-main' });
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex' })).toBe('launched');
+    expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true, resumeSessionId: id })).toBe('launched');
+    expect(state.sent.filter(s => s.type === 'codex-session-start').map(s => s.payload)).toEqual([
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', paneKey: 'ws-main' },
+      { sessionName: 'alice-research-agent', cwd: dir, project: 'research', workstream: 'main', resumeSessionId: id, paneKey: 'ws-main' },
+    ]);
+    prisma.workstream.findUnique.mockResolvedValue(null);
+    expect(await codexThreadFields('u1', 'box1', 'ws-x', { resume: false })).toEqual({ paneKey: 'ws-x' });
+    expect(await codexThreadFields('u1', 'box1', null, { resume: false })).toEqual({});
+  });
+
+  it('finds the capability the way project RPCs find their agent, so a host agent (no instanceId) resumes too (Bugbot on #2465)', async () => {
+    expect(await codexThreadFields('u1', null)).toEqual({ resumeThread: true });
+    expect(vi.mocked(agentRegistryMock.projectAgentCapabilities)).toHaveBeenCalledWith({ userId: 'u1', instanceId: null });
+    threadFlag.on = false;
+    expect(await codexThreadFields('u1', null)).toEqual({ keepThread: true });
+    state.capabilities = [];
+    expect(await codexThreadFields('u1', 'box1')).toEqual({});
+  });
+
+  it('leaves every other job alone: a live standalone Codex, a Node or Python job, or an older agent that cannot say (Devin on #2465)', async () => {
+    for (const foreground of ['codex', 'node', 'python3', 'claude']) {
+      for (const orphan of [false, undefined]) {
+        state.foreground = foreground;
+        state.codexOrphan = orphan;
+        expect(await ensureAgentSessionsAndLaunch({ ...launch, provider: 'codex', resume: true })).toBe('running');
+      }
+    }
+    // Only a bridge provider's pane: a Claude pane is never an orphan.
+    state.foreground = 'claude';
+    state.codexOrphan = true;
+    expect(await ensureAgentSessionsAndLaunch(launch)).toBe('running');
+    expect(state.sent.filter(s => s.type === 'codex-session-start' || s.type === 'tmux-send-keys')).toEqual([]);
   });
 
   it('reports a pane that already has git or an agent in it, and types nothing', async () => {
@@ -240,6 +342,30 @@ describe('reconstruction and setup status', () => {
       { type: 'tmux-create', payload: { sessionName: 'alice-notes-ctrl', cwd: '/home/alice/termag/projects/notes' } },
       { type: 'tmux-send-keys', payload: { sessionName: 'alice-notes-agent', keys: `{ ${K}claude --continue; } || { [ $? -eq 1 ] && echo '${RESUME_FALLBACK_NOTICE}' && ${K}claude; }`, withEnter: true } },
     ]);
+  });
+
+  it("makes no pane for a space orchestrator's Slack chats, only for its main (review 4590625062)", async () => {
+    prisma.project.findMany.mockResolvedValue([{
+      ...projectRow('p1', 'space-docs', 'none'),
+      kind: 'space-orchestrator',
+      workflows: [
+        { type: 'agent', provider: 'claude-chat', workstream: { name: 'main' } },
+        { type: 'agent', provider: 'claude-chat', workstream: { name: 'slack-0123456789abc' } },
+      ],
+    }, {
+      // The same name in a person's project is an ordinary workstream.
+      ...projectRow('p2', 'notes', 'none'),
+      workflows: [{ type: 'agent', provider: 'claude-chat', workstream: { name: 'slack-0123456789abc' } }],
+    }]);
+
+    await reconstructInstanceSessions('box1', 'u1', 'alice');
+
+    const created = state.sent.filter(s => s.type === 'tmux-create').map(s => String(s.payload.sessionName));
+    expect(created).toEqual([
+      'alice-space-docs-agent', 'alice-space-docs-ctrl',
+      'alice-notes-slack-0123456789abc-agent', 'alice-notes-slack-0123456789abc-ctrl',
+    ]);
+    expect(state.sent.some(s => String(s.payload.sessionName ?? '').startsWith('alice-space-docs-slack-'))).toBe(false);
   });
 
   it('skips a pending or failed project without probing it', async () => {

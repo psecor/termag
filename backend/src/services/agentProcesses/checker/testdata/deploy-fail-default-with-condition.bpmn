@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: the default flow of an exclusive gateway also has a condition.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       Exclusive Gateway 'gw' has outgoing sequence flow 'f_yes' which is the default flow but has a condition too. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_default_with_condition" targetNamespace="https://termag/processes/deploy_fail_default_with_condition">
+  <bpmn:process id="deploy_fail_default_with_condition" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="merge" />
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.merge"></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="merge" targetRef="gw" />
+    <bpmn:exclusiveGateway id="gw" default="f_yes" />
+    <bpmn:sequenceFlow id="f_yes" sourceRef="gw" targetRef="end">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'yes'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f_no" sourceRef="gw" targetRef="end">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${answer == 'no'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

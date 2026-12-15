@@ -38,6 +38,19 @@
  * sign-in is revoked or expires, and on v1 4401 once the access token fails
  * verification for anything but its `exp` (a retired signing key); on v2
  * that and an expired token close with 4402.
+ *
+ * A git transfer through the orchestrator is one more
+ * forward, to a git process instead of a port:
+ *
+ *   GET /api/cli/v1/boxes/:id/webapp/git?project=<name>&service=upload-pack|receive-pack[&protocol=version=2]
+ *
+ * v2 only, with the same checks, relay, renewal, caps and close codes, and
+ * three more before the tunnel opens: the box agent advertises
+ * WEBAPP_GIT_CAPABILITY (501 box_outdated), the caller owns a project of
+ * that name on the box (404 no_project), and the checkout is that project's
+ * own from the database, never the caller's. The agent spawns git's
+ * receive-pack or upload-pack there (agent/webapp-git.js) and dials back as
+ * a port's tunnel does, so no new path is called by the box.
  */
 import type { IncomingMessage } from 'http';
 import type { Duplex } from 'stream';
@@ -49,6 +62,7 @@ import { TunnelError, type AgentTunnels } from '../services/agentTunnels';
 import { recordForwardClose, recordForwardOpen, recordForwardRefusal } from '../services/forwardMetrics';
 import { isJwtShaped } from '../services/cliJwt';
 import { PORT_FORWARD_CAPABILITY } from '../services/portForwardFlag';
+import type { TunnelTarget } from '../services/agentTunnels';
 import { cliBearer, type CliAuth, type CliBearerDeps } from './cliApi';
 import { Hangup, closeSafely, endUpgrade, rawRefusal, relayMessages, RELAY_HIGH_WATER_BYTES, RELAY_LOW_WATER_BYTES } from './cliT3';
 import { authenticateCliUpgrade, CLI_WS_RECHECK_MS, refusalResponse, watchCliSocket } from './cliWs';
@@ -135,6 +149,16 @@ export const FORWARD_BOX_DROP_GRACE_MS = 5_000;
  * plus kernel buffers, so 1000 bounds them near 2 GiB on a 64 GiB host.
  */
 export const DEFAULT_FORWARD_MAX_CONCURRENT = 1000;
+/**
+ * One port's share of a user's forwards to one box (TUNNEL_CAPS.port, 128),
+ * so that no port can starve the rest: with the per-box cap alone, a laptop
+ * program that churns connections to a data store (CockroachDB's 26257 and
+ * Redis's 6379, 2026-11-10 and 11-17, against a webapp stack) took every
+ * slot and the app's 8090 was refused. Two such ports leave half the box's
+ * slots to the rest. The probe reports it as `maxConnectionsPerPort`, and the
+ * CLI queues past it rather than dial into a refusal.
+ */
+export const FORWARD_MAX_PER_PORT = 32;
 
 export type ForwardAccess = { ok: true } | { ok: false; status: number; error: string; code: string };
 
@@ -145,15 +169,27 @@ export interface ForwardBoxes {
   parked(boxId: string): Promise<boolean>;
 }
 
+/** What the git upgrade looks up besides the forward's access. */
+export interface ForwardGit {
+  /** The box agent's capabilities; null when none is connected. */
+  capabilities(boxId: string): string[] | null;
+  /** The owner's live project of that name on that box: its checkout as the box sees it. */
+  project(user: CliUser, boxId: string, name: string): Promise<{ dir: string } | null>;
+}
+
 export interface CliForwardDeps {
   bearer: CliBearerDeps;
   boxes: ForwardBoxes;
+  /** The git upgrade's lookups; without them every git upgrade is refused 404. */
+  git?: ForwardGit;
   tunnels: Pick<AgentTunnels, 'openSocket' | 'count' | 'cap'>;
   /** A noServer WebSocketServer built with forwardServerOptions(). */
   wss: WebSocketServer;
   isServing: () => boolean;
   /** Default DEFAULT_FORWARD_MAX_CONCURRENT. */
   maxConcurrent?: number;
+  /** One port's share of a user's forwards to one box; default FORWARD_MAX_PER_PORT. */
+  maxPerPort?: number;
   /** Liveness for the client leg; tunnelHeartbeat, which never judges a leg the relay has paused. */
   heartbeat?: (ws: WebSocket) => void;
   /** How often an open forward re-judges its bearer; default CLI_WS_RECHECK_MS. */
@@ -172,6 +208,8 @@ export interface CliForwardDeps {
 export interface CliForward {
   /** Answer an upgrade on the forward path (forwardTarget). */
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, target: { boxId: string; port: string }): Promise<void>;
+  /** Answer an upgrade on the sync's git path (gitForwardTarget). */
+  upgradeGit(req: IncomingMessage, socket: Duplex, head: Buffer, target: { boxId: string }): Promise<void>;
   /** The probe, mounted at /api/cli/v1/boxes/:id/forward. */
   router(): Router;
   /** Forwards this process carries or is opening. */
@@ -196,6 +234,42 @@ export function forwardTarget(url: URL, basePath: string): { boxId: string; port
   } catch {
     return null;
   }
+}
+
+const GIT_PATH_RE = /^\/api\/cli\/v1\/boxes\/([^/]+)\/webapp\/git$/;
+
+/** The box of a git upgrade, or null for every other path. */
+export function gitForwardTarget(url: URL, basePath: string): { boxId: string } | null {
+  if (!url.pathname.startsWith(`${basePath}/`)) return null;
+  const m = GIT_PATH_RE.exec(url.pathname.slice(basePath.length));
+  if (!m) return null;
+  try {
+    return { boxId: decodeURIComponent(m[1]) };
+  } catch {
+    return null;
+  }
+}
+
+/** The agent's capability for the git target (agent/webapp-git.js). Mirrors cliWebappStack.ts's WEBAPP_GIT_CAPABILITY. */
+export const FORWARD_GIT_CAPABILITY = 'webapp-git-v1';
+export const GIT_SERVICES = ['upload-pack', 'receive-pack'] as const;
+const GIT_PROJECT_RE = /^[A-Za-z0-9_-]{1,100}$/;
+const GIT_PROTOCOL_RE = /^version=[012]$/;
+const GIT_NO_PROTOCOL = { status: 400, code: 'invalid_request', error: `Offer the subprotocol ${FORWARD_SUBPROTOCOL_V2}` };
+const GIT_OUTDATED = { status: 501, code: 'box_outdated', error: "This box needs an update to carry the sync's git transport without ssh" };
+const GIT_UNAVAILABLE = { status: 404, code: 'not_found', error: "This orchestrator doesn't carry the sync's git transport" };
+
+/** The git upgrade's query: its service, project and GIT_PROTOCOL, or the refusal. */
+export function parseGitQuery(url: URL):
+  | { service: (typeof GIT_SERVICES)[number]; project: string; protocol: string | null }
+  | { status: number; code: string; error: string } {
+  const service = url.searchParams.get('service');
+  const project = url.searchParams.get('project');
+  const protocol = url.searchParams.get('protocol');
+  if (!service || !(GIT_SERVICES as readonly string[]).includes(service)) return { status: 400, code: 'invalid_request', error: 'service must be upload-pack or receive-pack' };
+  if (!project || !GIT_PROJECT_RE.test(project)) return { status: 400, code: 'invalid_request', error: 'project must be a project name' };
+  if (protocol !== null && !GIT_PROTOCOL_RE.test(protocol)) return { status: 400, code: 'invalid_request', error: 'protocol must be version=0, 1 or 2' };
+  return { service: service as (typeof GIT_SERVICES)[number], project, protocol };
 }
 
 /** An integer port from 1 to 65535, written plainly; null for anything else. */
@@ -398,15 +472,27 @@ function messageBytes(data: WebSocket.RawData): number {
 export function createCliForward(deps: CliForwardDeps): CliForward {
   const now = deps.now ?? Date.now;
   const maxConcurrent = deps.maxConcurrent ?? DEFAULT_FORWARD_MAX_CONCURRENT;
+  const maxPerPort = Math.min(deps.maxPerPort ?? FORWARD_MAX_PER_PORT, deps.tunnels.cap('port'));
   let active = 0;
+  /** Port forwards open or opening, by user, box and port: what FORWARD_MAX_PER_PORT counts. */
+  const perPort = new Map<string, number>();
+  const portKey = (userId: string, boxId: string, port: number) => `${userId}\u0000${boxId}\u0000${port}`;
   /** Each relayed forward's shutdown: record its close with this code, then close its legs. */
   const relayed = new Set<(code: number, reason: string) => void>();
 
-  /** A slot under the process ceiling, given back once. */
-  function reserve(): () => void {
+  /** A slot under the process ceiling, and under its port's share for a port forward (`key`), given back once. */
+  function reserve(key: string | null): () => void {
     active++;
+    if (key !== null) perPort.set(key, (perPort.get(key) ?? 0) + 1);
     let held = true;
-    return () => { if (held) { held = false; active--; } };
+    return () => {
+      if (!held) return;
+      held = false;
+      active--;
+      if (key === null) return;
+      const n = (perPort.get(key) ?? 1) - 1;
+      if (n <= 0) perPort.delete(key); else perPort.set(key, n);
+    };
   }
 
   /** Steps 3 to 5 of the contract's order, shared by the probe and the socket. */
@@ -417,7 +503,22 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
     return null;
   }
 
-  async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, target: { boxId: string; port: string }): Promise<void> {
+  /** What one kind of forward checks after the bearer and the subprotocol: its tunnel target, or the refusal. */
+  type Prepared =
+    | { refusal: { status: number; code: string; error: string }; port?: number }
+    | { target: TunnelTarget; port: number | null; label?: string };
+
+  /**
+   * The contract's order for one forward socket, whatever it reaches: auth,
+   * device sign-in, subprotocol, then `prepare` (the target's own checks,
+   * access and draining among them), caps, the tunnel-open RPC, the dial-back,
+   * the upgrade and the relay. `meta` names it in the telemetry: its port, or
+   * its target for one that isn't a port.
+   */
+  async function open(
+    req: IncomingMessage, socket: Duplex, head: Buffer, boxId: string,
+    opts: { v2Only: boolean; label?: string; prepare: (user: CliUser, url: URL) => Promise<Prepared> },
+  ): Promise<void> {
     const started = now();
     // Ahead of the first await (see Hangup): the socket's own close drops the
     // tunnel and the slot until the client is upgraded.
@@ -425,45 +526,55 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
     const onSocketError = () => { /* 'close' follows */ };
     socket.on('error', onSocketError);
     socket.once('close', () => hangup.fire());
-    const { boxId } = target;
     let userId: string | null = null;
     let port: number | null = null;
+    const target = opts.label;
     const refuse = (r: { status: number; code: string; error: string }) => {
-      recordForwardRefusal({ userId, boxId, port, status: r.status, code: r.code });
+      recordForwardRefusal({ userId, boxId, port, status: r.status, code: r.code, ...(target ? { target } : {}) });
       endUpgrade(socket, rawRefusal(r.status, r.code, r.error));
     };
 
     const url = new URL(req.url ?? '', 'http://localhost');
     const opened = await authenticateCliUpgrade(deps.bearer, req, url);
     if ('error' in opened) {
-      recordForwardRefusal({ userId, boxId, port, status: opened.status, code: opened.status === 401 ? 'auth_required' : 'invalid_request' });
+      recordForwardRefusal({ userId, boxId, port, status: opened.status, code: opened.status === 401 ? 'auth_required' : 'invalid_request', ...(target ? { target } : {}) });
       endUpgrade(socket, refusalResponse(opened));
       return;
     }
     const { user } = opened.auth;
     userId = user.id;
     if (opened.auth.credential.kind !== 'device') { refuse(FORWARD_BOX_ONLY); return; }
-    if (!offersForward(req)) { refuse(NO_PROTOCOL); return; }
-    if (!offersV2(req) && now() >= (deps.v1RefuseAfter ?? FORWARD_V1_REFUSE_AFTER)) { refuse(FORWARD_V1_REFUSED); return; }
-    port = parseForwardPort(target.port);
-    if (port === null) { refuse(BAD_PORT); return; }
-    const denied = await admit(user, boxId);
-    if (denied) { refuse(denied); return; }
-    const cap = deps.tunnels.cap('port');
-    if (deps.tunnels.count(user.id, boxId, 'port') >= cap) {
-      refuse({ status: 429, code: 'too_many_tunnels', error: `At most ${cap} forwarded connections to one box` });
+    if (opts.v2Only) {
+      if (!offersV2(req)) { refuse(GIT_NO_PROTOCOL); return; }
+    } else {
+      if (!offersForward(req)) { refuse(NO_PROTOCOL); return; }
+      if (!offersV2(req) && now() >= (deps.v1RefuseAfter ?? FORWARD_V1_REFUSE_AFTER)) { refuse(FORWARD_V1_REFUSED); return; }
+    }
+    const prepared = await opts.prepare(user, url);
+    if ('refusal' in prepared) { port = prepared.port ?? null; refuse(prepared.refusal); return; }
+    port = prepared.port;
+    const kind = prepared.target.kind;
+    // Its port's share first: when one port holds it, that is the limit to name.
+    const key = prepared.target.kind === 'port' ? portKey(user.id, boxId, prepared.target.port) : null;
+    if (key !== null && (perPort.get(key) ?? 0) >= maxPerPort) {
+      refuse({ status: 429, code: 'too_many_tunnels', error: `At most ${maxPerPort} forwarded connections to port ${port} of one box` });
+      return;
+    }
+    const cap = deps.tunnels.cap(kind);
+    if (deps.tunnels.count(user.id, boxId, kind) >= cap) {
+      refuse({ status: 429, code: 'too_many_tunnels', error: kind === 'git' ? `At most ${cap} git transfers to one box at once` : `At most ${cap} forwarded connections to one box` });
       return;
     }
     if (active >= maxConcurrent) {
       refuse({ status: 429, code: 'too_many_tunnels', error: 'This orchestrator is carrying as many forwarded connections as it takes; try again shortly' });
       return;
     }
-    const release = reserve();
+    const release = reserve(key);
     if (!hangup.hold(release)) return;
 
     let box: WebSocket;
     try {
-      box = (await deps.tunnels.openSocket(boxId, user.id, { kind: 'port', port })).ws;
+      box = (await deps.tunnels.openSocket(boxId, user.id, prepared.target)).ws;
     } catch (err) {
       release();
       refuse(tunnelRefusal(err));
@@ -488,7 +599,42 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
     deps.wss.handleUpgrade(req, socket, head, (client) => {
       hangup.disarm();
       socket.off('error', onSocketError);
-      relay(client, box, opened, { userId: user.id, boxId, port: forwardPort, startedAt: started }, release);
+      relay(client, box, opened, { userId: user.id, boxId, port: forwardPort, ...(target ? { target } : {}), startedAt: started }, release);
+    });
+  }
+
+  async function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, target: { boxId: string; port: string }): Promise<void> {
+    await open(req, socket, head, target.boxId, {
+      v2Only: false,
+      prepare: async (user) => {
+        const port = parseForwardPort(target.port);
+        if (port === null) return { refusal: BAD_PORT };
+        const denied = await admit(user, target.boxId);
+        if (denied) return { refusal: denied, port };
+        return { target: { kind: 'port', port }, port };
+      },
+    });
+  }
+
+  async function upgradeGit(req: IncomingMessage, socket: Duplex, head: Buffer, target: { boxId: string }): Promise<void> {
+    const url = new URL(req.url ?? '', 'http://localhost');
+    const service = url.searchParams.get('service');
+    await open(req, socket, head, target.boxId, {
+      v2Only: true,
+      // Named by its service once it parses, so a refusal is told apart from a port's.
+      label: service && (GIT_SERVICES as readonly string[]).includes(service) ? `git:${service}` : 'git',
+      prepare: async (user, u) => {
+        const git = deps.git;
+        if (!git) return { refusal: GIT_UNAVAILABLE };
+        const q = parseGitQuery(u);
+        if ('status' in q) return { refusal: q };
+        const denied = await admit(user, target.boxId);
+        if (denied) return { refusal: denied };
+        if (!(git.capabilities(target.boxId) ?? []).includes(FORWARD_GIT_CAPABILITY)) return { refusal: GIT_OUTDATED };
+        const p = await git.project(user, target.boxId, q.project);
+        if (!p) return { refusal: { status: 404, code: 'no_project', error: `The box has no project ${q.project}` } };
+        return { target: { kind: 'git', service: q.service, dir: p.dir, protocol: q.protocol }, port: null };
+      },
     });
   }
 
@@ -496,11 +642,11 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
     client: WebSocket,
     box: WebSocket,
     opened: { auth: CliAuth; raw: string },
-    meta: { userId: string; boxId: string; port: number; startedAt: number },
+    meta: { userId: string; boxId: string; port: number | null; target?: string; startedAt: number },
     release: () => void,
   ): void {
     const openedAt = now();
-    recordForwardOpen({ userId: meta.userId, boxId: meta.boxId, port: meta.port, setupMs: openedAt - meta.startedAt, protocol: client.protocol === FORWARD_SUBPROTOCOL_V2 ? 'v2' : 'v1' });
+    recordForwardOpen({ userId: meta.userId, boxId: meta.boxId, port: meta.port, ...(meta.target ? { target: meta.target } : {}), setupMs: openedAt - meta.startedAt, protocol: client.protocol === FORWARD_SUBPROTOCOL_V2 ? 'v2' : 'v1' });
     let bytesIn = 0;
     let bytesOut = 0;
     // Laptop to box: on v2 only what the relay passes on (not the token frames it takes).
@@ -551,7 +697,7 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
       recorded = true;
       relayed.delete(shutdown);
       recordForwardClose({
-        userId: meta.userId, boxId: meta.boxId, port: meta.port, setupMs: openedAt - meta.startedAt,
+        userId: meta.userId, boxId: meta.boxId, port: meta.port, ...(meta.target ? { target: meta.target } : {}), setupMs: openedAt - meta.startedAt,
         protocol: client.protocol === FORWARD_SUBPROTOCOL_V2 ? 'v2' : 'v1', bytesIn, bytesOut, durationMs: now() - openedAt, code,
       });
     };
@@ -614,7 +760,7 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
       if (auth.credential.kind !== 'device') { answer(FORWARD_BOX_ONLY); return; }
       const denied = await admit(auth.user, boxId);
       if (denied) { answer(denied); return; }
-      res.json({ ok: true, capability: PORT_FORWARD_CAPABILITY, maxConnections: deps.tunnels.cap('port') });
+      res.json({ ok: true, capability: PORT_FORWARD_CAPABILITY, maxConnections: deps.tunnels.cap('port'), maxConnectionsPerPort: maxPerPort });
     }));
     // A plain GET of the socket's path.
     r.get('/:port', (_req, res) => {
@@ -624,7 +770,7 @@ export function createCliForward(deps: CliForwardDeps): CliForward {
   }
 
   return {
-    upgrade, router, active: () => active,
+    upgrade, upgradeGit, router, active: () => active,
     closeAll: (code, reason) => { for (const shutdown of [...relayed]) shutdown(code, reason); },
   };
 }

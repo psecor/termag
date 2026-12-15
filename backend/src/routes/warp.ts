@@ -2,6 +2,7 @@ import { Router, RequestHandler } from 'express';
 import { prisma } from '../db';
 import { recordWarpSample } from '../services/warpSampler';
 import { requireAuth } from '../middleware/auth';
+import { asyncHandler } from '../middleware/errors';
 
 
 export function warpRouter(): Router {
@@ -22,7 +23,8 @@ export function warpRouter(): Router {
       res.status(400).json({ error: 'ts must be a finite number' });
       return;
     }
-    recordWarpSample(req.user!.id, value, ts);
+    // Use one clock for overlapping browser tabs and devices.
+    recordWarpSample(req.user!.id, value);
     res.json({ ok: true });
   };
 
@@ -122,7 +124,7 @@ export function warpRouter(): Router {
   };
 
   router.post('/sample', requireAuth, sample);
-  router.get('/series', requireAuth, series);
+  router.get('/series', requireAuth, asyncHandler(series));
 
   return router;
 }

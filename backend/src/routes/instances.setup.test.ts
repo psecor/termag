@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 
 const flag = vi.hoisted(() => ({ setupOff: true, dotfiles: false }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async (key: string, _user: unknown, fallback: boolean) =>
     key === 'empty-box-enabled' ? flag.setupOff : key === 'onboarding-refresh-enabled' ? flag.dotfiles : fallback),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: boolean) => fallback),

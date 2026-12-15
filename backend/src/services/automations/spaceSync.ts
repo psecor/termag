@@ -28,6 +28,7 @@
  * (syncFile): a run's pull waits for the previous run's push, which the
  * row's finishing does not wait for.
  */
+import { liveSchedule } from './triggerStore';
 import { prisma } from '../../db';
 import { BoolFlagKey } from '../../flags';
 import { isProjectAgentConnected, projectAgentCapabilities, sendForProject } from '../agentRegistry';
@@ -220,18 +221,27 @@ export async function unwindMirror(projectId: string, why: string): Promise<void
   try {
     const a = await prisma.automation.findUnique({
       where: { projectId },
-      select: { id: true, spaceName: true, spaceFolder: true, mirrorGrantBoxId: true, project: { select: { name: true, userId: true, instanceId: true, instance: { select: { hostHome: true } }, user: { select: { unixUsername: true } } } } },
+      select: { id: true, spaceName: true, spaceFolder: true, mirrorGrantBoxId: true, remoteMirrorGrantBoxIds: true, project: { select: { name: true, userId: true, instanceId: true, instance: { select: { hostHome: true } }, user: { select: { unixUsername: true } } } } },
     });
     if (!a) return;
-    if (a.mirrorGrantBoxId && a.spaceName) {
+    const grants = new Set([a.mirrorGrantBoxId, ...(a.remoteMirrorGrantBoxIds ?? [])].filter((id): id is string => !!id));
+    if (grants.size && a.spaceName) {
       const space = await spaceStore.findSpace(a.spaceName);
-      if (space) await spaceStore.removeGrant(space.id, a.mirrorGrantBoxId);
-      await prisma.automation.update({ where: { id: a.id }, data: { mirrorGrantBoxId: null } });
+      if (space) for (const id of grants) await spaceStore.removeGrant(space.id, id);
+      await prisma.automation.update({ where: { id: a.id }, data: {
+        mirrorGrantBoxId: null, ...(a.remoteMirrorGrantBoxIds?.length ? { remoteMirrorGrantBoxIds: { set: [] } } : {}),
+      } });
     }
     const p = a.project;
-    if (p.instanceId) {
-      const host = { userId: p.userId, instanceId: p.instanceId };
-      const dir = memoryDirFor(p.instance?.hostHome ?? `/home/${p.user.unixUsername}`, projectId);
+    const remote = a.remoteMirrorGrantBoxIds === undefined ? [] : await prisma.project.findMany({
+      where: { automationHomeProjectId: projectId, userId: p.userId },
+      select: { instanceId: true, instance: { select: { hostHome: true } } },
+    });
+    const boxes = new Map([p, ...remote].map(row => [row.instanceId, row.instance?.hostHome]));
+    for (const [instanceId, hostHome] of boxes) {
+      if (!instanceId) continue;
+      const host = { userId: p.userId, instanceId };
+      const dir = memoryDirFor(hostHome ?? `/home/${p.user.unixUsername}`, projectId);
       const folder = folderOf({ id: a.id, spaceFolder: a.spaceFolder ?? null });
       // Every file a pull lands. The notes always (the one-file mirror's
       // shape); the state and the previous run's log only where the box has
@@ -290,6 +300,7 @@ export interface SyncTarget {
   /** The automation's folder in the space (spaceFolder.ts folderOf). */
   folder: string;
   host: { userId: string; instanceId: string };
+  remoteCheckout?: boolean;
   box: { id: string; hostHome: string | null; hostUnixUser: string | null };
   memoryDir: string;
 }
@@ -395,7 +406,7 @@ async function transfer(t: SyncTarget, file: SyncFile, direction: 'get' | 'put',
     if (!granted.has(t.box.id)) {
       await spaceStore.addGrant(check.spaceId, t.box.id, t.userId);
       // Remembered, so an unwind removes only a grant the mirror made, never one the owner made by hand.
-      await prisma.automation.updateMany({ where: { projectId: t.projectId }, data: { mirrorGrantBoxId: t.box.id } });
+      await prisma.automation.updateMany({ where: { projectId: t.projectId }, data: t.remoteCheckout ? { remoteMirrorGrantBoxIds: { push: t.box.id } } : { mirrorGrantBoxId: t.box.id } });
     }
     let home: string = t.box.hostHome ?? '';
     if (!home) {
@@ -567,11 +578,11 @@ export async function publishReadme(t: SyncTarget, content: string): Promise<str
 }
 
 /** The README for an automation as its row says now; `owner` is their unix name (the same on every path, or each would re-upload it). */
-export function readmeFor(a: { id: string; spaceName: string; spaceFolder: string | null; projectId: string; schedule: string; timezone: string; prompt: string; tier: string }, projectName: string, owner: string): string {
+export function readmeFor(a: { id: string; spaceName: string; spaceFolder: string | null; projectId: string; schedule: string | null; timezone: string | null; prompt: string; tier: string }, projectName: string, owner: string): string {
   const base = webBase();
   return renderReadme({
-    automationName: projectName, spaceName: a.spaceName, folder: folderOf(a), schedule: a.schedule, timezone: a.timezone,
-    prompt: a.prompt, tier: a.tier, owner, link: base ? `${base}/automations/${encodeURIComponent(a.projectId)}` : null,
+    automationName: projectName, spaceName: a.spaceName, folder: folderOf(a), schedule: liveSchedule(a.schedule), timezone: a.timezone,
+    prompt: a.prompt, tier: a.tier, owner, link: base ? `${base}/labs/automations/${encodeURIComponent(a.projectId)}` : null,
   });
 }
 

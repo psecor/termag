@@ -3,7 +3,7 @@
  * frontend and rolls them into per-minute buckets in warp_samples.
  *
  * The frontend posts the synthesized targetWarp value every 5s. We hold
- * each user's current minute in memory, append samples as they arrive,
+ * each user's current minute in memory, keep one sample per 5-second slot,
  * and flush to the database when the minute rolls over (or on shutdown,
  * or when a user has gone quiet for a while).
  */
@@ -14,13 +14,12 @@ import { traceSweep } from './tracing/spans';
 
 const CHECK_INTERVAL_MS = 30_000;     // sweep for stale buckets every 30s
 const STALE_AFTER_MS = 2 * 60 * 1000; // flush a bucket if no sample in 2 min
-const SAMPLE_INTERVAL_MS = 5_000;     // expected frontend cadence
+const SAMPLE_INTERVAL_MS = 5_000;
 const ACTIVE_THRESHOLD = 1.0;         // matches "working" floor in utils/warp.ts
 
 interface UserBucket {
   bucketStart: number;     // epoch ms, truncated to minute
-  samples: number[];
-  activeSamples: number;   // count of samples >= ACTIVE_THRESHOLD
+  samples: Map<number, number>;
   lastSampleAt: number;    // epoch ms
 }
 
@@ -39,12 +38,13 @@ function p95(values: number[]): number {
 }
 
 async function flushBucket(userId: string, bucket: UserBucket): Promise<void> {
-  if (bucket.samples.length === 0) return;
-  const sum = bucket.samples.reduce((a, b) => a + b, 0);
-  const meanWarp = sum / bucket.samples.length;
-  const maxWarp = Math.max(...bucket.samples);
-  const p95Warp = p95(bucket.samples);
-  const activeMs = Math.min(60_000, bucket.activeSamples * SAMPLE_INTERVAL_MS);
+  const samples = [...bucket.samples.values()];
+  if (samples.length === 0) return;
+  const sum = samples.reduce((a, b) => a + b, 0);
+  const meanWarp = sum / samples.length;
+  const maxWarp = Math.max(...samples);
+  const p95Warp = p95(samples);
+  const activeMs = samples.filter(value => value >= ACTIVE_THRESHOLD).length * SAMPLE_INTERVAL_MS;
 
   try {
     await prisma.warpSample.upsert({
@@ -55,7 +55,7 @@ async function flushBucket(userId: string, bucket: UserBucket): Promise<void> {
         meanWarp,
         maxWarp,
         p95Warp,
-        sampleCount: bucket.samples.length,
+        sampleCount: samples.length,
         activeMs,
       },
       create: {
@@ -64,7 +64,7 @@ async function flushBucket(userId: string, bucket: UserBucket): Promise<void> {
         meanWarp,
         maxWarp,
         p95Warp,
-        sampleCount: bucket.samples.length,
+        sampleCount: samples.length,
         activeMs,
       },
     });
@@ -74,36 +74,21 @@ async function flushBucket(userId: string, bucket: UserBucket): Promise<void> {
 }
 
 /** Called from POST /api/warp/sample */
-export function recordWarpSample(userId: string, value: number, ts?: number): void {
-  const now = ts ?? Date.now();
+export function recordWarpSample(userId: string, value: number, now = Date.now()): void {
   const bucketStart = truncateToMinute(now);
-  const existing = userBuckets.get(userId);
+  let bucket = userBuckets.get(userId);
 
-  if (existing && existing.bucketStart !== bucketStart) {
-    // Bucket rolled — flush old, start new (don't await, fire-and-forget)
-    flushBucket(userId, existing).catch(() => {});
-    userBuckets.set(userId, {
-      bucketStart,
-      samples: [value],
-      activeSamples: value >= ACTIVE_THRESHOLD ? 1 : 0,
-      lastSampleAt: now,
-    });
-    return;
+  if (bucket?.bucketStart !== bucketStart) {
+    if (bucket) void flushBucket(userId, bucket);
+    bucket = { bucketStart, samples: new Map(), lastSampleAt: now };
+    userBuckets.set(userId, bucket);
   }
 
-  if (!existing) {
-    userBuckets.set(userId, {
-      bucketStart,
-      samples: [value],
-      activeSamples: value >= ACTIVE_THRESHOLD ? 1 : 0,
-      lastSampleAt: now,
-    });
-    return;
-  }
-
-  existing.samples.push(value);
-  if (value >= ACTIVE_THRESHOLD) existing.activeSamples++;
-  existing.lastSampleAt = now;
+  const slot = Math.floor(now / SAMPLE_INTERVAL_MS);
+  // Labs and chat observe the same workstreams. Keep the highest reading so
+  // the tab that saw newer activity or recent typing can contribute it once.
+  bucket.samples.set(slot, Math.max(value, bucket.samples.get(slot) ?? 0));
+  bucket.lastSampleAt = now;
 }
 
 function sweepStale(): void {

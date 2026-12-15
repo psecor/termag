@@ -25,6 +25,12 @@ describe('validateWorkstreamRename', () => {
     expect(validateWorkstreamRename('feat-x', 'ask-cmvpvr0by19t1ex4aevd9iv3e')).toMatchObject({ ok: false, error: expect.stringMatching(/ask threads/) });
     expect(validateWorkstreamRename('feat-x', 'ask-short')).toEqual({ ok: true, name: 'ask-short' });
   });
+
+  it('refuses a desktop thread\'s name, and to rename a desktop thread\'s session (services/threadChat.ts)', () => {
+    expect(validateWorkstreamRename('feat-x', 'thread-0123456789abcdef')).toMatchObject({ ok: false, error: expect.stringMatching(/desktop threads/) });
+    expect(validateWorkstreamRename('thread-0123456789abcdef', 'feat-x')).toMatchObject({ ok: false, error: expect.stringMatching(/keeps the name/) });
+    expect(validateWorkstreamRename('feat-x', 'thread-fix')).toEqual({ ok: true, name: 'thread-fix' });
+  });
 });
 
 describe('planSessionRenames', () => {

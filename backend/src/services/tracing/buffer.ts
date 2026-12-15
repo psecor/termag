@@ -16,6 +16,7 @@
 import { metrics, SpanKind, SpanStatusCode, type Attributes, type Context, type Counter, type MeterProvider } from '@opentelemetry/api';
 import { hrTimeToMilliseconds } from '@opentelemetry/core';
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { AGENT_TRACE_PROPAGATED } from './spans';
 import { samplingConfig, type SamplingConfig, type SamplingRule } from './state';
 
 export const ENTRY_CAP = 256;
@@ -128,6 +129,17 @@ function withAttributes(span: ReadableSpan, extra: Attributes): ReadableSpan {
   return Object.create(span, { attributes: { value: { ...span.attributes, ...extra }, enumerable: true } }) as ReadableSpan;
 }
 
+/**
+ * `span` with no parent, for a handoff that started after its entry was
+ * dropped (a deferred launch: routes/projects.ts and projectClone.ts answer
+ * before their launch, which runs on in the request's context). Its local
+ * chain is already gone, so it goes out as a root: the agent's remote spans
+ * then name a parent the collector has, rather than one it never saw.
+ */
+function asRoot(span: ReadableSpan): ReadableSpan {
+  return Object.create(span, { parentSpanContext: { value: undefined, enumerable: true } }) as ReadableSpan;
+}
+
 export class TraceBufferProcessor implements SpanProcessor {
   private readonly next: SpanProcessor;
   private readonly basePath: string;
@@ -180,6 +192,9 @@ export class TraceBufferProcessor implements SpanProcessor {
     const decided = this.decisions.get(entry);
     if (decided) {
       if (decided.decision.keep) this.forward(span, decided.decision);
+      // Kept whatever the entry's decision: the remote agent was handed this
+      // span as its parent, and nothing else of the local chain will arrive.
+      else if (span.attributes[AGENT_TRACE_PROPAGATED] === true) this.forward(asRoot(span), { keep: true, ratio: 1 });
       return;
     }
     const buffer = this.buffers.get(entry);
@@ -233,7 +248,8 @@ export class TraceBufferProcessor implements SpanProcessor {
   }
 
   private settle(entry: string, buffer: Buffer, input: DecisionInput): void {
-    const decision = decide(input, this.config(), this.random);
+    const propagated = buffer.spans.some(s => s.attributes[AGENT_TRACE_PROPAGATED] === true);
+    const decision = propagated ? { keep: true, ratio: 1 } : decide(input, this.config(), this.random);
     this.buffers.delete(entry);
     this.buffered -= buffer.spans.length;
     this.decisions.set(entry, { decision, at: this.now() });

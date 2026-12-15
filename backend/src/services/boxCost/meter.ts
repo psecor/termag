@@ -265,13 +265,28 @@ export async function sweepBoxMeter(now = Date.now(), deps: MeterDeps = awsDeps,
   }, { timeout: 30_000 });
 }
 
+/**
+ * The log line for a tick that threw. A transaction that timed out or expired
+ * (P2028) or lost a write conflict (P2034) rolled back with its tickAt, so the
+ * next tick meters this span too (meterSpan trusts a gap of MAX_GAP_TICKS):
+ * nothing is lost, and it is a warning, not an error.
+ */
+export function tickFailureLine(err: unknown): { level: 'warn' | 'error'; line: string } {
+  const code = err instanceof Prisma.PrismaClientKnownRequestError ? err.code : undefined;
+  const message = err instanceof Error ? err.message : String(err);
+  if (code === 'P2028' || code === 'P2034') {
+    return { level: 'warn', line: `[BOX-METER] tick rolled back (${code}), the next tick meters its span: ${message}` };
+  }
+  return { level: 'error', line: `[BOX-METER] tick failed: ${message}` };
+}
+
 let meterTimer: NodeJS.Timeout | null = null;
 
 export function startBoxMeter(intervalMs = meterIntervalMsFromEnv()): void {
   if (meterTimer || intervalMs <= 0) return;
   const sweep = traceSweep('box-meter', () => sweepBoxMeter(Date.now(), awsDeps, intervalMs));
   const tick = () => sweep()
-    .catch(err => console.error('[BOX-METER] tick failed:', err instanceof Error ? err.message : String(err)));
+    .catch(err => { const { level, line } = tickFailureLine(err); console[level](line); });
   meterTimer = setInterval(tick, intervalMs);
   meterTimer.unref?.();
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CHAT_GEN_UI_HINT, CHAT_GEN_UI_PROMPT, CHAT_GENUI_CAPABILITY, CHAT_GENUI_REFERENCE_CAPABILITY, chatGenUiForSend } from './chatGenUi';
+import { CODEX_GENUI_CAPABILITY, CHAT_GEN_UI_HINT, CHAT_GEN_UI_PROMPT, CHAT_GENUI_CAPABILITY, CHAT_GENUI_REFERENCE_CAPABILITY, chatGenUiForSend } from './chatGenUi';
 import { chatSendRpcPayload } from './chatRunner';
 
 const capable = { flagOn: true, capabilities: [CHAT_GENUI_CAPABILITY], ask: false, backend: null };
@@ -12,6 +12,17 @@ describe('chatGenUiForSend', () => {
     expect(chatGenUiForSend({ ...capable, ask: true })).toBe(false);
     expect(chatGenUiForSend({ ...capable, backend: 'fireworks' })).toBe(false);
   });
+});
+
+it('requires the new capability for ordinary Codex chats and retains the existing flag and ask gates', () => {
+  const codex = { ...capable, backend: 'codex', ordinaryCodex: true };
+  expect(chatGenUiForSend(codex)).toBe(false);
+  const supported = { ...codex, capabilities: [...codex.capabilities, CODEX_GENUI_CAPABILITY] };
+  expect(chatGenUiForSend(supported)).toBe(true);
+  expect(chatGenUiForSend({ ...supported, ordinaryCodex: false })).toBe(false);
+  expect(chatGenUiForSend({ ...supported, backend: 'fireworks' })).toBe(false);
+  expect(chatGenUiForSend({ ...supported, ask: true })).toBe(false);
+  expect(chatGenUiForSend({ ...supported, flagOn: false })).toBe(false);
 });
 
 describe('the generative UI prompt on a send', () => {

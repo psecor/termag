@@ -3,6 +3,7 @@ import { prisma } from '../db';
 import { randomBytes, createHash } from 'crypto';
 import { requireAuth } from '../middleware/auth';
 import { ValidatedAgentToken } from '../services/instanceLifecycle';
+import { asyncHandler } from '../middleware/errors';
 
 /** validateAgentToken's result: the identity plus the token row's own metadata, for scope checks. */
 export interface ValidatedAgentTokenWithMeta extends ValidatedAgentToken {
@@ -68,9 +69,9 @@ export function agentTokensRouter(): Router {
     res.json({ ok: true });
   };
 
-  router.get('/', requireAuth, list);
-  router.post('/', requireAuth, create);
-  router.delete('/:id', requireAuth, revoke);
+  router.get('/', requireAuth, asyncHandler(list));
+  router.post('/', requireAuth, asyncHandler(create));
+  router.delete('/:id', requireAuth, asyncHandler(revoke));
 
   return router;
 }
@@ -85,21 +86,75 @@ export function agentTokensRouter(): Router {
  * 'agent', requireAdmin accepts only 'admin'.
  */
 export async function validateAgentToken(rawToken: string): Promise<ValidatedAgentTokenWithMeta | null> {
+  const checked = await checkAgentToken(rawToken);
+  return checked.ok ? checked.value : null;
+}
+
+/** Why a token failed: no row has its hash, the row is revoked or past its expiry, or its owner is suspended (services/suspension.ts). */
+export type AgentTokenFailure =
+  | { ok: false; cause: 'unknown-token' }
+  | {
+      ok: false;
+      cause: 'revoked-token' | 'expired-token' | 'owner-suspended';
+      /** The row, for the refusal log: never the token or its hash. */
+      row: { id: string; userId: string | null; unixUser: string | null; instanceId: string | null; revokedAt: Date | null; expiresAt: Date | null };
+    };
+
+/**
+ * validateAgentToken, saying why a token failed (services/agentWsRefusals.ts
+ * logs it). Same single lookup; lastUsedAt is touched only for a valid token.
+ */
+export async function checkAgentToken(
+  rawToken: string,
+  now?: number,
+): Promise<{ ok: true; value: ValidatedAgentTokenWithMeta } | AgentTokenFailure> {
   const tokenHash = hashToken(rawToken);
   const token = await prisma.agentToken.findUnique({
     where: { tokenHash },
     include: { user: true, instance: true },
   });
+  // `now` is resolved by classifyAgentToken after the lookup when the caller
+  // gave none. Reading the clock before the await let a token that expired
+  // during the query authenticate (an admin bearer token kept working past its
+  // expiry, middleware/admin.ts).
+  return classifyAgentToken(token, now);
+}
 
-  if (!token || token.revokedAt) return null;
-  if (token.expiresAt && token.expiresAt.getTime() <= Date.now()) return null;
+type AgentTokenRow = {
+  id: string; scope: string; name: string; revokedAt: Date | null; expiresAt: Date | null; lastUsedAt: Date | null;
+  userId: string | null; instanceId: string | null;
+  user: ValidatedAgentTokenWithMeta['user']; instance: ValidatedAgentTokenWithMeta['instance'];
+};
 
-  touchLastUsed(token.id, token.lastUsedAt);
+/** Pure but for the lastUsedAt touch of a valid token: what checkAgentToken answers for a row. */
+export function classifyAgentToken(
+  token: AgentTokenRow | null,
+  now = Date.now(),
+  touch: (id: string, lastUsedAt: Date | null) => void = touchLastUsed,
+): { ok: true; value: ValidatedAgentTokenWithMeta } | AgentTokenFailure {
+  if (!token) return { ok: false, cause: 'unknown-token' };
+  const row = () => ({
+    id: token.id,
+    userId: token.userId,
+    unixUser: token.user?.unixUsername ?? null,
+    instanceId: token.instanceId,
+    revokedAt: token.revokedAt,
+    expiresAt: token.expiresAt,
+  });
+  // Before the revoked check: suspending revokes every token, and this is the reason the owner is told.
+  if (token.user?.suspendedAt) return { ok: false, cause: 'owner-suspended', row: row() };
+  if (token.revokedAt) return { ok: false, cause: 'revoked-token', row: row() };
+  if (token.expiresAt && token.expiresAt.getTime() <= now) return { ok: false, cause: 'expired-token', row: row() };
+
+  touch(token.id, token.lastUsedAt);
 
   return {
-    user: token.user,
-    instance: token.instance,
-    token: { id: token.id, scope: token.scope, name: token.name },
+    ok: true,
+    value: {
+      user: token.user,
+      instance: token.instance,
+      token: { id: token.id, scope: token.scope, name: token.name },
+    },
   };
 }
 

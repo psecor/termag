@@ -31,10 +31,27 @@ export type SlashCommand =
   | { kind: 'handoff' }
   | { kind: 'ctrl'; text: string }
   /**
+   * Projects in Slack (slack/linking.ts): link this channel to a project (`target`: your
+   * project's name, `owner/project`, or a space's name), unlink it, or say what it is linked to.
+   */
+  | { kind: 'link'; target: string }
+  | { kind: 'unlink' }
+  | { kind: 'project' }
+  /**
    * Type `text` into the target. `literal` (`/t -- …`) types it as written:
    * a leading `!` is kept and a first word naming a local session is text.
    */
   | { kind: 'send'; text: string; literal: boolean };
+
+/**
+ * The slash commands termag answers: `/t` and its alias `/termag`, renamed for
+ * a dev app installed beside the production one by SLACK_COMMAND and
+ * SLACK_COMMAND_ALIAS. Both go to the same handler.
+ */
+export function slashCommandNames(env: { SLACK_COMMAND?: string; SLACK_COMMAND_ALIAS?: string }): string[] {
+  const names = [env.SLACK_COMMAND?.trim() || '/t', env.SLACK_COMMAND_ALIAS?.trim() || '/termag'];
+  return [...new Set(names)];
+}
 
 // iOS Smart Punctuation (on by default) turns a typed `--` into an em dash.
 const LITERAL_MARKERS = ['--', '—'];
@@ -79,6 +96,19 @@ export function parseSlashCommand(raw: string): SlashCommand {
       return { kind: 'ctrl', text: rest };
     case 'handoff':
       return isHandoffCommand(text) ? { kind: 'handoff' } : send;
+    // Projects in Slack. Each claims
+    // only its exact forms; `/t link the PR` or `/t project it out` is typed
+    // into the agent, and `/t projects` (plural) is the list above. Names
+    // resolve case-insensitively (target.ts), so they're kept as typed.
+    case 'link':
+      return words.length === 2 ? { kind: 'link', target: words[1] } : send;
+    case 'unlink':
+      return words.length === 1 ? { kind: 'unlink' } : send;
+    case 'project':
+      if (words.length === 1) return { kind: 'project' };
+      if (words.length === 3 && sub === 'link') return { kind: 'link', target: words[2] };
+      if (words.length === 2 && sub === 'unlink') return { kind: 'unlink' };
+      return send;
     default:
       return send;
   }
@@ -115,6 +145,8 @@ interface HelpEntry {
   details: string;
   /** Listed only for the ids in ALLOWED_SLACK_USERS (access.ts). */
   operatorsOnly?: true;
+  /** Listed only where space-channels-enabled is on for the person (the project words). */
+  spaceChannelsOnly?: true;
 }
 
 const HELP = {
@@ -198,6 +230,35 @@ const HELP = {
     ].join('\n'),
     operatorsOnly: true,
   },
+  link: {
+    line: '`/t link <project>` links this channel to a project: yours by name, someone else\'s as `owner/project`',
+    details: [
+      '*`/t link <project>`* (or `/t project link <project>`)',
+      'Links this channel to a termag project, after a preview only you see: how many people here can\'t use its files, and on its first channel which box its orchestrator runs on. Your own project is its name; another person\'s is `owner/project`; a team space is its name. A name termag can\'t find gets a list to pick from.',
+      '`<project>` is one word: a project whose name has a space in it is reached through that list, or by its files\' space name (`/t link ana-big-ledger`).',
+      'You need to be in the channel. A private channel needs termag in it first: `/invite @termag`. A channel links to one project. Not DMs, session channels (`#proj-…`) or channels shared with another organisation.',
+      'Anything else after `link` is typed into the agent: `/t link the PR` types `link the PR`. The CLI\'s `termag space link` is something else (an alias of `termag space url`); linking from the CLI is `termag space slack link`.',
+    ].join('\n'),
+    spaceChannelsOnly: true,
+  },
+  unlink: {
+    line: '`/t unlink` unlinks this channel from its project',
+    details: [
+      '*`/t unlink`* (or `/t project unlink`)',
+      'Unlinks this channel from its project, after a preview of what stops answering. A channel termag created can be archived too.',
+      'Whoever can link channels to the project can unlink them, from inside the channel. Any text after `unlink` is typed into the agent.',
+    ].join('\n'),
+    spaceChannelsOnly: true,
+  },
+  project: {
+    line: '`/t project` says which project this channel is linked to',
+    details: [
+      '*`/t project`*',
+      'Says which project this channel is linked to, who can use termag here, who linked it and when, who its orchestrator runs as, and whether it is paused. Anyone in the channel can run it.',
+      '`/t project link <project>` and `/t project unlink` are the long forms of `/t link` and `/t unlink`. Any other text after `project` is typed into the agent. `/t projects` (plural) lists your projects.',
+    ].join('\n'),
+    spaceChannelsOnly: true,
+  },
   routing: {
     line: '',
     details: [
@@ -230,12 +291,16 @@ export function helpTopic(word: string | undefined): HelpTopic | null {
   return (word && TOPICS.get(word.toLowerCase())) || null;
 }
 
-/** `/t help [topic]`. `unscoped` (ALLOWED_SLACK_USERS) also lists the operators' commands. */
-export function slashHelp(topic: HelpTopic | null, opts: { unscoped: boolean }): string {
+/**
+ * `/t help [topic]`. `unscoped` (ALLOWED_SLACK_USERS) also lists the operators'
+ * commands; `spaceChannels` (space-channels-enabled) the space words.
+ */
+export function slashHelp(topic: HelpTopic | null, opts: { unscoped: boolean; spaceChannels?: boolean }): string {
   if (topic) return HELP[topic].details;
-  const entries = (Object.values(HELP) as HelpEntry[]).filter(e => e.line && (opts.unscoped || !e.operatorsOnly));
+  const entries = (Object.values(HELP) as HelpEntry[])
+    .filter(e => e.line && (opts.unscoped || !e.operatorsOnly) && (opts.spaceChannels || !e.spaceChannelsOnly));
   return [
-    '*termag `/t`* types into a project\'s agent and posts its pane back.',
+    '*termag `/t`* types into a project\'s agent and posts its pane back. `/termag` is the same command.',
     ...entries.map(e => `• ${e.line}`),
     '',
     'A command word counts only in the form above: `/t projects ls` types `projects ls` into the agent. `/t -- <text>` types the text as written.',

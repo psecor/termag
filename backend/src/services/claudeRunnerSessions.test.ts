@@ -30,7 +30,7 @@ describe('recordRunnerStart', () => {
       create: { orderId: 'ord.1', sessionId: 'cse_01A', userId: 'u1', instanceId: 'box-b', slot: 3, startedAt, sessionSeq: 5 },
       update: { userId: 'u1', instanceId: 'box-b', slot: 3, startedAt, sessionId: 'cse_01A', endedAt: null, exitStatus: null, exitReason: null, sessionSeq: 5,
         // A relaunch is a new run: the earlier launch's token totals are not its.
-        inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreateTokens: null, usageCalls: null, model: null, usageAt: null, checkoutBytes: null, kept: null },
+        inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreateTokens: null, cacheCreate1hTokens: null, usageCalls: null, model: null, usageAt: null, checkoutBytes: null, kept: null },
     });
   });
 
@@ -215,8 +215,12 @@ describe('usage', () => {
 
   it('parses a cumulative summary: whole non-negative counts, an optional call count and model, the box clock within trust', () => {
     expect(parseRunnerEvent(body, now)).toEqual({
-      event: 'usage', orderId: 'ord.1', input: 1200n, output: 340n, cacheRead: 90000n, cacheCreate: 5000n, calls: 14, model: 'claude-opus-5-5', at: new Date('2026-10-09T11:59:00Z'),
+      event: 'usage', orderId: 'ord.1', input: 1200n, output: 340n, cacheRead: 90000n, cacheCreate: 5000n, cacheCreate1h: null, calls: 14, model: 'claude-opus-5-5', at: new Date('2026-10-09T11:59:00Z'),
     });
+    // The 1-hour share (user spend, fix 2): optional, a whole count, never more than the writes.
+    expect(parseRunnerEvent({ ...body, cacheCreate1h: 3000 }, now)).toMatchObject({ cacheCreate1h: 3000n });
+    expect(parseRunnerEvent({ ...body, cacheCreate1h: 9999 }, now)).toMatchObject({ cacheCreate1h: 5000n });
+    expect(parseRunnerEvent({ ...body, cacheCreate1h: -1 }, now)).toHaveProperty('error');
     expect(parseRunnerEvent({ ...body, calls: undefined, model: undefined, at: undefined }, now)).toMatchObject({ calls: null, model: null, at: now });
     // A clock an hour off is replaced by the server's now.
     expect(parseRunnerEvent({ ...body, at: '2026-10-09T10:00:00Z' }, now)).toMatchObject({ at: now });
@@ -235,7 +239,7 @@ describe('usage', () => {
     expect(await recordRunnerUsage('box-a', usage)).toMatchObject({ kind: 'set', ...who });
     expect(prisma.claudeRunnerSession.updateMany).toHaveBeenCalledWith({
       where: { id: 'r1', OR: [{ usageAt: null }, { usageAt: { lt: usage.at } }] },
-      data: { inputTokens: 1200n, outputTokens: 340n, cacheReadTokens: 90000n, cacheCreateTokens: 5000n, usageCalls: 14, model: 'claude-opus-5-5', usageAt: usage.at },
+      data: { inputTokens: 1200n, outputTokens: 340n, cacheReadTokens: 90000n, cacheCreateTokens: 5000n, cacheCreate1hTokens: null, usageCalls: 14, model: 'claude-opus-5-5', usageAt: usage.at },
     });
     vi.mocked(prisma.claudeRunnerSession.updateMany).mockResolvedValue({ count: 0 } as never);
     expect(await recordRunnerUsage('box-a', usage)).toMatchObject({ kind: 'stale' });

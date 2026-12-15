@@ -11,7 +11,7 @@ import { cloudSummary, hostPressureOf, type CloudCounts, type HostPressure } fro
 import { lastBoxUpdateOf, type LastBoxUpdate } from '../boxUpdateReport';
 import { boxUpdateTarget, type BoxUpdateTarget } from '../boxUpdate';
 import { lifecycleViewFor } from '../boxLifecycle';
-import type { Range } from './range';
+import { calendarDay, weekKey, type Range } from './range';
 import { parseStepResults } from '../boxQuarantinePolicy';
 import { quarantineRunning } from '../boxQuarantine';
 
@@ -153,9 +153,11 @@ export async function provisioningStats(range: Range): Promise<ProvisioningStats
   const failures = new Map<string, number>();
   for (const r of rows) if (r.status === 'failed') failures.set(r.provisioningError ?? 'unknown', (failures.get(r.provisioningError ?? 'unknown') ?? 0) + 1);
   const weeks = new Map<string, { launched: number; failed: number; d: number[] }>();
+  if (range.timeZone) {
+    for (const key of range.keys) weeks.set(weekKey(key, 0), { launched: 0, failed: 0, d: [] });
+  }
   for (const r of rows) {
-    const d = new Date(r.createdAt); d.setUTCDate(d.getUTCDate() - d.getUTCDay());
-    const week = d.toISOString().slice(0, 10);
+    const week = weekKey(calendarDay(r.createdAt, range.timeZone), 0);
     const w = weeks.get(week) ?? { launched: 0, failed: 0, d: [] };
     w.launched++; if (r.status === 'failed') w.failed++;
     if (r.readyAt) w.d.push((r.readyAt.getTime() - r.createdAt.getTime()) / 1000);

@@ -37,7 +37,7 @@ vi.mock('../db', () => ({
   },
 }));
 vi.mock('./agentRegistry', () => ({ projectAgentCapabilities: vi.fn(() => []), sendForProject: vi.fn() }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(), numberVariationForContext: vi.fn() }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(), numberVariationForContext: vi.fn() }));
 vi.mock('../slack/app', () => ({ getSlackApp: () => null }));
 
 import { prismaPreviewShareStore, shareTarget } from './previewShares';

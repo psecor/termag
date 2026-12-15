@@ -12,6 +12,11 @@ import { PI_PINNED_LATEST } from '../piUpdatePolicy';
 // A made-up fleet: every name here is invented. No fake timers (they fake Intl, which the night reads).
 const H = 3600_000;
 const NOW = Date.parse('2026-11-02T02:00:00Z'); // 03:00 in Berlin, 21:00 in New York
+// The sweeps here run at NOW, and pumpFleet (runs.ts) reads the clock itself, as
+// it must in production, where the two agree. So Date.now() is NOW here too:
+// on the real clock, a run requested at NOW expired once NOW was 14 days ago
+// (AT_START_EXPIRE_MS), and the queued Docker runs went with it (2026-11-16).
+const pinClock = () => vi.spyOn(Date, 'now').mockReturnValue(NOW);
 const ago = (h: number) => new Date(NOW - h * H);
 
 const runs = new Map<string, Record<string, any>>();
@@ -85,7 +90,7 @@ const ld = vi.hoisted(() => ({
   raw: vi.fn(async (..._a: unknown[]): Promise<unknown> => null),
   modeOf: null as null | ((key: string, boxId: string) => string | undefined),
 }));
-vi.mock('../featureFlags', () => ({
+vi.mock('../featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../featureFlags')>()),
   boolVariation: vi.fn(async () => false),
   jsonVariation: vi.fn(async (key: string, user: unknown, fallback: unknown, box?: { id: string }) => {
     const v = await ld.raw(key, user, fallback, box);
@@ -166,6 +171,7 @@ const rpcs = () => vi.mocked(sendToInstanceAgent).mock.calls.filter(c => c[1] ==
 const byBox = (entries: PassEntry[], component = 'claude') => Object.fromEntries(entries.filter(e => e.component === component).map(e => [e.boxName, e.outcome === 'queued' || e.outcome === 'paced' ? `${e.outcome} ${e.trigger}/${e.restart}` : e.outcome]));
 
 beforeEach(() => {
+  pinClock();
   runs.clear(); states.clear(); boxes.clear(); inventory.clear();
   for (const s of [offline, incapable, autoOff, updateOff, codexAuto, codexUpdate, codexCapable, cursorAuto, cursorUpdate, cursorCapable, devinAuto, devinUpdate, devinCapable, piAuto, piUpdate, piCapable, ghAuto, ghUpdate, ghCapable, awsAuto, awsUpdate, awsCapable, nodeAuto, nodeUpdate, nodeCapable, pythonAuto, pythonUpdate, pythonCapable, dockerAuto, dockerUpdate, dockerCapable]) s.clear();
   codexInventory.clear(); cursorInventory.clear(); devinInventory.clear(); piInventory.clear(); ghInventory.clear(); awsInventory.clear(); nodeInventory.clear(); pythonInventory.clear(); dockerInventory.clear(); conns.clear();
@@ -194,7 +200,7 @@ beforeEach(() => {
   };
   ld.raw.mockImplementation(async () => null);
 });
-afterEach(async () => { stopToolAutoUpdateSweep(); runs.clear(); await pumpFleet(); vi.clearAllMocks(); });
+afterEach(async () => { stopToolAutoUpdateSweep(); runs.clear(); await pumpFleet(); vi.clearAllMocks(); vi.mocked(Date.now).mockRestore(); });
 
 describe('AUTO_UPDATE', () => {
   it('lists every tool, and each reads its own auto through its descriptor (components.test.ts has the mode table)', async () => {

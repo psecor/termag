@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { prisma } from '../db';
 import { getAllStatuses } from './status';
 import { resolveSessionProject } from './sessionResolver';
-import { boolVariation } from './featureFlags';
 import {
   countOwnerWaiting, pushOnWaitingTransition, resetPushWaitingState, shouldPushWaiting, waitingChatMuted,
   PUSH_WAITING_COOLDOWN_MS,
@@ -12,7 +11,6 @@ import type { AgentStatus } from '../types/index';
 
 vi.mock('../db', () => ({ prisma: { project: { findUnique: vi.fn() }, user: { findUnique: vi.fn() } } }));
 vi.mock('./status', () => ({ getAllStatuses: vi.fn(() => new Map()) }));
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
 vi.mock('./sessionResolver', () => ({
   resolveSessionProject: vi.fn(),
   isAmbiguousSession: (v: unknown) => !!v && typeof v === 'object' && (v as { ambiguous?: boolean }).ambiguous === true,
@@ -113,7 +111,7 @@ describe('pushOnWaitingTransition', () => {
       notification: {
         title: 'cx',
         body: 'Needs you · Claude needs your permission to use Bash',
-        navigate: 'https://example.com/termag/m/p/p1',
+        navigate: 'https://example.com/termag/p/p1',
         tag: 'box-a|alice-cx-agent',
         data: { key: 'box-a|alice-cx-agent' },
       },
@@ -124,11 +122,10 @@ describe('pushOnWaitingTransition', () => {
     expect(vi.mocked(resolveSessionProject).mock.calls.map(c => c[0])).not.toContain('bob-cx-agent');
   });
 
-  describe('under chat-phone-home-enabled', () => {
+  describe('where a tap opens', () => {
     const OWNER = { id: 'u1', googleEmail: 'alice@example.com', displayName: 'Alice', unixUsername: 'alice', defaultAgentProvider: 'claude' };
-    async function navigateFor(kind: string, workstream: string, flagOn: boolean): Promise<string> {
+    async function navigateFor(kind: string, workstream: string): Promise<string> {
       resetPushWaitingState();
-      vi.mocked(boolVariation).mockReset().mockResolvedValue(flagOn);
       vi.mocked(resolveSessionProject).mockResolvedValue({ userId: 'u1', instanceId: 'box-a', projectId: 'p1', workstream });
       vi.mocked(prisma.project.findUnique).mockResolvedValue({ name: 'cx', kind, user: OWNER } as never);
       vi.mocked(getAllStatuses).mockReturnValue(new Map());
@@ -138,22 +135,15 @@ describe('pushOnWaitingTransition', () => {
       return JSON.parse(d.transport.mock.calls[0][1] as string).notification.navigate;
     }
 
-    it("opens a chat session's chat, read for the owner", async () => {
-      expect(await navigateFor('normal', 'main', true)).toBe('https://example.com/termag/chat/p/p1');
-      expect(boolVariation).toHaveBeenCalledWith('chat-phone-home-enabled', OWNER, false);
-      expect(await navigateFor('normal', 'feat', true)).toBe('https://example.com/termag/chat/p/p1?ws=feat');
-      expect(await navigateFor('automation', 'run-1', true)).toBe('https://example.com/termag/chat/p/p1?ws=run-1');
+    it("opens a chat session's chat", async () => {
+      expect(await navigateFor('normal', 'main')).toBe('https://example.com/termag/p/p1');
+      expect(await navigateFor('normal', 'feat')).toBe('https://example.com/termag/p/p1?ws=feat');
+      expect(await navigateFor('automation', 'run-1')).toBe('https://example.com/termag/p/p1?ws=run-1');
     });
 
-    it("opens MetaTerm and an automation's main on the phone client, without reading the flag", async () => {
-      expect(await navigateFor('metaterm', 'main', true)).toBe('https://example.com/termag/m/p/p1');
-      expect(await navigateFor('automation', 'main', true)).toBe('https://example.com/termag/m/p/p1');
-      expect(boolVariation).not.toHaveBeenCalled();
-    });
-
-    it('opens the phone conversation with the flag off', async () => {
-      expect(await navigateFor('normal', 'main', false)).toBe('https://example.com/termag/m/p/p1');
-      expect(await navigateFor('automation', 'run-1', false)).toBe('https://example.com/termag/m/p/p1?ws=run-1');
+    it("opens MetaTerm and an automation's main on the phone client", async () => {
+      expect(await navigateFor('metaterm', 'main')).toBe('https://example.com/termag/m/p/p1');
+      expect(await navigateFor('automation', 'main')).toBe('https://example.com/termag/m/p/p1');
     });
   });
 

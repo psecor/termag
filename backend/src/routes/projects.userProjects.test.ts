@@ -48,6 +48,67 @@ describe('GET /api/projects and the project record', () => {
     expect(list.map(p => [p.id, p.role, p.userProjectId])).toEqual([['mine', 'owner', 'up1'], ['theirs', 'collaborator', null]]);
   });
 
+  // a new session whose first message waits on the orchestrator reads as starting in the sidebar, not Not running.
+  it('carries how many messages wait for each session, refused ones aside, and nothing for none', async () => {
+    db.prisma.project.findMany.mockResolvedValueOnce([{
+      ...(await db.prisma.project.findMany())[0],
+      workstreams: [
+        { id: 'w1', name: 'main', _count: { chatTranscripts: 0, chatHeldMessages: 1 } },
+        { id: 'w2', name: 'fix-it', _count: { chatTranscripts: 1, chatHeldMessages: 0 } },
+      ],
+    }] as never);
+    const list = await listProjectsFor('u1');
+    expect(list[0].workstreams.map(w => [w.name, (w as { heldWaiting?: number }).heldWaiting])).toEqual([['main', 1], ['fix-it', undefined]]);
+    expect(db.prisma.project.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      include: expect.objectContaining({ workstreams: expect.objectContaining({ include: expect.objectContaining({
+        _count: { select: { chatTranscripts: true, chatHeldMessages: { where: { error: null } } } },
+      }) }) }),
+    }));
+  });
+
+  it('carries hydrated session icons in workstream views without sending image bytes', async () => {
+    db.prisma.project.findMany.mockResolvedValueOnce([{
+      ...(await db.prisma.project.findMany())[0],
+      workstreams: [
+        { name: 'main', iconChoice: 'emoji', iconEmoji: '🚀', _count: { chatTranscripts: 0 } },
+        { name: 'review', iconChoice: 'image', iconId: 'i1', icon: { mimeType: 'image/png', data: Buffer.from('png') }, _count: { chatTranscripts: 0 } },
+        { name: 'auto', _count: { chatTranscripts: 0 } },
+      ],
+    }] as never);
+    const list = await listProjectsFor('u1');
+    expect(list[0].workstreams.map(w => w.icon)).toEqual([
+      { choice: 'emoji', emoji: '🚀', imageId: null, src: null },
+      { choice: 'image', imageId: 'i1', src: 'data:image/png;base64,cG5n' },
+      { choice: 'auto', imageId: null, src: null },
+    ]);
+    expect(db.prisma.project.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      include: expect.objectContaining({ workstreams: expect.objectContaining({ include: expect.objectContaining({ icon: { select: { mimeType: true, data: true } } }) }) }),
+    }));
+  });
+
+  it('labels asks from missing managed checkouts and leaves ordinary missing parent links alone', async () => {
+    const ask = (name: string, parentProjectId: string) => ({
+      id: name, name, spaceFixedAt: new Date(1), _count: { chatTranscripts: 1 },
+      askThread: { parentProjectId, parentWorkstream: 'run-1' },
+    });
+    const [project] = await db.prisma.project.findMany();
+    db.prisma.project.findMany
+      .mockResolvedValueOnce([{ ...project, workstreams: [
+        ask('ask-first', 'auto-box'), ask('ask-next', 'auto-box'),
+        ask('ask-orphan', 'missing'), ask('ask-local', 'mine'),
+      ] }] as never)
+      .mockResolvedValueOnce([{ id: 'auto-box' }] as never);
+
+    const list = await listProjectsFor('u1');
+    expect(db.prisma.project.findMany).toHaveBeenLastCalledWith({
+      where: { id: { in: ['auto-box', 'missing'] }, userId: 'u1', kind: 'automation-checkout' },
+      select: { id: true },
+    });
+    expect(list[0].workstreams.map(w => [w.name, w.automationAsk])).toEqual([
+      ['ask-first', true], ['ask-next', true], ['ask-orphan', undefined], ['ask-local', undefined],
+    ]);
+  });
+
   it('with the flag off, reads nothing of the record and says null', async () => {
     const list = await listProjectsFor('u1');
     expect(up.ensureUserProjects).not.toHaveBeenCalled();

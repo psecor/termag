@@ -1,0 +1,207 @@
+{
+  "kpis": {
+    "running": 4,
+    "runningCaption": "1 suspended",
+    "waiting": 1,
+    "waitingCaption": "1 question",
+    "waitingTone": "warning",
+    "incidents": 1,
+    "incidentsCaption": "in 1 instance",
+    "incidentsTone": "danger",
+    "done": 1,
+    "doneCaption": "in the last 7 days"
+  },
+  "board": {
+    "lanes": [
+      {
+        "id": "p1.log",
+        "title": "Log it",
+        "rows": [
+          {
+            "id": "11111111-aaaa",
+            "instance": "report-1 · 11111111",
+            "since": "Dec 8, 14:31"
+          }
+        ],
+        "summary": "1 instance"
+      },
+      {
+        "id": "p1.wait",
+        "title": "Waiting (timer)",
+        "rows": [
+          {
+            "id": "22222222-bbbb",
+            "instance": "22222222",
+            "since": "Dec 8, 14:42"
+          },
+          {
+            "id": "33333333-cccc",
+            "instance": "33333333",
+            "since": "Dec 8, 14:51"
+          }
+        ],
+        "summary": "2 instances"
+      },
+      {
+        "id": "p1.check",
+        "title": "Check: done?",
+        "rows": [
+          {
+            "id": "44444444-dddd",
+            "instance": "44444444",
+            "since": "Dec 8, 14:25"
+          }
+        ],
+        "summary": "1 instance"
+      },
+      {
+        "id": "done",
+        "title": "Done",
+        "rows": [
+          {
+            "id": "55555555-eeee",
+            "instance": "55555555",
+            "since": "Dec 8, 14:10"
+          }
+        ],
+        "summary": "1 instance"
+      }
+    ],
+    "summary": "3 steps"
+  },
+  "attention": {
+    "rows": [
+      {
+        "id": "incident-i1",
+        "kind": "needs a person",
+        "process": "procs:demo",
+        "instance": "report-1 · 11111111",
+        "step": "Log it",
+        "detail": "Which repo should this go to?",
+        "since": "Dec 8, 14:35 UTC"
+      },
+      {
+        "id": "incident-i2",
+        "kind": "incident",
+        "process": "procs:demo",
+        "instance": "44444444",
+        "step": "Check: done?",
+        "detail": "GitHub answered 502",
+        "since": "Dec 8, 14:28 UTC"
+      }
+    ],
+    "count": 2,
+    "summary": "2 items"
+  },
+  "timeline": {
+    "events": [
+      {
+        "id": "r6",
+        "time": "Dec 8, 14:42 UTC",
+        "detail": "22222222",
+        "title": "Log it: done",
+        "tone": "success"
+      },
+      {
+        "id": "incident-i1",
+        "time": "Dec 8, 14:35 UTC",
+        "title": "Asked a person at Log it: Which repo should this go to?",
+        "detail": "report-1 · 11111111",
+        "tone": "warning"
+      },
+      {
+        "id": "incident-i2",
+        "time": "Dec 8, 14:28 UTC",
+        "title": "Incident at Check: done?: GitHub answered 502",
+        "detail": "44444444",
+        "tone": "danger"
+      },
+      {
+        "id": "r5",
+        "time": "Dec 8, 14:10 UTC",
+        "detail": "55555555",
+        "title": "Ended: Done",
+        "tone": "success"
+      },
+      {
+        "id": "r4",
+        "time": "Dec 8, 14:10 UTC",
+        "detail": "55555555",
+        "title": "Check: done?: done",
+        "tone": "success"
+      },
+      {
+        "id": "r3",
+        "time": "Dec 8, 14:03 UTC",
+        "detail": "55555555",
+        "title": "Timer fired: Waiting (timer)",
+        "tone": "info"
+      },
+      {
+        "id": "r2",
+        "time": "Dec 8, 14:01 UTC",
+        "detail": "55555555",
+        "title": "Log it: done",
+        "tone": "success"
+      },
+      {
+        "id": "r1",
+        "time": "Dec 8, 14:00 UTC",
+        "detail": "55555555",
+        "title": "Started",
+        "tone": "info"
+      }
+    ],
+    "count": 8
+  },
+  "instances": {
+    "rows": [
+      {
+        "id": "33333333-cccc",
+        "process": "procs:demo",
+        "instance": "33333333",
+        "version": "v1",
+        "status": "suspended",
+        "step": "Waiting (timer)",
+        "started": "Dec 8, 14:50 UTC"
+      },
+      {
+        "id": "22222222-bbbb",
+        "process": "procs:demo",
+        "instance": "22222222",
+        "version": "v1",
+        "status": "running",
+        "step": "Waiting (timer)",
+        "started": "Dec 8, 14:40 UTC"
+      },
+      {
+        "id": "11111111-aaaa",
+        "process": "procs:demo",
+        "instance": "report-1 · 11111111",
+        "version": "v1",
+        "status": "waiting",
+        "step": "Log it",
+        "started": "Dec 8, 14:30 UTC"
+      },
+      {
+        "id": "44444444-dddd",
+        "process": "procs:demo",
+        "instance": "44444444",
+        "version": "v1",
+        "status": "failed",
+        "step": "Check: done?",
+        "started": "Dec 8, 14:20 UTC"
+      },
+      {
+        "id": "55555555-eeee",
+        "process": "procs:demo",
+        "instance": "55555555",
+        "version": "v1",
+        "status": "done",
+        "step": "Done",
+        "started": "Dec 8, 14:00 UTC"
+      }
+    ],
+    "summary": "5 instances"
+  }
+}

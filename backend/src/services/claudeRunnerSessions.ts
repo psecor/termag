@@ -129,6 +129,8 @@ export interface RunnerUsage {
   output: bigint;
   cacheRead: bigint;
   cacheCreate: bigint;
+  /** The 1-hour-TTL part of cacheCreate (user spend, fix 2), never more than it; null from a poster that did not split. */
+  cacheCreate1h?: bigint | null;
   /** API responses counted after dedupe; null from a poster that did not count. */
   calls: number | null;
   /** The model most of the responses came from; a short token, or null. */
@@ -153,7 +155,7 @@ const CLIENT_PLATFORM = /^[a-z][a-z0-9_-]{0,39}$/;
 // duration can neither go negative nor balloon on a wrong clock.
 const CLOCK_TRUST_MS = 10 * 60 * 1000;
 /** The columns a relaunch clears: the earlier launch's token totals, checkout size and kept flag are not this run's. */
-export const USAGE_RESET = { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreateTokens: null, usageCalls: null, model: null, usageAt: null, checkoutBytes: null, kept: null } as const;
+export const USAGE_RESET = { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreateTokens: null, cacheCreate1hTokens: null, usageCalls: null, model: null, usageAt: null, checkoutBytes: null, kept: null } as const;
 // A model id as Claude Code writes it (claude-opus-5-5, us.anthropic.claude-...).
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
 // Token counts are whole and non-negative; a transcript summed by jq is a JSON number.
@@ -238,6 +240,12 @@ export function parseRunnerEvent(body: unknown, now: Date = new Date()): RunnerE
         if (typeof b.calls !== 'number' || !Number.isInteger(b.calls) || b.calls < 0) return { error: 'calls must be a non-negative integer' };
         calls = b.calls;
       }
+      let cacheCreate1h: bigint | null = null;
+      if (b.cacheCreate1h !== undefined && b.cacheCreate1h !== null) {
+        const hour = tokenCount(b.cacheCreate1h);
+        if (hour === null) return { error: 'cacheCreate1h must be a non-negative integer' };
+        cacheCreate1h = hour > cacheCreate ? cacheCreate : hour;
+      }
       let model: string | null = null;
       if (b.model !== undefined && b.model !== null && b.model !== '') {
         if (typeof b.model !== 'string' || !MODEL.test(b.model)) return { error: 'model must be a short model id' };
@@ -249,7 +257,7 @@ export function parseRunnerEvent(body: unknown, now: Date = new Date()): RunnerE
         if (Number.isNaN(t)) return { error: 'at must be an ISO-8601 timestamp' };
         if (Math.abs(t - now.getTime()) <= CLOCK_TRUST_MS) at = new Date(t);
       }
-      return { event: 'usage', orderId, input, output, cacheRead, cacheCreate, calls, model, at };
+      return { event: 'usage', orderId, input, output, cacheRead, cacheCreate, cacheCreate1h, calls, model, at };
     }
     default:
       return { error: "event must be 'ended', 'started', 'title' or 'usage'" };
@@ -390,7 +398,7 @@ export async function recordRunnerUsage(instanceId: string, usage: RunnerUsage):
     where: { id: row.id, OR: [{ usageAt: null }, { usageAt: { lt: usage.at } }] },
     data: {
       inputTokens: usage.input, outputTokens: usage.output, cacheReadTokens: usage.cacheRead, cacheCreateTokens: usage.cacheCreate,
-      usageCalls: usage.calls, model: usage.model, usageAt: usage.at,
+      cacheCreate1hTokens: usage.cacheCreate1h ?? null, usageCalls: usage.calls, model: usage.model, usageAt: usage.at,
     },
   });
   return { kind: set.count > 0 ? 'set' : 'stale', ...identity(row) };

@@ -39,6 +39,7 @@ import { mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { findSecrets, findSecretsInText } from './secretPatterns';
+import { rateLimitPause } from './githubGate';
 import { WORKFLOW_SCOPE_HINT, workflowScopeRefusal } from './workflowScope';
 import { MAX_ASK_PRS, askBranch, askPrKeyOfRef, capDescription, commitDescription, replaceMarkedBody, splitDescription } from './agentMessages';
 
@@ -520,26 +521,57 @@ export function targetPrRefusal(
 }
 
 /** The PR a thread may publish to, read from GitHub with the asker's token, or why not. */
+/**
+ * What a lookup that got no answer says: `status` is GitHub's, or 0 when it
+ * could not be reached, and `limited` marks a rate limit, which the caller
+ * must treat as retryable rather than as a refusal (rateLimitPause).
+ */
+export interface TargetLookupFailed { failed: string; status: number; limited: boolean }
+
 export async function resolveTargetPr(
   cfg: PublishConfig, input: { repo: string; token: string; number: number; askerUnix: string },
-): Promise<TargetPr | { refused: string } | { failed: string }> {
+): Promise<TargetPr | { refused: string } | TargetLookupFailed> {
   const api = githubApi(cfg, input.token);
   try {
     const r = await api('GET', `/repos/${input.repo}/pulls/${input.number}`);
     if (r.status === 404) return { refused: `PR #${input.number} is not a pull request in ${input.repo}` };
-    if (r.status !== 200 || !r.data) return { failed: `could not read PR #${input.number} on GitHub (GET answered ${r.status})` };
+    if (r.status !== 200 || !r.data) {
+      return { failed: `could not read PR #${input.number} on GitHub (GET answered ${r.status})`, status: r.status, limited: throttled(r) };
+    }
     const head = String((r.data.head as Record<string, unknown> | undefined)?.ref ?? '');
     let login: string | null = null;
     if (!head.startsWith(askBranch(input.askerUnix, ''))) {
       const me = await api('GET', '/user');
-      if (me.status !== 200) return { failed: `could not read the asker's GitHub login (GET /user answered ${me.status})` };
+      if (me.status !== 200) {
+        return { failed: `could not read the asker's GitHub login (GET /user answered ${me.status})`, status: me.status, limited: throttled(me) };
+      }
       login = typeof me.data?.login === 'string' ? me.data.login : null;
     }
     const checked = targetPrRefusal(r.data, { repo: input.repo, number: input.number, askerUnix: input.askerUnix, askerLogin: login });
     if ('refused' in checked) return checked;
     return checked.target;
   } catch (err) {
-    return { failed: `could not read PR #${input.number} on GitHub: ${(err as Error).message}` };
+    return { failed: `could not read PR #${input.number} on GitHub: ${(err as Error).message}`, status: 0, limited: false };
+  }
+}
+
+/**
+ * Whether the token can edit this PR: an empty PATCH, which changes no field.
+ * A fine-grained token may grant PR reads without writes, and nothing else
+ * reveals that, so a successful read is not proof of write access. 'refused'
+ * when GitHub denies the write (401, 403 that is not a limit, 404), 'failed'
+ * when GitHub could not say or throttled the call: a rate limit is retryable,
+ * not a refusal.
+ */
+export async function prWriteCheck(cfg: PublishConfig, input: { token: string; repo: string; number: number }): Promise<'ok' | 'refused' | 'failed'> {
+  const api = githubApi(cfg, input.token);
+  try {
+    const r = await api('PATCH', `/repos/${input.repo}/pulls/${input.number}`, {});
+    if (r.status === 200) return 'ok';
+    const refused = r.status === 401 || r.status === 404 || (r.status === 403 && !throttled(r));
+    return refused ? 'refused' : 'failed';
+  } catch {
+    return 'failed';
   }
 }
 
@@ -637,7 +669,7 @@ async function prFiles(cfg: PublishConfig, repo: string, token: string, number: 
   }
 }
 
-/** A GitHub REST call with the asker's token: its status and JSON body (null when there is none). */
+/** A GitHub REST call with the asker's token: its status, JSON body (null when there is none) and the headers rateLimitPause reads. */
 function githubApi(cfg: PublishConfig, token: string) {
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -652,8 +684,17 @@ function githubApi(cfg: PublishConfig, token: string) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await res.json().catch(() => null) as Record<string, unknown> | null;
-    return { status: res.status, data };
+    const message = typeof data?.message === 'string' ? data.message : '';
+    return { status: res.status, data, headers: res.headers, message };
   };
+}
+
+/**
+ * Whether GitHub's answer is a rate limit (retryable), not a refusal of the
+ * credential: a 403 that says it is a limit, or any 429 (rateLimitPause).
+ */
+function throttled(r: { status: number; headers: Pick<Headers, 'get'>; message: string }): boolean {
+  return rateLimitPause(r.status, r.headers, r.message) !== null;
 }
 
 /** A branch's base branch on GitHub, and whether a commit is on it. Both throw when GitHub can't say. */

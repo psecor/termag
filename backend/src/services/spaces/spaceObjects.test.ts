@@ -304,3 +304,30 @@ describe('read', () => {
     await expect(s3SpaceObjects(resources, { s3: { send } as unknown as S3Client }).read('sp/a.html', 100)).rejects.toThrow('denied');
   });
 });
+
+describe('putObject', () => {
+  it('writes the body with the KMS key and the condition, and answers the new ETag and version', async () => {
+    const send = vi.fn(async (cmd: { constructor: { name: string } }) => {
+      expect(cmd.constructor.name).toBe('PutObjectCommand');
+      return { ETag: '"abc"', VersionId: 'v9' };
+    });
+    const objs = s3SpaceObjects(resources, { s3: { send } as unknown as S3Client });
+    const body = Buffer.from('{"v":1}');
+    expect(await objs.putObject('sp/d.ui.json', body, 'application/json', { ifMatch: '"old"' })).toEqual({ etag: '"abc"', versionId: 'v9' });
+    await objs.putObject('sp/n.ui.json', body, 'application/json', { ifNoneMatch: '*' });
+    await objs.putObject('sp/u.ui.json', body, 'application/json');
+    const sse = { ServerSideEncryption: 'aws:kms', SSEKMSKeyId: resources.kmsKeyId, BucketKeyEnabled: true };
+    const base = { Bucket: resources.bucket, Body: body, ContentLength: 7, ContentType: 'application/json', ...sse };
+    expect(send.mock.calls.map(c => (c[0] as unknown as { input: unknown }).input)).toEqual([
+      { ...base, Key: 'sp/d.ui.json', IfMatch: '"old"' },
+      { ...base, Key: 'sp/n.ui.json', IfNoneMatch: '*' },
+      { ...base, Key: 'sp/u.ui.json' },
+    ]);
+  });
+
+  it("passes S3's 412 through, for the writer to answer as changed", async () => {
+    const send = vi.fn(async () => { throw Object.assign(new Error('PreconditionFailed'), { name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } }); });
+    await expect(s3SpaceObjects(resources, { s3: { send } as unknown as S3Client }).putObject('sp/a', Buffer.from('x'), 'text/plain', { ifMatch: '"x"' }))
+      .rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
+  });
+});

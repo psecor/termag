@@ -3,7 +3,7 @@
  * its size, and the line the first turn on a new box reads.
  */
 import { describe, expect, it } from 'vitest';
-import { describeGitState, gitStateFrom, GIT_STATE_MAX_BYTES, parseGitState } from './chatGitState';
+import { CHECKOUT_ENTRY_MAX_BYTES, checkoutFrom, checkoutKey, checkoutOf, describeGitState, gitStateFrom, GIT_STATE_MAX_BYTES, parseGitState } from './chatGitState';
 
 const SHA = 'abc1234def5678901234567890abcdef12345678';
 const AT = new Date('2026-10-27T12:00:00Z');
@@ -64,5 +64,53 @@ describe('describeGitState', () => {
 
   it('says when nothing was recorded', () => {
     expect(describeGitState(null)).toBe('No git state was recorded on the old box.');
+  });
+});
+
+describe('checkoutFrom', () => {
+  it('keeps a branch, or a detached HEAD with what it is counted against', () => {
+    expect(checkoutFrom({ branch: 'feat', head: SHA, baseBranch: 'main', aheadOfBase: 2, origin: ORIGIN_WITH_CREDENTIALS }, null))
+      .toEqual({ repo: null, branch: 'feat', head: SHA, base: 'main', aheadOfBase: 2 });
+    expect(checkoutFrom({ branch: null, head: SHA, baseBranch: 'main', aheadOfBase: 0 }, 'termag-desktop'))
+      .toEqual({ repo: 'termag-desktop', branch: null, head: SHA, base: 'main', aheadOfBase: 0 });
+  });
+
+  it('is null for no checkout, and drops a repository name ProjectRepo would not take', () => {
+    expect(checkoutFrom({ branch: null, head: null }, 'r')).toBeNull();
+    expect(checkoutFrom({ branch: 'x', head: SHA }, '../etc')?.repo).toBeNull();
+    expect(checkoutFrom({ branch: 'bad\nname', head: SHA }, null)?.branch).toBeNull();
+  });
+
+  it('stays under its cap with the longest names it takes, keeping the branch', () => {
+    const long = 'b'.repeat(200);
+    const c = checkoutFrom({ branch: long, head: SHA, baseBranch: long, aheadOfBase: 1 }, 'r'.repeat(100))!;
+    expect(Buffer.byteLength(JSON.stringify(c))).toBeLessThanOrEqual(CHECKOUT_ENTRY_MAX_BYTES);
+    expect(c).toMatchObject({ branch: long, base: null, aheadOfBase: null });
+  });
+});
+
+describe('checkoutOf / checkoutKey', () => {
+  const at = AT.toISOString();
+  it('reads a stored checkout back, re-checked, and nothing from an older record', () => {
+    const checkout = [{ repo: 'termag', branch: null, head: SHA, base: 'main', aheadOfBase: 0 }, { repo: 'x', branch: 'a\nb', head: null }];
+    expect(checkoutOf({ at, checkout })).toEqual([checkout[0]]);
+    expect(checkoutOf({ at, branch: 'feat' })).toBeNull();
+    expect(checkoutOf(null)).toBeNull();
+  });
+
+  it('changes with anything the line or its tip shows: the branch, the commit, the default branch, being on it', () => {
+    const on = (branch: string | null, head: string, base = 'main', aheadOfBase = 0) => [{ repo: null, branch, head, base, aheadOfBase }];
+    const key = checkoutKey(on(null, SHA));
+    for (const other of [on('feat', SHA), on(null, 'f'.repeat(40)), on(null, SHA, 'trunk'), on(null, SHA, 'main', 2)]) expect(checkoutKey(other)).not.toBe(key);
+    // A count that still says "off the default branch" is not shown.
+    expect(checkoutKey(on(null, SHA, 'main', 2))).toBe(checkoutKey(on(null, SHA, 'main', 3)));
+    expect(checkoutKey(null)).toBe(checkoutKey([]));
+  });
+});
+
+describe('describeGitState of a multi-repo record', () => {
+  it('says what it said before multi-repo checkouts were recorded', () => {
+    const s = { ...gitStateFrom({}, null, AT), checkout: [{ repo: 'termag', branch: 'f', head: SHA, base: 'main', aheadOfBase: 1 }] };
+    expect(describeGitState(s)).toBe('No git state was recorded on the old box.');
   });
 });

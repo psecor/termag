@@ -88,6 +88,9 @@ function pickHeaders(headers: { get(name: string): string | null }): Record<stri
 export class GithubApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
+    // The subclass's name (GithubTimeoutError, GithubUnreachableError…), which is all a
+    // recorded exception keeps besides the status (services/tracing/scrub.ts describeError).
+    this.name = new.target.name;
   }
 }
 

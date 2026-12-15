@@ -10,10 +10,10 @@ const prisma = vi.hoisted(() => ({
   spaceSlack: { findMany: vi.fn().mockResolvedValue([]) },
 }));
 vi.mock('../db', () => ({ prisma }));
-vi.mock('./agentRegistry', () => ({ isInstanceAgentConnected: () => true }));
+vi.mock('./agentRegistry', () => ({ isInstanceAgentConnected: () => true, instanceAgentTransport: () => null }));
 vi.mock('./status', () => ({ getAllStatuses: () => new Map() }));
 // Every flag reads its fallback.
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   boolVariation: async (_key: string, _user: unknown, fallback: boolean) => fallback,
   numberVariation: async (_key: string, _user: unknown, fallback: number) => fallback,
 }));

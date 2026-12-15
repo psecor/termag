@@ -2,11 +2,10 @@
 // and for a viewer alone, as the pickers and the routes that record a choice
 // read them.
 import { prisma } from '../db';
-import { jsonVariation } from './featureFlags';
-import type { FlagUser } from './featureFlags';
-import { FIREWORKS_MODELS_FLAG, getFireworksGatewayConfig, parseFireworksModels, type FireworksModels } from './fireworksGateway';
+import { boolVariation, jsonVariation, type FlagUser } from './featureFlags';
+import { FIREWORKS_MODELS_FLAG, FIREWORKS_TOOL_SEARCH_FLAG, getFireworksGatewayConfig, parseFireworksModels, type FireworksModels } from './fireworksGateway';
 
-const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } as const;
+const LD_USER_SELECT = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } as const;
 
 async function boxContext(userId: string, instanceId: string) {
   const [user, instance] = await Promise.all([
@@ -21,6 +20,18 @@ export async function fireworksModelsForBox(userId: string, instanceId: string):
   const ctx = await boxContext(userId, instanceId);
   if (!ctx) return null;
   return parseFireworksModels(await jsonVariation(FIREWORKS_MODELS_FLAG, ctx.user, null, ctx.instance));
+}
+
+/**
+ * fireworks-tool-search-enabled for the owner and box: whether a Claude Code
+ * launch on Fireworks keeps Claude Code's experimental betas on, so MCP tool
+ * schemas are deferred (tool search).
+ * False when the box or owner is gone, and a failed read is the fallback.
+ */
+export async function fireworksToolSearchForBox(userId: string, instanceId: string): Promise<boolean> {
+  const ctx = await boxContext(userId, instanceId);
+  if (!ctx) return false;
+  return boolVariation(FIREWORKS_TOOL_SEARCH_FLAG, ctx.user, false, ctx.instance);
 }
 
 /** fireworks-models for a viewer: the models they may pick, or null (none). */

@@ -28,9 +28,14 @@ const MAX_TEMPLATE = 4096;
 const MAX_SECRET = 8192;
 const MAX_UPSTREAM = 2048;
 // Envoy refuses a request whose headers pass 60 KiB in all; the box's own
-// headers and the x-termag-* ones share that budget.
+// headers and the x-termag-* ones share that budget. The rendered headers
+// also travel as the broker check's allow (services/mcpAuthz.ts), through the
+// checks ALB, which refuses a response whose headers pass 32 KiB in all, and
+// nginx's :3041 (deploy/nginx/termag-checks.conf). 24 KiB leaves room for the
+// allow's x-termag-mcp-h- prefixes, its upstream (up to 2 KiB), relink
+// message and routing headers.
 const MAX_RENDERED_HEADER = 8192;
-const MAX_RENDERED_HEADERS = 32768;
+const MAX_RENDERED_HEADERS = 24576;
 const PLACEHOLDER = /\{\{\s*secret\.([A-Za-z0-9_-]{1,40})\s*\}\}/g;
 
 // Headers a connector may not set: the broker's own, hop-by-hop ones, and
@@ -372,12 +377,29 @@ export function applySecretsPatch(current: Secrets, patch: Record<string, string
  * value), or when the filled-in headers are longer than Envoy takes.
  */
 export function renderHeaders(templates: HeaderTemplates, secrets: Secrets): Record<string, string> {
+  return render(templates, secrets, false);
+}
+
+/**
+ * The save-time half of renderHeaders: throws only when the headers, filled
+ * in with the secrets set so far, are already too long, so a connector the
+ * broker would refuse on every request is refused when it is saved instead.
+ * A secret not set yet counts as empty: a draft may still be saved.
+ */
+export function assertRenderedFits(templates: HeaderTemplates, secrets: Secrets): void {
+  render(templates, secrets, true);
+}
+
+function render(templates: HeaderTemplates, secrets: Secrets, allowMissing: boolean): Record<string, string> {
   const out: Record<string, string> = {};
   let total = 0;
   for (const [name, template] of Object.entries(templates)) {
     out[name] = template.replace(PLACEHOLDER, (_, secret: string) => {
       const value = secrets[secret];
-      if (typeof value !== 'string' || value === '') throw new McpConnectorError(`secret "${secret}" is not set`);
+      if (typeof value !== 'string' || value === '') {
+        if (allowMissing) return '';
+        throw new McpConnectorError(`secret "${secret}" is not set`);
+      }
       return value;
     });
     if (out[name].length > MAX_RENDERED_HEADER) {

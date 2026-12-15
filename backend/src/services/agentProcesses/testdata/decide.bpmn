@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The instance page's Why card's test and demo definition, with no BPMNDI: a step sets a severity, and a gateway sends a critical or high one to be fixed now and the rest to the weekly batch; the expedite flow's documentation says so in words. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_decide" targetNamespace="https://termag/processes/decide">
+  <bpmn:process id="decide" name="Decide demo" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" name="Alert" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="classify" />
+    <bpmn:serviceTask id="classify" name="Read severity" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="severity read: high" />
+      </operaton:properties>
+      <operaton:inputOutput><operaton:outputParameter name="severity">high</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="classify" targetRef="gw_urgent" />
+    <bpmn:exclusiveGateway id="gw_urgent" name="Urgent?" default="later" />
+    <bpmn:sequenceFlow id="expedite" name="expedite" sourceRef="gw_urgent" targetRef="fix">
+      <bpmn:documentation>Critical or high counts as urgent.</bpmn:documentation>
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${severity == 'critical' || severity == 'high'}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="later" name="weekly batch" sourceRef="gw_urgent" targetRef="batch" />
+    <bpmn:serviceTask id="fix" name="Fix now" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="fixing now" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:serviceTask id="batch" name="Add to the weekly batch" operaton:type="external" operaton:topic="op.log">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="message" value="added to the weekly batch" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="fix" targetRef="join" />
+    <bpmn:sequenceFlow id="f4" sourceRef="batch" targetRef="join" />
+    <bpmn:exclusiveGateway id="join" />
+    <bpmn:sequenceFlow id="f5" sourceRef="join" targetRef="end" />
+    <bpmn:endEvent id="end" name="Done" />
+  </bpmn:process>
+</bpmn:definitions>

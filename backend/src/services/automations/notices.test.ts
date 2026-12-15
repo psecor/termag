@@ -15,6 +15,7 @@ const prisma = vi.hoisted(() => {
 vi.mock('../../db', () => ({ prisma }));
 vi.mock('../../slack/app', () => ({ getSlackApp: () => null }));
 
+import { onRunFinished } from './runFinished';
 import { deliverDueNotices, deliverNotice, enqueueNotices, finishRunWithEvent, noticeSweepInFlight, startNoticeSweep, slackOutcome, dmChannelOf, ownedChannelOf, MAX_NOTICE_ATTEMPTS, nextAttemptAfter, SWEEP_BUDGET_MS, SWEEP_CONCURRENCY, type NoticeDeps } from './notices';
 
 const now = new Date('2026-11-09T10:00:00Z');
@@ -77,6 +78,17 @@ describe('finishRunWithEvent', () => {
     await finishRunWithEvent({ id: 'r1', automationId: 'a1' }, { state: 'pending' }, { state: 'skipped', reason: 'missed' });
     expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(prisma.automationNotice.createMany).not.toHaveBeenCalled();
+  });
+
+  it('every end tells the webhook dispatcher, blocked and needs_input included; a row that stays live does not', async () => {
+    const heard: string[] = [];
+    onRunFinished(id => heard.push(id));
+    prisma.automationRun.updateMany.mockResolvedValue({ count: 1 });
+    for (const state of ['done', 'blocked', 'needs_input', 'failed', 'skipped']) {
+      await finishRunWithEvent({ id: 'r1', automationId: `a-${state}` }, { state: 'running' }, { state });
+    }
+    await finishRunWithEvent({ id: 'r1', automationId: 'a-running' }, { state: 'pending' }, { state: 'running' });
+    expect(heard).toEqual(['a-done', 'a-blocked', 'a-needs_input', 'a-failed', 'a-skipped']);
   });
 
   it('no event when the row had moved on, and a failed event insert never undoes the finish: it is written on its own', async () => {

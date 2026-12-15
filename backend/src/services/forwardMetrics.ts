@@ -6,8 +6,10 @@
  *
  * Attributes are ids, enums, counts and durations: the user is
  * `context.contextKeys.user` (the user id), the box `termag.box`, the box port
- * `termag.forward.port`, a refusal or close code `termag.forward.code`. Never
- * a byte of what the forward carries.
+ * `termag.forward.port`, a refusal or close code `termag.forward.code`, and
+ * for the sync's git transport (no port) `termag.forward.target`,
+ * `git:upload-pack` or `git:receive-pack`. Never a byte of what the forward
+ * carries.
  */
 import { metrics, type Attributes, type Counter, type Histogram, type Meter } from '@opentelemetry/api';
 
@@ -17,6 +19,7 @@ const BOX = 'termag.box';
 const PORT = 'termag.forward.port';
 const CODE = 'termag.forward.code';
 const PROTOCOL = 'termag.forward.protocol';
+const TARGET = 'termag.forward.target';
 
 interface Instruments {
   opens: Counter;
@@ -63,25 +66,33 @@ export interface ForwardRefusal {
   /** Null before the bearer was judged. */
   userId: string | null;
   boxId: string;
-  /** Null for the probe, or a port that didn't parse. */
+  /** Null for the probe, a port that didn't parse, or a git target. */
   port: number | null;
   status: number;
   code: string;
   probe?: boolean;
+  /** A target that isn't a port: `git:upload-pack`, `git:receive-pack`. */
+  target?: string;
 }
+
+/** The log line's `port=…`, or `target=…` for a target that isn't a port. */
+const where = (r: { port: number | null; target?: string }): string => (r.target ? `target=${r.target}` : `port=${field(r.port)}`);
 
 /** A forward or probe refused before the upgrade. Never throws. */
 export function recordForwardRefusal(r: ForwardRefusal): void {
   try {
-    console.log(`[FORWARD] refused${r.probe ? ' probe' : ''} user=${field(r.userId)} box=${field(r.boxId)} port=${field(r.port)} status=${r.status} code=${r.code}`);
-    inst().refusals.add(1, compact({ [USER]: r.userId ?? undefined, [BOX]: r.boxId, [PORT]: r.port ?? undefined, [CODE]: r.code, 'termag.forward.probe': r.probe ? 'true' : 'false' }));
+    console.log(`[FORWARD] refused${r.probe ? ' probe' : ''} user=${field(r.userId)} box=${field(r.boxId)} ${where(r)} status=${r.status} code=${r.code}`);
+    inst().refusals.add(1, compact({ [USER]: r.userId ?? undefined, [BOX]: r.boxId, [PORT]: r.port ?? undefined, [TARGET]: r.target, [CODE]: r.code, 'termag.forward.probe': r.probe ? 'true' : 'false' }));
   } catch { /* telemetry never breaks the relay */ }
 }
 
 export interface ForwardOpen {
   userId: string;
   boxId: string;
-  port: number;
+  /** Null for a target that isn't a port (`target`). */
+  port: number | null;
+  /** A target that isn't a port: `git:upload-pack`, `git:receive-pack`. */
+  target?: string;
   setupMs: number;
   /** The subprotocol: `v1` opens are what keeps v1 alive. */
   protocol: 'v1' | 'v2';
@@ -90,11 +101,11 @@ export interface ForwardOpen {
 /** A forward upgraded with its box end in place. Never throws. */
 export function recordForwardOpen(o: ForwardOpen): void {
   try {
-    console.log(`[FORWARD] open user=${o.userId} box=${o.boxId} port=${o.port} protocol=${o.protocol} setupMs=${Math.round(o.setupMs)}`);
+    console.log(`[FORWARD] open user=${o.userId} box=${o.boxId} ${where(o)} protocol=${o.protocol} setupMs=${Math.round(o.setupMs)}`);
     const i = inst();
-    const who = compact({ [USER]: o.userId, [BOX]: o.boxId, [PORT]: o.port });
+    const who = compact({ [USER]: o.userId, [BOX]: o.boxId, [PORT]: o.port ?? undefined, [TARGET]: o.target });
     i.opens.add(1, compact({ ...who, [PROTOCOL]: o.protocol }));
-    i.setup.record(o.setupMs / 1000, compact({ [PORT]: o.port }));
+    i.setup.record(o.setupMs / 1000, compact({ [PORT]: o.port ?? undefined, [TARGET]: o.target }));
   } catch { /* telemetry never breaks the relay */ }
 }
 
@@ -111,9 +122,9 @@ export interface ForwardClose extends ForwardOpen {
 /** A forward closed, both legs. Never throws. */
 export function recordForwardClose(c: ForwardClose): void {
   try {
-    console.log(`[FORWARD] close user=${c.userId} box=${c.boxId} port=${c.port} bytesIn=${c.bytesIn} bytesOut=${c.bytesOut} durationMs=${Math.round(c.durationMs)} code=${c.code}`);
+    console.log(`[FORWARD] close user=${c.userId} box=${c.boxId} ${where(c)} bytesIn=${c.bytesIn} bytesOut=${c.bytesOut} durationMs=${Math.round(c.durationMs)} code=${c.code}`);
     const i = inst();
-    const who = compact({ [USER]: c.userId, [BOX]: c.boxId, [PORT]: c.port });
+    const who = compact({ [USER]: c.userId, [BOX]: c.boxId, [PORT]: c.port ?? undefined, [TARGET]: c.target });
     i.closes.add(1, compact({ ...who, [CODE]: String(c.code) }));
     if (c.bytesIn > 0) i.bytes.add(c.bytesIn, compact({ ...who, 'termag.forward.direction': 'up' }));
     if (c.bytesOut > 0) i.bytes.add(c.bytesOut, compact({ ...who, 'termag.forward.direction': 'down' }));

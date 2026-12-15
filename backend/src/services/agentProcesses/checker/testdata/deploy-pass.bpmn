@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Passes, and deploys: the shapes the deploy rule allows. A step with one outcome flows straight on; one with two goes through its outcome gateway; a gateway with one unconditional flow; a race of two messages and a deadline; a wait whose boundary catches another message; mappings on a throw event, a catch event, a task and (input only) an end event.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 200, deployed (1 process definition). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_pass" targetNamespace="https://termag/processes/deploy_pass">
+  <bpmn:message id="msg" name="retry_requested" />
+  <bpmn:message id="msg_cancel" name="cancelled" />
+  <bpmn:process id="deploy_pass" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="build" />
+    <bpmn:serviceTask id="build" name="Agent: builder" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="done" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="build" targetRef="review" />
+    <bpmn:serviceTask id="review" name="Agent: builder, reviewing" operaton:type="external" operaton:topic="agent.builder">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outcomes" value="approved,changes" />
+      </operaton:properties></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw_review" name="outcome?" />
+    <bpmn:sequenceFlow id="f3" sourceRef="review" targetRef="gw_review" />
+    <bpmn:sequenceFlow id="f4" sourceRef="gw_review" targetRef="note">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'approved'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f5" sourceRef="gw_review" targetRef="pass">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'changes'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:exclusiveGateway id="pass" />
+    <bpmn:sequenceFlow id="f6" sourceRef="pass" targetRef="note" />
+    <bpmn:intermediateThrowEvent id="note"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="f7" sourceRef="note" targetRef="race" />
+    <bpmn:eventBasedGateway id="race" />
+    <bpmn:sequenceFlow id="f8" sourceRef="race" targetRef="got" />
+    <bpmn:sequenceFlow id="f9" sourceRef="race" targetRef="cancel" />
+    <bpmn:sequenceFlow id="f10" sourceRef="race" targetRef="late" />
+    <bpmn:intermediateCatchEvent id="got"><bpmn:extensionElements><operaton:inputOutput><operaton:outputParameter name="note">checked</operaton:outputParameter></operaton:inputOutput></bpmn:extensionElements><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="cancel"><bpmn:messageEventDefinition messageRef="msg_cancel" /></bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="late" name="4h"><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="f11" sourceRef="got" targetRef="wait" />
+    <bpmn:sequenceFlow id="f12" sourceRef="cancel" targetRef="end" />
+    <bpmn:sequenceFlow id="f13" sourceRef="late" targetRef="end" />
+    <bpmn:receiveTask id="wait" messageRef="msg"><bpmn:extensionElements><operaton:inputOutput><operaton:inputParameter name="note">checked</operaton:inputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:receiveTask>
+    <bpmn:boundaryEvent id="deadline" attachedToRef="wait"><bpmn:timerEventDefinition><bpmn:timeDuration>PT4H</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:boundaryEvent>
+    <bpmn:boundaryEvent id="stop" attachedToRef="wait"><bpmn:messageEventDefinition messageRef="msg_cancel" /></bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="f14" sourceRef="wait" targetRef="end" />
+    <bpmn:sequenceFlow id="f15" sourceRef="deadline" targetRef="end" />
+    <bpmn:sequenceFlow id="f16" sourceRef="stop" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:extensionElements><operaton:inputOutput><operaton:inputParameter name="note">checked</operaton:inputParameter></operaton:inputOutput></bpmn:extensionElements></bpmn:endEvent>
+  </bpmn:process>
+</bpmn:definitions>

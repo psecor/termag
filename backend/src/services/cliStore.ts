@@ -11,6 +11,8 @@ export interface CliUser {
   googleEmail: string;
   unixUsername: string;
   displayName: string;
+  /** Set when the person is offboarded (services/suspension.ts); their device sign-ins are then refused. */
+  suspendedAt?: Date | null;
 }
 
 export interface CliSessionRecord extends DeviceRow {

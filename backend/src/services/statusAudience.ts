@@ -11,6 +11,7 @@
  * (chatRunner.mayReceiveChat); the same share rows feed both.
  */
 import { prisma } from '../db';
+import { memberChatKeys } from './chatMemberAccess';
 import { isRunnerSessionShaped } from './claudeRunnerSpawn';
 import { legalSessions } from './sessionAccess';
 import { statusKey } from './statusKey';
@@ -23,6 +24,11 @@ export interface SharedScope {
   sharedStatusKeys: Set<string>;
   /** The unix users who share a live project with the viewer. */
   sharedOwners: string[];
+  /**
+   * The chats the viewer is a joined member of, as chatMemberAccess.ts memberChatKey (projectId and workstream):
+   * what chat frames check besides the shared projects. No status of the owner's sessions.
+   */
+  memberChats: Set<string>;
 }
 
 export interface ShareRow {
@@ -44,6 +50,7 @@ export function sharedScope(rows: ShareRow[]): SharedScope {
     sharedStatusKeys: new Set(live.flatMap(({ project: p }) =>
       legalSessions(p.user.unixUsername, p.name, p.workstreams.map(w => w.name)).map(s => statusKey(p.instanceId, s)))),
     sharedOwners: [...new Set(live.map(r => r.project.user.unixUsername))],
+    memberChats: new Set(),
   };
 }
 
@@ -61,7 +68,19 @@ export async function loadSharedScope(userId: string): Promise<SharedScope> {
       },
     },
   });
-  return sharedScope(rows);
+  // A remote run chats on its managed checkout, which is reached through the automation's share (routes/chat.ts
+  // projectSessionAccess) and cannot be shared on its own. Its frames and statuses are part of that share: without
+  // them a collaborator's run page would load history and then never see a live reply or the turn's end.
+  const homeIds = rows.filter(r => !r.project.archived).map(r => r.projectId);
+  const checkouts = homeIds.length ? await prisma.project.findMany({
+    where: { kind: 'automation-checkout', archived: false, automationHomeProjectId: { in: homeIds } },
+    select: {
+      id: true, name: true, instanceId: true, archived: true,
+      user: { select: { unixUsername: true } },
+      workstreams: { where: { archived: false }, select: { name: true } },
+    },
+  }) : [];
+  return { ...sharedScope([...rows, ...checkouts.map(project => ({ projectId: project.id, project }))]), memberChats: await memberChatKeys(userId) };
 }
 
 /** A status socket's share state, as index.ts keeps it for each client. */
@@ -90,7 +109,7 @@ export function startSharedRefresh(holder: ScopeHolder, after: Promise<void> = P
   const refresh: Promise<void> = after
     .then(() => loadSharedScope(holder.userId))
     .then(scope => { Object.assign(holder, scope); })
-    .catch(() => { holder.sharedProjectIds = new Set(); holder.sharedStatusKeys = new Set(); })
+    .catch(() => { holder.sharedProjectIds = new Set(); holder.sharedStatusKeys = new Set(); holder.memberChats = new Set(); })
     .finally(() => {
       holder.sharedCheckedAt = Date.now();
       if (holder.sharedRefresh === refresh) holder.sharedRefresh = undefined;
@@ -125,6 +144,12 @@ export function sendThroughShare(holder: ScopeHolder, admits: () => boolean, sen
 export type ShareChange = { userId: string } | { projectId: string };
 
 let shareChangeListener: ((change: ShareChange) => void) | null = null;
+let shareChanges = 0;
+
+/** How many share changes this process has seen: a socket compares it across its setup (index.ts). */
+export function shareChangeEpoch(): number {
+  return shareChanges;
+}
 
 /** index.ts sets this to re-read the scope of the open status sockets a change touches. */
 export function setShareChangeCallback(fn: ((change: ShareChange) => void) | null): void {
@@ -141,15 +166,20 @@ export function setShareChangeCallback(fn: ((change: ShareChange) => void) | nul
  * share once its scope is SHARED_SCOPE_TTL_MS old, and is not cleared.
  */
 export function notifyShareChange(change: ShareChange): void {
+  shareChanges += 1;
   shareChangeListener?.(change);
 }
 
 /** Pure: does this change move the viewer's scope? */
 export function shareChangeTouches(
   change: ShareChange,
-  viewer: { userId: string } & Pick<SharedScope, 'sharedProjectIds'>,
+  viewer: { userId: string } & Pick<SharedScope, 'sharedProjectIds'> & Partial<Pick<SharedScope, 'memberChats'>>,
 ): boolean {
-  return 'userId' in change ? viewer.userId === change.userId : viewer.sharedProjectIds.has(change.projectId);
+  if ('userId' in change) return viewer.userId === change.userId;
+  if (viewer.sharedProjectIds.has(change.projectId)) return true;
+  // A member of one of its chats: a trust raise there can end what they get.
+  for (const key of viewer.memberChats ?? []) if (key.startsWith(`${change.projectId}\n`)) return true;
+  return false;
 }
 
 /**

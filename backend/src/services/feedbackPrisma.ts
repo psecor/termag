@@ -12,7 +12,7 @@ type Row = Prisma.FeedbackGetPayload<Record<string, never>>;
 function view(r: Row): FeedbackRow {
   return {
     ...r,
-    credential: r.credential === 'box' ? 'box' : 'device',
+    credential: r.credential === 'box' || r.credential === 'web' ? r.credential : 'device',
     kind: r.kind as FeedbackRow['kind'],
     status: r.status as FeedbackRow['status'],
   };
@@ -22,6 +22,7 @@ function where(f: Omit<FeedbackFilter, 'limit'>): Prisma.FeedbackWhereInput {
   const and: Prisma.FeedbackWhereInput[] = [];
   if (f.statuses) and.push({ status: { in: f.statuses } });
   if (f.kinds) and.push({ kind: { in: f.kinds } });
+  if (f.features) and.push({ feature: { in: f.features } });
   if (f.search) and.push({ OR: [{ id: f.search }, { body: { contains: f.search, mode: 'insensitive' } }] });
   return and.length ? { AND: and } : {};
 }
@@ -60,6 +61,11 @@ export const prismaFeedback: FeedbackStore = {
   async countsByStatus() {
     const rows = await prisma.feedback.groupBy({ by: ['status'], _count: { _all: true } });
     return Object.fromEntries(rows.map(r => [r.status, r._count._all]));
+  },
+
+  async countsByFeature() {
+    const rows = await prisma.feedback.groupBy({ by: ['feature'], where: { feature: { not: null } }, _count: { _all: true } });
+    return Object.fromEntries(rows.flatMap(r => (r.feature ? [[r.feature, r._count._all]] : [])));
   },
 
   names: reporterNames,

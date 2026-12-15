@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const prisma = vi.hoisted(() => {
   const p = {
     project: { findFirst: vi.fn() },
+    instance: { findUnique: vi.fn() },
     agentHandoff: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findUnique: vi.fn() },
     $executeRaw: vi.fn(async () => 0),
     $transaction: vi.fn(),
@@ -14,15 +15,19 @@ vi.mock('../db', () => ({ prisma }));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn(), requireAuthOrAgentToken: vi.fn() }));
 vi.mock('../middleware/parkedBox', () => ({ refuseParkedBox: () => vi.fn() }));
 vi.mock('../middleware/unreadySetup', () => ({ refuseUnreadySetup: () => vi.fn() }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => true) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => true) }));
 vi.mock('../services/agentRegistry', () => ({ isProjectAgentConnected: vi.fn(() => true), sendForProject: vi.fn(async () => ({ ok: true })) }));
 vi.mock('../services/agentHandoffSweep', () => ({ publishHandoff: vi.fn() }));
-vi.mock('../services/status', () => ({ getStatus: vi.fn(() => ({ status: 'idle', contextTokens: 180_000 })) }));
+vi.mock('../services/status', () => ({ getStatus: vi.fn(() => ({ status: 'idle', contextTokens: 180_000 })), markAgentPaneStopped: vi.fn() }));
 vi.mock('./spawns', () => ({ resolveCaller: vi.fn() }));
+vi.mock('./instances', () => ({ powerOwnedBox: vi.fn(async () => ({ status: 202, body: { ok: true, status: 'starting' } })) }));
 
-import { agentHandoffFor, cliHandoffFor, startHandoff, writtenFor } from './handoffs';
+import { agentHandoffFor, cliHandoffFor, resumesFromHibernation, startHandoff, writtenFor } from './handoffs';
 import { boolVariation } from '../services/featureFlags';
-import { sendForProject } from '../services/agentRegistry';
+import { isProjectAgentConnected, sendForProject } from '../services/agentRegistry';
+import { publishHandoff } from '../services/agentHandoffSweep';
+import { powerOwnedBox } from './instances';
+import { markAgentPaneStopped } from '../services/status';
 import { resolveCaller } from './spawns';
 
 const user = { id: 'u1', unixUsername: 'me', defaultAgentProvider: null } as unknown as Express.User;
@@ -99,10 +104,20 @@ describe('startHandoff', () => {
   });
 
   it('refuses an agent that has no way to write its handoff', async () => {
-    prisma.project.findFirst.mockResolvedValueOnce(project('cursor'));
+    prisma.project.findFirst.mockResolvedValueOnce(project('devin'));
     const r = await startHandoff(user, target, { mode: 'restart' }, person);
     expect(r.status).toBe(400);
-    expect((r.body as { error: string }).error).toMatch(/Cursor cannot be handed off/);
+    expect((r.body as { error: string }).error).toMatch(/Devin cannot be handed off/);
+  });
+
+  it('hands off Cursor via restart, and falls back to restart when clear is requested', async () => {
+    prisma.project.findFirst.mockResolvedValueOnce(project('cursor'));
+    const clearRes = await startHandoff(user, target, { mode: 'clear' }, person);
+    expect(clearRes.status).toBe(202);
+    expect(prisma.agentHandoff.create.mock.calls.at(-1)?.[0].data).toMatchObject({ mode: 'restart', requestedMode: 'clear', fromProvider: 'cursor' });
+    prisma.project.findFirst.mockResolvedValueOnce(project('cursor'));
+    const restartRes = await startHandoff(user, target, { mode: 'restart' }, person);
+    expect(restartRes.status).toBe(202);
   });
 
   it('is behind the flag, refuses Codex and a second open handoff', async () => {
@@ -141,6 +156,125 @@ describe('startHandoff', () => {
     expect((await startHandoff(user, target, { mode: 'clear', body: secret }, { initiator: 'agent', surface: 'mcp' })).status).toBe(422);
     expect((await startHandoff(user, target, { mode: 'clear', note: secret }, person)).status).toBe(422);
     expect(prisma.agentHandoff.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('startHandoff on a sleeping box (box-wake-on-action-enabled)', () => {
+  const asleep = (status: string, over: Record<string, unknown> = {}) => ({ ...project(), setupStatus: 'ready', ...over, instance: { ...project().instance, status, rehibernatePending: false, hibernatedAt: status === 'hibernated' ? new Date() : null } });
+  const flags = (on: Record<string, boolean>) => vi.mocked(boolVariation).mockImplementation(async (key: string) => on[key] ?? true);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prisma.project.findFirst.mockResolvedValue(asleep('stopped'));
+    prisma.agentHandoff.findFirst.mockResolvedValue(null);
+    prisma.agentHandoff.create.mockImplementation(async (a: { data: Record<string, unknown> }) => ({ id: 'ck1', createdAt: new Date(), state: 'requested', ...a.data }));
+    prisma.agentHandoff.update.mockImplementation(async (a: { data: Record<string, unknown> }) => ({ id: 'ck1', createdAt: new Date(), ...a.data }));
+    prisma.instance.findUnique.mockResolvedValue({ status: 'stopped' });
+    prisma.agentHandoff.updateMany.mockResolvedValue({ count: 1 });
+    prisma.agentHandoff.findUnique.mockImplementation(async () => ({ id: 'ck1', createdAt: new Date(), state: prisma.agentHandoff.updateMany.mock.calls.length ? 'failed' : 'requested' }));
+    vi.mocked(isProjectAgentConnected).mockReturnValue(false);
+    flags({});
+  });
+  afterEach(() => {
+    vi.mocked(isProjectAgentConnected).mockReturnValue(true);
+    vi.mocked(boolVariation).mockImplementation(async () => true);
+  });
+
+  it('wakes the box and records the hand-off for the sweep to hold until the agent is back', async () => {
+    const r = await startHandoff(user, target, { mode: 'compact' }, { initiator: 'person', surface: 'mobile' });
+    expect(r.status).toBe(202);
+    expect(r.body).toMatchObject({ waking: 'box', handoff: { state: 'requested' } });
+    expect(powerOwnedBox).toHaveBeenCalledWith(user, 'box1', 'start');
+    expect(prisma.agentHandoff.create).toHaveBeenCalledTimes(1);
+    expect(prisma.agentHandoff.updateMany).not.toHaveBeenCalled();
+    expect(publishHandoff).toHaveBeenCalledTimes(1);
+    // The pane's pre-stop `idle` is not trusted: not running until the new agent posts.
+    expect(markAgentPaneStopped).toHaveBeenCalledWith('me-proj-agent', 'box1');
+  });
+
+  it("trusts the pane's status on a resume from hibernation, whose agent is still at its prompt", async () => {
+    prisma.project.findFirst.mockResolvedValueOnce(asleep('hibernated'));
+    prisma.instance.findUnique.mockResolvedValue({ status: 'hibernated' });
+    expect((await startHandoff(user, target, { mode: 'compact' }, person)).status).toBe(202);
+    expect(powerOwnedBox).toHaveBeenCalledWith(user, 'box1', 'start');
+    // Already resuming (starting, hibernatedAt kept through the start): the same.
+    prisma.project.findFirst.mockResolvedValueOnce({ ...asleep('starting'), instance: { ...asleep('starting').instance, hibernatedAt: new Date() } });
+    prisma.agentHandoff.findFirst.mockResolvedValue(null);
+    expect((await startHandoff(user, target, { mode: 'compact' }, person)).status).toBe(202);
+    expect(markAgentPaneStopped).not.toHaveBeenCalled();
+  });
+
+  it('never brings back a hand-off aborted while its box was being woken', async () => {
+    prisma.agentHandoff.findUnique.mockResolvedValueOnce({ id: 'ck1', createdAt: new Date(), state: 'aborted' });
+    const r = await startHandoff(user, target, { mode: 'clear' }, person);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'handoff_aborted' });
+    expect(publishHandoff).not.toHaveBeenCalled();
+  });
+
+  it('does not wait on a box the hibernation refresh is waking, nor wake one for a project still setting up', async () => {
+    prisma.project.findFirst.mockResolvedValueOnce({ ...asleep('starting'), instance: { ...asleep('starting').instance, rehibernatePending: true } });
+    expect((await startHandoff(user, target, { mode: 'clear' }, person)).status).toBe(409);
+    prisma.project.findFirst.mockResolvedValueOnce(asleep('stopped', { setupStatus: 'cloning' }));
+    expect((await startHandoff(user, target, { mode: 'clear' }, person)).status).toBe(409);
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+    expect(prisma.agentHandoff.create).not.toHaveBeenCalled();
+  });
+
+  it('waits on a box already on its way up without starting it again', async () => {
+    for (const status of ['starting', 'awaiting-agent']) {
+      prisma.project.findFirst.mockResolvedValueOnce(asleep(status));
+      const r = await startHandoff(user, target, { mode: 'clear' }, person);
+      expect(r.status).toBe(202);
+      expect(r.body).toMatchObject({ waking: 'box' });
+    }
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+  });
+
+  it('counts a start beaten by another as waking', async () => {
+    vi.mocked(powerOwnedBox).mockResolvedValueOnce({ status: 409, body: { error: "Can't start a box that is starting" } });
+    prisma.instance.findUnique.mockResolvedValueOnce({ status: 'starting' });
+    const r = await startHandoff(user, target, { mode: 'clear' }, person);
+    expect(r.status).toBe(202);
+    expect(prisma.agentHandoff.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('fails the row and says why when the box will not wake', async () => {
+    vi.mocked(powerOwnedBox).mockResolvedValueOnce({ status: 409, body: { error: 'This box is being terminated automatically.' } });
+    const r = await startHandoff(user, target, { mode: 'clear' }, person);
+    expect(r.status).toBe(409);
+    expect((r.body as { error: string }).error).toBe("Couldn't wake box: This box is being terminated automatically. Start it, then hand off again.");
+    expect(prisma.agentHandoff.updateMany.mock.calls[0][0]).toMatchObject({ where: { id: 'ck1', state: 'requested' }, data: { state: 'failed', reason: "Couldn't wake box: This box is being terminated automatically" } });
+    expect(publishHandoff).toHaveBeenCalledTimes(1);
+    expect(markAgentPaneStopped).not.toHaveBeenCalled();
+  });
+
+  it('never wakes the box for a second hand-off of the same pane', async () => {
+    prisma.agentHandoff.findFirst.mockResolvedValueOnce({ id: 'ck0', state: 'requested' });
+    const r = await startHandoff(user, target, { mode: 'clear' }, person);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'handoff_open' });
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+  });
+
+  it('refuses as before with the flag off, for a box going down, and for an agent writing its own', async () => {
+    flags({ 'box-wake-on-action-enabled': false });
+    expect(await startHandoff(user, target, { mode: 'clear' }, person)).toEqual({ status: 409, body: { error: 'This box is stopped. Start it from the Boxes list first.' } });
+    flags({});
+    prisma.project.findFirst.mockResolvedValueOnce(asleep('stopping'));
+    expect((await startHandoff(user, target, { mode: 'clear' }, person)).status).toBe(409);
+    expect((await startHandoff(user, target, { mode: 'clear', body: '## Goal' }, { initiator: 'agent', surface: 'mcp' })).status).toBe(409);
+    expect(powerOwnedBox).not.toHaveBeenCalled();
+    expect(prisma.agentHandoff.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('resumesFromHibernation', () => {
+  it('is a hibernated box, or one coming up with hibernatedAt kept, never a stopped one', () => {
+    expect(resumesFromHibernation({ status: 'hibernated', hibernatedAt: new Date() })).toBe(true);
+    expect(resumesFromHibernation({ status: 'starting', hibernatedAt: new Date() })).toBe(true);
+    expect(resumesFromHibernation({ status: 'awaiting-agent', hibernatedAt: null })).toBe(false);
+    expect(resumesFromHibernation({ status: 'stopped', hibernatedAt: new Date() })).toBe(false);
   });
 });
 

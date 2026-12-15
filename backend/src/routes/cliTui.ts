@@ -83,6 +83,47 @@ function pickCode(body: unknown): { code?: string } {
   return typeof code === 'string' ? { code } : {};
 }
 
+/**
+ * `termag tui` was removed on 2026-12-01 (#2455), but builds already installed
+ * keep running. Those built before #2414 (`termag-tui/0.1.28` and earlier)
+ * poll capture every 1.5 s on a fixed interval whatever the answer, so a
+ * selected session whose box is offline drew a 503 every poll, around the
+ * clock (90k in the first week of December 2026, nearly all the
+ * orchestrator's 5xx). No answer makes those builds slow down or stop, so the
+ * route answers every TUI build a 410 before auth, a database read or a box
+ * round trip, and the TUI shows its `error` in the peek pane, which tells
+ * the person to quit. The lobby and session list still answer, so the
+ * message is readable in place.
+ */
+export const TUI_REMOVED = {
+  // The instructions come first: the shipped client's peek pane prefixes this
+  // with "capture failed: " and truncates it to one line (46 columns at an
+  // 80-column terminal, 44 inside the border, so 28 characters of the message
+  // show), and anything after that is never read.
+  error: 'q to quit; use the web app. termag tui was removed on 2026-12-01 and no longer shows sessions.',
+  code: 'client_removed',
+};
+
+export function isRemovedTui(userAgent: string | undefined): boolean {
+  return /^termag-tui\//.test((userAgent ?? '').trim());
+}
+
+const refuseRemovedTui: RequestHandler = (req, res, next) => {
+  if (isRemovedTui(req.get('user-agent'))) {
+    res.status(410).json(TUI_REMOVED);
+    return;
+  }
+  next();
+};
+
+/**
+ * Retry-After (seconds) on capture's retryable failures, for a client that
+ * honours it: 429 is the 1/s-per-caller-and-session limit, 503 an owner's
+ * agent that is offline or a capture that failed on the box, which a poll a
+ * second later will not change.
+ */
+const CAPTURE_RETRY_AFTER_S: Record<number, number> = { 429: 1, 503: 5 };
+
 function cliAuth(res: Response): CliAuth {
   return res.locals.cliAuth as CliAuth;
 }
@@ -102,8 +143,11 @@ export function mountCliTuiRoutes(router: Router, tui: CliTui, bearer: RequestHa
     res.json({ sessions: await tui.sessions(user, credential.kind === 'box' ? credential.boxId : undefined) });
   }));
 
-  router.get('/projects/:id/sessions/:role/capture', bearer, asyncHandler(async (req, res) => {
-    send(res, await tui.capture(cliAuth(res).user, req.params.id, req.params.role, req.query as Record<string, unknown>));
+  router.get('/projects/:id/sessions/:role/capture', refuseRemovedTui, bearer, asyncHandler(async (req, res) => {
+    const result = await tui.capture(cliAuth(res).user, req.params.id, req.params.role, req.query as Record<string, unknown>);
+    const retryAfter = CAPTURE_RETRY_AFTER_S[result.status];
+    if (retryAfter !== undefined) res.set('Retry-After', String(retryAfter));
+    send(res, result);
   }));
 
   // A handoff answers with its own codes and fields (handoff_open carries the

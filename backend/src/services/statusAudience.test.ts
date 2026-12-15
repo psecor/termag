@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  notifyShareChange, sendThroughShare, setShareChangeCallback, shareChangeFrames, shareChangeTouches, sharedScope,
+  loadSharedScope, notifyShareChange, sendThroughShare, setShareChangeCallback, shareChangeEpoch, shareChangeFrames, shareChangeTouches, sharedScope,
   startSharedRefresh, statusRoute, type ScopeHolder, type ShareRow,
 } from './statusAudience';
 import { prisma } from '../db';
 
-vi.mock('../db', () => ({ prisma: { projectShare: { findMany: vi.fn() } } }));
+vi.mock('../db', () => ({ prisma: { projectShare: { findMany: vi.fn() }, project: { findMany: vi.fn() } } }));
+// The chats a viewer is a member of (chatMemberAccess.ts): none unless a test says.
+vi.mock('./chatMemberAccess', () => ({ memberChatKeys: vi.fn(async () => new Set<string>()) }));
 
 // Alice owns P (myproj, workstreams main + feature) and Q (myproj-secret),
 // both on box-a, plus an archived project shared with Bob. Bob holds a share
@@ -76,6 +78,34 @@ describe('statusRoute', () => {
   it("leaves a cloud session's runner to the box check, not the share, even when a sharer's name prefixes it", () => {
     expect(statusRoute(bob, 'alice-claude-runner-s1-abc-r', 'box-a')).toBe('runner');
     expect(statusRoute(bob, 'alice-claude-runner-s1-abc-r', null)).toBe('recheck');
+  });
+});
+
+describe('loadSharedScope', () => {
+  const shares = vi.mocked(prisma.projectShare.findMany);
+  const checkouts = vi.mocked(prisma.project.findMany);
+
+  it("brings a shared automation's managed checkouts into the live scope, so a remote run's chat is live", async () => {
+    shares.mockResolvedValue([row('p', 'myproj', ['main'])] as never);
+    checkouts.mockResolvedValue([{
+      id: 'check', name: 'auto-a1', instanceId: 'box-b', archived: false,
+      user: { unixUsername: 'alice' }, workstreams: [{ name: 'run-20261124-1500' }],
+    }] as never);
+    const scope = await loadSharedScope('u-bob');
+    expect(scope.sharedProjectIds.has('check')).toBe(true);
+    expect(scope.sharedStatusKeys.has('box-b|alice-auto-a1-run-20261124-1500-agent')).toBe(true);
+    expect(checkouts).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ kind: 'automation-checkout', automationHomeProjectId: { in: ['p'] } }),
+    }));
+  });
+
+  it('leaves an archived home out: its checkouts are archived with it and are not followed', async () => {
+    shares.mockResolvedValue([row('old', 'gone', ['main'], { archived: true })] as never);
+    checkouts.mockClear();
+    const scope = await loadSharedScope('u-bob');
+    expect(scope.sharedProjectIds.has('old')).toBe(true);
+    expect(checkouts).not.toHaveBeenCalled();
+    expect(scope.sharedStatusKeys.size).toBe(0);
   });
 });
 
@@ -159,7 +189,10 @@ describe('share changes', () => {
   it('reach the listener, and touch the collaborator or everyone on the project', () => {
     const seen: unknown[] = [];
     setShareChangeCallback(c => seen.push(c));
+    const before = shareChangeEpoch();
     notifyShareChange({ userId: 'u-bob' });
+    // A socket still connecting sees the change by the epoch (index.ts), and re-reads its scope once registered.
+    expect(shareChangeEpoch()).toBe(before + 1);
     setShareChangeCallback(null);
     notifyShareChange({ userId: 'u-carol' });
     expect(seen).toEqual([{ userId: 'u-bob' }]);
@@ -167,6 +200,9 @@ describe('share changes', () => {
     const viewer = { userId: 'u-bob', sharedProjectIds: new Set(['p']) };
     expect(shareChangeTouches({ userId: 'u-bob' }, viewer)).toBe(true);
     expect(shareChangeTouches({ userId: 'u-carol' }, viewer)).toBe(false);
+    // A member of one of the project's chats: a trust raise there moves what they get.
+    expect(shareChangeTouches({ projectId: 'p-m' }, { ...viewer, memberChats: new Set(['p-m\ncheckout']) })).toBe(true);
+    expect(shareChangeTouches({ projectId: 'p-m' }, { ...viewer, memberChats: new Set(['p-mx\ncheckout']) })).toBe(false);
     expect(shareChangeTouches({ projectId: 'p' }, viewer)).toBe(true);
     expect(shareChangeTouches({ projectId: 'q' }, viewer)).toBe(false);
   });

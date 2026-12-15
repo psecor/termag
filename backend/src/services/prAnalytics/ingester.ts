@@ -23,8 +23,9 @@ import { classifyPr, bodyWindow, DEFAULT_AGENT_LOGINS, DEFAULT_BOT_LOGINS, type 
 import { SEED_GROUPS, resolveGroup, orgsToList, scopeKey, scorePr, type GroupDef, type GroupMember, type PathScope, type RepoInfo } from './groups';
 import { SEED_TEAMS, SEED_TEAM_MEMBERS, SEED_START } from './teams';
 import { orgApiBase, orgExportPath, syncTeams } from './teamSync';
-import { syncRepo, searchSync, pauseBelow, prCommitShas, type PrNode, type RateLimit, type SyncState } from './sync';
-import { fetchPrPage, isRateLimited, listOrgRepos, listTopicRepos, searchPrPage } from './github';
+import { syncRepo, searchSync, pauseBelow, pauseBelowCurrent, prCommitShas, type PrNode, type RateLimit, type SyncState } from './sync';
+import { blamePassFailure, fetchBlame, fetchCommitFiles, isGoneCommit, isRestRateLimited, fetchPrOutcomes, fetchPrPage, isRateLimited, listOrgRepos, listTopicRepos, OUTCOME_BATCH, searchPrPage } from './github';
+import { blamePass, outcomePass, outcomesEnabled, writeReadPrs } from '../runLedger/outcomeStore';
 import { REVIEW_DAYS, reviewFields, reviewRows } from './reviews';
 import { traceSweep } from '../tracing/spans';
 
@@ -51,6 +52,8 @@ const status = {
 let timer: ReturnType<typeof setInterval> | null = null;
 let running: Promise<void> | null = null;
 let discoveryDue = true;
+/** run-ledger-enabled for the service context, read once a tick: the ledger's outcome writes and reads (services/runLedger/outcomeStore.ts). */
+let ledgerOn = false;
 
 export function ingesterStatus() { return { ...status, rate: status.rate ? { ...status.rate } : null }; }
 /** A group changed: resolve groups on the next tick. */
@@ -264,6 +267,7 @@ export async function tick(now = Date.now()): Promise<void> {
     await discover(access.token);
   }
   const lists = await classifyLists();
+  ledgerOn = await outcomesEnabled();
   const repos = [...new Set((await prisma.repoGroupMember.findMany({ select: { repo: true } })).map(r => r.repo))];
   const syncs = new Map((await prisma.githubRepoSync.findMany({ where: { repo: { in: repos } } })).map(s => [s.repo, s]));
   const due = repos.filter(r => { const s = syncs.get(r); return s?.backfillDone && (!s.lastRunAt || now - s.lastRunAt.getTime() > INCREMENTAL_MS); });
@@ -299,6 +303,35 @@ export async function tick(now = Date.now()): Promise<void> {
     const r = await syncReviews(access.token, repo, Math.min(budget, 5), lists);
     budget -= r.pages;
     if (r.paused) { pause(); return; }
+  }
+  // The run ledger's outcome pass (Outcomes): a few batches of PRs that merged or closed, last.
+  if (ledgerOn) {
+    const r = await outcomePass(lists, {
+      db: prisma,
+      fetch: ids => fetchPrOutcomes(access.token, ids),
+      shouldPause: pauseBelowCurrent(RESERVE, () => status.rate),
+    }, OUTCOME_BATCH).catch(err => {
+      if (isRateLimited(err)) return { read: 0, rate: null, paused: true };
+      console.warn(`[PR-INGEST] outcome pass failed: ${(err as Error).message.slice(0, 300)}`);
+      return { read: 0, rate: null, paused: false };
+    });
+    if (r.rate) status.rate = r.rate;
+    if (r.paused) { pause(); return; }
+    // Then a few merged fixes' blame candidates (`blame`).
+    const b = await blamePass({
+      db: prisma,
+      commit: (repo, sha) => fetchCommitFiles(access.token, repo, sha),
+      blame: (repo, rev, paths) => fetchBlame(access.token, repo, rev, paths),
+      stopsPass: isRateLimited,
+      settles: isGoneCommit,
+      shouldPause: pauseBelowCurrent(RESERVE, () => status.rate),
+    }).catch(err => {
+      if (isRateLimited(err)) return blamePassFailure(err);
+      console.warn(`[PR-INGEST] blame pass failed: ${(err as Error).message.slice(0, 300)}`);
+      return { blamed: 0, rate: null, paused: false };
+    });
+    if (b.rate) status.rate = b.rate;
+    if (b.paused) pause();
   }
 }
 
@@ -378,6 +411,12 @@ async function writeNodes(repo: string, nodes: PrNode[], visibility: string, lis
       }),
     ];
   }));
+  // The run ledger: each PR's marker, task type and links, from the text just read (no extra GitHub calls).
+  // Never allowed to fail the page: PR analytics comes first, and a PR's text is anyone's to write.
+  if (ledgerOn) {
+    await writeReadPrs(nodes.map(n => ({ id: n.id, repo, number: n.number, title: n.title, body: n.body, mergedAt: n.mergedAt, createdAt: n.createdAt })))
+      .catch(err => console.warn(`[PR-INGEST] run ledger rows not written for ${repo}: ${(err as Error).message.slice(0, 200)}`));
+  }
 }
 
 const tracedTick = traceSweep('pr-ingest', () => tick());

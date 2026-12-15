@@ -25,6 +25,8 @@ describe('claimSpawnLaunch', () => {
     expect(where).toMatchObject({ userId: 'u1', childProjectId: 'p1', childWorkstream: 'add-tests', provider: 'claude', launchedAt: null, state: 'starting' });
     expect(where).not.toHaveProperty('childProjectName');
     expect(prisma.agentSpawn.updateMany.mock.calls[0][0]).toMatchObject({ where: { id: 'ck1', launchedAt: null }, data: { state: 'running' } });
+    // A launch clears an end the sweep stamped while the create was still making the checkout.
+    expect(prisma.agentSpawn.updateMany.mock.calls[0][0].data).toHaveProperty('endedAt', null);
   });
 
   it('is a plain launch when there is no spawn, or another launch claimed it first', async () => {

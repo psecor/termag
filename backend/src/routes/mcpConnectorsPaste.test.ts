@@ -72,6 +72,8 @@ vi.mock('../services/mcpConnectorStore', async (importOriginal) => ({
   // The allowlist (mcpConnectors.test.ts covers it) allows the servers here.
   upstreamAllowlistForUser: async () => TEST_ALLOWLIST,
   upstreamAllowlistForUserId: async () => TEST_ALLOWLIST,
+  toolPolicyForUser: async () => ({ loaded: true, refuseAll: null, entries: [] }),
+  toolPolicyForUserId: async () => ({ loaded: true, refuseAll: null, entries: [] }),
   findConnector: async (id: string) => rows.find(r => r.id === id) ?? null,
   listConnectors: async (userId: string) => rows.filter(r => r.userId === userId),
   consumeOAuthState,

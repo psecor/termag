@@ -340,6 +340,8 @@ function armAutoIdle(sessionName: string, instanceId: string | null, delayMs: nu
         reviews: current.reviews,
         handoff: current.handoff,
         stoppedAt: at,
+        // The safety net isn't activity: the turn's last write already was.
+        activeAt: current.activeAt,
       };
       statusMap.set(key, idled);
       onStatusTransition?.(sessionName, instanceId, current.status, 'idle');
@@ -542,6 +544,9 @@ export function setStatus(
   // An entry from before this field (hydrated, or older) counts from its
   // last write, the best that is known.
   const since = previous?.status === status ? previous.statusSince ?? previous.updatedAt : now;
+  // A turn starting, running or ending is the session's activity (services/sessionActivity.ts); a park or a stop from
+  // idle or waiting is not.
+  const active = status === 'working' || previous?.status === 'working';
 
   const entry: AgentStatus = {
     status,
@@ -576,8 +581,11 @@ export function setStatus(
       : meta.rateLimited !== undefined ? meta.rateLimited : previous?.rateLimited,
     stoppedAt: meta.stoppedAt !== undefined ? meta.stoppedAt
       : comesToRest(previous?.status, status) ? now : previous?.stoppedAt,
+    // A rename (moveStatus, routes/projects.ts) carries it over as meta, as it does stoppedAt.
+    activeAt: active ? now : meta.activeAt !== undefined ? meta.activeAt : previous?.activeAt,
   };
   statusMap.set(key, entry);
+  if (active) onStatusActivity?.(sessionName, resolvedInstanceId);
   if (previous?.status !== status) {
     onStatusTransition?.(sessionName, resolvedInstanceId, previous?.status, status);
     // The transition as a product event: the new status, why it waits, and
@@ -688,6 +696,14 @@ let onStatusTransition: ((sessionName: string, instanceId: string | null, from: 
 
 export function setStatusTransitionCallback(fn: typeof onStatusTransition): void {
   onStatusTransition = fn;
+}
+
+// Hook for a session's last activity (services/sessionActivity.ts, Workstream.lastActivityAt): every write while a
+// turn starts, runs or ends. Kept a callback so this module imports nothing of the database writes behind it.
+let onStatusActivity: ((sessionName: string, instanceId: string | null) => void) | null = null;
+
+export function setStatusActivityCallback(fn: typeof onStatusActivity): void {
+  onStatusActivity = fn;
 }
 
 export function notifyStatusChange(sessionName: string, instanceId: string | null = null): void {

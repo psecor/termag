@@ -30,8 +30,10 @@ export const CHAT_TURN_COOLDOWN_MS = 10_000;
  */
 export function isChatTurnEnd(prev: AgentStatus['status'] | undefined, next: AgentStatus['status'], event: unknown): boolean {
   if (prev !== 'working' || next !== 'idle') return false;
-  const ev = (event && typeof event === 'object' ? event : {}) as { type?: unknown; signal?: unknown };
-  if (ev.type === 'result') return true;
+  const ev = (event && typeof event === 'object' ? event : {}) as { type?: unknown; signal?: unknown; usageOnly?: unknown };
+  // A usage-only verdict (a stop that took Codex before its completion) is the turn's spend, not an answer: the person
+  // stopped it and knows.
+  if (ev.type === 'result') return ev.usageOnly !== true;
   return ev.type === 'turn-end' && !ev.signal;
 }
 
@@ -94,7 +96,7 @@ export interface ChatTurnDeps {
   allowed: (person: ChatTurnPerson) => Promise<boolean>;
 }
 
-const PERSON = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, chatTurnNotify: true } as const;
+const PERSON = { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true, chatTurnNotify: true } as const;
 
 async function loadAudience(projectId: string): Promise<ChatTurnAudience | null> {
   const row = await prisma.project.findUnique({

@@ -5,11 +5,16 @@ import { workstreamsRouter } from './workstreams';
 import { prisma } from '../db';
 import { projectAgentCapabilities, sendForProject } from '../services/agentRegistry';
 import { moveStatus } from '../services/status';
+import { renamePollerSession } from '../services/tmuxPoller';
 import { afterConversationsMoved, carriesConversations } from '../services/renameConversations';
 
 // A multi-repo project's workstream rename: the
 // box moves the workstream root and repairs each repository's worktree in it
 // (workspace-move), or the row goes back.
+// codex-pane-thread-resume-enabled (services/codexPaneThreadFlag.ts): on here unless a test turns it off.
+const threadFlag = vi.hoisted(() => ({ on: true, reads: [] as Array<[string, string | null]> }));
+vi.mock('../services/codexPaneThreadFlag', () => ({ codexPaneThreadResumeOn: vi.fn(async (userId: string, instanceId: string | null) => { threadFlag.reads.push([userId, instanceId]); return threadFlag.on; }) }));
+vi.mock('../services/tmuxPoller', () => ({ renamePollerSession: vi.fn() }));
 vi.mock('../db', () => ({
   prisma: {
     workstream: { findFirst: vi.fn(), findUnique: vi.fn(async () => ({ id: 'ws1', name: 'feature' })), update: vi.fn(async () => ({})) },
@@ -25,6 +30,7 @@ vi.mock('../middleware/unreadySetup', () => ({ refuseUnreadySetup: () => (_q: Re
 vi.mock('../services/agentRegistry', () => ({
   isProjectAgentConnected: vi.fn(() => true),
   projectAgentCapabilities: vi.fn(() => []),
+  instanceAgentTransport: vi.fn(() => ({ capabilities: ['codex-pane-thread-v1'] })),
   sendForProject: vi.fn(),
 }));
 vi.mock('../services/spawnRenames', () => ({ renameSpawnWorkstream: vi.fn(async () => {}) }));
@@ -78,10 +84,12 @@ const send = vi.mocked(sendForProject);
 const rowUpdate = vi.mocked(prisma.workstream.update);
 
 beforeEach(() => {
+  threadFlag.on = true;
+  threadFlag.reads = [];
   vi.clearAllMocks();
   vi.mocked(prisma.workstream.findFirst).mockResolvedValue(workstreamRow() as never);
   vi.mocked(prisma.projectRepo.findMany).mockResolvedValue(REPOS as never);
-  vi.mocked(projectAgentCapabilities).mockReturnValue(['workspace-clone-v1', 'workspace-rename-v1']);
+  vi.mocked(projectAgentCapabilities).mockReturnValue(['workspace-clone-v1', 'workspace-rename-v1', 'codex-pane-thread-v1']);
   send.mockImplementation(async (_h, command) => (command === 'tmux-rename-session' ? { ok: true, renamed: true } : { ok: true }));
 });
 
@@ -99,8 +107,11 @@ describe('POST /api/projects/:projectId/workstreams/:id/rename on a multi-repo p
     });
     expect((move[2] as { guides: Array<{ content: string }> }).guides[0].content).toContain('a worktree on branch `e2e/fix`');
     expect(send.mock.calls.some(c => c[1] === 'git-worktree-move')).toBe(false);
-    expect(send).toHaveBeenCalledWith(expect.anything(), 'tmux-rename-session', { from: 'ada-shop-fix-agent', to: 'ada-shop-feature-agent' });
+    // The checkouts ride along, so a Codex pane's thread record stays bound to its worktree (agent/codex-pane-threads.js).
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'tmux-rename-session', { from: 'ada-shop-fix-agent', to: 'ada-shop-feature-agent', fromDir: '/home/ada/termag/projects/shop/.worktrees/fix', toDir: '/home/ada/termag/projects/shop/.worktrees/feature' });
     expect(moveStatus).toHaveBeenCalledWith('ada-shop-fix-agent', 'ada-shop-feature-agent', 'box1');
+    // A box rename moves the box's pane, not the orchestrator's one the tmux poller reads, so its estimate stays (Devin and Bugbot on #2578).
+    expect(renamePollerSession).not.toHaveBeenCalled();
     expect(rowUpdate).toHaveBeenCalledTimes(1);
     // Its asks' finish notices follow it to the new name.
     expect(prisma.agentMessage.findMany).toHaveBeenCalledWith({
@@ -172,5 +183,48 @@ describe('POST /api/projects/:projectId/workstreams/:id/rename and the worktree\
     });
     expect((await rename('feature')).statusCode).toBe(409);
     expect(afterConversationsMoved).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/projects/:projectId/workstreams/:id/rename with a Codex agent', () => {
+  it('with codex-pane-thread-resume-enabled off, replaces the bridge on a fresh thread and keeps the record', async () => {
+    threadFlag.on = false;
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue({
+      ...workstreamRow('single'), workflows: [{ type: 'agent', provider: 'codex' }],
+    } as never);
+    expect((await rename('feature')).statusCode).toBe(200);
+    // A fresh conversation, but the box keeps the record for when the flag goes on (Bugbot on #2465).
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'codex-session-start', {
+      sessionName: 'ada-shop-feature-agent',
+      cwd: '/home/ada/termag/projects/shop/.worktrees/feature',
+      project: 'shop',
+      workstream: 'feature',
+      keepThread: true,
+      paneKey: 'ws1',
+    }, 45_000);
+  });
+
+  it('replaces the bridge under the new name and resumes the pane\'s own thread', async () => {
+    vi.mocked(prisma.workstream.findFirst).mockResolvedValue({
+      ...workstreamRow('single'), workflows: [{ type: 'agent', provider: 'codex' }],
+    } as never);
+    const res = await rename('feature');
+    expect(res.statusCode).toBe(200);
+    const at = (command: string, sessionName?: string) => send.mock.calls.findIndex(c => c[1] === command
+      && (sessionName === undefined || (c[2] as { from?: string; sessionName?: string }).from === sessionName || (c[2] as { sessionName?: string }).sessionName === sessionName));
+    // The record follows the tmux rename on the box, then the old bridge goes and the new one resumes.
+    expect(at('tmux-rename-session', 'ada-shop-fix-agent')).toBeGreaterThanOrEqual(0);
+    expect(at('tmux-rename-session', 'ada-shop-fix-agent')).toBeLessThan(at('codex-session-stop'));
+    expect(at('codex-session-stop')).toBeLessThan(at('codex-session-start'));
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'codex-session-stop', { sessionName: 'ada-shop-fix-agent' }, 15_000);
+    expect(send).toHaveBeenCalledWith(expect.anything(), 'codex-session-start', {
+      sessionName: 'ada-shop-feature-agent',
+      cwd: '/home/ada/termag/projects/shop/.worktrees/feature',
+      project: 'shop',
+      workstream: 'feature',
+      resumeThread: true,
+      // Bound to this workstream's row: a later one reusing the name never resumes it (Bugbot on #2465).
+      paneKey: 'ws1',
+    }, 45_000);
   });
 });

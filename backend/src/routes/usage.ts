@@ -7,6 +7,8 @@ import {
   RESCAN_THROTTLE_MS, UsageRowAgg,
 } from '../services/tokenUsageSampler';
 import { tokenSourceSql } from '../services/admin/tokenSource';
+import { isPriced, listPriceRows, priceRow } from '../services/usageSpend';
+import { asyncHandler } from '../middleware/errors';
 
 // GET /api/usage — token usage from token_usage_days (written by the sampler),
 // plus live poller estimates. Never 503s once rows exist: an offline agent
@@ -75,7 +77,8 @@ export function usageRouter(): Router {
     try {
       const last = lastSuccessfulRun(userId);
       const throttled = last !== null && Date.now() - last < RESCAN_THROTTLE_MS;
-      if (connected && !throttled) await runUserScan(userId);
+      // Offline, the scan scans nothing but still runs the database-only ask backfill (tokenUsageSampler).
+      if (!throttled) await runUserScan(userId);
       const payload = await payloadFor(userId, req.user!.unixUsername);
       if (!connected && Object.keys(payload.days).length === 0) {
         res.status(503).json({ error: 'No agent connected and no usage recorded yet' });
@@ -88,7 +91,33 @@ export function usageRouter(): Router {
     }
   };
 
-  router.get('/', requireAuth, getUsage);
-  router.post('/rescan', requireAuth, rescan);
+  // GET /api/usage/prices — the model → rate rows the backend prices with ($ per million tokens:
+  // input, cached, cache write, output), and whether a model is priced at all. One source of
+  // truth: the Fireworks rows enumerate the same table `priceRow` reads, and `?model=` answers
+  // through the very lookup (`priceRow`), so whatever replaces the table (PR #2194) keeps serving
+  // this unchanged. Chat's UI prices a turn the engine reported no cost for (a Fireworks Auto
+  // turn) with it — client-side, labeled estimated.
+  const getPrices: RequestHandler = (req, res) => {
+    const asked = typeof req.query.model === 'string' ? req.query.model.slice(0, 200) : null;
+    const row = asked ? priceRow({ model: asked, provider: 'claude', input: 1_000_000, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: 0 }, '') : null;
+    res.json({
+      unit: 'usd-per-million',
+      // A cache write bills as input here (the Fireworks rule `priceRow` applies), so the row
+      // carries what a client needs without re-deriving it.
+      rows: listPriceRows(),
+      ...(asked && {
+        model: {
+          model: asked,
+          priced: isPriced(asked, 'claude'),
+          // The input rate alone (`priceRow` on a million input tokens, everything else zero).
+          inputUsd: row,
+        },
+      }),
+    });
+  };
+
+  router.get('/', requireAuth, asyncHandler(getUsage));
+  router.get('/prices', requireAuth, getPrices);
+  router.post('/rescan', requireAuth, asyncHandler(rescan));
   return router;
 }

@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { MAX_CAPABILITIES, parseAgentHello, parseHostSample } from './agentHello';
+import { createRequire } from 'module';
+import { MAX_CAPABILITIES, MAX_CAPABILITIES_FLOOR, MAX_CAPABILITIES_CEILING, clampMaxCapabilities, parseAgentHello, parseHostSample, wellFormedCapabilities } from './agentHello';
+
+// The agent's hello list and the modules its fullest case needs, plain JS
+// the build does not touch (the same route chatTrust.test.ts takes).
+const agentRequire = createRequire(import.meta.url);
+const { helloCapabilities } = agentRequire('../../../agent/hello-capabilities.js') as { helloCapabilities: (state: Record<string, unknown>) => string[] };
+const browserPane = agentRequire('../../../agent/browser-pane.js');
+const portTunnel = agentRequire('../../../agent/port-tunnel.js');
+const toolUpdate = agentRequire('../../../agent/tool-update.js');
 
 const SHA = 'a3f1c2d4e5b6a7c8d9e0f1a2b3c4d5e6f7a8b9c0';
 
@@ -7,15 +16,15 @@ describe('parseAgentHello', () => {
   it('accepts a full payload', () => {
     expect(parseAgentHello({
       type: 'hello',
-      unixUser: 'psecor',
-      home: '/home/psecor',
+      unixUser: 'ada',
+      home: '/home/ada',
       hostname: 'box-01',
       agentVersion: '1.0.0',
       agentCommit: SHA,
       warm: true,
     })).toEqual({
-      unixUser: 'psecor',
-      home: '/home/psecor',
+      unixUser: 'ada',
+      home: '/home/ada',
       hostname: 'box-01',
       agentVersion: '1.0.0',
       agentCommit: SHA,
@@ -27,10 +36,10 @@ describe('parseAgentHello', () => {
   });
 
   it('nulls the optional fields when they are absent', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/psecor' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada' }))
       .toEqual({
-        unixUser: 'psecor',
-        home: '/home/psecor',
+        unixUser: 'ada',
+        home: '/home/ada',
         hostname: null,
         agentVersion: null,
         agentCommit: null,
@@ -43,10 +52,10 @@ describe('parseAgentHello', () => {
 
   it('trims surrounding whitespace', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: ' psecor ', home: ' /home/psecor ', hostname: ' box-01 ',
+      type: 'hello', unixUser: ' ada ', home: ' /home/ada ', hostname: ' box-01 ',
     })).toEqual({
-      unixUser: 'psecor',
-      home: '/home/psecor',
+      unixUser: 'ada',
+      home: '/home/ada',
       hostname: 'box-01',
       agentVersion: null,
       agentCommit: null,
@@ -58,57 +67,57 @@ describe('parseAgentHello', () => {
   });
 
   it('rejects a non-hello type', () => {
-    expect(parseAgentHello({ type: 'terminal-data', unixUser: 'psecor', home: '/home/psecor' }))
+    expect(parseAgentHello({ type: 'terminal-data', unixUser: 'ada', home: '/home/ada' }))
       .toBe(null);
   });
 
   it('rejects a missing home', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor' })).toBe(null);
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada' })).toBe(null);
   });
 
   it('rejects a relative home', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: 'home/psecor' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: 'home/ada' }))
       .toBe(null);
   });
 
   it('rejects a home with a .. segment', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/psecor/../root' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada/../root' }))
       .toBe(null);
   });
 
   it('rejects a newline in unixUser', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'pse\ncor', home: '/home/psecor' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: 'pse\ncor', home: '/home/ada' }))
       .toBe(null);
   });
 
   it('rejects a NUL byte in home', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/pse\0cor' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/pse\0cor' }))
       .toBe(null);
   });
 
   it('rejects an over-long home', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'psecor', home: `/home/${'a'.repeat(512)}`,
+      type: 'hello', unixUser: 'ada', home: `/home/${'a'.repeat(512)}`,
     })).toBe(null);
   });
 
   it('rejects an over-long unixUser', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'a'.repeat(513), home: '/home/psecor',
+      type: 'hello', unixUser: 'a'.repeat(513), home: '/home/ada',
     })).toBe(null);
   });
 
   it('rejects an empty unixUser', () => {
-    expect(parseAgentHello({ type: 'hello', unixUser: '   ', home: '/home/psecor' }))
+    expect(parseAgentHello({ type: 'hello', unixUser: '   ', home: '/home/ada' }))
       .toBe(null);
   });
 
   it('treats a non-boolean warm as not warm', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'psecor', home: '/home/psecor', warm: 'true',
+      type: 'hello', unixUser: 'ada', home: '/home/ada', warm: 'true',
     })).toEqual({
-      unixUser: 'psecor',
-      home: '/home/psecor',
+      unixUser: 'ada',
+      home: '/home/ada',
       hostname: null,
       agentVersion: null,
       agentCommit: null,
@@ -121,10 +130,10 @@ describe('parseAgentHello', () => {
 
   it('nulls a non-string hostname', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'psecor', home: '/home/psecor', hostname: 42, agentVersion: null,
+      type: 'hello', unixUser: 'ada', home: '/home/ada', hostname: 42, agentVersion: null,
     })).toEqual({
-      unixUser: 'psecor',
-      home: '/home/psecor',
+      unixUser: 'ada',
+      home: '/home/ada',
       hostname: null,
       agentVersion: null,
       agentCommit: null,
@@ -143,7 +152,7 @@ describe('parseAgentHello', () => {
 
   it('keeps a full lower-case sha as the commit and nulls anything else', () => {
     const hello = (agentCommit: unknown) =>
-      parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/psecor', agentCommit })?.agentCommit;
+      parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada', agentCommit })?.agentCommit;
     expect(hello(SHA)).toBe(SHA);
     expect(hello(SHA.slice(0, 12))).toBe(null);
     expect(hello(SHA.toUpperCase())).toBe(null);
@@ -155,33 +164,101 @@ describe('parseAgentHello', () => {
 
   it('keeps well-formed capabilities and drops the rest', () => {
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'psecor', home: '/home/psecor',
+      type: 'hello', unixUser: 'ada', home: '/home/ada',
       capabilities: ['credentials-v1', 42, 'Bad Name', '../x', 'x'.repeat(65)],
     })?.capabilities).toEqual(['credentials-v1']);
     expect(parseAgentHello({
-      type: 'hello', unixUser: 'psecor', home: '/home/psecor', capabilities: 'credentials-v1',
+      type: 'hello', unixUser: 'ada', home: '/home/ada', capabilities: 'credentials-v1',
     })?.capabilities).toEqual([]);
   });
 
-  it('keeps every capability a fully set-up box sends, the browser pane ones last', () => {
-    // A box's hello as of October 2026 (agent/agent.js sendHello). Under the
-    // old cap of 32 the last three were dropped, and the orchestrator refused
-    // preview-share guests on a box whose agent could host them.
-    const box = [
-      'credentials-v1', 'github-broker-v1', 'telemetry-v1', 'telemetry-replay-v1', 'agent-telemetry-v1',
-      'mcp-broker-v1', 'fireworks-v1', 'tmux-create-command-v1', 'box-update-v1', 'ask-v1', 'ask-cancel-v1', 'ask-chat-v1',
-      'host-sample-v1', 'unsaved-work-v1', 'software-inventory-v1', 'briefing-v1', 'chat-runner-v1', 'chat-durable-v1',
-      'chat-trust-v1', 'chat-auto-v1', 'chat-live-v1', 'chat-interrupt-v1', 'chat-orchestrator-v1', 'chat-backend-v1',
-      'chat-images-v1', 'claude-login-v1', 'worktree-pr-v1', 'worktree-fetch-v1', 'read-image-v1', 'claude-trust-folder-v1',
-      'browser-pane-v1', 'browser-pane-guest-v1', 'browser-pane-profiles-v1', 'claude-runner-wrapper-v2',
-    ];
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/psecor', capabilities: box })?.capabilities).toEqual(box);
+  it('keeps every capability a fully set-up box can announce, derived from the agent itself', () => {
+    // agent/hello-capabilities.js is where the hello's list is built
+    // (agent.js sendHello calls it with its runtime state); called at its
+    // fullest here, it is the list a fully set-up box sends. The pin this
+    // test replaces was a hand-copied October snapshot, and it went stale
+    // twice while the real list outgrew the bound — 32 in October 2026, then
+    // 128 in November, which cut the port-forward capabilities last in the
+    // list and made the orchestrator refuse a port forward on a current agent.
+    const fullest = helloCapabilities({
+      boxUpdateCapable: true,
+      toolComponents: Object.keys(toolUpdate.TOOL_UNITS), // every tool whose update unit a box can have
+      askRunnerInstalled: true,
+      askChats: true,
+      askPushCapable: true,
+      askModeCapable: true,
+      projectCloneCapable: true,
+      warm: true,
+      isLinux: true,
+      browserPaneCaps: [...browserPane.CAPABILITIES, browserPane.GUEST_CAPABILITY, browserPane.PROFILES_CAPABILITY],
+      wrapperCapabilities: ['claude-runner-wrapper-v2', 'claude-runner-wrapper-v3'],
+      t3Installed: true,
+      t3Updatable: true,
+      portForwardCaps: portTunnel.capabilities({ canCheckPorts: () => true }),
+      // A box that can run Codex on both harnesses (agent/chat-runner.js claudeCodexCapabilities/
+      // fireworksCodexCapabilities), so the fullest list is the one a current box announces.
+      chatCapabilities: ['chat-codex-claude-bedrock-v1', 'chat-codex-claude-pdfs-v1', 'chat-codex-fireworks-v1'],
+    });
+    expect(fullest.length).toBeGreaterThan(100); // a change that empties the list is a bug in the canary, not a pass
+    // At or under the flag's floor, so no value the flag can serve cuts a
+    // current box's list; the canary fails here long before the fallback.
+    // Raising the floor (and, past it, MAX_CAPABILITIES) is the fix, not
+    // trimming this assertion.
+    expect(fullest.length).toBeLessThanOrEqual(MAX_CAPABILITIES_FLOOR);
+    expect(MAX_CAPABILITIES_FLOOR).toBeLessThanOrEqual(MAX_CAPABILITIES);
+    // Every entry survives the parse: the parser's shape filter must agree
+    // with the agent's own capability spellings, or a real one reads as missing.
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada', capabilities: fullest })?.capabilities)
+      .toEqual(fullest);
+    // The port-forward capabilities are the list's tail, what an outgrown bound cuts first.
+    const portCaps: string[] = portTunnel.capabilities({ canCheckPorts: () => true });
+    expect(portCaps).toContain('port-forward-v1');
+    expect(fullest.slice(-portCaps.length)).toEqual(portCaps);
   });
 
   it(`keeps at most ${MAX_CAPABILITIES} capabilities`, () => {
     const many = Array.from({ length: MAX_CAPABILITIES + 5 }, (_, i) => `cap-${i}-v1`);
-    expect(parseAgentHello({ type: 'hello', unixUser: 'psecor', home: '/home/psecor', capabilities: many })?.capabilities)
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada', capabilities: many })?.capabilities)
       .toEqual(many.slice(0, MAX_CAPABILITIES));
+  });
+
+  it('keeps a hello past the old cap of 128 intact, port forward last', () => {
+    // A fully set-up box sent ~134 capabilities in November 2026, the
+    // port-forward ones spread last, and the old cap of 128 cut exactly
+    // those: the orchestrator refused the native port
+    // forward on a current agent. The count and the ordering are the point,
+    // so the boundary test above (which follows the constant) does not
+    // cover this shape.
+    const many = [
+      ...Array.from({ length: 132 }, (_, i) => `pad-${i}-v1`),
+      'preview-link-v1',
+      'port-forward-v1',
+    ];
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada', capabilities: many })?.capabilities).toEqual(many);
+  });
+
+  it('keeps at most the passed bound', () => {
+    const many = Array.from({ length: 40 }, (_, i) => `cap-${i}-v1`);
+    expect(parseAgentHello({ type: 'hello', unixUser: 'ada', home: '/home/ada', capabilities: many }, 30)?.capabilities)
+      .toEqual(many.slice(0, 30));
+  });
+
+  it('clamps a served bound to the floor..4096 and falls back to MAX_CAPABILITIES on nonsense', () => {
+    expect(MAX_CAPABILITIES_FLOOR).toBe(256);
+    expect(clampMaxCapabilities(300)).toBe(300);
+    expect(clampMaxCapabilities(1024.9)).toBe(1024);
+    expect(clampMaxCapabilities(128)).toBe(MAX_CAPABILITIES_FLOOR);
+    expect(clampMaxCapabilities(-1)).toBe(MAX_CAPABILITIES_FLOOR);
+    expect(clampMaxCapabilities(100_000)).toBe(MAX_CAPABILITIES_CEILING);
+    expect(clampMaxCapabilities('256')).toBe(MAX_CAPABILITIES);
+    expect(clampMaxCapabilities(Number.NaN)).toBe(MAX_CAPABILITIES);
+    expect(clampMaxCapabilities(undefined)).toBe(MAX_CAPABILITIES);
+  });
+
+  it('wellFormedCapabilities keeps the well-formed ones, in order, up to the ceiling', () => {
+    expect(wellFormedCapabilities(['a-v1', 42, 'Bad', 'b-v1'])).toEqual(['a-v1', 'b-v1']);
+    expect(wellFormedCapabilities('a-v1')).toEqual([]);
+    expect(wellFormedCapabilities(Array.from({ length: MAX_CAPABILITIES_CEILING + 3 }, (_, i) => `c-${i}`))).toHaveLength(MAX_CAPABILITIES_CEILING);
   });
 });
 
@@ -197,11 +274,17 @@ describe('parseHostSample', () => {
     expect(parseHostSample(undefined)).toBeNull();
     expect(parseHostSample('93%')).toBeNull();
   });
-  it('keeps the open port forwards and leaves out the t3 relays: the desktop holds one while connected (docs/port-forward.md)', () => {
+  it('keeps the open port forwards and leaves out the t3 relays: the desktop holds one while connected', () => {
     expect(parseHostSample({ tunnels: { t3: 1, port: 3 } })).toMatchObject({ openTunnels: 3 });
     expect(parseHostSample({ tunnels: { t3: 0, port: 0 } })).toMatchObject({ openTunnels: 0 });
     expect(parseHostSample({ tunnels: { port: 2 } })).toMatchObject({ openTunnels: 2 });
     expect(parseHostSample({ tunnels: { t3: 2, port: 0 } })).toMatchObject({ openTunnels: 0 });
+    // A git transfer through the orchestrator counts as an open tunnel: the sweep must not park the box under it.
+    expect(parseHostSample({ tunnels: { t3: 0, port: 0, git: 1 } })).toMatchObject({ openTunnels: 1 });
+    expect(parseHostSample({ tunnels: { t3: 0, port: 2, git: 1 } })).toMatchObject({ openTunnels: 3 });
+    // An attach grant's forwards are reported apart and never hold the box up.
+    expect(parseHostSample({ tunnels: { t3: 0, port: 0, grant: 2 } })).toMatchObject({ openTunnels: 0 });
+    expect(parseHostSample({ tunnels: { t3: 0, port: 1, grant: 2, git: 1 } })).toMatchObject({ openTunnels: 2 });
     for (const tunnels of [undefined, null, 5, [1, 2], {}, { t3: 'x', port: 1.5 }, { t3: 2 }, { t3: 2, port: -1 }]) {
       expect(parseHostSample({ tunnels }), JSON.stringify(tunnels)).toMatchObject({ openTunnels: null });
     }

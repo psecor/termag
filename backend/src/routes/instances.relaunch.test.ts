@@ -49,7 +49,7 @@ const terminateBox = vi.fn(async () => true);
 vi.mock('../db', () => ({ prisma }));
 vi.mock('../middleware/auth', () => ({ requireAuth: vi.fn() }));
 vi.mock('../services/boxProvisioner', () => ({ provisionBox, terminateBox, isBoxProvisioningConfigured: () => true }));
-vi.mock('../services/featureFlags', () => ({
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()),
   boolVariation: vi.fn(async () => false),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: unknown, fallback: boolean) => fallback),
   stringVariation: vi.fn(async (_key: string, _user: unknown, fallback: string) => fallback),

@@ -110,11 +110,18 @@ describe('expandEvent: run.finished', () => {
     expect(keyword).toMatchObject({ channel: 'slack', kind: 'keyword', dedupeKey: 'r1:keyword', payload: { target: 'C0123ABCD45' } });
     expect((keyword.payload as { text: string }).text).toContain('matched `BLOCKER:`');
     expect((keyword.payload as { text: string }).text).toContain('Run `r1`');
-    expect((keyword.payload as { text: string }).text).toContain('https://termag.example.com/automations/p1');
+    expect((keyword.payload as { text: string }).text).toContain('https://termag.example.com/labs/automations/p1');
     expect(hook).toMatchObject({
       channel: 'webhook', kind: 'run.done', dedupeKey: 'r1:webhook:run.done',
       payload: { event: 'run.done', automation: { id: 'a1', projectId: 'p1', name: 'triage' }, run: { id: 'r1', state: 'blocked', summary: 'BLOCKER: the staging DB is down', finishedAt: '2026-11-09T09:12:00.000Z' } },
     });
+  });
+
+  it("links a remote run's conversation in its managed checkout, not the automation's home project", async () => {
+    prisma.automation.findUnique.mockResolvedValue(automation({ alertPrefix: 'BLOCKER:' }));
+    prisma.automationRun.findUnique.mockResolvedValue(run({ executionProjectId: 'auto-a1' }));
+    const [keyword] = await expandEvent(ev);
+    expect((keyword.payload as { text: string }).text).toContain('https://termag.example.com/p/auto-a1?ws=run-20261109-0900');
   });
 
   it('a failed run is run.failed, and no keyword alert without a match', async () => {

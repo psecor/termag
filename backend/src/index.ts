@@ -17,38 +17,68 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { parse as parseCookie } from 'querystring';
 
 import { configurePassport, authRouter, albSessionBridge, authMode, upgradeUserId } from './routes/auth';
-import { stashPostLoginReturn } from './auth/postLoginReturn';
+import { DEMO_VOICE_APPROVAL_PATH, stashPostLoginReturn } from './auth/postLoginReturn';
 import { sessionCookieOptions, clearLegacySessionCookie } from './auth/sessionCookie';
 import { PREVIEW_SIGN_IN_MAX_MS, signedInWithin } from './auth/signInAge';
 import { projectsRouter } from './routes/projects';
 import { userProjectsRouter } from './routes/userProjects';
+import { prismaCliUserProjects } from './routes/cliUserProjectsPrisma';
 import { sessionPinsRouter } from './routes/sessionPins';
+import { composerTipsRouter } from './routes/composerTips';
+import { tryEarlyRouter } from './routes/tryEarly';
+import { webFeedbackRouter } from './routes/webFeedback';
 import { chatRouter } from './routes/chat';
 import { chatAsksRouter } from './routes/chatAsks';
+import { chatAgentsRouter } from './routes/chatAgents';
 import { chatPaneSubagentsRouter } from './routes/chatPaneSubagents';
 import { chatNoticesRouter } from './routes/chatNotices';
+import { chatSessionMessagesRouter } from './routes/chatSessionMessages';
 import { CHAT_MESSAGE_BODY_LIMIT } from './services/chatImages';
+import { loadSecrets, secretsFor, sessionCookieSecrets, sessionSecrets, startSecretsRefresh, type LoadOptions } from './services/secrets';
 import { chatsRouter } from './routes/chats';
+import { desktopThreadsRouter } from './routes/desktopThreads';
 import { claudeLoginRouter } from './routes/claudeLogin';
 import { chatPushRoute, mayReceiveChat, setChatPushCallback, startChatRelay, startChatStatusSweep, stopChatStatusSweep } from './services/chatRunner';
 import { startChatTranscriptSync } from './services/chatTranscriptSync';
-import { projectFilesEnabledForCaller, recordFilesMoved, recordFilesSaved, startProjectFilesGrants } from './services/projectFiles';
+import { filesLocation, projectFilesEnabledForCaller, recordFilesMoved, recordFilesSaved, startProjectFilesGrants } from './services/projectFiles';
+import { prismaSessionMoves } from './services/projectSessionMove';
 import { startChatResumeRestores } from './services/chatNewBox';
 import { startHeldDelivery } from './services/chatHeld';
-import { deliverHeldMessage, sendAskNotice } from './routes/chat';
+import { chatContextFor, deliverHeldMessage, sendAskNotice, sendFollowUpdate } from './routes/chat';
+import { startIdleCompaction } from './services/idleCompaction';
 import { startChatPrLinks } from './services/chatPrLinks';
+import { startAutoFollow } from './services/prFollowAuto';
+import { startRunLedgerLinks } from './services/runLedger/store';
 import { startPrLiveUpdates } from './services/prLiveUpdates';
 import { statusRouter } from './routes/status';
 import { browserRouter } from './routes/browser';
 import { agentTokensRouter } from './routes/agentTokens';
 import { usageRouter } from './routes/usage';
+import { usagePaceRouter } from './routes/usagePace';
+import { usageSpendRouter } from './routes/usageSpend';
+import { noteSeatReading, setSeatSampleStore } from './services/seatReadings';
+import { prismaSeatSampleStore } from './services/seatSampleStore';
 import { worktimeRouter } from './routes/worktime';
 import { createPrismaCliWorktime } from './routes/cliWorktimePrisma';
+import { createPrismaCliSpend } from './routes/cliSpendPrisma';
+import { prismaCliBoxPlacement } from './routes/cliBoxPlacementPrisma';
 import { createPrismaCliSessionSearch } from './routes/cliSessionSearchPrisma';
 import { sharingRouter } from './routes/sharing';
+import { chatMembersRouter } from './routes/chatMembers';
+import { chatFromSummaryRouter } from './routes/chatFromSummary';
 import { sessionsRouter } from './routes/sessions';
 import { metatermRouter } from './routes/metaterm';
 import { visitsRouter } from './routes/visits';
+import { agentProcessesRouter } from './routes/agentProcesses';
+import { agentProcessPagesService, agentProcessesService } from './services/agentProcesses/processesPrisma';
+import { needsYouService, noteNeedsYouReader, startNeedsYouFeed } from './services/agentProcesses/userTasksPrisma';
+import { recordInputService, startRecordRouting, stopRecordRouting } from './services/agentProcesses/recordsPrisma';
+import { agentProcessRecordsRouter } from './routes/agentProcessRecords';
+import { agentProcessDashboards } from './services/agentProcesses/dashboard';
+import { startAgentProcessWorker, stopAgentProcessWorker } from './services/agentProcesses/worker';
+import { agentStepsService, startAgentStepCompletion, stopAgentStepHeartbeat } from './services/agentProcesses/steps';
+import { SHUTDOWN_WORKER_WAIT_MS } from './services/agentProcesses/worker/loop';
+import { followsRouter, prismaFollowsStore } from './routes/follows';
 import { warpRouter } from './routes/warp';
 import { contextRouter } from './routes/context';
 import { reviewRouter } from './routes/review';
@@ -57,7 +87,13 @@ import { instancesRouter } from './routes/instances';
 import { boxPlacementRouter } from './routes/boxPlacement';
 import { sshKeysRouter } from './routes/sshKeys';
 import { warmPoolRouter } from './routes/warmPool';
+import { demoVoiceEligibility, demoVoiceEnabled, privateDemoVoiceBox } from './services/demoVoiceAccess';
+import { demoVoiceNarrationRouters, demoVoiceSettingsRouter, SETTINGS_VOICE_PATH } from './routes/demoVoice';
+import { createDemoVoice, DEFAULT_VOICE_TEMPERATURE } from './services/demoVoice';
+import { allowedWsOrigins } from './auth/wsOrigin';
 import { apiErrorHandler } from './middleware/errors';
+import { jsonCompression } from './middleware/jsonCompression';
+import { canonicalPathOnly, refuseNonCanonicalUpgrade } from './middleware/canonicalPath';
 import { isAllowedUpgradeOrigin, termagCorsOrigin } from './auth/wsOrigin';
 import { workstreamsRouter } from './routes/workstreams';
 import { workstreamChangesRouter } from './routes/workstreamChanges';
@@ -67,6 +103,9 @@ import { mcpClientMetadataHandler, mcpConnectorsRouter } from './routes/mcpConne
 import { prismaCliMcpConnectors } from './routes/cliMcpConnectors';
 import { githubReposRouter } from './routes/githubRepos';
 import { githubAuthzRouter } from './routes/githubAuthz';
+import { bindLogTicketSource, githubActionsLogsRouter } from './routes/githubActionsLogs';
+import { githubTokenSource } from './services/credentialStore';
+import { boxServesLogs, TICKET_ROUTE as GITHUB_ACTIONS_LOG_ROUTE } from './services/githubActionsLogs';
 import { claudeAuthzRouter } from './routes/claudeAuthz';
 import { fireworksAuthzRouter } from './routes/fireworksAuthz';
 import { mcpAuthzRouter } from './routes/mcpAuthz';
@@ -85,24 +124,40 @@ import { installWorkspaceWriteNotifier } from './services/workspaceWrites';
 import { startCloudSessionSweeps, stopCloudSessionSweeps } from './services/claudeSessions';
 import { getCallerProofConfig } from './services/callerIdentity';
 import { providersRouter } from './routes/providers';
+import { vercelGatewayRouter } from './routes/vercelGateway';
+import { selfhostGatewayRouter } from './routes/selfhostGateway';
 import { prsRouter, reloadPipelineForUser } from './routes/prs';
+import { prReceiptsRouter } from './routes/prReceipts';
+import { decisionsRouter } from './routes/decisions';
+import { prismaCommitFacts } from './services/githubCommitFactsPrisma';
+import { useCommitFactStore } from './services/prPipelineGithub';
+import { prismaCliModels } from './routes/cliModelsPrisma';
+import { prismaCliGithubAttachments } from './routes/cliGithubAttachmentsPrisma';
 import { pushRouter } from './routes/push';
 import { termagVersion } from './services/termagVersion';
 import { adminRouter } from './routes/admin';
 import { requireAdmin } from './middleware/admin';
 import { rateLimit } from './middleware/rateLimit';
 import { handleAdminMcp } from './mcp/adminServer';
-import { initFeatureFlags, closeFeatureFlags } from './services/featureFlags';
+import { watchMaxCapabilities } from './services/helloCapabilitiesLimit';
+import { initFeatureFlags, closeFeatureFlags, numberVariationForContext, onFlagUpdate, onFlagsReady } from './services/featureFlags';
+import { jsonVariationForContext, serviceFlagContext } from './services/featureFlags';
+import { setProductEventSpansFlag } from './services/productEventSpans';
 import { startBazelCacheDelivery } from './services/bazelCacheDelivery';
+import { startCliGoDelivery } from './services/cliGoDelivery';
 import { backfillBoxEcrPullPolicies, startProvisioningSweep, stopProvisioningSweep } from './services/boxProvisioner';
+import { backfillPrivateIps } from './services/boxPrivateIp';
+import { bindDirectRequest } from './services/boxSourceBinding';
 import { backfillEnvironmentVisibility } from './services/environments';
+import { backfillOwnerMembers, spaceManagedBy } from './services/projectMembers';
 import { moveChatModelsToWorkflows } from './services/chatModelMove';
 import { instanceStatus, startPowerSweep, stopPowerSweep } from './services/boxPower';
 import { TERMINAL_BOX_PARKED_CLOSE_CODE, terminalAttachRefusal } from './services/boxPowerPolicy';
 import { QUARANTINED } from './services/boxQuarantinePolicy';
 import { terminalSessionAccess } from './services/sessionAccess';
 import { exactPaneTarget, projectDirFor } from './services/tmux';
-import { loadSharedScope, sendThroughShare, setShareChangeCallback, shareChangeFrames, shareChangeTouches, startSharedRefresh, statusRoute, type ScopeHolder } from './services/statusAudience';
+import { checkoutNameOf } from './services/checkoutOf';
+import { loadSharedScope, sendThroughShare, setShareChangeCallback, shareChangeEpoch, shareChangeFrames, shareChangeTouches, startSharedRefresh, statusRoute, type ScopeHolder } from './services/statusAudience';
 import type { AgentStatus } from './types';
 import { startWarmPoolReconciler, stopWarmPoolReconciler } from './services/warmPool';
 import { startBoxUpdateSweep, stopBoxUpdateSweep } from './services/boxUpdate';
@@ -114,8 +169,14 @@ import { TEAMS_EXPORT_BODY_LIMIT } from './services/prAnalytics/teamSync';
 import { createPrismaCliBriefings } from './routes/cliBriefingsPrisma';
 import { prismaCliSessionSpace } from './routes/cliSessionSpace';
 import { prismaCliGithubRepos } from './routes/cliGithubRepos';
+import { prismaCliGoLaptop } from './routes/cliGoLaptop';
 import { prismaCliDotfiles } from './services/cliDotfilesPrisma';
-import { createPrismaCliChats } from './routes/cliChatsPrisma';
+import { createPrismaCliChats, describeCliChatGrant, readCliChatTranscript } from './routes/cliChatsPrisma';
+import { prismaCliLaunch } from './routes/cliLaunchPrisma';
+import { prismaCliSend } from './routes/cliSendPrisma';
+import { SEND_BODY_LIMIT } from './services/sessionMessages';
+import { LAUNCH_BODY_LIMIT } from './services/sessionLaunch';
+import { createPrismaCliDesktopThreads } from './routes/cliDesktopThreadsPrisma';
 import { cliFeaturesFor } from './routes/cliFeatures';
 import { automationsRouter } from './routes/automations';
 import { environmentsRouter } from './routes/environments';
@@ -125,6 +186,7 @@ import { startAutomationCompletion } from './services/automations/complete';
 import { setT3HookCaller, t3HookCallerFor } from './services/automations/t3Hook';
 import { startBriefingScheduler, stopBriefingScheduler } from './services/briefing/scheduler';
 import { registerBriefingSlackActions } from './services/briefing/slack';
+import { registerChatMemberSlackActions } from './services/chatMemberSlack';
 import { registerBoxIdleSlackActions } from './services/boxIdleNotices';
 import { setLiveTunnels, startLifecycleSweep, stopLifecycleSweep } from './services/boxLifecycle';
 import { startHostSampling, stopHostSampling } from './services/hostSamples';
@@ -133,29 +195,39 @@ import { startBillPull, stopBillPull } from './services/boxCost/bill';
 import { startSoftwareCollector, stopSoftwareCollector } from './services/software/collector';
 import { clientVersionMiddleware } from './services/software/clients';
 import { surfaceMiddleware } from './services/requestSurface';
+import { hooksRouter } from './routes/hooks';
 import { requireAuth } from './middleware/auth';
 import { spaStatic } from './middleware/spaStatic';
 import { handleBrowserPaneSocket } from './routes/browserWs';
 import { startPrIngester, stopPrIngester } from './services/prAnalytics/ingester';
 import { startSegmentTracker, stopSegmentTracker } from './services/segments/tracker';
 import { isAdminUser, syncAdminBootstrap } from './services/admin/adminAccess';
-import { setStatusChangeCallback, getStatus, getAllStatuses, hydrateStatuses, rehydrateStatuses, setStatusTimersSuspended } from './services/status';
+import { setStatusActivityCallback, setStatusChangeCallback, getStatus, getAllStatuses, hydrateStatuses, rehydrateStatuses, setStatusTimersSuspended } from './services/status';
+import { noteSessionActivity } from './services/sessionActivity';
 import { createStatusTakeover } from './services/statusTakeover';
 import { milestoneForSharedViewer } from './services/milestone';
 import { statusFrame } from './services/statusFrame';
 import { startReviewSweep, stopReviewSweep, reviewForSharedViewer } from './services/reviewSweep';
 import { startSpawnNudgeSweep, stopSpawnNudgeSweep } from './services/agentSpawnSweep';
 import { setAskNoticeChatSender, startAskNoticeSweep, stopAskNoticeSweep } from './services/askNoticeSweep';
+import { followEnabledFor, setFollowDelivery, startPrFollowWatch, stopPrFollowWatch } from './services/prFollowWatch';
+import { deliverFollowUpdate, setFollowChatSender } from './services/prFollowDeliver';
 import { spawnsRouter } from './routes/spawns';
 import { handoffsRouter } from './routes/handoffs';
 import { startHandoffSweep, stopHandoffSweep } from './services/agentHandoffSweep';
 import { collabRouter } from './routes/collab';
 import { registerCollabSlackActions } from './slack/collab';
 import { startCollabNudgeSweep, stopCollabNudgeSweep } from './services/collabSweep';
-import { initOtel, shutdownOtel } from './services/otel';
+import { deploymentEnvironment, initOtel, shutdownOtel } from './services/otel';
+import { recordWebSocketRefusal, trackWebSocket, wsKindForPath } from './services/wsMetrics';
+import { InflightRegistry } from './services/eventLoop/inflight';
+import { registerEventLoopGauges, startEventLoopMonitor } from './services/eventLoop/monitor';
+import { startStallStackWatchdog } from './services/eventLoop/stallStack';
 import { registerDbPoolGauges } from './services/dbPoolMetrics';
+import { registerPoolAcquireMetrics } from './services/dbPoolAcquire';
 import { installOperationSpans } from './services/tracing/prismaSpans';
-import { serverSpanMiddleware, setServerSpanAttributes } from './services/tracing/requestSpan';
+import { defaultWarmupTasks, runStartupWarmup } from './services/startupWarmup';
+import { serverSpanMiddleware, setServerSpanAttributes, userSpanAttributes } from './services/tracing/requestSpan';
 import { tracingRegistered } from './services/tracing/state';
 import { setSweepLeaderProbe } from './services/tracing/spans';
 import { registerSpawnGauges } from './services/spawnMetrics';
@@ -164,24 +236,34 @@ import { parseStatusKey } from './services/statusKey';
 import { createSlackApp, startSlackApp, stopSlackApp } from './slack/app';
 import { stopAgentRunsForRestart } from './slack/agentSession';
 import { createDiscordClient, startDiscordClient, stopDiscordClient } from './discord/app';
-import { validateAgentToken } from './routes/agentTokens';
+import { validateAgentToken, checkAgentToken } from './routes/agentTokens';
+import { startSuspendListener } from './services/suspendListener';
+import { mountScim } from './routes/scim';
+import { prismaScimDeps } from './services/scimUsers';
+import { trackUserSocket } from './services/userSockets';
+import { recordAgentWsRefusal, agentVersionFromHeaders, TOKEN_REFUSAL_REASONS, type AgentWsRefusal } from './services/agentWsRefusals';
 import { acceptsScope } from './services/agentTokenScopes';
 import {
   registerAgent, isAgentConnected, isInstanceAgentConnected,
   requestTerminalStream, requestInstanceTerminalStream, TERMINAL_AGENT_GONE, TERMINAL_AGENT_GONE_CLOSE_CODE,
   sendTerminalInput, sendTerminalPasteImage, sendTerminalResize, sendTerminalMouse, closeTerminalStream,
-  setAgentRegistryDraining, sendToInstanceAgent, sendForProject,
-} from './services/agentRegistry';
+  setAgentRegistryDraining, sendToInstanceAgent, sendForProject, reapplyCapabilityBound } from './services/agentRegistry';
 import { leaseConfigFromEnv, newHolder, OrchestratorLease } from './services/orchestratorLease';
 import { prismaLeaseStore } from './services/orchestratorLeasePrisma';
-import { createDrain, DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON } from './services/orchestratorDrain';
+import { createDrain, drainRefuses, shutdownClose, DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON, type DrainSocketRole } from './services/orchestratorDrain';
+import { isLocalPeer } from './auth/peerAddress';
 import { leaderOnly, type LeaderOnly } from './services/leaderOnly';
+import { startReconcile } from './services/spaceSlack/reconcile';
+import { fakeWorkspaceEnabled } from './services/spaceSlack/fakeWorkspace';
+import { spaceSlackLinkDeps } from './services/spaceSlack/runtime';
 import { runnerUnitControlFromEnv } from './services/claudeRunnerUnit';
 import type { Client as DiscordClient } from 'discord.js';
 import { prisma as prismaIndex, getPool } from './db';
 import { startTmuxPoller, stopTmuxPoller } from './services/tmuxPoller';
 import { holdFramesUntilReady } from './services/socketHandoff';
 import { cliApiRouter, cliBearer, cliDevicesRouter, type CliAuth } from './routes/cliApi';
+import { cliChatReadApprovalRouter } from './routes/cliChatReadApproval';
+import { CliChatGrants } from './services/cliChatGrants';
 import { cliAuthorizeRouter } from './routes/cliAuthorize';
 import { AuthCodeStore } from './services/cliAuth';
 import { cliJwtFromEnv } from './services/cliJwtKms';
@@ -201,6 +283,7 @@ import { previewHostFromEnv, previewLandingFromEnv } from './services/previewHos
 import { previewRelayServerOptions } from './services/previewRelay';
 import { onPreviewSessionsRevoked, previewSessionsRevoked } from './services/previewSessionEvents';
 import { startPreviewLinkSweep, stopPreviewLinkSweep } from './services/previewLinkSweep';
+import { startArchivedTeamCheckoutSweep, stopArchivedTeamCheckoutSweep } from './routes/userProjectWrites';
 import { prismaCliTui } from './routes/cliTuiPrisma';
 import { prismaCliPrs } from './routes/cliPrsPrisma';
 import { authenticateCliUpgrade, cliWsRoute, refusalResponse, watchCliSocket } from './routes/cliWs';
@@ -208,9 +291,9 @@ import {
   cliT3RelayRouter, endUpgrade, handleAgentTunnelUpgrade, handleT3RelayUpgrade, isAgentTunnelPath, rawRefusal, RELAY_REDIAL_CLOSE_CODE, relayServerOptions, t3RelayTarget,
 } from './routes/cliT3';
 import { createPrismaCliT3 } from './routes/cliT3Prisma';
-import { createCliForward, forwardMaxConcurrent, forwardServerOptions, forwardTarget, FORWARD_DRAIN_CLOSE_CODE } from './routes/cliForward';
+import { createCliForward, forwardMaxConcurrent, forwardServerOptions, forwardTarget, gitForwardTarget, FORWARD_DRAIN_CLOSE_CODE } from './routes/cliForward';
 import { createPrismaForwardBoxes } from './routes/cliForwardPrisma';
-import { AgentTunnels, tunnelHeartbeat } from './services/agentTunnels';
+import { AgentTunnels, BUSY_TUNNEL_KINDS, tunnelHeartbeat } from './services/agentTunnels';
 import { verifyAlbIdentity } from './auth/albOidc';
 import { startHumanActivityTracker, stopHumanActivityTracker } from './services/humanActivity';
 import { loadUserTimeZones } from './services/userTimeZone';
@@ -225,8 +308,19 @@ import { startWarpSampler, stopWarpSampler } from './services/warpSampler';
 import { startContextSampler, stopContextSampler } from './services/contextSampler';
 import { startTokenUsageSampler, stopTokenUsageSampler } from './services/tokenUsageSampler';
 import { agentTokenForms, agentWsToken, QUERY_TOKEN_REFUSAL } from './auth/agentWsToken';
+import { peerAddress } from './auth/peerAddress';
 import { spaceCallerFromCli, spacesRouter } from './routes/spaces';
 import { spaceSlackRouter } from './routes/spaceSlack';
+import { pageCommentsRouter } from './routes/pageComments';
+import { notificationsRouter } from './routes/notifications';
+import {
+  commentNotificationsEnabledFor, inboxView, notificationSettings, notificationStore, notifyCommentWrite, pageThreadIds,
+  publishNotification, readableSpaceFor, saveNotificationSettings, startNotificationFeed, startNotificationSweep, stopNotificationSweep,
+} from './services/commentNotifications/notificationsRuntime';
+import {
+  mayMessageSession, notifyPageCommentChange, pageCommentsEnabledFor, pageCommentsSendEnabledFor, pageCommentStore, pageWriterBox,
+  startPageCommentFeed, startSentSettle,
+} from './services/pageComments/pageCommentsRuntime';
 import { spaceSlackManageDeps, spaceSlackMode } from './services/spaceSlack/manageRuntime';
 import { sharedFileApiRouter, spaceFilesRouter } from './routes/spaceFiles';
 import { parseAllowedUsers, resolveUnixUsername } from './auth/allowedUsers';
@@ -238,6 +332,20 @@ import {
   spaceStore, startSpaceFileFeed,
 } from './services/spaces/spacesRuntime';
 import { spaceStorageRouter } from './routes/spaceStorage';
+import { noteMemoryServed } from './services/spaceSlack/memoryServed';
+// Registers the space-slack-turn busy check.
+import './services/spaceSlack/wakePrisma';
+import { SPACE_TURN_CHANNEL, startSpaceTurnRelay } from './services/spaceSlack/relay';
+import { listen } from './services/pgListener';
+import { onConversationReset } from './slack/session/claims';
+import { prismaClearDeps } from './services/spaceSlack/provenancePrisma';
+import { clearSpaceSession } from './services/spaceSlack/clear';
+
+// Clear starts a fresh session: on a space thread its box chat is reset, and then its provenance (mixed, the
+// memory snapshot) starts over, unless something marked it meanwhile (services/spaceSlack/clear.ts).
+onConversationReset((key, landed) => clearSpaceSession(key, prismaClearDeps, landed));
+
+let stopSpaceTurnRelay: (() => void) | null = null;
 
 import { ltsRouter } from './slack/lts';
 import { publishHomeView } from './slack/homeView';
@@ -247,6 +355,11 @@ import { getActiveHomeViewers } from './slack/events';
 
 const app = express();
 const server = createServer(app);
+// The requests on the event loop, for its stall record (services/eventLoop/):
+// the server's first request listener, ahead of Express, so it sees every
+// request, a preview host's too, without a place in the middleware stack.
+const inflightRequests = new InflightRegistry();
+server.prependListener('request', inflightRequests.track);
 const PgSession = connectPgSimple(session);
 
 const BASE_PATH = process.env.BASE_PATH ?? '';
@@ -262,7 +375,7 @@ const agentTunnels = new AgentTunnels({ send: sendToInstanceAgent });
 // A forward opened since the box's last host sample still holds it (the `tunnels` busy check).
 // Only port forwards: an open preview tunnel never holds a box up (a background tab
 // could, for days); a preview viewer's input counts instead (services/previewLinkActivity.ts).
-setLiveTunnels(ids => agentTunnels.boxesWithTunnels(ids, 'port'));
+setLiveTunnels(ids => agentTunnels.boxesWithTunnels(ids, BUSY_TUNNEL_KINDS));
 // Preview hosts, <name>.<PREVIEW_LINKS_DOMAIN> (services/previewHost.ts):
 // the FIRST middleware, ahead
 // of the request surface, CORS, the body parsers, sessions and the ALB bridge.
@@ -277,6 +390,10 @@ const previewHost = previewHostFromEnv({
 // A revoke, a removed viewer or an ended link in this process closes its sockets now.
 onPreviewSessionsRevoked((linkId, idHashes) => previewHost.revoked(linkId, idHashes));
 app.use(previewHost.dispatch);
+// Canonical request paths only (middleware/canonicalPath.ts), ahead of every
+// termag route; a preview host's requests were dispatched above and never reach
+// one. The gateway checks carry another service's path after their prefix.
+app.use(canonicalPathOnly({ exempt: [`${BASE_PATH}/internal/`] }));
 // The request's server span, bound to the request before anything can lose
 // its context; request attributes are set through it (services/tracing/requestSpan.ts).
 app.use(BASE_PATH || '/', serverSpanMiddleware);
@@ -291,6 +408,8 @@ app.use(BASE_PATH || '/', surfaceMiddleware);
 // their requests: it only reads headers here and looks up the user (req.user
 // or res.locals.cliAuth) when the response finishes, so it needs nothing
 // mounted before it.
+app.use(`${BASE_PATH}/api/cli/v1/inference/vercel`, vercelGatewayRouter());
+app.use(`${BASE_PATH}/api/cli/v1/inference/selfhost`, selfhostGatewayRouter());
 app.use(`${BASE_PATH}/api`, clientVersionMiddleware);
 
 // The desktop app's box relay (routes/cliT3.ts):
@@ -318,6 +437,15 @@ const cliForward = createCliForward({
 });
 app.use(`${BASE_PATH}/api/cli/v1/boxes/:id/forward`, cliForward.router());
 
+// gzip/brotli for the JSON answers under /api (middleware/jsonCompression.ts);
+// a chat's history reply is 2.1 MB at p50. Mounted after the desktop relay and
+// the port forward above, whose responses are the box's own and stream
+// untouched, and after the preview dispatch, which never reaches here.
+// A JSON route mounted below that streams (`text/event-stream` is not JSON, but
+// an incremental `application/json` or NDJSON answer is) must opt out itself:
+// this middleware buffers a response instead of flushing it per write.
+app.use(`${BASE_PATH}/api`, jsonCompression());
+
 app.use(cors({ origin: termagCorsOrigin(), credentials: true }));
 // Spaces on local disk (SPACES_STORAGE=local): the URLs LocalSpaceObjects signs,
 // in place of S3's. Before express.json(), which would consume a JSON upload;
@@ -339,18 +467,56 @@ if (callerProof) {
   app.use(`${BASE_PATH}/internal/fireworks-authz`, fireworksAuthzRouter(callerProof));
   app.use(`${BASE_PATH}/internal/mcp-authz`, mcpAuthzRouter(callerProof));
 }
+// Actions log downloads the GitHub broker sends here (services/githubActionsLogs.ts):
+// the box's gh follows the broker's 302 with no session, so the signed ticket in
+// the path is the credential. Under /api/cli/v1, the one prefix the public ALB
+// lets a box reach with no bearer. Mounted ahead of the routers on /api/cli/v1
+// itself (their bearer checks and catch-all 404) on purpose: keep it above them.
+app.use(`${BASE_PATH}${GITHUB_ACTIONS_LOG_ROUTE}`, githubActionsLogsRouter({
+  secret: () => secretsFor('SESSION_SECRET'),
+  ownerToken: githubTokenSource,
+  boxIsOwners: async (instanceId, userId) =>
+    boxServesLogs(await prismaIndex.instance.findUnique({ where: { id: instanceId }, select: { userId: true, kind: true, status: true } }), userId),
+  bindSource: bindLogTicketSource,
+}));
+// Okta's SCIM provisioning: only with SCIM_BEARER_TOKEN set, and outside the session, so the bearer is its only gate.
+mountScim(app, BASE_PATH, process.env.SCIM_BEARER_TOKEN, prismaScimDeps);
+// An automation's incoming webhook (routes/hooks.ts): public, raw body (a signature covers its bytes), before express.json().
+app.use(`${BASE_PATH}/api/hooks`, hooksRouter());
 // A briefing's result (the composed JSON plus the run's usage) may pass the
 // global 100kb default; parsed here first, express.json() below skips it.
 app.use(`${BASE_PATH}/api/briefings/:id/result`, express.json({ limit: BRIEFING_RESULT_BODY_LIMIT }));
 // A teams export (admin PRs tab, Import export…) is ~170 KB for 75 teams.
 app.use(`${BASE_PATH}/api/admin/prs/teams/import`, express.json({ limit: TEAMS_EXPORT_BODY_LIMIT }));
+// A BPMN file to lay out (routes/agentProcesses.ts /layout): up to BPMN_MAX_BYTES (1 MiB) of XML, as a JSON string.
+app.use(`${BASE_PATH}/api/agent-processes/layout`, express.json({ limit: '3mb' }));
 // A chat message may carry images as base64 (services/chatImages.ts).
 app.use(`${BASE_PATH}/api/projects/:id/chat/messages`, express.json({ limit: CHAT_MESSAGE_BODY_LIMIT }));
 // The desktop's send of the same message (routes/cliChats.ts), behind the ALB's CLI JWT check.
 app.use(`${BASE_PATH}/api/cli/v1/projects/:id/chat/messages`, express.json({ limit: CHAT_MESSAGE_BODY_LIMIT }));
+// A `termag send` message: up to 90,000 characters of text (routes/cliSend.ts).
+app.use(`${BASE_PATH}/api/cli/v1/send`, express.json({ limit: SEND_BODY_LIMIT }));
+// A `termag launch` prompt: up to 100,000 characters (routes/cliLaunch.ts), past 100 KB as UTF-8 and JSON.
+app.use(`${BASE_PATH}/api/cli/v1/launch`, express.json({ limit: LAUNCH_BODY_LIMIT }));
 // Returning a session to the chat can carry the same image message.
 app.use(`${BASE_PATH}/api/projects/:id/chat/reclaim`, express.json({ limit: CHAT_MESSAGE_BODY_LIMIT }));
-app.use(express.json());
+// A Mac-only desktop thread's copy: what's kept is at most 1 MiB (services/desktopThreads.ts), but the body
+// may carry screenshots as base64 that the server turns into [image] only once parsed: a chat message's limit.
+app.use(`${BASE_PATH}/api/cli/v1/desktop/devices/:key/threads/:threadId`, express.json({ limit: CHAT_MESSAGE_BODY_LIMIT }));
+// A reply to a Mac-only thread: up to 100,000 characters (services/desktopThreads.ts REPLY_MAX_CHARS), which UTF-8
+// and JSON escaping can take past the default 100 KB before queueReply's own check says so.
+app.use(`${BASE_PATH}/api/desktop-threads/:id/replies`, express.json({ limit: '1mb' }));
+const voiceSettingsPath = `${BASE_PATH}${SETTINGS_VOICE_PATH}`;
+const globalJson = express.json();
+app.use((req, res, next) => {
+  // Give voice uploads their route-specific limits after session and CSRF checks.
+  const path = req.path.toLowerCase().replace(/\/$/, '');
+  const voicePath = voiceSettingsPath.toLowerCase();
+  const voiceSuffix = path.startsWith(`${voicePath}/`) ? path.slice(voicePath.length) : '';
+  const guidedUpload = req.method === 'POST' && /^\/(?:profiles\/[^/]+\/)?guided\/jobs$/.test(voiceSuffix);
+  if ((req.method === 'PUT' && path === voicePath) || guidedUpload) next();
+  else globalJson(req, res, next);
+});
 // Claude Code cloud sessions: the self-hosted orchestrator's spawn hook on this
 // host asks for a one-shot runner on the session owner's box
 //. Loopback + bearer; absent the token, the path 404s.
@@ -367,6 +533,7 @@ if (process.env.SLACK_BOT_TOKEN && process.env.SLACK_APP_TOKEN) {
   slackApp = createSlackApp();
   slackClient = slackApp.client;
   registerBriefingSlackActions(slackApp);
+  registerChatMemberSlackActions(slackApp);
   registerBoxIdleSlackActions(slackApp);
   registerCollabSlackActions(slackApp);
 
@@ -400,12 +567,27 @@ app.use(`${BASE_PATH}/api/cli/v1/spaces`, (_req, res, next) => { res.set('Cache-
       return auth ? spaceCallerFromCli(auth) : null;
     },
   }),
+  // `termag comment …`: page comments, a box's agent with its owner's role (routes/pageComments.ts).
+  pageCommentsRouter({
+    store: spaceStore, comments: pageCommentStore, objects: spaceObjects, enabled: pageCommentsEnabledFor, onChange: notifyPageCommentChange,
+    onCommentWrite: notifyCommentWrite,
+    caller: (_req, res) => {
+      const auth = res.locals.cliAuth as CliAuth | undefined;
+      return auth ? spaceCallerFromCli(auth) : null;
+    },
+  }),
   spacesRouter({
-    store: spaceStore, objects: spaceObjects, onMemberChanged: recheckMirrorsForMember,
+    store: spaceStore, objects: spaceObjects, onMemberChanged: recheckMirrorsForMember, managedByProject: spaceManagedBy,
     onFileChange: notifySpaceFileChange,
+    pageComments: pageCommentStore,
+    // A box's memory fetch, the snapshot a space orchestrator session is judged on (services/spaceSlack/provenance.ts).
+    onMemoryServed: noteMemoryServed,
     onUploadSigned: upload => { void recordFilesSaved(upload); },
     onFileMoved: move => { void recordFilesMoved(move); },
     moveToEnabled: projectFilesEnabledForCaller,
+    // Only a project's Project files may supply PR decision logs (routes/decisions.ts); a standalone
+    // space's decisions/ folder is its members' own (services/projectFiles.ts filesLocation).
+    projectFilesSpace: async id => (await filesLocation(id)) === 'project-files',
     caller: (_req, res) => {
       const auth = res.locals.cliAuth as CliAuth | undefined;
       return auth ? spaceCallerFromCli(auth) : null;
@@ -416,15 +598,50 @@ app.use(`${BASE_PATH}/api/cli/v1/spaces`, (_req, res, next) => { res.set('Cache-
 // --- termag CLI API (bearer-only, before session/passport/ALB bridge) ---
 // Mounted ahead of the cookie stack on purpose: see routes/cliApi.ts.
 const cliAuthCodes = new AuthCodeStore();
+const chatReadGrants = new CliChatGrants();
+const demoVoice = createDemoVoice(process.env, undefined, undefined, {
+  async read(id) {
+    const user = await prismaIndex.user.findUnique({ where: { id }, select: { demoVoiceTemperature: true, demoVoiceTemperatureRevision: true } });
+    return user && { temperature: user.demoVoiceTemperature, revision: user.demoVoiceTemperatureRevision };
+  },
+  async write(id, demoVoiceTemperature) {
+    // Compare and increment in one statement so a same-value write keeps current preview tickets.
+    await prismaIndex.user.updateMany({
+      where: { id, OR: [
+        { demoVoiceTemperature: { not: demoVoiceTemperature } },
+        ...(demoVoiceTemperature === DEFAULT_VOICE_TEMPERATURE ? [] : [{ demoVoiceTemperature: null }]),
+      ] },
+      data: { demoVoiceTemperature, demoVoiceTemperatureRevision: { increment: 1 } },
+    });
+  },
+});
+const demoVoiceOrigins = [...allowedWsOrigins(process.env)];
+const demoVoiceNarration = demoVoiceNarrationRouters({
+  voice: demoVoice, bearer: cliBearer({ store: prismaCliStore, jwt: cliJwt }), session: requireAuth,
+  basePath: BASE_PATH, frontendUrl: FRONTEND_URL, origins: demoVoiceOrigins, enabled: demoVoiceEnabled, privateBox: privateDemoVoiceBox,
+  rememberReturnTo: authMode() === 'okta' ? undefined : req => new Promise((resolve, reject) => {
+    if (!stashPostLoginReturn(req.session, BASE_PATH, req.originalUrl)) { resolve(false); return; }
+    req.session.save(err => err ? reject(err) : resolve(true));
+  }),
+});
+app.use(`${BASE_PATH}/api/cli/v1/demo-voice`, demoVoiceNarration.api);
 app.use(`${BASE_PATH}/api/cli/v1`, cliApiRouter({
-  store: prismaCliStore, codes: cliAuthCodes, jwt: cliJwt, tui: prismaCliTui, prs: prismaCliPrs, lifecycle: prismaCliLifecycle, ask: prismaCliAsk, t3: prismaCliT3, automations: prismaCliAutomations,
+  store: prismaCliStore, codes: cliAuthCodes, jwt: cliJwt, tui: prismaCliTui, prs: prismaCliPrs, lifecycle: prismaCliLifecycle, ask: prismaCliAsk, t3: prismaCliT3, automations: prismaCliAutomations, agentProcesses: agentProcessesService, agentProcessRecords: recordInputService, needsYou: needsYouService, agentSteps: agentStepsService,
   worktime: createPrismaCliWorktime(),
+  spend: createPrismaCliSpend(),
+  boxPlacement: prismaCliBoxPlacement,
   sessionSearch: createPrismaCliSessionSearch(),
   bugReports: { store: prismaBugReports, adminBox: prismaCliAdminBox }, mcpConnectors: prismaCliMcpConnectors,
+  models: prismaCliModels,
   feedback: { store: prismaFeedback },
   briefings: createPrismaCliBriefings(),
   environments: true,
   chats: createPrismaCliChats(),
+  chatRead: { grants: chatReadGrants, approvalBase: `${new URL(FRONTEND_URL).origin}${BASE_PATH}`, history: readCliChatTranscript },
+  userProjects: prismaCliUserProjects,
+  send: prismaCliSend,
+  launch: prismaCliLaunch,
+  desktopThreads: createPrismaCliDesktopThreads(),
   features: cliFeaturesFor,
   // The same speech model frontendDist (below) serves at /termag/speech/, for the desktop's dictation.
   speech: prismaCliSpeech(join(__dirname, '../../frontend/dist')),
@@ -432,7 +649,9 @@ app.use(`${BASE_PATH}/api/cli/v1`, cliApiRouter({
   previewLinks: prismaCliPreviewLinks,
   sessionSpace: prismaCliSessionSpace,
   githubRepos: prismaCliGithubRepos,
+  cliGoLaptop: prismaCliGoLaptop,
   dotfiles: prismaCliDotfiles,
+  githubAttachments: prismaCliGithubAttachments,
 }));
 
 const PRODUCTION_COOKIES = process.env.NODE_ENV === 'production';
@@ -453,7 +672,8 @@ const sessionMiddleware = session({
   ),
   // __Host-termag.sid in production, termag.sid over dev's http (auth/sessionCookie.ts).
   ...sessionCookieOptions(PRODUCTION_COOKIES),
-  secret: process.env.SESSION_SECRET ?? 'dev-secret',
+  // A live list: the current secret signs, the previous one still verifies (services/secrets.ts).
+  secret: sessionCookieSecrets(),
   resave: false,
   saveUninitialized: false,
   rolling: true,
@@ -473,7 +693,7 @@ app.use(BASE_PATH || '/', passport.session());
 app.use(BASE_PATH || '/', albSessionBridge);
 // The signed-in user's id on the request's server span (services/tracing/requestSpan.ts).
 app.use(BASE_PATH || '/', (req, _res, next) => {
-  if (req.user) setServerSpanAttributes(req, { 'termag.user': req.user.id });
+  if (req.user) setServerSpanAttributes(req, userSpanAttributes(req.user));
   next();
 });
 // Again, for /auth and /api: connect-pg-simple's pool can resume a request in
@@ -485,6 +705,15 @@ app.post(`${BASE_PATH}/api/client/hello`, requireAuth, (_req, res) => { res.stat
 configurePassport();
 
 // --- Routes ---
+app.use(`${BASE_PATH}/auth/chat-read`, cliChatReadApprovalRouter({
+  grants: chatReadGrants,
+  basePath: BASE_PATH,
+  frontendUrl: FRONTEND_URL,
+  edgeIdentityEmail: authMode() === 'okta' ? async req => (await verifyAlbIdentity(req))?.email ?? null : undefined,
+  describe: describeCliChatGrant,
+}));
+app.use(`${BASE_PATH}${DEMO_VOICE_APPROVAL_PATH}`, demoVoiceNarration.approval);
+app.use(voiceSettingsPath, demoVoiceSettingsRouter(demoVoice, requireAuth, demoVoiceOrigins, demoVoiceEligibility, demoVoiceNarration.invalidate));
 app.use(`${BASE_PATH}/auth/cli`, cliAuthorizeRouter({
   codes: cliAuthCodes,
   basePath: BASE_PATH,
@@ -503,14 +732,25 @@ app.use(`${BASE_PATH}/auth`, authRouter());
 app.use(`${BASE_PATH}/api/projects`, projectsRouter());
 app.use(`${BASE_PATH}/api/projects`, chatRouter());
 app.use(`${BASE_PATH}/api/projects`, chatAsksRouter());
+// A session's asks and spawned sessions, one list (routes/chatAgents.ts).
+app.use(`${BASE_PATH}/api/projects`, chatAgentsRouter());
 // A pane chat's subagents, read from its box (routes/chatPaneSubagents.ts).
 app.use(`${BASE_PATH}/api/projects`, chatPaneSubagentsRouter());
 app.use(`${BASE_PATH}/api/projects`, chatNoticesRouter());
+app.use(`${BASE_PATH}/api/projects`, chatSessionMessagesRouter());
 app.use(`${BASE_PATH}/api/chats`, chatsRouter());
+// Mac-only desktop threads, behind desktop-mac-threads-enabled.
+app.use(`${BASE_PATH}/api/desktop-threads`, desktopThreadsRouter());
 // The project record, behind user-projects-enabled.
 app.use(`${BASE_PATH}/api/user-projects`, userProjectsRouter());
 // The chat sidebar's Pinned sessions, on every client, behind user-projects-enabled.
 app.use(`${BASE_PATH}/api/session-pins`, sessionPinsRouter());
+// The chat's tips above the composer, what each person saw, snoozed and dismissed, behind chat-composer-tips-enabled.
+app.use(`${BASE_PATH}/api/composer-tips`, composerTipsRouter());
+// Try early: a person's own opt-ins to in-flight flags, behind try-early-enabled.
+app.use(`${BASE_PATH}/api/try-early`, tryEarlyRouter());
+// Send feedback from the chat composer, into the feedback store, for anyone signed in.
+app.use(`${BASE_PATH}/api/feedback`, webFeedbackRouter());
 app.use(`${BASE_PATH}/api/projects`, claudeLoginRouter());
 app.use(`${BASE_PATH}/api/status`, statusRouter());
 // A box reports the end of a Claude Code cloud session the spawn route started
@@ -531,17 +771,33 @@ app.use(`${BASE_PATH}/api/claude-sessions`, claudeSessionsRouter());
 app.use(`${BASE_PATH}/api/browser`, browserRouter());
 app.use(`${BASE_PATH}/api/agent-tokens`, agentTokensRouter());
 app.use(`${BASE_PATH}/api/cli-devices`, cliDevicesRouter({ store: prismaCliStore }));
+// Before /api/usage, so its own router never sees /pace.
+setSeatSampleStore(prismaSeatSampleStore(prismaIndex));
+app.use(`${BASE_PATH}/api/usage/pace`, usagePaceRouter());
+// Also before /api/usage (Routes).
+app.use(`${BASE_PATH}/api/usage/spend`, usageSpendRouter());
 app.use(`${BASE_PATH}/api/usage`, usageRouter());
 app.use(`${BASE_PATH}/api/worktime`, worktimeRouter());
 app.use(`${BASE_PATH}/api/briefings`, briefingsRouter());
 app.use(`${BASE_PATH}/api/automations`, automationsRouter());
 app.use(`${BASE_PATH}/api/environments`, environmentsRouter());
 app.use(`${BASE_PATH}/api`, sharingRouter());
+// Multiplayer chat's people: members, invites and memberships.
+app.use(`${BASE_PATH}/api`, chatMembersRouter());
+app.use(`${BASE_PATH}/api`, chatFromSummaryRouter());
 app.use(`${BASE_PATH}/api`, sessionsRouter());
 app.use(`${BASE_PATH}/api`, reviewRouter());
 app.use(`${BASE_PATH}/api`, terminalSlotsRouter());
 app.use(`${BASE_PATH}/api`, metatermRouter());
 app.use(`${BASE_PATH}/api/visits`, visitsRouter());
+// Session follow: the Following chip's API, behind session-follow-enabled.
+app.use(`${BASE_PATH}/api/follows`, requireAuth, followsRouter({
+  enabled: req => (req.user ? followEnabledFor(req.user) : Promise.resolve(false)),
+  store: prismaFollowsStore,
+}));
+// Agent processes: processes, versions, instances and incidents, behind agent-processes-enabled.
+app.use(`${BASE_PATH}/api/agent-processes`, requireAuth, agentProcessRecordsRouter(recordInputService));
+app.use(`${BASE_PATH}/api/agent-processes`, requireAuth, agentProcessesRouter(agentProcessesService, needsYouService, agentProcessDashboards, agentProcessPagesService));
 app.use(`${BASE_PATH}/api/warp`, warpRouter());
 app.use(`${BASE_PATH}/api/context`, contextRouter());
 app.use(`${BASE_PATH}/api/instances`, instancesRouter());
@@ -550,12 +806,24 @@ app.use(`${BASE_PATH}/api/boxes`, boxPlacementRouter());
 app.use(`${BASE_PATH}/api/spaces`, requireAuth, spaceSlackRouter({
   services: spaceSlackManageDeps, slackMode: spaceSlackMode, via: 'web',
   caller: req => (req.user ? { kind: 'user', userId: req.user.id } : null),
+}), pageCommentsRouter({
+  store: spaceStore, comments: pageCommentStore, objects: spaceObjects, enabled: pageCommentsEnabledFor, onChange: notifyPageCommentChange,
+  onCommentWrite: notifyCommentWrite,
+  caller: req => (req.user ? { kind: 'user', userId: req.user.id } : null),
+  // Sending threads to an agent session is the browser's alone.
+  send: { enabled: pageCommentsSendEnabledFor, canMessage: mayMessageSession, writerBox: pageWriterBox },
 }), spacesRouter({
-  store: spaceStore, objects: spaceObjects, onMemberChanged: recheckMirrorsForMember,
+  store: spaceStore, objects: spaceObjects, onMemberChanged: recheckMirrorsForMember, managedByProject: spaceManagedBy,
   onFileChange: notifySpaceFileChange,
+  pageComments: pageCommentStore,
   onUploadSigned: upload => { void recordFilesSaved(upload); },
   onFileMoved: move => { void recordFilesMoved(move); },
   moveToEnabled: projectFilesEnabledForCaller,
+  // Only a project's Project files may supply PR decision logs (routes/decisions.ts); a standalone
+  // space's decisions/ folder is its members' own (services/projectFiles.ts filesLocation).
+  projectFilesSpace: async id => (await filesLocation(id)) === 'project-files',
+  // Moving a project's sessions into its Project files: the browser's mount only, never a box's CLI.
+  sessionMoves: prismaSessionMoves,
   caller: req => (req.user ? { kind: 'user', userId: req.user.id } : null),
   fileLink: (space, path) => `${FRONTEND_URL}${spaceFileLinkPath(BASE_PATH, space, path)}`,
 }));
@@ -565,6 +833,12 @@ app.use(`${BASE_PATH}/api/spaces`, requireAuth, spaceSlackRouter({
 // A file shared with termag is read by anyone ALLOWED_USERS still lets in,
 // re-checked on every read (services/spaces/sharedFiles.ts).
 const sharedFileViewerAllowed = (email: string) => resolveUnixUsername(parseAllowedUsers(process.env.ALLOWED_USERS), email) !== undefined;
+// The inbox behind the bell, behind comment-notifications-enabled.
+app.use(`${BASE_PATH}/api/notifications`, requireAuth, notificationsRouter({
+  store: notificationStore, userId: req => req.user?.id ?? null, enabled: commentNotificationsEnabledFor, view: inboxView,
+  settings: notificationSettings, saveSettings: saveNotificationSettings, readableSpace: readableSpaceFor,
+  pageThreads: pageThreadIds, publish: publishNotification,
+}));
 app.use(`${BASE_PATH}/api/shared-files`, requireAuth, sharedFileApiRouter({
   store: spaceStore, objects: spaceObjects, userId: req => req.user?.id ?? null, viewerAllowed: sharedFileViewerAllowed,
 }));
@@ -573,6 +847,10 @@ app.use(`${BASE_PATH}${FILE_LINK_PREFIX}`, spaceFilesRouter({
   userId: req => req.user?.id ?? null,
   viewerAllowed: sharedFileViewerAllowed,
   folderPage: async (_userId, space, dir) => spaceFolderPagePath(BASE_PATH, space, dir),
+  // page-comments-enabled: a member's link to an HTML page opens it in the file view, with its comments.
+  pageView: async (userId, space, path) => (await pageCommentsEnabledFor({ kind: 'user', userId })
+    ? `${BASE_PATH}/f/${encodeURIComponent(space)}/${path.split('/').map(encodeURIComponent).join('/')}`
+    : null),
   signIn: authMode() === 'okta'
     ? undefined
     : req => new Promise((resolve, reject) => {
@@ -585,6 +863,8 @@ app.use(`${BASE_PATH}${FILE_LINK_PREFIX}`, spaceFilesRouter({
 // session cookie and the ALB's Okta default action, ahead of the SPA fallback.
 app.use(`${BASE_PATH}/p`, previewLinkRouter(BASE_PATH, {
   store: defaultPreviewShareRouteDeps.store,
+  isProject: async id => !!await prismaIndex.project.findUnique({ where: { id }, select: { id: true } }),
+  linkSecrets: () => sessionSecrets(),
   isCollaborator: defaultPreviewShareRouteDeps.isCollaborator,
   userId: req => req.user?.id ?? null,
   signIn: authMode() === 'okta'
@@ -651,6 +931,14 @@ app.use(`${BASE_PATH}/api/mcp-connectors`, mcpConnectorsRouter());
 app.get(`${BASE_PATH}/oauth/client-metadata.json`, mcpClientMetadataHandler);
 app.use(`${BASE_PATH}/api/github`, githubReposRouter());
 app.use(`${BASE_PATH}/api/providers`, providersRouter());
+// The release lookups' GitHub answers outlive a deploy (services/githubCommitFacts.ts).
+useCommitFactStore(prismaCommitFacts);
+// PR receipts beside the pipeline's /api/prs routes; their middleware is per route, so the rest pass through.
+app.use(`${BASE_PATH}/api/prs`, prReceiptsRouter());
+app.use(`${BASE_PATH}/api`, decisionsRouter({
+  store: spaceStore, objects: spaceObjects, onFileChange: notifySpaceFileChange,
+  fileLink: (space, path) => `${FRONTEND_URL}${spaceFileLinkPath(BASE_PATH, space, path)}`,
+}));
 app.use(`${BASE_PATH}/api`, prsRouter());
 app.use(`${BASE_PATH}/api/push`, pushRouter());
 // Admin surface: REST under /api/admin and the
@@ -711,6 +999,9 @@ const statusTakeover = leaseConfig ? createStatusTakeover({
   setTimersSuspended: suspended => setStatusTimersSuspended(suspended),
 }) : null;
 
+// The space-link reconcile (services/spaceSlack/reconcile.ts): leader only, at startup and daily.
+let stopSpaceLinkReconcile: (() => void) | null = null;
+
 function startLeaderWork(): void {
   setAgentRegistryDraining(false);
   if (statusTakeover) statusTakeover.serve();
@@ -728,9 +1019,12 @@ function startLeaderWork(): void {
   if (!ecrBackfillStarted) {
     ecrBackfillStarted = true;
     backfillBoxEcrPullPolicies().catch(err => console.error('[BOX] ECR pull policy backfill failed:', err));
+    backfillPrivateIps().catch(err => console.error('[BOX-IP] private IP backfill failed:', err));
     backfillEnvironmentVisibility()
       .then(n => { if (n.shared || n.personal) console.log(`[ENVIRONMENTS] decided ${n.shared} shared and ${n.personal} personal environment(s)`); })
       .catch(err => console.error('[ENVIRONMENTS] visibility backfill failed:', err));
+    // Team projects (T9-1): every project's creator gets an owner member row. Reads fall back until it's done.
+    backfillOwnerMembers().catch(err => console.error('[USER-PROJECTS] owner member backfill failed:', err));
     moveChatModelsToWorkflows()
       .then(n => { if (n) console.log(`[CHAT] moved ${n} project chat model(s) onto their workstreams`); })
       .catch(err => console.error('[CHAT] chat model move failed:', err));
@@ -743,22 +1037,33 @@ function startLeaderWork(): void {
   startOrchestratorClaudeSweep();
   startAskSweep();
   startAskNoticeSweep();
+  startPrFollowWatch();
   startBriefingScheduler();
   startAutomationScheduler();
   startLifecycleSweep();
   startPreviewShareSweep();
   startPreviewLinkSweep();
+  startNotificationSweep();
+  // Team projects (T9-3): members' live checkouts of a team project an owner archived.
+  startArchivedTeamCheckoutSweep();
   startHostSampling();
   startBoxMeter();
   startBillPull();
   startPrIngester();
   startSegmentTracker();
   spacesSweeper.start();
+  stopSpaceLinkReconcile?.();
+  stopSpaceLinkReconcile = startReconcile(() => spaceSlackLinkDeps(), { skip: fakeWorkspaceEnabled });
   startSoftwareCollector();
+  // Agent processes' external-task worker: only with an engine, and only in tenants whose owner has the flag on.
+  startAgentProcessWorker();
+  startRecordRouting();
 }
 
 function stopLeaderWork(): void {
   setAgentRegistryDraining(true);
+  stopSpaceLinkReconcile?.();
+  stopSpaceLinkReconcile = null;
   if (statusTakeover) statusTakeover.drain();
   else setStatusTimersSuspended(true);
   for (const bot of chatBots) bot.set(false);
@@ -779,11 +1084,14 @@ function stopLeaderWork(): void {
   stopOrchestratorClaudeSweep();
   stopAskSweep();
   stopAskNoticeSweep();
+  stopPrFollowWatch();
   stopBriefingScheduler();
   stopAutomationScheduler();
   stopLifecycleSweep();
   stopPreviewShareSweep();
   stopPreviewLinkSweep();
+  stopNotificationSweep();
+  stopArchivedTeamCheckoutSweep();
   stopHostSampling();
   stopBoxMeter();
   stopBillPull();
@@ -791,12 +1099,19 @@ function stopLeaderWork(): void {
   stopSegmentTracker().catch(() => {});
   spacesSweeper.stop();
   stopSoftwareCollector().catch(() => {});
+  stopAgentProcessWorker().catch(err => console.error('[AGENT-PROCESSES] worker stop failed:', err));
+  stopRecordRouting();
 }
+
+// A socket's role in the drain: host agents (loopback /ws/agent) stay until
+// shutdown, since only this process can serve them (services/orchestratorDrain.ts).
+const drainRole = (client: WebSocket): DrainSocketRole =>
+  hostAgentSockets.has(client) ? 'host-agent' : agentSockets.has(client) ? 'box-agent' : 'browser';
 
 const closeSockets = (agents: boolean): number => {
   let n = 0;
   for (const client of wss.clients) {
-    if (agentSockets.has(client) !== agents) continue;
+    if (drainRole(client) !== (agents ? 'box-agent' : 'browser')) continue;
     client.close(DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON);
     n++;
   }
@@ -827,13 +1142,16 @@ const drain = createDrain({
   startLeaderWork,
   stopLeaderWork,
   closeAgents: () => closeSockets(true),
+  keptAgents: () => { let n = 0; for (const client of wss.clients) if (hostAgentSockets.has(client)) n++; return n; },
   closeBrowsers: () => closeSockets(false),
 });
 // Each sweep tick's span says whether this process held the lease (services/tracing/spans.ts).
 setSweepLeaderProbe(() => drain.isServing());
 
-// Box-agent sockets, so the drain can close them before the browsers'.
+// Box-agent sockets, so the drain can close them before the browsers'; and
+// host agents' (an agent socket from this host's loopback), which it keeps.
 const agentSockets = new WeakSet<WebSocket>();
+const hostAgentSockets = new WeakSet<WebSocket>();
 
 let lease: OrchestratorLease | null = null;
 
@@ -873,6 +1191,9 @@ server.on('upgrade', (req, socket, head) => {
   // A preview host's upgrade is the preview relay's, whatever its path: never a
   // terminal, status, agent or agent-tunnel socket (SR3).
   if (previewHost.dispatchUpgrade(req, socket, head)) return;
+  // Canonical paths only, as for every HTTP request (middleware/canonicalPath.ts):
+  // new URL() below resolves dot segments and reads "\" as "/".
+  if (refuseNonCanonicalUpgrade(req, socket)) { recordWebSocketRefusal('non_canonical'); return; }
   const upgradeUrl = new URL(req.url ?? '', 'http://localhost');
   // Bearer-authenticated, so the browser Origin guard below doesn't apply: the
   // relay's own Origin travels as X-T3-Origin for the box's t3 server to judge,
@@ -900,10 +1221,25 @@ server.on('upgrade', (req, socket, head) => {
     });
     return;
   }
+  // The sync's git transport: a forward to a git process the agent spawns (routes/cliForward.ts).
+  const git = gitForwardTarget(upgradeUrl, BASE_PATH);
+  if (git) {
+    cliForward.upgradeGit(req, socket, head, git).catch((err) => {
+      console.error('[FORWARD] git upgrade failed:', (err as Error).message);
+      endUpgrade(socket, rawRefusal(502, 'tunnel_failed', 'forward error'));
+    });
+    return;
+  }
   if (isAgentTunnelPath(upgradeUrl.pathname, BASE_PATH)) {
     handleAgentTunnelUpgrade(req, socket, head, {
       // Not startHeartbeat: a tunnel paused for backpressure can't read its pong.
-      tunnels: agentTunnels, validateAgentToken, wss: agentTunnelWss, heartbeat: (ws) => tunnelHeartbeat(ws, WS_HEARTBEAT_MS),
+      tunnels: agentTunnels, wss: agentTunnelWss, heartbeat: (ws) => tunnelHeartbeat(ws, WS_HEARTBEAT_MS),
+      // A box token works only from its own box, where the peer can say
+      // (services/boxSourceBinding.ts): one from another box reads as no token.
+      validateAgentToken: async (raw) => {
+        const t = await validateAgentToken(raw);
+        return t && (await bindDirectRequest('AGENT-TUNNEL', req, t.instance, t.user)).ok ? t : null;
+      },
     }).catch((err) => {
       console.error('[T3-TUNNEL] dial-back failed:', (err as Error).message);
       endUpgrade(socket, rawRefusal(500, 'tunnel_failed', 'tunnel error'));
@@ -916,6 +1252,7 @@ server.on('upgrade', (req, socket, head) => {
   // its bearer token is still checked downstream.
   if (!isAllowedUpgradeOrigin(req.headers.origin)) {
     console.warn(`[ws] rejected upgrade from disallowed origin: ${req.headers.origin}`);
+    recordWebSocketRefusal('origin', wsKindForPath(upgradeUrl.pathname, BASE_PATH, cliWsRoute(upgradeUrl.pathname, BASE_PATH)).kind);
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
@@ -929,6 +1266,7 @@ server.on('upgrade', (req, socket, head) => {
         if ('error' in result) {
           // end(), not write()+destroy(): the client must read the status to
           // tell a dead credential (stop) from a network blip (retry).
+          recordWebSocketRefusal('cli_auth', wsKindForPath(upgradeUrl.pathname, BASE_PATH, cliWsRoute(upgradeUrl.pathname, BASE_PATH)).kind);
           socket.end(refusalResponse(result));
           return;
         }
@@ -1025,18 +1363,29 @@ function startHeartbeat(ws: WebSocket): void {
 }
 
 wss.on('connection', (ws, req) => {
+  const socketPath = new URL(req.url ?? '', 'http://localhost').pathname;
+  const socketKind = wsKindForPath(socketPath, BASE_PATH, cliWsRoute(socketPath, BASE_PATH), isLocalPeer(req));
+  const hostAgent = socketKind.kind === 'agent' && socketKind.client === 'host';
+  if (hostAgent) hostAgentSockets.add(ws);
   // A draining process takes no new sockets; the client redials and the load
-  // balancer, which no longer sends it here, picks the serving process.
-  if (!drain.isServing()) {
+  // balancer, which no longer sends it here, picks the serving process. Not a
+  // host agent: it dials loopback, which reaches only this process, so a
+  // refusal would only bring it straight back. Counted as a refusal, not as an
+  // open and a 4503 close, so those count the sockets the drain itself closes.
+  if (!drain.isServing() && drainRefuses(hostAgent ? 'host-agent' : 'box-agent')) {
+    recordWebSocketRefusal('draining', socketKind.kind, socketKind.client);
     ws.close(DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON);
     return;
   }
+  // Before any other close below (a refused credential), so it is counted with its code.
+  trackWebSocket(ws, socketKind.kind, socketKind.client);
   startHeartbeat(ws);
 
   const url = new URL(req.url ?? '', `http://localhost`);
   const path = url.pathname;
   // From the session cookie, or on the CLI's paths from the bearer the upgrade judged.
   const loggedInUserId = sessionUserId(req);
+  if (loggedInUserId) trackUserSocket(loggedInUserId, ws);
   const cliRoute = cliWsRoute(path, BASE_PATH);
 
   // Terminal WebSocket: /termag/ws/terminal?session=username-project-agent
@@ -1129,7 +1478,7 @@ wss.on('connection', (ws, req) => {
             select: { name: true, user: { select: { unixUsername: true } }, instance: { select: { hostHome: true } } },
           });
           if (!dirRow) throw new Error('project not found');
-          await sendForProject(host, 'tmux-create', { sessionName: access.session, cwd: projectDirFor(dirRow, workstreamParam) }, 15000);
+          await sendForProject(host, 'tmux-create', { sessionName: access.session, cwd: projectDirFor(dirRow, await checkoutNameOf(project.id, workstreamParam)) }, 15000);
           console.log(`[TERMINAL] Created missing terminal slot ${access.session} on attach`);
         }
       }
@@ -1217,7 +1566,10 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      // What reaches this user through sharing (services/statusAudience.ts).
+      // What reaches this user through sharing (services/statusAudience.ts). A change made while this socket is still
+      // connecting reaches no socket yet, so one seen since (shareChangeEpoch) re-reads the scope once it is
+      // registered: a member removed meanwhile never gets frames on a stale grant (Devin, #2690).
+      const epoch = shareChangeEpoch();
       const scope = await loadSharedScope(user.id);
       const boxes = await prismaIndex.instance.findMany({ where: { userId: user.id }, select: { id: true, hostUnixUser: true } });
       const ownedBoxes = new Map(boxes.map(b => [b.id, b.hostUnixUser]));
@@ -1225,6 +1577,8 @@ wss.on('connection', (ws, req) => {
 
       const clientInfo: StatusClientInfo = { ...scope, userId: user.id, unixUsername: user.unixUsername, sharedCheckedAt: checkedAt, ownedBoxes, boxCheckedAt: new Map(boxes.map(b => [b.id, checkedAt])) };
       statusClients.set(ws, clientInfo);
+      if (shareChangeEpoch() !== epoch) void startSharedRefresh(clientInfo);
+      void noteNeedsYouReader(user.id);
       console.log(`[STATUS] Client connected for ${user.unixUsername} (shared owners: [${scope.sharedOwners.join(',')}], total: ${statusClients.size})`);
 
       // Send current statuses for this user so the client starts with the right state.
@@ -1266,53 +1620,85 @@ wss.on('connection', (ws, req) => {
   // legacy ?token=tmag_xxx, see auth/agentWsToken.ts)
   if (path === `${BASE_PATH}/ws/agent`) {
     agentSockets.add(ws);
+    // Every 1008 here is logged with why and whose (services/agentWsRefusals.ts), never the token.
+    const agentVersion = agentVersionFromHeaders(req.headers);
+    // The real caller, not the nginx gateway: behind nginx every socket peer is
+    // loopback, which would group rowless refusals of one cause across boxes
+    // (services/agentWsRefusals.ts RefusalThrottle) and log the proxy instead.
+    const peer = peerAddress(req) || null;
+    const refuse = (reason: string, r: Omit<AgentWsRefusal, 'reason' | 'agentVersion' | 'peer'>) => {
+      recordAgentWsRefusal({ ...r, reason, agentVersion, peer });
+      ws.close(1008, reason);
+    };
     const presented = agentWsToken(req.headers, url);
     if ('refusal' in presented) {
       if (presented.refusal === QUERY_TOKEN_REFUSAL) {
         agentTokenForms.refused();
         console.warn('[AGENT-WS] refused a token in the query string (AGENT_WS_QUERY_TOKEN=false)');
       }
-      ws.close(1008, presented.refusal);
+      refuse(presented.refusal, { cause: presented.refusal === QUERY_TOKEN_REFUSAL ? 'query-token' : 'missing-token' });
       return;
     }
     const { token, form } = presented;
+    let tokenId: string | null = null;
     holdFramesUntilReady(ws, async () => {
-      const result = await validateAgentToken(token);
-      if (!result) {
-        ws.close(1008, 'invalid or revoked token');
+      const checked = await checkAgentToken(token);
+      if (!checked.ok) {
+        const row = 'row' in checked ? checked.row : null;
+        refuse(TOKEN_REFUSAL_REASONS.invalidOrRevoked, {
+          cause: checked.cause,
+          tokenId: row?.id, userId: row?.userId, unixUser: row?.unixUser, instanceId: row?.instanceId,
+          revokedAt: row?.revokedAt, expiresAt: row?.expiresAt,
+        });
         return;
       }
+      const result = checked.value;
+      tokenId = result.token.id;
+      const who = { tokenId, userId: result.user?.id ?? null, unixUser: result.user?.unixUsername ?? null, instanceId: result.instance?.id ?? null };
       // Only agent-scoped tokens may register as an agent. An admin token
       // that reached here would evict the user's real agent (agentRegistry
       // replaces the agent for the same key) — refuse instead.
       if (!acceptsScope('agentSocket', result.token.scope)) {
-        ws.close(1008, 'token scope does not permit agent connections');
+        refuse(TOKEN_REFUSAL_REASONS.wrongScope, { cause: 'wrong-scope', ...who });
         return;
       }
       if (result.instance?.status === QUARANTINED) {
-        console.warn(`[AGENT-WS] refused an agent for quarantined instance ${result.instance.id} (token ${result.token.id})`);
-        ws.close(1008, 'box is quarantined');
+        refuse('box is quarantined', { cause: 'quarantined', ...who });
+        return;
+      }
+      // A box token works only from its own box, where the peer can say
+      // (services/boxSourceBinding.ts).
+      const bound = await bindDirectRequest('AGENT-WS', req, result.instance, result.user);
+      if (!bound.ok) {
+        refuse('box token used from another address', { cause: 'source-binding', ...who });
         return;
       }
       // result.instance is null for legacy per-user tokens, non-null for
       // instance-bound tokens minted by POST /api/instances. result.user is
-      // null for a warm-pool token whose box has no owner yet; registerAgent
-      // closes the neither-one case with 1008.
-      const who = { userId: result.user?.id ?? null, instanceId: result.instance?.id ?? null };
-      const n = agentTokenForms.connected(ws, form, who);
+      // null for a warm-pool token whose box has no owner yet. Neither one
+      // (registerAgent would close it too) is refused here, so it is logged.
+      if (!result.user && !result.instance) {
+        refuse(TOKEN_REFUSAL_REASONS.noOwner, { cause: 'no-owner', tokenId });
+        return;
+      }
+      const n = agentTokenForms.connected(ws, form, { userId: who.userId, instanceId: who.instanceId });
       ws.once('close', () => agentTokenForms.closed(ws));
       if (form === 'query') {
         console.warn(`[AGENT-WS] agent for ${who.instanceId ? `instance ${who.instanceId}` : `user ${who.userId}`} sent its token in the query string (${n} query-form connects since start); update its agent`);
       }
       registerAgent(result.user, ws, result.instance);
-    }).catch(() => {
-      ws.close(1008, 'auth error');
+    }).catch((err) => {
+      refuse('auth error', { cause: 'auth-error', tokenId });
+      console.warn('[AGENT-WS] auth error:', (err as Error)?.message);
     });
     return;
   }
 
   ws.close(1008, 'unknown path');
 });
+
+// A turn starting, running or ending moves the session's last activity (Workstream.lastActivityAt).
+setStatusActivityCallback(noteSessionActivity);
 
 // Push status changes to all connected status clients
 setStatusChangeCallback((sessionName: string, instanceId: string | null) => {
@@ -1360,11 +1746,14 @@ setStatusChangeCallback((sessionName: string, instanceId: string | null) => {
 // not shared with project collaborators. The browser refetches the list.
 // Simple-UI chat events (services/chatRunner.ts) carry prompts and file
 // contents, so they go to the project's owner and the users this project is
-// shared with (mayReceiveChat), never by the session-name prefix. The box
-// owner's seat spend (ownerOnlyChatEvent) goes to the owner alone.
-setChatPushCallback(({ owner, payload }) => {
+// shared with, and the joined members of that one chat (mayReceiveChat, the
+// scope's memberChats), never by the session-name prefix. The box owner's seat
+// spend (ownerOnlyChatEvent) goes to the owner alone.
+setChatPushCallback(({ owner, workstreamId, payload }) => {
+  // A seat reading is remembered for the owner's spend pace (GET /api/usage/pace).
+  void noteSeatReading(owner, payload.event);
   const body = JSON.stringify(payload);
-  const chat = { owner, projectId: payload.projectId };
+  const chat = { owner, projectId: payload.projectId, workstreamId };
   for (const [client, clientInfo] of statusClients) {
     if (client.readyState !== WebSocket.OPEN) continue;
     const route = chatPushRoute(payload.event, owner, clientInfo.unixUsername);
@@ -1400,10 +1789,19 @@ startChatResumeRestores();
 // Project files and My files on each capable box's hello.
 startProjectFilesGrants();
 startHeldDelivery(deliverHeldMessage);
+// Every process: it follows the chats its own boxes relay.
+startIdleCompaction(chatContextFor);
 // The ask finish notice reaches a chat through the chat send path (services/askNoticeSweep.ts).
 setAskNoticeChatSender(sendAskNotice);
+// Session follow's updates go to the following chat (services/prFollowDeliver.ts).
+setFollowChatSender(sendFollowUpdate);
+setFollowDelivery((rows, now) => deliverFollowUpdate(rows, now));
 // Every process, for the same reason: a chat's PRs, linked to its workstream (services/chatPrLinks.ts).
 startChatPrLinks();
+// A session follows the PRs it opens (services/prFollowAuto.ts), behind session-follow-enabled.
+startAutoFollow();
+// Every process: a PR a session opens is linked to the attempts that made it (services/runLedger/store.ts), behind run-ledger-enabled.
+startRunLedgerLinks();
 // Every process too: a PR a session opens or changes, to its owner's browsers now (services/prLiveUpdates.ts).
 startPrLiveUpdates(async userId => {
   const pipeline = await reloadPipelineForUser(userId);
@@ -1411,6 +1809,11 @@ startPrLiveUpdates(async userId => {
 });
 // Every process: a run's turn ends on whichever process relays its box.
 startAutomationCompletion();
+// Every process: a step's run that ended with no result fails its step (services/agentProcesses/steps.ts).
+startAgentStepCompletion();
+// Every process: what agent processes wait on a person for, to that person's browsers here when it changes
+// (services/agentProcesses/needsYouFeed.ts). It looks at the engine only while someone is connected.
+startNeedsYouFeed(() => new Set([...statusClients.values()].map(c => c.userId)));
 
 // One of this user's projects or boxes was made, renamed, archived, powered or
 // terminated (the browser, the CLI, a spawn, a sweep): their tabs refetch that
@@ -1449,6 +1852,12 @@ function spaceFileClients() {
     .map(([ws, info]) => ({ userId: info.userId, send: (frame: string) => { try { ws.send(frame); } catch {} } }));
 }
 let stopSpaceFileFeed: (() => void) | null = null;
+// Page comments, to the same sockets under the same check (services/pageComments/pageCommentFeed.ts).
+let stopPageCommentFeed: (() => void) | null = null;
+// The inbox's live frame, to the person's own sockets (services/commentNotifications/notificationFeed.ts).
+let stopNotificationFeed: (() => void) | null = null;
+let stopSentSettle: (() => void) | null = null;
+let stopSuspendListener: (() => void) | null = null;
 
 setCloudSessionChangeCallback((owner, sessionId) => {
   const payload = JSON.stringify({ type: 'claude-session', sessionId, at: new Date().toISOString() });
@@ -1472,13 +1881,26 @@ let stopProjectEnvironment: (() => void) | null = null;
 let stopEnvPool: (() => void) | null = null;
 let stopWorkspaceSetup: (() => void) | null = null;
 let stopChatGate: (() => void) | null = null;
+let stopEventLoopMonitor: (() => void) | null = null;
 // Working time banks by each person's day, so their zones are in before
 // anything can bank: a span hydration banks late, or the first hook.
-loadUserTimeZones()
+// Secrets Manager's values (services/secrets.ts) are in before anything serves; the Google
+// strategy is rebuilt when its secret was read or rotated, since it takes the secret at construction.
+const secretsOptions: LoadOptions = { onChange: name => { if (name === 'GOOGLE_CLIENT_SECRET') configurePassport(); } };
+loadSecrets({ ...secretsOptions, startup: true })
+  // SESSION_SECRET_ARN set and nothing readable: refuse to start rather than sign with a fallback.
+  .catch(err => { console.error(`[SECRETS] ${(err as Error).message}; exiting`); process.exit(1); })
+  .then(() => { startSecretsRefresh(secretsOptions); })
+  .then(() => loadUserTimeZones())
   .catch((err: Error) => console.warn(`[WORKTIME] could not load time zones, banking by the orchestrator's day: ${err.message}`))
   .then(() => hydrateStatuses())
   .then(n => console.log(`[STATUS] hydrated ${n} session status(es) from session_statuses`))
   .catch(err => console.error('[STATUS] hydrate failed, starting empty:', (err as Error).message))
+  // Before listening, so the probe cannot pass and traffic cannot arrive until
+  // it is done: a deploy's reconnect burst otherwise meets cold Prisma
+  // connections and a cold KMS client, which is what made those requests take
+  // 4 to 20 s (chat-load-latency). Best-effort and time-bounded; it never throws.
+  .then(() => runStartupWarmup(defaultWarmupTasks()))
   .finally(() => server.listen(PORT, BIND_HOST, () => {
   console.log(`termag backend running on ${BIND_HOST ?? '*'}:${PORT} at ${BASE_PATH}`);
   stopProjectClone = startProjectClone();
@@ -1487,7 +1909,16 @@ loadUserTimeZones()
   stopWorkspaceSetup = startWorkspaceSetup();
   stopChatGate = startChatGate();
   startAskReplies();
+  // A space orchestrator turn's text and end, to the process its Slack turn waits in (services/spaceSlack/relay.ts).
+  stopSpaceTurnRelay = startSpaceTurnRelay({
+    publish: async p => { await prismaIndex.$executeRaw`SELECT pg_notify(${SPACE_TURN_CHANNEL}, ${p})`; },
+    listen,
+  });
   stopSpaceFileFeed = startSpaceFileFeed(spaceFileClients);
+  stopPageCommentFeed = startPageCommentFeed(spaceFileClients);
+  stopNotificationFeed = startNotificationFeed(spaceFileClients);
+  stopSentSettle = startSentSettle();
+  stopSuspendListener = startSuspendListener();
   startAskQueue();
   startHumanActivityTracker();
   startWarpSampler();
@@ -1503,17 +1934,46 @@ loadUserTimeZones()
   } else {
     drain.serve();
   }
-  initFeatureFlags().catch(err => console.error('[FLAGS] init failed:', err));
-  // The shared Bazel cache's block: redelivered on its flags, when the flag source is
-  // ready and on a new generation.
+  // The hello's capability bound, held and reapplied to connected agents when
+  // it changes (services/helloCapabilitiesLimit.ts): watched before the client
+  // exists, and read once more when init settles, since a client can be ready
+  // before its ready event has a listener.
+  const refreshCapabilityBound = watchMaxCapabilities(reapplyCapabilityBound);
+  initFeatureFlags().catch(err => console.error('[LD] init failed:', err)).finally(refreshCapabilityBound);
+  // Which product events are also spans (services/productEventSpans.ts), for the
+  // service context, once the flags are read and on each change: read on every
+  // event, so held.
+  onFlagsReady(() => void setProductEventSpansFlag(
+    async () => jsonVariationForContext('product-event-spans', serviceFlagContext(await termagVersion().then(v => v.sha, () => null), deploymentEnvironment()), null),
+    listener => onFlagUpdate(['product-event-spans'], listener),
+  ));
   startBazelCacheDelivery();
+  startCliGoDelivery();
   // OpenTelemetry metrics and logs, when there is somewhere to send them (services/otel.ts).
-  if (initOtel()) { registerSpawnGauges(); registerDbPoolGauges(getPool); }
+  // The collector's config can appear after listen: initOtel retries until it is, and
+  // these gauges register when the providers do, whenever that turns out to be.
+  initOtel(process.env, () => {
+    registerSpawnGauges(); registerDbPoolGauges(getPool); registerPoolAcquireMetrics();
+    registerEventLoopGauges(() => (drain.isServing() ? 'serving' : 'draining'));
+  });
+  // The event-loop stall record, and the stall's stack behind eventloop-stall-profile-seconds (off by default).
+  const stopStallMonitor = startEventLoopMonitor({
+    registry: inflightRequests,
+    role: () => (drain.isServing() ? 'serving' : 'draining'),
+  });
+  const stopStallStack = startStallStackWatchdog({
+    minStallSeconds: async () => numberVariationForContext('eventloop-stall-profile-seconds',
+      serviceFlagContext(await termagVersion().then(v => v.sha, () => null), deploymentEnvironment()), 0),
+    // The first read can run before the client has its flags (the SDK serves the fallback then).
+    watchFlag: refresh => { onFlagsReady(refresh); onFlagUpdate(['eventloop-stall-profile-seconds'], refresh); },
+  });
+  stopEventLoopMonitor = () => { stopStallMonitor(); stopStallStack(); };
   syncAdminBootstrap().catch(err => console.error('[ADMIN] bootstrap failed:', err));
 }));
 
 function shutdown() {
   console.log('termag shutting down...');
+  stopEventLoopMonitor?.();
   lease?.stop();
   stopProjectClone?.();
   stopProjectEnvironment?.();
@@ -1536,14 +1996,27 @@ function shutdown() {
   stopOrchestratorClaudeSweep();
   stopAskSweep();
   stopAskNoticeSweep();
+  stopPrFollowWatch();
   stopAskReplies();
+  stopSpaceTurnRelay?.();
   stopSpaceFileFeed?.();
+  stopPageCommentFeed?.();
+  stopNotificationFeed?.();
+  stopSentSettle?.();
+  stopSuspendListener?.();
   stopAskQueue();
   stopBriefingScheduler();
   stopLifecycleSweep();
   stopPreviewShareSweep();
   stopPreviewLinkSweep();
-  closeFeatureFlags().catch(() => {});
+  stopNotificationSweep();
+  stopArchivedTeamCheckoutSweep();
+  // The external-task worker stops fetching and finishes the poll in flight, so a step it locks is handled before
+  // the exit (worker/loop.ts, SHUTDOWN_WORKER_WAIT_MS). The creator sweep stops now, and the flag source closes only
+  // once the worker has stopped: a closed client serves fallbacks, and neither may read one as a creator's flag.
+  stopAgentStepHeartbeat();
+  const workerStopped = stopAgentProcessWorker(SHUTDOWN_WORKER_WAIT_MS).catch(() => {});
+  const ldClosed = workerStopped.then(() => closeFeatureFlags()).catch(() => {});
   // Close all WebSocket connections so the process can exit. A process that
   // was displaced (another one serves) closes with the drain code, which
   // agents and browsers redial at once.
@@ -1554,8 +2027,9 @@ function shutdown() {
   else cliForward.closeAll(1001, 'server shutting down');
   const otelFlushed = shutdownOtel().catch(() => {});
   for (const client of wss.clients) {
-    if (displaced) client.close(DRAIN_CLOSE_CODE, DRAIN_CLOSE_REASON);
-    else client.close(1001, 'server shutting down');
+    // A host agent gets 1001 even when displaced: only this host could answer it.
+    const { code, reason } = shutdownClose(drainRole(client), displaced);
+    client.close(code, reason);
   }
   for (const client of t3RelayWss.clients) {
     if (displaced) client.close(RELAY_REDIAL_CLOSE_CODE, DRAIN_CLOSE_REASON);
@@ -1583,7 +2057,7 @@ function shutdown() {
   // 5 s force exit below and systemd's TimeoutStopSec.
   const otelFlushedOrTimedOut = Promise.race([otelFlushed, new Promise(resolve => setTimeout(resolve, 2000).unref())]);
   server.close(() => {
-    void Promise.all([agentRunsStopped, otelFlushedOrTimedOut]).finally(() => process.exit(0));
+    void Promise.all([agentRunsStopped, workerStopped, ldClosed, otelFlushedOrTimedOut]).finally(() => process.exit(0));
   });
   // Force exit after 5 seconds if graceful shutdown hangs
   setTimeout(() => process.exit(1), 5000).unref();

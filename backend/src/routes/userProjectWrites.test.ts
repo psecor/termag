@@ -7,6 +7,9 @@ const db = vi.hoisted(() => {
   const project = { findMany: vi.fn(async (): Promise<unknown[]> => []), groupBy: vi.fn(async (): Promise<unknown[]> => []) };
   const tx = {
     $executeRaw: vi.fn(async () => 1),
+    $executeRawUnsafe: vi.fn(async () => 0),
+    // syncCreatorMembers reads the stale creator rows first: none here.
+    $queryRaw: vi.fn(async (): Promise<unknown[]> => []),
     userProject: { findFirst: vi.fn(async (): Promise<unknown> => null), update: vi.fn(async () => ({})) },
     project,
   };
@@ -16,6 +19,7 @@ const db = vi.hoisted(() => {
       $transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx)),
       userProject: { findFirst: vi.fn(async (): Promise<unknown> => null), update: vi.fn(async () => ({})) },
       project,
+      workstream: { count: vi.fn(async () => 0) },
     },
   };
 });
@@ -26,6 +30,23 @@ const archives = vi.hoisted(() => ({
 }));
 vi.mock('./chats', () => ({ archiveChatFor: archives.archiveChatFor }));
 vi.mock('./projects', () => ({ archiveOwnedProject: archives.archiveOwnedProject }));
+// The rename itself (the project's lock, then the people's, every member's name) is services/projectMembers.ts's:
+// its integration test runs it against Postgres. Here it is the route's answers around it.
+const members = vi.hoisted(() => ({
+  renameProject: vi.fn(async (): Promise<{ ok: true } | { ok: false; taken: { id: string; name: string; archived: boolean } }> => ({ ok: true })),
+}));
+vi.mock('../services/projectMembers', () => members);
+// Who may change it is services/projectAccess.ts's (its table test runs the routes against Postgres): here the
+// project the caller reaches is the client's findFirst row, as its owner, and none is a 404.
+vi.mock('../services/projectAccess', () => ({
+  lockProject: vi.fn(async () => undefined),
+  ownedProject: vi.fn(async (userId: string) => {
+    const row = await db.prisma.userProject.findFirst() as { name: string } | null;
+    return row
+      ? { ok: true, project: { userId, teamAt: null, filesSpaceId: null, ...row, myName: row.name, role: 'owner' } }
+      : { ok: false, status: 404, code: 'user_project_not_found', error: 'No such project' };
+  }),
+}));
 const views = vi.hoisted(() => ({ userProjectViewFor: vi.fn(async (_u: string, id: string): Promise<unknown> => ({ id, name: 'termag' })) }));
 vi.mock('../services/userProjectViews', () => views);
 
@@ -42,6 +63,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   db.prisma.userProject.findFirst.mockResolvedValue({ id: 'up1', name: 'termag', nameKey: 'termag', archivedAt: null });
   db.tx.userProject.findFirst.mockResolvedValue(null);
+  members.renameProject.mockReset().mockResolvedValue({ ok: true });
   db.prisma.project.findMany.mockResolvedValue([]);
   db.prisma.project.groupBy.mockResolvedValue([]);
   archives.archiveChatFor.mockReset().mockResolvedValue({ status: 200, body: { archived: true, box: { action: null, reason: 'other projects still use this box' } } });
@@ -113,7 +135,7 @@ describe('archivePlanFor', () => {
     const res = await archivePlanFor(user, 'up1');
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({
-      id: 'up1', name: 'termag', archived: false, sessions: 6,
+      id: 'up1', name: 'termag', archived: false, sessions: 6, otherSessions: 0,
       checkouts: [
         { projectId: 'chat-1', kind: 'chat', sessions: 3, boxName: 'box-a' },
         { projectId: 'chat-2', kind: 'chat', sessions: 1, boxName: 'box-b' },
@@ -133,30 +155,27 @@ describe('archivePlanFor', () => {
   it("answers 404 for someone else's project", async () => {
     db.prisma.userProject.findFirst.mockResolvedValue(null);
     expect((await archivePlanFor(user, 'up1')).status).toBe(404);
-    expect(db.prisma.userProject.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'up1', userId: 'u1' } }));
+    const { ownedProject } = await import('../services/projectAccess');
+    expect(ownedProject).toHaveBeenCalledWith('u1', 'up1', 'owner');
   });
 });
 
 describe('patchUserProjectFor', () => {
-  it('renames the project only, under the per-person lock, waiting as long as a backfill may hold it', async () => {
+  it('renames the project only, through the members\' rename', async () => {
     const res = await patchUserProjectFor(user, 'up1', { name: 'Termag web' });
     expect(res.status).toBe(200);
-    expect(db.tx.$executeRaw).toHaveBeenCalled();
-    expect(db.prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), { maxWait: 10_000, timeout: 30_000 });
-    expect(db.tx.userProject.update).toHaveBeenCalledWith({ where: { id: 'up1' }, data: { name: 'Termag web', nameKey: 'termag web' } });
+    expect(members.renameProject).toHaveBeenCalledWith('up1', { name: 'Termag web', nameKey: 'termag web' });
     expect(db.prisma.project.findMany).not.toHaveBeenCalled();
     expect(archives.archiveChatFor).not.toHaveBeenCalled();
     expect(archives.archiveOwnedProject).not.toHaveBeenCalled();
   });
 
   it('says a taken name is taken, archived or not, and lets a change of case through', async () => {
-    db.tx.userProject.findFirst.mockResolvedValueOnce({ id: 'up2', name: 'Docs', archivedAt: new Date() });
+    members.renameProject.mockResolvedValueOnce({ ok: false, taken: { id: 'up2', name: 'Docs', archived: true } });
     const res = await patchUserProjectFor(user, 'up1', { name: 'docs' });
     expect(res).toEqual({ status: 409, body: expect.objectContaining({ code: 'user_project_name_taken', field: 'name', projectId: 'up2', archived: true }) });
-    expect(db.tx.userProject.update).not.toHaveBeenCalled();
-    expect(db.tx.userProject.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { userId: 'u1', nameKey: 'docs', id: { not: 'up1' } } }));
     expect((await patchUserProjectFor(user, 'up1', { name: 'Termag' })).status).toBe(200);
-    expect(db.tx.userProject.update).toHaveBeenLastCalledWith({ where: { id: 'up1' }, data: { name: 'Termag', nameKey: 'termag' } });
+    expect(members.renameProject).toHaveBeenLastCalledWith('up1', { name: 'Termag', nameKey: 'termag' });
   });
 
   it('answers 400 for a bad body and 404 for someone else\'s project, changing nothing', async () => {
@@ -230,7 +249,7 @@ describe('patchUserProjectFor', () => {
       await patchUserProjectFor(user, 'up1', { name: 'Termag web' });
       expect(pushed).toHaveBeenCalledWith('u1', 'projects');
       pushed.mockClear();
-      db.prisma.$transaction.mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: 'P2028' }));
+      members.renameProject.mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: 'P2028' }));
       expect(await patchUserProjectFor(user, 'up1', { name: 'Other' })).toMatchObject({ status: 503, body: { code: 'user_projects_unavailable' } });
       expect(pushed).not.toHaveBeenCalled();
     } finally {
@@ -251,8 +270,16 @@ describe('patchUserProjectFor', () => {
     db.prisma.userProject.findFirst.mockResolvedValue({ id: 'up1', name: 'termag', nameKey: 'termag', archivedAt: new Date() });
     const res = await patchUserProjectFor(user, 'up1', { archived: false });
     expect(res.status).toBe(200);
-    expect(db.prisma.userProject.update).toHaveBeenCalledWith({ where: { id: 'up1' }, data: { archivedAt: null } });
+    expect(db.tx.userProject.update).toHaveBeenCalledWith({ where: { id: 'up1' }, data: { archivedAt: null } });
     expect(db.prisma.project.findMany).not.toHaveBeenCalled();
+  });
+
+  it("answers 503 when an unarchive waits too long on the project's lock (a sweep's checkout still archiving), changing nothing", async () => {
+    db.prisma.userProject.findFirst.mockResolvedValue({ id: 'up1', name: 'termag', nameKey: 'termag', archivedAt: new Date() });
+    db.prisma.$transaction.mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: 'P2028' }));
+    const res = await patchUserProjectFor(user, 'up1', { archived: false });
+    expect(res).toMatchObject({ status: 503, body: { code: 'user_projects_unavailable' } });
+    expect(db.tx.userProject.update).not.toHaveBeenCalled();
   });
 
   it('archives nothing again for a project already archived', async () => {
@@ -274,7 +301,7 @@ describe('patchUserProjectFor', () => {
   });
 
   it("doesn't archive when the rename in the same request is refused", async () => {
-    db.tx.userProject.findFirst.mockResolvedValueOnce({ id: 'up2', name: 'Docs', archivedAt: null });
+    members.renameProject.mockResolvedValueOnce({ ok: false, taken: { id: 'up2', name: 'Docs', archived: false } });
     expect((await patchUserProjectFor(user, 'up1', { name: 'Docs', archived: true })).status).toBe(409);
     expect(db.prisma.project.findMany).not.toHaveBeenCalled();
   });

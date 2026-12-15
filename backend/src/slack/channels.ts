@@ -218,6 +218,8 @@ export interface CreateSpaceChannelOpts {
   ownerSlackId: string;
   /** The space's mapped members, when the owner chose to invite them. */
   inviteSlackIds?: string[];
+  /** On name_taken, the name to suggest first when it is free (`trm-<project>-<owner>` for the default name); else `<name>-2`, …. */
+  suggestFirst?: string;
 }
 
 /** Members per conversations.invite call (Slack allows up to 1000; smaller batches fail less at once). */
@@ -240,13 +242,25 @@ export function spaceChannelNameRuleText(rule: SpaceChannelNameRule): string {
     case 'empty': return 'A channel needs a name.';
     case 'too_long': return `A channel name is at most ${SLACK_CHANNEL_MAX} characters.`;
     case 'characters': return 'A channel name uses only lowercase letters, digits, - and _.';
-    case 'proj_prefix': return `Names starting with ${CHANNEL_PREFIX} belong to workstream channels; pick another.`;
+    case 'proj_prefix': return `Names starting with ${CHANNEL_PREFIX} belong to session channels; pick another.`;
   }
 }
 
-/** The default name for a space's new channel: `space-<spaceName>`. */
-export function defaultSpaceChannelName(spaceName: string): string {
-  return slug(`space-${spaceName}`);
+/** Every channel termag creates for a project or a team space starts with this (tech spec §18.11). */
+export const SPACE_CHANNEL_DEFAULT_PREFIX = 'trm-';
+
+function channelSlug(raw: string): string {
+  return slug(raw).replace(/-{2,}/g, '-').replace(/-+$/, '');
+}
+
+/** The default name for a new project channel: `trm-<project>` (a team space's: `trm-<space>`). */
+export function defaultSpaceChannelName(projectName: string): string {
+  return channelSlug(`${SPACE_CHANNEL_DEFAULT_PREFIX}${projectName}`);
+}
+
+/** The suggestion when the default is taken: `trm-<project>-<owner>` (then `-2`, `-3`, …). */
+export function ownerSpaceChannelName(projectName: string, ownerUsername: string): string {
+  return channelSlug(`${SPACE_CHANNEL_DEFAULT_PREFIX}${projectName}-${ownerUsername}`);
 }
 
 function slackErrorOf(err: unknown): string {
@@ -259,8 +273,8 @@ function withSuffix(base: string, n: number): string {
   return `${base.slice(0, SLACK_CHANNEL_MAX - suffix.length)}${suffix}`;
 }
 
-/** `<name>-2`, then `-3`, …: the first not among the public channels Slack lists. */
-async function suggestFreeName(client: SpaceChannelClient, name: string): Promise<string> {
+/** `first` when given and free, else `<name>-2`, then `-3`, …: the first not among the public channels Slack lists. */
+async function suggestFreeName(client: SpaceChannelClient, name: string, first?: string): Promise<string> {
   const taken = new Set<string>();
   try {
     let cursor: string | undefined;
@@ -274,6 +288,7 @@ async function suggestFreeName(client: SpaceChannelClient, name: string): Promis
     // The suggestion is a hint: a failed list still suggests -2.
     console.error('[SLACK] Listing channels for a name suggestion failed:', slackErrorOf(err));
   }
+  if (first && first !== name && !taken.has(first)) return first;
   for (let n = 2; n < 1000; n++) {
     const candidate = withSuffix(name, n);
     if (!taken.has(candidate)) return candidate;
@@ -317,7 +332,7 @@ export async function createSpaceChannel(
     channelId = res.channel?.id;
   } catch (err) {
     const error = slackErrorOf(err);
-    if (error === 'name_taken') return { ok: false, code: 'name_taken', suggestion: await suggestFreeName(client, opts.name) };
+    if (error === 'name_taken') return { ok: false, code: 'name_taken', suggestion: await suggestFreeName(client, opts.name, opts.suggestFirst) };
     if (error === 'restricted_action') return { ok: false, code: 'restricted_action', error };
     if (error.startsWith('invalid_name')) return { ok: false, code: 'name_invalid', error };
     console.error('[SLACK] Space channel creation failed:', error);

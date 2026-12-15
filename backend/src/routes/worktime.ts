@@ -5,6 +5,7 @@ import { toWorktimeProjectRows, worktimeUsernames } from '../services/worktimePr
 import { noteUserTimeZone } from '../services/userTimeZone';
 import { shiftDay, workTimeDay } from '../services/worktimeDays';
 import type { RouteResult } from './routeResult';
+import { asyncHandler } from '../middleware/errors';
 
 /** Who reads working time: the zone they report is recorded for banking (services/userTimeZone.ts). */
 type Reader = { readonly id: string; readonly unixUsername: string; readonly timeZone?: string | null };
@@ -87,8 +88,8 @@ export function worktimeRouter(): Router {
     res.status(out.status).json(out.body);
   };
 
-  router.get('/projects', requireAuth, getWorktimeByProject);
-  router.get('/', requireAuth, getWorktime);
+  router.get('/projects', requireAuth, asyncHandler(getWorktimeByProject));
+  router.get('/', requireAuth, asyncHandler(getWorktime));
 
   return router;
 }

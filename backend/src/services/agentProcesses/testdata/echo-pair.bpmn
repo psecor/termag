@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Q7's demo: two agent.echo steps sharing termag.sessionKey "pair", each into a gateway on ok|stop, then an outside check.
+     Needs roles/echo.md in the process's folder (the text is in artifacts/q7/demo.md). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="d_echo_pair" targetNamespace="https://termag.dev/demo">
+  <bpmn:process id="echo_pair" isExecutable="true" operaton:historyTimeToLive="7">
+    <bpmn:startEvent id="start"/>
+    <bpmn:serviceTask id="first_echo" name="First echo" operaton:type="external" operaton:topic="agent.echo">
+      <bpmn:documentation>Remember the word "heron" for the next step, then finish this step.</bpmn:documentation>
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.role" value="echo"/>
+        <operaton:property name="termag.outcomes" value="ok,stop"/>
+        <operaton:property name="termag.sessionKey" value="pair"/>
+      </operaton:properties></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="second_echo" name="Second echo" operaton:type="external" operaton:topic="agent.echo">
+      <bpmn:documentation>Say which word the previous step asked you to remember, then finish this step.</bpmn:documentation>
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.role" value="echo"/>
+        <operaton:property name="termag.outcomes" value="ok,stop"/>
+        <operaton:property name="termag.sessionKey" value="pair"/>
+      </operaton:properties></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw_first" name="outcome?"/>
+    <bpmn:exclusiveGateway id="gw_second" name="outcome?"/>
+    <bpmn:serviceTask id="verify" name="Check: done?" operaton:type="external" operaton:topic="check.always">
+      <bpmn:extensionElements><operaton:properties>
+        <operaton:property name="termag.outsideCheck" value="true"/>
+      </operaton:properties></bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="gw_check" name="check?"/>
+    <bpmn:endEvent id="end_done" name="Done"/>
+    <bpmn:endEvent id="end_stopped" name="Stopped"/>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="first_echo"/>
+    <bpmn:sequenceFlow id="f2" sourceRef="first_echo" targetRef="gw_first"/>
+    <bpmn:sequenceFlow id="f2_ok" sourceRef="gw_first" targetRef="second_echo">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'ok'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f3" sourceRef="second_echo" targetRef="gw_second"/>
+    <bpmn:sequenceFlow id="f3_ok" sourceRef="gw_second" targetRef="verify">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'ok'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f2_stop" sourceRef="gw_first" targetRef="end_stopped">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'stop'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f3_stop" sourceRef="gw_second" targetRef="end_stopped">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'stop'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f4" sourceRef="verify" targetRef="gw_check"/>
+    <bpmn:sequenceFlow id="f5_passed" sourceRef="gw_check" targetRef="end_done">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome == 'passed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f5_other" sourceRef="gw_check" targetRef="end_stopped">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${outcome != 'passed'}</bpmn:conditionExpression></bpmn:sequenceFlow>
+  </bpmn:process>
+</bpmn:definitions>

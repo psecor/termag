@@ -128,8 +128,8 @@ describe('AgentTunnels: port targets', () => {
     expect(tunnels.boxesWithTunnels(['box-1', 'box-2', 'box-3'], 't3')).toEqual(new Set(['box-1']));
   });
 
-  it('caps each kind on its own: 128 port tunnels, 128 preview ones and 64 t3 ones by default', async () => {
-    expect(TUNNEL_CAPS).toEqual({ t3: 64, port: 128, preview: 128 });
+  it('caps each kind on its own: 128 port tunnels, 128 preview ones, 64 t3 ones and 16 git ones by default', async () => {
+    expect(TUNNEL_CAPS).toEqual({ t3: 64, port: 128, preview: 128, git: 16 });
     const tunnels = new AgentTunnels({ send: () => new Promise(() => {}), caps: { port: 2, t3: 1 }, ttlMs: 10_000 });
     expect(tunnels.cap('port')).toBe(2);
     void tunnels.openSocket('box-1', 'alice', { kind: 'port', port: 1 }).catch(() => {});

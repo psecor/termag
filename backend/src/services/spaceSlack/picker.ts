@@ -45,6 +45,8 @@ export interface PickerDeps {
   admin: Pick<SpaceSlackAdminStore, 'channelsByIds'>;
   /** The space's name when `userId` is a member of it, else null. */
   visibleSpaceName(spaceId: string, userId: string): Promise<string | null>;
+  /** Which of these the database holds as session channels (tech spec §18.11); none when absent. */
+  sessionChannelIds?(channelIds: string[]): Promise<Set<string>>;
   now?: () => number;
 }
 
@@ -194,6 +196,7 @@ export async function pickChannels(deps: PickerDeps, cache: PickerCache, input: 
   const rows = new Map((await deps.admin.channelsByIds(kept.map(c => c.id!))).filter(r => !r.unlinkedAt).map(r => [r.channelId, r] as const));
   const spaceNames = new Map<string, string | null>();
   const channels: PickerEntry[] = [];
+  const sessionIds = deps.sessionChannelIds ? await deps.sessionChannelIds(kept.map(c => c.id!)) : new Set<string>();
   for (const c of kept) {
     const entry: PickerEntry = { id: c.id!, name: c.name!, private: !!c.is_private, termagIn: !!c.is_member, members: c.num_members ?? null };
     const row = rows.get(c.id!);
@@ -204,7 +207,7 @@ export async function pickChannels(deps: PickerDeps, cache: PickerCache, input: 
       }
       entry.linkedTo = spaceNames.get(row.spaceSlackId) ?? null;
       entry.disabled = 'channel_linked';
-    } else if (isWorkstreamChannelName(c.name!)) {
+    } else if (isWorkstreamChannelName(c.name!) || sessionIds.has(c.id!)) {
       entry.disabled = 'channel_workstream';
     } else if (c.is_ext_shared) {
       entry.disabled = 'channel_ext_shared';

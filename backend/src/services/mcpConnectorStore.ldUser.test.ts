@@ -5,9 +5,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const findUnique = vi.fn();
 vi.mock('../db', () => ({ prisma: { user: { findUnique: (...a: unknown[]) => findUnique(...a) } } }));
 const jsonVariation = vi.fn();
-vi.mock('./featureFlags', () => ({ jsonVariation: (...a: unknown[]) => jsonVariation(...a), boolVariation: vi.fn() }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), jsonVariation: (...a: unknown[]) => jsonVariation(...a), boolVariation: (...a: unknown[]) => boolVariation(...a) }));
+const boolVariation = vi.fn();
+const revokeToken = vi.fn();
+vi.mock('./mcpOAuth', async importOriginal => ({ ...(await importOriginal<typeof import('./mcpOAuth')>()), revokeToken: (...a: unknown[]) => revokeToken(...a) }));
 
-const { catalogNamesForUser, ldUserForId } = await import('./mcpConnectorStore');
+const { catalogNamesForUser, ldUserForId, revokeAtUpstream } = await import('./mcpConnectorStore');
 
 const USER = { id: 'u1', googleEmail: 'a@b', displayName: 'A', unixUsername: 'a', defaultAgentProvider: null };
 
@@ -41,5 +44,28 @@ describe('catalogNamesForUser', () => {
   it('is empty when the read throws', async () => {
     jsonVariation.mockRejectedValueOnce(new Error('boom'));
     expect(await catalogNamesForUser(USER)).toEqual([]);
+  });
+});
+
+describe('revokeAtUpstream', () => {
+  const meta = { issuer: 'https://mcp.slack.com' } as never;
+  const client = { clientId: 'c' } as never;
+  const tokens = { accessToken: 'a', expiresAt: null };
+
+  it('tells revokeToken whether mcp-slack-revoke-enabled is on for the owner', async () => {
+    findUnique.mockResolvedValue(USER);
+    revokeToken.mockResolvedValue(true);
+    boolVariation.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await revokeAtUpstream('u-flag', meta, client, tokens);
+    await revokeAtUpstream('u-flag', meta, client, tokens);
+    expect(boolVariation).toHaveBeenCalledWith('mcp-slack-revoke-enabled', USER, false);
+    expect(revokeToken.mock.calls.map(c => c[4])).toEqual([{ slackRevoke: true }, { slackRevoke: false }]);
+  });
+
+  it('leaves Slack revocation off when the owner cannot be read', async () => {
+    findUnique.mockRejectedValue(new Error('db down'));
+    revokeToken.mockResolvedValue(false);
+    await revokeAtUpstream('u-gone', meta, client, tokens);
+    expect(revokeToken.mock.calls[0][4]).toEqual({ slackRevoke: false });
   });
 });

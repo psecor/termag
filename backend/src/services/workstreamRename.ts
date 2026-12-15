@@ -12,6 +12,7 @@
 // and its sessions carry the historical 3-segment names.
 import { isRunName } from './automations/schedule';
 import { isAskChatWorkstreamName } from './agentMessages';
+import { isThreadChatWorkstreamName } from './threadChat';
 import { reviewSessionNames, sessionName, terminalSessionNames } from './tmux';
 
 // Capped at 64 to match the chat relay's WORKSTREAM_RE (services/chatRunner.ts).
@@ -31,6 +32,8 @@ export function validateWorkstreamRename(current: string, next: unknown): { ok: 
   if (isRunName(current)) return { ok: false, error: 'An automation run cannot be renamed' };
   if (isRunName(name)) return { ok: false, error: 'run-<date>-<time> names are the automation scheduler\'s' };
   if (isAskChatWorkstreamName(name)) return { ok: false, error: 'ask-<id> names are reserved for ask threads' };
+  if (isThreadChatWorkstreamName(current)) return { ok: false, error: 'A desktop thread\'s session keeps the name of its thread' };
+  if (isThreadChatWorkstreamName(name)) return { ok: false, error: 'thread-<id> names are reserved for desktop threads' };
   if (name === current) return { ok: false, error: 'That is already the name' };
   return { ok: true, name };
 }

@@ -11,6 +11,7 @@ import { formatPaneForSlack } from '../services/tmux';
 import { setStatus, notifyStatusChange } from '../services/status';
 import { instanceKey, LEGACY_INSTANCE_KEY, notificationCacheKey, targetsForInstance } from './notificationTargetKey';
 import type { WebClient } from '@slack/web-api';
+import { asyncHandler } from '../middleware/errors';
 
 
 // In-memory state
@@ -264,7 +265,7 @@ export function ltsRouter(
       res.json({ updated: false });
     }
   };
-  router.post('/update', updateHandler);
+  router.post('/update', asyncHandler(updateHandler));
 
   // Claude Code hooks post status
   const statusHandler: RequestHandler = async (req, res) => {
@@ -333,7 +334,7 @@ export function ltsRouter(
 
     res.json({ ok: true });
   };
-  router.post('/status', statusHandler);
+  router.post('/status', asyncHandler(statusHandler));
 
   // Daemon polls for commands
   router.get('/commands', ((_req, res) => {

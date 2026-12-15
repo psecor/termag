@@ -9,7 +9,7 @@ vi.mock('../db', () => ({ prisma: {} }));
 vi.mock('../middleware/auth', () => ({ requireAuth: () => {} }));
 
 const { cliApiRouter } = await import('./cliApi');
-const { tuiResult } = await import('./cliTui');
+const { tuiResult, isRemovedTui, TUI_REMOVED } = await import('./cliTui');
 type CliTui = import('./cliTui').CliTui;
 const { AuthCodeStore, sha256Hex } = await import('../services/cliAuth');
 const { CliJwt, localCliJwtKey } = await import('../services/cliJwt');
@@ -108,6 +108,52 @@ describe('TUI routes', () => {
     expect(cap.status).toBe(200);
     expect(await cap.json()).toEqual(next.body);
     expect(calls).toEqual([['capture', 'alice', 'p1', 'ctrl', { lines: '40', workstream: 'feat', styled: '1' }]]);
+  });
+
+  it('answer any termag tui build 410 on capture, before auth or the shared handler', async () => {
+    for (const [ua, token] of [['termag-tui/0.1.28+16c80f72', DEVICE], ['termag-tui/0.1.29+8cb082fd', BOX], ['termag-tui/0.1.28', null]] as const) {
+      const res = await fetch(`${base}/api/cli/v1/projects/p1/sessions/agent/capture?lines=40`, {
+        headers: { 'user-agent': ua, ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      });
+      expect(res.status).toBe(410);
+      expect(await res.json()).toEqual({ error: expect.stringContaining('q to quit'), code: 'client_removed' });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('keep the quit and web-app instructions in what the shipped peek pane shows', async () => {
+    // The 0.1.28 TUI (deleted tui/, 16c80f724) gives the peek pane 46 columns
+    // at an 80-column terminal, 44 inside its border, and Peek prefixes the
+    // error with "capture failed: " and truncates it to that one line.
+    const visible = TUI_REMOVED.error.slice(0, 44 - 'capture failed: '.length);
+    expect(visible).toContain('q to quit');
+    expect(visible).toContain('use the web app');
+  });
+
+  it('still serve the lobby and session list to a termag tui build, so its message is readable', async () => {
+    const headers = { 'user-agent': 'termag-tui/0.1.28+16c80f72', authorization: `Bearer ${DEVICE}` };
+    expect((await fetch(`${base}/api/cli/v1/lobby`, { headers })).status).toBe(200);
+    expect((await fetch(`${base}/api/cli/v1/sessions`, { headers })).status).toBe(200);
+  });
+
+  it('tell only termag tui builds apart', () => {
+    expect(isRemovedTui('termag-tui/0.1.28+16c80f72')).toBe(true);
+    for (const ua of [undefined, '', 'termag-cli-go/1.2.3', 'Go-http-client/2.0', 'metaterm/0.4.0', 'Mozilla/5.0 termag-tui/1']) {
+      expect(isRemovedTui(ua)).toBe(false);
+    }
+  });
+
+  it.each([[429, '1'], [503, '5']])('send Retry-After on a capture %i', async (status, seconds) => {
+    next = { status, body: { error: "Owner's agent is offline" } };
+    const res = await call('GET', '/projects/p1/sessions/agent/capture', DEVICE);
+    expect(res.status).toBe(status);
+    expect(res.headers.get('retry-after')).toBe(seconds);
+  });
+
+  it('send no Retry-After on a capture that succeeds or is not found', async () => {
+    expect((await call('GET', '/projects/p1/sessions/agent/capture', DEVICE)).headers.get('retry-after')).toBeNull();
+    next = { status: 404, body: { error: 'Not found' } };
+    expect((await call('GET', '/projects/p1/sessions/agent/capture', DEVICE)).headers.get('retry-after')).toBeNull();
   });
 
   it('post the remote-attach heartbeat through to the shared handler', async () => {

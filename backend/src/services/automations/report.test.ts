@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('../agentRegistry', () => ({ sendForProject: vi.fn() }));
 vi.mock('../../slack/app', () => ({ getSlackApp: vi.fn(() => null) }));
 vi.mock('../briefing/slack', () => ({ slackEscape: (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'), webBase: () => null,
-  sessionLink: (base: string | null, projectId: string | null, ws: string | null) => (base && projectId ? `${base}/?project=${encodeURIComponent(projectId)}${ws && ws !== 'main' ? `&ws=${encodeURIComponent(ws)}` : ''}` : null),
+  sessionLink: (base: string | null, projectId: string | null, ws: string | null) => (base && projectId ? `${base}/labs?project=${encodeURIComponent(projectId)}${ws && ws !== 'main' ? `&ws=${encodeURIComponent(ws)}` : ''}` : null),
 }));
 
 import { branchSummaryFrom, changesLabel, githubRepoOf, reportText, reportablePrUrl } from './report';
@@ -42,8 +42,9 @@ describe('reportText', () => {
     expect(text).toContain('2 commits, pushed · <https://github.com/acme/r/pull/9|PR> · $0.42');
     expect(text).toContain('> Commented on 3 issues &lt;ok&gt;');
     // The workspace deep link, which opens the run with or without the simple UI.
-    expect(text).toContain('<https://t.example/termag/?project=p1&ws=run-20261020-0900|the run>');
-    expect(text).not.toContain('/chat/p/');
+    expect(text).toContain('<https://t.example/termag/labs?project=p1&ws=run-20261020-0900|the run>');
+    expect(text).toContain('<https://t.example/termag/labs/automations/p1|the automation>');
+    expect(text).not.toContain('/p/');
   });
 
   it('names the failure reason and skips links without a base', () => {
@@ -54,6 +55,7 @@ describe('reportText', () => {
     });
     expect(text.startsWith('❌ ⏱ *triage* run x → *failed* (timeout)')).toBe(true);
     expect(text).not.toContain('|the run');
+    expect(text).not.toContain('|the automation');
   });
 
   it('links a PR only in the project\'s own repository, and withholds a secret-shaped summary', () => {

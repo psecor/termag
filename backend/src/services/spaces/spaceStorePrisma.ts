@@ -6,6 +6,7 @@ import { MAX_INHERITANCE_HOPS } from './spaceInheritance';
 import { isMemoryEvent, memoryEventsQuery, pruneEventsWhere } from './spaceMemory';
 import {
   LastOwnerError,
+  ManagedSpaceError,
   SpaceNameTakenError,
   type AddMemberResult,
   type SpaceBoxInfo,
@@ -53,9 +54,16 @@ function recordListingsSql(spaceId: string | null): Prisma.Sql {
     WHERE project_spaces."instanceId" <> EXCLUDED."instanceId"`;
 }
 
+/** Under the space's row lock (make team takes it too): refuses a team project's Project files (ManagedSpaceError). */
+async function lockUnmanaged(tx: Prisma.TransactionClient, spaceId: string): Promise<void> {
+  await tx.$queryRaw`SELECT id FROM spaces WHERE id = ${spaceId} FOR UPDATE`;
+  const project = await tx.userProject.findFirst({ where: { filesSpaceId: spaceId, teamAt: { not: null } }, select: { name: true } });
+  if (project) throw new ManagedSpaceError(project.name);
+}
+
 async function withOwnerGuard<T>(spaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
   return prisma.$transaction(async tx => {
-    await tx.$queryRaw`SELECT id FROM spaces WHERE id = ${spaceId} FOR UPDATE`;
+    await lockUnmanaged(tx, spaceId);
     const owners = () => tx.spaceMember.count({ where: { spaceId, role: 'owner' } });
     const before = await owners();
     const out = await fn(tx);
@@ -93,7 +101,7 @@ export const prismaSpaceStore: SpaceStore = {
   async ldUser(userId) {
     return prisma.user.findUnique({
       where: { id: userId },
-      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
   },
 
@@ -105,7 +113,12 @@ export const prismaSpaceStore: SpaceStore = {
     if (pending.length === 0) return 0;
     return prisma.$transaction(async tx => {
       let claimed = 0;
-      for (const inv of pending) {
+      // Each space's row lock before its invite, in space order: the order make team (services/projectMembers.ts) and
+      // the member writes here take them, so a claim never holds an invite one of them waits on while it waits on the
+      // space (the member's foreign key needs the row). A space made a team's Project files meanwhile has had its
+      // invites moved to the project, so the delete below finds nothing.
+      for (const inv of [...pending].sort((a, b) => (a.spaceId < b.spaceId ? -1 : a.spaceId > b.spaceId ? 1 : 0))) {
+        await tx.$queryRaw`SELECT id FROM spaces WHERE id = ${inv.spaceId} FOR UPDATE`;
         // Deleting first means an invite revoked (or claimed) since the read above grants nothing.
         if ((await tx.spaceInvite.deleteMany({ where: { id: inv.id } })).count === 0) continue;
         await tx.spaceMember.upsert({
@@ -227,10 +240,13 @@ export const prismaSpaceStore: SpaceStore = {
       });
       return { kind: 'member', member: { userId: user.id, role: role(row.role), user: spaceUser(user), createdAt: row.createdAt } };
     }
-    const inv = await prisma.spaceInvite.upsert({
-      where: { spaceId_email: { spaceId, email: normalized } },
-      create: { spaceId, email: normalized, role: r, addedById },
-      update: { role: r },
+    const inv = await prisma.$transaction(async tx => {
+      await lockUnmanaged(tx, spaceId);
+      return tx.spaceInvite.upsert({
+        where: { spaceId_email: { spaceId, email: normalized } },
+        create: { spaceId, email: normalized, role: r, addedById },
+        update: { role: r },
+      });
     });
     return { kind: 'invite', invite: { id: inv.id, email: inv.email, role: role(inv.role), createdAt: inv.createdAt } };
   },
@@ -249,7 +265,10 @@ export const prismaSpaceStore: SpaceStore = {
   },
 
   async removeInvite(spaceId, inviteId) {
-    return (await prisma.spaceInvite.deleteMany({ where: { id: inviteId, spaceId } })).count > 0;
+    return prisma.$transaction(async tx => {
+      await lockUnmanaged(tx, spaceId);
+      return (await tx.spaceInvite.deleteMany({ where: { id: inviteId, spaceId } })).count > 0;
+    });
   },
 
   async grants(spaceId) {
@@ -363,8 +382,13 @@ export const prismaSpaceStore: SpaceStore = {
     return rows.filter(isMemoryEvent);
   },
 
-  async lastWrite(spaceId, path) {
-    return prisma.spaceEvent.findFirst({ where: { spaceId, path, action: { in: ['file.put', 'file.put.signed'] } }, orderBy: { at: 'desc' } });
+  async lastWrite(spaceId, path, opts) {
+    const action = opts?.landedOnly ? 'file.put' : { in: ['file.put', 'file.put.signed'] };
+    return prisma.spaceEvent.findFirst({ where: { spaceId, path, action }, orderBy: { at: 'desc' } });
+  },
+
+  async eventsOfAction(spaceId, action) {
+    return prisma.spaceEvent.findMany({ where: { spaceId, action }, select: { path: true, note: true }, orderBy: { at: 'asc' } });
   },
 
   async lastPutAt(spaceId, path) {
@@ -412,7 +436,9 @@ export const prismaSpaceStore: SpaceStore = {
   },
 
   async pruneEvents(before) {
-    return (await prisma.spaceEvent.deleteMany({ where: pruneEventsWhere(before) })).count;
+    // Spaces with Slack on keep their write events: the orchestrator's provenance reads every version's writer.
+    const slack = await prisma.spaceSlack.findMany({ where: { disabledAt: null }, select: { spaceId: true } });
+    return (await prisma.spaceEvent.deleteMany({ where: pruneEventsWhere(before, slack.map(r => r.spaceId)) })).count;
   },
 
   async pruneTerminatedGrants() {

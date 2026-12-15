@@ -40,7 +40,7 @@ export function setAskNoticeChatSender(fn: ChatNoticeSender | null): void {
 const FINISHED = ['completed', 'failed', 'canceled', 'superseded'];
 
 const rowSelect = {
-  id: true, status: true, error: true, publish: true, replyBytes: true, completedAt: true, supersededById: true, model: true, modelIgnored: true,
+  id: true, hop: true, status: true, error: true, publish: true, replyBytes: true, completedAt: true, supersededById: true, model: true, modelInheritancePending: true, modelIgnored: true, modelFallback: true, modelDefaulted: true,
   senderUserId: true, notifyProjectId: true, notifyWorkstream: true, notifyVia: true,
   thread: {
     select: {
@@ -80,11 +80,13 @@ function itemOf(row: Row, end: Row | null): NoticeItem {
   // The thread's own PR first, as the ask poll shows them (agentMessages.ts threadPrs).
   const prs = threadPrs(row.thread).map(p => p.url);
   return {
-    status: at.status, title: row.thread.title, thread: row.thread.id, message: row.id, error: at.error,
-    publish: at.publish, prUrl: prs[0] ?? null, morePrs: Math.max(0, prs.length - 1), replyBytes: at.replyBytes,
+    status: at.status, title: row.thread.title, thread: row.thread.id, message: row.id, messageNumber: row.hop, error: at.error,
+    publish: at.publish, prUrls: prs, replyBytes: at.replyBytes,
     answeredWith: end ? end.id : null,
-    // What the turn ran on (a tier, or fireworks:<id>); none for the box's default, which an ignored --model ran on too.
-    model: at.modelIgnored ? null : at.model ?? null,
+    // What the turn ran on (a tier, or fireworks:<id>); none for the box's default, which an ignored --model ran on
+    // too, unless an inherited preference fell back to `model` (modelFallback).
+    model: at.modelInheritancePending || (at.modelIgnored && !at.modelFallback) ? null : at.model ?? null,
+    ...(at.modelDefaulted && at.modelIgnored ? { fellBack: true } : {}),
   };
 }
 
@@ -148,7 +150,7 @@ export async function runAskNoticeTick(now: number = Date.now()): Promise<number
       where: { id: row.notifyProjectId, userId: row.senderUserId },
       select: {
         name: true, archived: true, instanceId: true, kind: true,
-        user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true } },
+        user: { select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } },
         instance: { select: { status: true } },
         workstreams: { where: { name: row.notifyWorkstream }, select: { archived: true, askThread: { select: { id: true } } } },
       },

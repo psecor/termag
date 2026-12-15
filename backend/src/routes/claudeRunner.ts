@@ -13,8 +13,8 @@
  * Responses map onto the hook's exit-code contract:
  *   202  started (or 200: this order is already running; idempotent on orderId)
  *   400  malformed body                         -> hook exit 2 (non-retryable)
- *   404  email is not a termag user (and, behind claude-runner-auto-user-enabled with
- *        claude-runner-auto-box-enabled, could not be made one) -> hook exit 2; the body carries
+ *   404  email is not a termag user (and, behind claude-runner-auto-user-enabled, could
+ *        not be made one) -> hook exit 2; the body carries
  *        code OWNER_NOT_FOUND so the hook can tell it from an unmounted route
  *        (a plain 404, retried like a 401: configuration, not the session)
  *   Every 503 and 502 body carries `code`, one of REFUSAL_CODES in
@@ -23,10 +23,9 @@
  *   503  owner has not connected GitHub (broker hosts; advisory behind
  *        claude-runner-anthropic-git-enabled on a box whose wrapper can run
  *        Anthropic-managed git), has no ready box whose agent can run a
- *        runner (behind the claude-runner-auto-box-enabled flag the route
- *        first starts, claims or provisions one), every such box already
- *        runs MAX_RUNNERS_PER_BOX sessions (behind the same flag the route
- *        first gets one more, up to claude-runner-auto-box-max-boxes ready
+ *        runner (the route first starts, claims or provisions one), every
+ *        such box already runs MAX_RUNNERS_PER_BOX sessions (the route first
+ *        gets one more, up to claude-runner-auto-box-max-boxes ready
  *        boxes), or this process is draining for
  *        a deploy (its box agents are leaving)   -> hook exit 1 (retryable)
  *   502  a box agent failed an RPC             -> hook exit 1
@@ -75,7 +74,6 @@ import type { RefusalCode } from '../services/claudeRunnerSpawn';
 import {
   AUTO_BOX_MAX_BOXES_FALLBACK,
   CLAUDE_RUNNER_ANTHROPIC_GIT_FLAG,
-  CLAUDE_RUNNER_AUTO_BOX_FLAG,
   CLAUDE_RUNNER_AUTO_BOX_MAX_FLAG,
   CLAUDE_RUNNER_AUTO_USER_FLAG,
   type GithubLaunchState,
@@ -116,7 +114,7 @@ type Outcome = { status: number; body: Record<string, unknown> };
 const refused = (r: Refusal): Outcome => ({ status: refusalStatus(r), body: { error: r.text, code: r.code } });
 
 /**
- * Behind CLAUDE_RUNNER_AUTO_BOX_FLAG, for an owner with no box a runner can
+ * For an owner with no box a runner can
  * use, or whose every such
  * box is full (`full`, "Cap"): wait for one on its
  * way, start a stopped one, or get a new one (a warm-pool claim, else a cold
@@ -374,14 +372,14 @@ export function claudeRunnerRouter(spawnToken: string, isServing: () => boolean 
     let createdUser = false;
     // Auto-user: an owner the
     // allowlist admits but who never signed in gets a row here instead of the
-    // 404, when both flags are on for them (read on a context keyed by their
-    // Anthropic account id, the one identity there is before a row exists)
-    // and the hook sent that id, which the placeholder provider id is built
-    // from. Serialized per email: a burst of spawns creates one row.
+    // 404, when the auto-user flag is on for them (read on a context keyed by
+    // their Anthropic account id, the one identity there is before a row
+    // exists) and the hook sent that id, which the placeholder provider id is
+    // built from. Serialized per email: a burst of spawns creates one row.
     if (!user && accountId) {
       const allowed = parseAllowedUsers(process.env.ALLOWED_USERS);
       const pending = pendingOwnerContext(accountId, accountEmail, resolveUnixUsername(allowed, accountEmail) ?? '');
-      if (await boolVariation(CLAUDE_RUNNER_AUTO_BOX_FLAG, pending, false) && await boolVariation(CLAUDE_RUNNER_AUTO_USER_FLAG, pending, false)) {
+      if (await boolVariation(CLAUDE_RUNNER_AUTO_USER_FLAG, pending, false)) {
         // The display name is a fallback worth at most a few seconds: looked
         // up before the lock, so a slow Slack call holds no other spawn for
         // this address, and bounded, so it never eats the hook's budget
@@ -699,16 +697,13 @@ export function claudeRunnerRouter(spawnToken: string, isServing: () => boolean 
       /**
        * Every eligible box placement found runs MAX_RUNNERS_PER_BOX sessions,
        * or the only ready boxes are ask
-       * boxes (isAskBox). Behind the auto-box flag the
-       * owner gets one more box as a boxless owner gets a first one
-       * (getOwnerABox), while they have fewer ready boxes than
+       * boxes (isAskBox). The owner gets one more box as a boxless owner gets
+       * a first one (getOwnerABox), while they have fewer ready boxes than
        * claude-runner-auto-box-max-boxes, ask boxes not counted; `listedBoxes`
-       * is all of them, full or not eligible. Null with the flag off:
-       * boxes-full or no-box, as before.
+       * is all of them, full or not eligible.
        * Called by placeOnBoxes, under the owner's lock.
        */
       const getAnotherBox = async (listedBoxes: Array<CandidateBox & { name: string }>): Promise<Outcome | null> => {
-        if (!await boolVariation(CLAUDE_RUNNER_AUTO_BOX_FLAG, ldUser, false)) return null;
         const ceiling = clampAutoBoxMaxBoxes(await numberVariation(CLAUDE_RUNNER_AUTO_BOX_MAX_FLAG, ldUser, AUTO_BOX_MAX_BOXES_FALLBACK));
         const forSessions = listedBoxes.filter(b => !isAskBox(b));
         if (forSessions.length >= ceiling) return refused(REFUSAL.boxesFull(forSessions.length, MAX_RUNNERS_PER_BOX, ceiling));
@@ -750,10 +745,6 @@ export function claudeRunnerRouter(spawnToken: string, isServing: () => boolean 
         // buy another.
         if (ownBoxOutdated()) {
           await refuse(refused(REFUSAL.agentOutdated()));
-          return;
-        }
-        if (!await boolVariation(CLAUDE_RUNNER_AUTO_BOX_FLAG, ldUser, false)) {
-          await refuse(refused(REFUSAL.noBox()));
           return;
         }
         // Under the same lock as placement: a second session of a burst waits

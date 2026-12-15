@@ -7,7 +7,9 @@
  * A value reaches the box only on a box whose runner advertises
  * chat-effort-v1, for a chat on Claude's own models
  * (not an ask's, not another backend's). Anything else is dropped, never
- * refused: the message still goes, at the default effort.
+ * refused: the message still goes, at the default effort. An ask's turn takes
+ * `termag ask --effort` instead, and an automation's run a kept one
+ * (services/effortChoice.ts), behind effort-choice-enabled.
  */
 
 export const CHAT_EFFORT_CAPABILITY = 'chat-effort-v1';

@@ -17,7 +17,11 @@ const state = vi.hoisted(() => ({
   poolToken: null as string | null,
 }));
 
-vi.mock('./agentTokens', () => ({ validateAgentToken: async (t: string) => state.tokens.get(t) ?? null }));
+// The source binding has its own tests (services/boxSourceBinding.test.ts, routes/gatewayCheck.test.ts).
+vi.mock('../services/boxSourceBinding', () => ({ bindGatewayAllow: async () => ({ ok: true }) }));
+vi.mock('./agentTokens', () => ({
+  checkAgentToken: async (t: string) => { const v = state.tokens.get(t); return v ? { ok: true, value: v } : { ok: false, cause: 'unknown-token' }; },
+}));
 vi.mock('../services/credentialStore', () => ({
   githubTokenSource: async () => state.ownerToken,
   githubOrgsSource: async () => state.orgs,

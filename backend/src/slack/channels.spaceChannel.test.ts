@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('./app', () => ({ getSlackApp: () => null }));
 
-import { createSpaceChannel, defaultSpaceChannelName, spaceChannelNameProblem, SPACE_CHANNEL_INVITE_BATCH } from './channels';
+import { createSpaceChannel, defaultSpaceChannelName, ownerSpaceChannelName, spaceChannelNameProblem, SPACE_CHANNEL_INVITE_BATCH } from './channels';
 
 const slackError = (error: string) => Object.assign(new Error(`An API error occurred: ${error}`), { data: { ok: false, error } });
 
@@ -36,8 +36,10 @@ describe('space channel names', () => {
     expect(spaceChannelNameProblem('proj-alice-termag')).toBe('proj_prefix');
   });
 
-  it('suggests space-<name> by default', () => {
-    expect(defaultSpaceChannelName('payments')).toBe('space-payments');
+  it('suggests trm-<project> by default, and trm-<project>-<owner> when that is taken (tech spec §18.11)', () => {
+    expect(defaultSpaceChannelName('payments')).toBe('trm-payments');
+    expect(defaultSpaceChannelName('Payments  API')).toBe('trm-payments-api');
+    expect(ownerSpaceChannelName('payments', 'ana')).toBe('trm-payments-ana');
   });
 });
 
@@ -78,6 +80,16 @@ describe('createSpaceChannel', () => {
     expect(res).toEqual({ ok: false, code: 'name_taken', suggestion: 'space-payments-4' });
     expect(client.conversations.join).not.toHaveBeenCalled();
     expect(client.conversations.invite).not.toHaveBeenCalled();
+  });
+
+  it('suggests trm-<project>-<owner> first when the default trm-<project> is taken, then -2 when that is too', async () => {
+    client.conversations.create.mockRejectedValueOnce(slackError('name_taken'));
+    client.conversations.list.mockResolvedValueOnce({ channels: [{ name: 'trm-payments' }], response_metadata: { next_cursor: '' } });
+    const opts = { name: 'trm-payments', private: false, ownerSlackId: 'UOWNER01', suggestFirst: 'trm-payments-ana' };
+    expect(await createSpaceChannel(opts, client)).toMatchObject({ code: 'name_taken', suggestion: 'trm-payments-ana' });
+    client.conversations.create.mockRejectedValueOnce(slackError('name_taken'));
+    client.conversations.list.mockResolvedValueOnce({ channels: [{ name: 'trm-payments' }, { name: 'trm-payments-ana' }], response_metadata: { next_cursor: '' } });
+    expect(await createSpaceChannel(opts, client)).toMatchObject({ code: 'name_taken', suggestion: 'trm-payments-2' });
   });
 
   it('keeps a suggestion within 80 characters', async () => {

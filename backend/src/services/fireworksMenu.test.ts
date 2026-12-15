@@ -41,6 +41,19 @@ describe('the /model menu a Claude Code launch on Fireworks carries', () => {
     expect(launchChoice('claude', 'fireworks', id('minimax-m3'), parseFireworksModels(flag)).model).toBe(id('minimax-m3'));
   });
 
+  it('keeps the menu on one side of the Auto mode boundary, so /model cannot strand the helper pins', () => {
+    const flag = {
+      default: id('kimi-k3'), fast: id('deepseek-v4p1-flash'),
+      models: [{ id: 'auto', label: 'Fireworks Auto' }, SEVEN[1], SEVEN[2]],
+    };
+    // Launched on Auto: only Auto, so /model cannot leave the helpers on it.
+    expect(menu(flag, 'auto').map(m => m.id)).toEqual(['auto']);
+    expect(menu({ ...flag, default: 'auto' }).map(m => m.id)).toEqual(['auto']);
+    // Launched on an exact model: exact models only, so /model cannot enter Auto.
+    expect(menu(flag, id('kimi-k3')).map(m => m.id)).toEqual([id('kimi-k3'), id('deepseek-v4p1-flash')]);
+    expect(menu(flag).map(m => m.id)).toEqual([id('kimi-k3'), id('deepseek-v4p1-flash')]);
+  });
+
   it('lists a repeated id once (its first entry) and drops bad ones', () => {
     const got = menu({ models: [SEVEN[1], { id: id('kimi-k3'), label: 'Kimi again' }, { id: 'gpt-5' }, SEVEN[3], { label: 'no id' }] });
     expect(got).toEqual([SEVEN[1], SEVEN[3]]);
@@ -56,6 +69,12 @@ describe('the /model menu a Claude Code launch on Fireworks carries', () => {
     expect(launchChoice('claude-chat', 'fireworks', null, fw).models).toBe(fireworksMenuArg(fw!.models));
     expect(launchChoice('pi', 'fireworks', null, fw).models).toBe(fireworksMenuArg(fw!.models));
     expect(launchChoice('claude', null, null, fw).models).toBeUndefined();
+  });
+
+  it('leaves pi the whole list, Auto included: pi has no helper pins to strand', () => {
+    const fw = parseFireworksModels({ models: [{ id: 'auto' }, ...SEVEN.slice(0, 2)] });
+    expect(launchChoice('pi', 'fireworks', null, fw).models).toBe(fireworksMenuArg(fw!.models));
+    expect(launchChoice('pi', 'fireworks', 'auto', fw).models).toBe(fireworksMenuArg(fw!.models));
   });
 
   it('is plain base64, which a shell takes unquoted', () => {

@@ -94,6 +94,8 @@ describe('touchesList', () => {
     // A chat's session title is what the simple UI's sidebar leads with.
     expect(touchesList('Workstream', 'updateMany', { data: { sessionTitle: 'Auth fix' } })).toBe(true);
     expect(touchesList('Workstream', 'update', { data: { lastActiveAt: new Date() } })).toBe(false);
+    // Keep as a session moves an agent into the sidebar's list, in every tab.
+    expect(touchesList('Workstream', 'update', { data: { keptAsSessionAt: null } })).toBe(true);
     expect(touchesList('Project', 'findMany', {})).toBe(false);
     // An ask's chat is named by its thread's title, once the thread links it.
     expect(touchesList('AgentThread', 'update', { data: { chatWorkstreamId: 'ws1' } })).toBe(true);
@@ -116,6 +118,17 @@ describe('touchesList', () => {
     await run('UserProject', 'update', { where: { id: 'up1' }, data: { name: 'Termag web' } }, { id: 'up1', userId: 'owner', name: 'Termag web' }).done;
     await vi.waitFor(() => expect(pushed()).toEqual(['owner']));
     expect(reader.projectAudience).not.toHaveBeenCalled();
+  });
+
+  it("tells every member of a team project when it is renamed, made a team project or given an icon", async () => {
+    const team = { ...reader, userProjectAudience: vi.fn(async (ids: string[]) => (ids.includes('up-team') ? ['owner', 'olga', 'vera'] : [])) };
+    const teamMw = workspaceWriteMiddleware(team);
+    const next = vi.fn(async () => ({ id: 'up-team', userId: 'owner', name: 'Termag web' }));
+    await teamMw({ model: 'UserProject', action: 'update', args: { where: { id: 'up-team' }, data: { name: 'Termag web' } }, dataPath: [], runInTransaction: false } as unknown as Prisma.MiddlewareParams, next);
+    await vi.waitFor(() => expect(pushed()).toEqual(['olga', 'owner', 'vera']));
+    expect(team.userProjectAudience).toHaveBeenCalledWith(['up-team']);
+    expect(touchesList('UserProject', 'update', { data: { teamAt: new Date() } })).toBe(true);
+    expect(touchesList('UserProject', 'update', { data: { iconChoice: 'letter', iconId: null } })).toBe(true);
   });
 
   it("tells a workspace's owner and collaborators when a repository is added", async () => {

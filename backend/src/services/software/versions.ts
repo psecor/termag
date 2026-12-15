@@ -152,7 +152,10 @@ export function hooksState(h: string | null): SoftwareState {
   return 'outdated'; // would-update, failed
 }
 
-export type ClientKind = 'web' | 'mobile' | 'cli' | 'tui' | 'metaterm' | 'desktop';
+// cli-go is the Go build of the CLI (cli-go/): its own kind, because its version counts commits over
+// cli/ and cli-go/ while the Node CLI's counts cli/ only, so the newest of either would make the
+// other look outdated at the same commit. Its request surface is still `cli` (requestSurface.ts).
+export type ClientKind = 'web' | 'mobile' | 'cli' | 'cli-go' | 'tui' | 'metaterm' | 'desktop';
 const SHA_RE = /^[0-9a-f]{7,40}$/;
 const VER_RE = /^[0-9][0-9A-Za-z.+-]{0,30}$/;
 
@@ -190,15 +193,15 @@ export function desktopFromUserAgent(userAgent: string | undefined): DesktopClie
 /**
  * Which client sent a request, from the headers it sets:
  *   X-Termag-Client: web/<sha12> | mobile/<sha12>   (the web bundle)
- *   User-Agent: termag-cli/<v> | termag-tui/<v> | metaterm/<v>
+ *   User-Agent: termag-cli/<v> | termag-cli-go/<v> | termag-tui/<v> | metaterm/<v>
  *   User-Agent: … termagBeta/<v> … Electron/<v> … | termag-desktop/<v>   (the desktop app, desktopFromUserAgent)
  */
 export function clientFromHeaders(xClient: string | undefined, userAgent: string | undefined): { kind: ClientKind; version: string } | null {
   const x = /^(web|mobile)\/([0-9a-f]{7,40}|unknown)$/.exec((xClient ?? '').trim());
   if (x) return { kind: x[1] as ClientKind, version: x[2] };
-  const ua = /^(termag-cli|termag-tui|metaterm)\/(\S+)/.exec((userAgent ?? '').trim());
+  const ua = /^(termag-cli|termag-cli-go|termag-tui|metaterm)\/(\S+)/.exec((userAgent ?? '').trim());
   if (ua && VER_RE.test(ua[2])) {
-    const kind = ua[1] === 'termag-cli' ? 'cli' : ua[1] === 'termag-tui' ? 'tui' : 'metaterm';
+    const kind = ({ 'termag-cli': 'cli', 'termag-cli-go': 'cli-go', 'termag-tui': 'tui', metaterm: 'metaterm' } as const)[ua[1] as 'termag-cli'];
     return { kind, version: ua[2] };
   }
   const desktop = desktopFromUserAgent(userAgent);

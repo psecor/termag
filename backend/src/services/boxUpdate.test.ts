@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => false), stringVariation: vi.fn(async () => '') }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => false), stringVariation: vi.fn(async () => '') }));
 const pushStamps: Array<{ where: any; data: any }> = [];
 vi.mock('../db', () => ({ prisma: { instance: {
   groupBy: vi.fn(async () => [{ lastUpdateOutcome: 'updated', _count: 2 }, { lastUpdateOutcome: 'failed', _count: 1 }]),
@@ -13,6 +13,9 @@ vi.mock('./agentRegistry', () => ({
   onBoxAgentHello: vi.fn(() => () => {}),
 }));
 // Never reached: the tests hand the module a target loader of their own.
+// The update's full-disk warning reads the box's last disk-grow row (fullDiskWarningFor); none by default.
+const growEvents = vi.hoisted(() => new Map<string, unknown>());
+vi.mock('./boxEvents', async orig => ({ ...(await orig<typeof import('./boxEvents')>()), latestBoxEvents: vi.fn(async () => growEvents) }));
 vi.mock('./boxProvisioner', () => ({
   getBoxConfig: () => null,
   awsClientConfig: () => ({}),
@@ -22,7 +25,7 @@ vi.mock('./boxProvisioner', () => ({
 
 const {
   BOX_AUTO_UPDATE_FLAG, boxUpdateDecision, boxUpdateStatus, considerBoxUpdate, noteClaimUpdated, resetBoxUpdateCache,
-  runBoxUpdateSweep, startBoxUpdateSweep, stopBoxUpdateSweep, targetBoxCommit,
+  runBoxUpdateSweep, startBoxUpdateSweep, stopBoxUpdateSweep, targetBoxCommit, ownerUpdateDecision, requestOwnerBoxUpdate,
 } = await import('./boxUpdate');
 const { boolVariation, stringVariation } = await import('./featureFlags');
 const registry = await import('./agentRegistry');
@@ -31,6 +34,7 @@ const OLD = 'a'.repeat(40);
 const NEW = 'b'.repeat(40);
 const NEWER = 'c'.repeat(40);
 const CAPABLE = ['credentials-v1', 'tmux-create-command-v1', 'box-update-v1'];
+const MIGRATE_CAPABLE = [...CAPABLE, 'box-update-migrate-v1'];
 
 const ada = { id: 'u_ada', googleEmail: 'ada@example.com', displayName: 'Ada', unixUsername: 'ada', defaultAgentProvider: 'claude' } as any;
 const box = (id: string, over: Record<string, unknown> = {}) => ({ id, name: `ada-${id}`, kind: 'ec2', userId: 'u_ada', ...over }) as any;
@@ -180,6 +184,43 @@ describe('considerBoxUpdate', () => {
   });
 });
 
+describe('a box already on the target when the URL migration is switched on', () => {
+  const MIGRATION = 'box-orchestrator-url-migration-enabled';
+  const serve = (on: string[]) => flag.mockImplementation((async (key: string) => on.includes(key)) as never);
+  const cand = (id: string, capabilities = MIGRATE_CAPABLE) => candidate(id, NEW, { capabilities });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('is asked once per process to run the update without its pull', async () => {
+    vi.stubEnv('AGENT_WS_URL', 'wss://orch.example.test/termag/ws/agent');
+    serve([BOX_AUTO_UPDATE_FLAG]);
+    expect(await considerBoxUpdate(cand('m1'), 'sweep')).toEqual({ push: false, reason: 'current' });
+    serve([BOX_AUTO_UPDATE_FLAG, MIGRATION]);
+    expect(await considerBoxUpdate(cand('m1'), 'sweep')).toEqual({ push: true });
+    expect(send).toHaveBeenCalledWith('m1', 'box-update', { target: NEW, migrate: true }, 15_000);
+    expect(flag).toHaveBeenCalledWith(MIGRATION, ada, false, { id: 'm1', name: 'ada-m1', kind: 'ec2' });
+    expect(await considerBoxUpdate(cand('m1'), 'sweep')).toEqual({ push: false, reason: 'current' });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not asked by an agent that cannot leave out the pull (it would move to main)', async () => {
+    vi.stubEnv('AGENT_WS_URL', 'wss://orch.example.test/termag/ws/agent');
+    serve([BOX_AUTO_UPDATE_FLAG, MIGRATION]);
+    expect(await considerBoxUpdate(cand('m5', CAPABLE), 'sweep')).toEqual({ push: false, reason: 'current' });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('is not asked with the migration flag off, with no deliverable URL, or when the update flag is off', async () => {
+    serve([BOX_AUTO_UPDATE_FLAG, MIGRATION]);
+    expect(await considerBoxUpdate(cand('m2'), 'sweep')).toEqual({ push: false, reason: 'current' });
+    vi.stubEnv('AGENT_WS_URL', 'wss://orch.example.test/termag/ws/agent');
+    serve([BOX_AUTO_UPDATE_FLAG]);
+    expect(await considerBoxUpdate(cand('m3'), 'sweep')).toEqual({ push: false, reason: 'current' });
+    serve([MIGRATION]);
+    expect(await considerBoxUpdate(cand('m4'), 'sweep')).toEqual({ push: false, reason: 'flag-off' });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
 describe('a box whose owner is on another image (box-image)', () => {
   it('is held to that image\'s commit, not the published one', async () => {
     vi.mocked(stringVariation).mockResolvedValue('hibernation');
@@ -273,5 +314,104 @@ describe('the hello hook', () => {
     stopBoxUpdateSweep();
     await vi.advanceTimersByTimeAsync(5000);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ownerUpdateDecision', () => {
+  it('asks a stale box and an agent of unknown commit: the box, not the orchestrator, knows whether there is a pull', () => {
+    expect(ownerUpdateDecision({ managed: true, capabilities: CAPABLE, agentCommit: OLD, targetCommit: NEW })).toEqual({ ask: true });
+    expect(ownerUpdateDecision({ managed: true, capabilities: CAPABLE, agentCommit: null, targetCommit: NEW })).toEqual({ ask: true });
+  });
+
+  it('refuses an external box, an agent without the RPC, no target, and a current box', () => {
+    expect(ownerUpdateDecision({ managed: false, capabilities: CAPABLE, agentCommit: OLD, targetCommit: NEW })).toMatchObject({ ask: false, status: 'skipped' });
+    expect(ownerUpdateDecision({ managed: true, capabilities: ['credentials-v1'], agentCommit: OLD, targetCommit: NEW })).toMatchObject({ ask: false, status: 'outdated' });
+    expect(ownerUpdateDecision({ managed: true, capabilities: CAPABLE, agentCommit: OLD, targetCommit: null })).toMatchObject({ ask: false, status: 'skipped' });
+    expect(ownerUpdateDecision({ managed: true, capabilities: CAPABLE, agentCommit: NEW, targetCommit: NEW })).toMatchObject({ ask: false, status: 'current' });
+  });
+});
+
+describe('requestOwnerBoxUpdate', () => {
+  const agent = { conn: {}, capabilities: CAPABLE, agentCommit: OLD, agentCommitAt: null, helloReceived: true } as any;
+
+  it('says start it first when the box is not connected here', async () => {
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('skipped');
+    expect(r.detail).toMatch(/start it/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('records the ask on the row, then asks the box, whatever the flag says', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue(agent);
+    flag.mockResolvedValue(false); // the flag is off: the owner's ask runs anyway
+    pushStamps.length = 0;
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('asked');
+    expect(send).toHaveBeenCalledWith('b1', 'box-update', { target: NEW }, 15_000);
+    expect(pushStamps).toEqual([{ where: { id: 'b1' }, data: { ownerUpdateRequestedAt: expect.any(Date), updatePushedAt: expect.any(Date) } }]);
+  });
+
+  it("still asks a full box with an old agent, and says that run will likely fail and how to free space first", async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue({ ...agent, agentCommitAt: new Date('2026-11-12T00:00:00Z') });
+    const r = await requestOwnerBoxUpdate(ada, box('b1', { diskUsedPct: 100, diskGiB: 150 }));
+    expect(r.status).toBe('asked');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(r.detail).toMatch(/This run will likely fail: ada-b1's disk is 100% full/);
+    expect(r.detail).toContain('`termag box resize ada-b1 --disk <GB>`');
+    // Its own field too: the CLI prints its own line for `asked`, not detail.
+    expect(r.warning).toMatch(/^This run will likely fail: ada-b1's disk is 100% full/);
+  });
+
+  it("a full old box whose grow is unfinished: the warning says to finish it at the same size, as box list does", async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue({ ...agent, agentCommitAt: new Date('2026-11-12T00:00:00Z') });
+    const at = new Date(Date.now() - 60 * 60_000);
+    growEvents.set('b1', { kind: 'disk-grow', phase: 'failed', startedAt: at, finishedAt: at, error: 'resize2fs: No space left on device', detail: { toGb: 300 } });
+    try {
+      const r = await requestOwnerBoxUpdate(ada, box('b1', { diskUsedPct: 100, diskGiB: 300 }));
+      expect(r.warning).toMatch(/its disk grew but the file system couldn't follow/);
+      expect(r.warning).toContain('`termag box resize ada-b1 --disk 300`');
+    } finally {
+      growEvents.clear();
+    }
+  });
+
+  it('says current, and never asks, when the box runs the target', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue({ ...agent, agentCommit: NEW });
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('current');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('says outdated when the agent predates the RPC, and never asks', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue({ ...agent, capabilities: ['credentials-v1'] });
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('outdated');
+    expect(r.detail).toMatch(/predates box-update-v1/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('counts the ask as this target\'s push, so the automatic sweep does not ask again', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue(agent);
+    await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(await considerBoxUpdate(candidate('b1', OLD), 'sweep')).toEqual({ push: false, reason: 'already-pushed' });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails the ask when the row cannot be written, rather than sending an ungated run', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue(agent);
+    const updateMany = (await import('../db')).prisma.instance.updateMany as ReturnType<typeof vi.fn>;
+    updateMany.mockRejectedValueOnce(new Error('db gone'));
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('failed');
+    expect(r.detail).toMatch(/could not record the ask/);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('answers failed when the RPC does', async () => {
+    vi.mocked(registry.instanceAgentTransport).mockReturnValue(agent);
+    send.mockRejectedValue(new Error('agent gone'));
+    const r = await requestOwnerBoxUpdate(ada, box('b1'));
+    expect(r.status).toBe('failed');
+    expect(r.detail).toMatch(/agent gone/);
   });
 });

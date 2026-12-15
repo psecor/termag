@@ -1,6 +1,6 @@
 /**
  * A pane chat's subagents ("Subagents in a pane
- * chat"), behind chat-pane-subagents-enabled (404 `pane-subagents-off`):
+ * chat"):
  *
  *   GET /api/projects/:id/chat/pane-subagents?workstream=<ws>
  *   GET /api/projects/:id/chat/pane-subagents/:agentId?workstream=<ws>
@@ -28,13 +28,11 @@
 import { Router, type Request } from 'express';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
-import { boolVariation } from '../services/featureFlags';
-import type { FlagUser } from '../services/featureFlags';
 import { isProjectAgentConnected, projectAgentCapabilities, sendForProject, type ProjectHost } from '../services/agentRegistry';
 import { projectSessionAccess, SessionAccessError } from '../services/sessionAccess';
 import { subagentIdOf } from '../services/chatRunner';
+import type { FlagUser } from '../services/featureFlags';
 
-export const PANE_SUBAGENTS_FLAG = 'chat-pane-subagents-enabled';
 export const PANE_SUBAGENTS_CAPABILITY = 'pane-subagents-v1';
 const RPC_TIMEOUT_MS = 10_000;
 const READ_TIMEOUT_MS = 15_000;
@@ -116,7 +114,6 @@ export function parsePaneSubagents(raw: unknown): PaneSubagentsAnswer {
 }
 
 export interface PaneSubagentsDeps {
-  enabled: (user: FlagUser) => Promise<boolean>;
   /** The agent pane's tmux session and its host, if the caller may read the session; a Result otherwise. */
   find: (userId: string, projectId: string, workstream: string) => Promise<{ host: ProjectHost; session: string } | Result>;
   connected: (host: ProjectHost) => boolean;
@@ -125,7 +122,6 @@ export interface PaneSubagentsDeps {
 }
 
 const defaultDeps: PaneSubagentsDeps = {
-  enabled: user => boolVariation(PANE_SUBAGENTS_FLAG, user, false),
   async find(userId, projectId, workstream) {
     try {
       const access = (await projectSessionAccess(userId, projectId))('agent', workstream);
@@ -141,19 +137,21 @@ const defaultDeps: PaneSubagentsDeps = {
 };
 
 const OFF: Result = { status: 404, body: { error: 'Not found', code: 'pane-subagents-off' } };
+
 const isResult = (v: unknown): v is Result => Boolean(v && typeof v === 'object' && 'status' in v && 'body' in v);
 const workstreamOf = (q: Request['query']) => (typeof q.workstream === 'string' && q.workstream ? q.workstream : 'main');
 
 export function paneSubagentsHandlers(deps: PaneSubagentsDeps = defaultDeps) {
   return {
     async list(userId: string, projectId: string, query: Request['query'], user?: FlagUser): Promise<Result> {
-      if (!user || !await deps.enabled(user).catch(() => false)) return OFF;
+      if (!user) return OFF;
       const found = await deps.find(userId, projectId, workstreamOf(query));
       if (isResult(found)) return found;
       if (!deps.connected(found.host)) return { status: 200, body: { available: false, reason: 'offline' } };
       if (!deps.capabilities(found.host).includes(PANE_SUBAGENTS_CAPABILITY)) return { status: 200, body: { available: false, reason: 'outdated-agent' } };
       try {
-        return { status: 200, body: parsePaneSubagents(await deps.send(found.host, 'pane-subagents', { session: found.session }, RPC_TIMEOUT_MS)) };
+        const answer = parsePaneSubagents(await deps.send(found.host, 'pane-subagents', { session: found.session }, RPC_TIMEOUT_MS));
+        return { status: 200, body: answer };
       } catch (err) {
         console.warn(`[PANE-SUBAGENTS] ${found.session}: ${err instanceof Error ? err.message : String(err)}`);
         return { status: 200, body: { available: false, reason: 'unreadable' } };
@@ -161,7 +159,7 @@ export function paneSubagentsHandlers(deps: PaneSubagentsDeps = defaultDeps) {
     },
 
     async read(userId: string, projectId: string, agentIdRaw: unknown, query: Request['query'], user?: FlagUser): Promise<Result> {
-      if (!user || !await deps.enabled(user).catch(() => false)) return OFF;
+      if (!user) return OFF;
       const agentId = subagentIdOf(agentIdRaw);
       if (!agentId) return { status: 400, body: { error: 'agentId must be a subagent id' } };
       const found = await deps.find(userId, projectId, workstreamOf(query));
@@ -182,7 +180,7 @@ export function paneSubagentsHandlers(deps: PaneSubagentsDeps = defaultDeps) {
 
     /** A session running alongside the pane's: its own transcript, from the pane Claude's directory only (agent pane-session-read). */
     async session(userId: string, projectId: string, sessionIdRaw: unknown, query: Request['query'], user?: FlagUser): Promise<Result> {
-      if (!user || !await deps.enabled(user).catch(() => false)) return OFF;
+      if (!user) return OFF;
       const sessionId = sessionIdOf(sessionIdRaw);
       if (!sessionId) return { status: 400, body: { error: 'sessionId must be a Claude session id' } };
       const found = await deps.find(userId, projectId, workstreamOf(query));

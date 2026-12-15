@@ -28,7 +28,7 @@ const ld = vi.hoisted(() => ({
   flagListeners: [] as Array<{ keys: readonly string[]; listener: () => void }>,
   readyListeners: [] as Array<() => void>,
 }));
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   flagsInitialized: () => ld.initialized,
   boolVariationOrUnknown: async () => ld.enabled,
   jsonVariationOrUnknown: async () => (ld.configUnknown ? null : { value: ld.config }),

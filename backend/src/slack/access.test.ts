@@ -1,18 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WebClient } from '@slack/web-api';
 
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => false) }));
-vi.mock('./userMapping', () => ({ resolveTermagUser: vi.fn(async () => null), isKnownMiss: vi.fn(() => true) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => false) }));
+vi.mock('./userMapping', () => ({ lookupTermagUser: vi.fn(async () => null), isKnownMiss: vi.fn(() => true) }));
+vi.mock('../services/userSuspended', () => ({ isUserSuspended: vi.fn(async () => false) }));
 vi.mock('../services/sessionAccess', () => {
   class SessionAccessError extends Error {}
   return { SessionAccessError, projectSessionAccess: vi.fn() };
 });
 
 import {
-  allowedSlackUsers, describeSlackGate, slackChatAllowed, slackProjectAccess, slackRefusalText, slackUserAllowed, slackUserRefusal, SLACK_BOT_FLAG,
+  allowedSlackUsers, describeSlackGate, slackChatAllowed, slackChatPermitted, slackProjectAccess, slackUserSuspended, slackRefusalText, slackUserAllowed, slackUserRefusal, SLACK_BOT_FLAG,
 } from './access';
 import { boolVariation } from '../services/featureFlags';
-import { isKnownMiss, resolveTermagUser } from './userMapping';
+import { isKnownMiss, lookupTermagUser as resolveTermagUser } from './userMapping';
+import { isUserSuspended } from '../services/userSuspended';
 import { projectSessionAccess, SessionAccessError } from '../services/sessionAccess';
 
 const client = {} as WebClient;
@@ -39,7 +41,6 @@ describe('slackUserAllowed', () => {
 
   it('lets a listed id in without a termag user or the flag', async () => {
     expect(await slackUserAllowed('U1', client, { ALLOWED_SLACK_USERS: 'U1:alice' })).toBe(true);
-    expect(resolveTermagUser).not.toHaveBeenCalled();
     expect(boolVariation).not.toHaveBeenCalled();
   });
 
@@ -86,6 +87,25 @@ describe('slackUserRefusal', () => {
     vi.mocked(boolVariation).mockResolvedValue(true);
     expect(await slackUserRefusal('U1', client, {})).toBeNull();
     expect(await slackUserRefusal('U9', client, { ALLOWED_SLACK_USERS: 'U9' })).toBeNull();
+  });
+
+  it('refuses a listed id whose termag user could not be looked up, since it may be a suspended person', async () => {
+    vi.mocked(resolveTermagUser).mockResolvedValue(null);
+    vi.mocked(isKnownMiss).mockReturnValue(false);
+    expect(await slackUserRefusal('U9', client, { ALLOWED_SLACK_USERS: 'U9' })).toBe('lookup-failed');
+    vi.mocked(isKnownMiss).mockReturnValue(true);
+    expect(await slackUserRefusal('U9', client, { ALLOWED_SLACK_USERS: 'U9' })).toBeNull();
+  });
+
+  it('refuses a suspended user, even one the list names or the flag lets in', async () => {
+    vi.mocked(resolveTermagUser).mockResolvedValue(alice as never);
+    vi.mocked(boolVariation).mockResolvedValue(true);
+    vi.mocked(isUserSuspended).mockResolvedValue(true);
+    expect(await slackUserRefusal('U1', client, {})).toBe('suspended');
+    expect(await slackUserRefusal('U1', client, { ALLOWED_SLACK_USERS: 'U1' })).toBe('suspended');
+    expect(slackRefusalText('suspended')).toBe('Your termag access is suspended.');
+    vi.mocked(isUserSuspended).mockResolvedValue(false);
+    expect(await slackUserRefusal('U1', client, {})).toBeNull();
   });
 
   it('does not claim there is no account when the Slack lookup failed', async () => {
@@ -153,5 +173,38 @@ describe('describeSlackGate', () => {
     expect(describeSlackGate({ ALLOWED_SLACK_USERS: 'U1:a,U2:b' })).toBe('slack-bot-enabled per termag user (/t into their own projects), plus 2 ids in ALLOWED_SLACK_USERS (any project, DMs and @mentions)');
     expect(describeSlackGate({ ALLOWED_SLACK_USERS: 'U1:a' })).toBe('slack-bot-enabled per termag user (/t into their own projects), plus 1 id in ALLOWED_SLACK_USERS (any project, DMs and @mentions)');
     expect(describeSlackGate({})).toBe('slack-bot-enabled per termag user (/t into their own projects); DMs and @mentions answer nobody without ALLOWED_SLACK_USERS');
+  });
+});
+
+describe('slackChatPermitted', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(resolveTermagUser).mockResolvedValue(alice as never);
+    vi.mocked(isUserSuspended).mockResolvedValue(false);
+  });
+
+  it('lets a listed, unsuspended id through', async () => {
+    expect(await slackChatPermitted('U1', client, { ALLOWED_SLACK_USERS: 'U1' })).toBe(true);
+  });
+
+  it('refuses a suspended id the list names', async () => {
+    vi.mocked(isUserSuspended).mockResolvedValue(true);
+    expect(await slackChatPermitted('U1', client, { ALLOWED_SLACK_USERS: 'U1' })).toBe(false);
+  });
+
+  it('refuses an id the list does not name', async () => {
+    expect(await slackChatPermitted('U2', client, { ALLOWED_SLACK_USERS: 'U1' })).toBe(false);
+  });
+});
+
+describe('slackUserSuspended', () => {
+  it('is true only for a mapped, suspended user', async () => {
+    vi.mocked(resolveTermagUser).mockResolvedValue(alice as never);
+    vi.mocked(isUserSuspended).mockResolvedValue(true);
+    expect(await slackUserSuspended('U1', client)).toBe(true);
+    vi.mocked(isUserSuspended).mockResolvedValue(false);
+    expect(await slackUserSuspended('U1', client)).toBe(false);
+    vi.mocked(resolveTermagUser).mockResolvedValue(null);
+    expect(await slackUserSuspended('U1', client)).toBe(false);
   });
 });

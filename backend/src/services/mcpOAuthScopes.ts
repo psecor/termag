@@ -8,7 +8,9 @@
  * refresh token (`offline_access`, or `offline` where that is all the server
  * offers) is never on the checklist: every sign-in asks for it when the server
  * advertises it. Nor is a scope in WITHHELD_SCOPES: no sign-in asks for one,
- * whatever the server advertises or the client posts. Labels come from the
+ * whatever the server advertises or the client posts. An issuer with an entry
+ * in ALLOWED_SCOPES is asked for only the scopes on that list, and WITHHELD_SCOPES
+ * still wins over it. Labels come from the
  * mcp-oauth-scope-labels flag per authorization server issuer, with Slack's
  * table as the fallback.
  */
@@ -108,14 +110,44 @@ export const WITHHELD_SCOPES: Readonly<Record<string, readonly string[]>> = {
   'https://mcp.slack.com': ['channels:write', 'groups:write', 'mpim:write', 'im:write'],
 };
 
+/**
+ * For an issuer listed here (no trailing slash), the only scopes termag asks
+ * for: those the server advertises and this list names. A scope the server
+ * adds later stays off the checklist, out of client registration and out of
+ * every sign-in until it is added here. Slack's is the user scopes of termag's
+ * Slack app (`oauth_config.scopes.user` in deploy/slack-app-manifest.yaml;
+ * a test keeps the two equal): a sign-in that asks for a scope the app does
+ * not declare is treated as a request for new permissions and sent to Slack's
+ * "Send request to admin" page instead of consent. Adding one means adding it
+ * to the manifest, reinstalling the app, and adding it here. WITHHELD_SCOPES
+ * wins over this list. An issuer with no entry has no allowlist.
+ */
+export const ALLOWED_SCOPES: Readonly<Record<string, readonly string[]>> = {
+  'https://mcp.slack.com': [
+    'search:read.public', 'search:read.private', 'search:read.mpim', 'search:read.im', 'search:read.files', 'search:read.users',
+    'channels:history', 'groups:history', 'mpim:history', 'im:history',
+    'channels:read', 'groups:read', 'mpim:read', 'im:read',
+    'chat:write',
+    'users:read', 'users:read.email',
+    'canvases:read', 'canvases:write', 'lists:read', 'lists:write', 'files:read', 'files:write',
+    'reactions:read', 'reactions:write', 'emoji:read',
+  ],
+};
+
 /** Whether termag never asks this issuer for the scope (WITHHELD_SCOPES). */
 export function isWithheld(issuer: string, scope: string): boolean {
   return WITHHELD_SCOPES[trimSlash(issuer)]?.includes(scope) ?? false;
 }
 
-/** The advertised scopes termag may ask for: all but the withheld ones. */
+/** Whether termag may ask this issuer for the scope: not withheld, and on its allowlist when it has one (ALLOWED_SCOPES). */
+export function isAllowed(issuer: string, scope: string): boolean {
+  if (isWithheld(issuer, scope)) return false;
+  return ALLOWED_SCOPES[trimSlash(issuer)]?.includes(scope) ?? true;
+}
+
+/** The advertised scopes termag may ask for: all but the withheld ones, and only the allowed ones where there is an allowlist. */
 export function requestableScopes(meta: Pick<DiscoveredOAuth, 'issuer' | 'scopes'>): string[] {
-  return meta.scopes.filter(s => !isWithheld(meta.issuer, s));
+  return meta.scopes.filter(s => isAllowed(meta.issuer, s));
 }
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -171,20 +203,21 @@ const isOffline = (s: string) => OFFLINE_SCOPES.includes(s);
 /**
  * The scope every sign-in to this server adds so that its token comes with a
  * refresh token: `offline_access` when advertised, else `offline`, else null.
+ * An issuer with an allowlist (ALLOWED_SCOPES) gets one only if it is on it.
  * Google's equivalent is not a scope but `access_type=offline` on the
  * authorize URL (services/apiBroker.ts GOOGLE_OAUTH authorizeParams).
  */
 export function offlineScope(meta: DiscoveredOAuth): string | null {
-  return OFFLINE_SCOPES.find(s => meta.scopes.includes(s)) ?? null;
+  return OFFLINE_SCOPES.find(s => meta.scopes.includes(s) && isAllowed(meta.issuer, s)) ?? null;
 }
 
-/** The advertised scopes a person chooses from: all but the offline and the withheld ones. */
+/** The advertised scopes a person chooses from: all but the offline, withheld and unallowed ones. */
 const choosable = (meta: DiscoveredOAuth) => requestableScopes(meta).filter(s => !isOffline(s));
 
 /**
  * The checklist Settings shows before the redirect, or null when there is
- * nothing to choose: fewer than two advertised scopes besides the offline
- * and withheld ones, or a pre-registered client that pins its scopes.
+ * nothing to choose: fewer than two advertised scopes besides the offline,
+ * withheld and unallowed ones, or a pre-registered client that pins its scopes.
  */
 export function scopeChoice(meta: DiscoveredOAuth, pre: PreregisteredClient | null, labels: ScopeLabels): ScopeChoice | null {
   const names = choosable(meta);
@@ -198,17 +231,17 @@ export function scopeChoice(meta: DiscoveredOAuth, pre: PreregisteredClient | nu
  * a list asks for exactly those, each of which the server must advertise. A
  * pre-registered client that pins scopes asks for them and takes no choice.
  * Each adds the server's offline scope (offlineScope) unless the list already
- * names an offline scope, and asks for at most one of them. A withheld scope
- * (WITHHELD_SCOPES) is dropped from every list, pinned or chosen, without an
+ * names an offline scope, and asks for at most one of them. A withheld or unallowed scope
+ * (WITHHELD_SCOPES, ALLOWED_SCOPES) is dropped from every list, pinned or chosen, without an
  * error, so a client still showing an older grant can't ask for it; a choice
- * of withheld scopes only is refused like an empty one.
+ * of such scopes only is refused like an empty one.
  */
 export function scopesToRequest(meta: DiscoveredOAuth, chosen: unknown, pre: PreregisteredClient | null): string[] {
   const offline = offlineScope(meta);
   const withOffline = (list: string[]) => (offline && !list.some(isOffline) ? [...list, offline] : list);
   if (pre?.scopes) {
     if (chosen !== undefined) throw new McpConnectorError("this server's scopes are set by this orchestrator (MCP_OAUTH_CLIENTS) and cannot be chosen");
-    return withOffline(pre.scopes.filter(s => !isWithheld(meta.issuer, s)));
+    return withOffline(pre.scopes.filter(s => isAllowed(meta.issuer, s)));
   }
   if (chosen === undefined) return withOffline(choosable(meta));
   if (!Array.isArray(chosen) || !chosen.every(s => typeof s === 'string')) throw new McpConnectorError('scopes must be a list of scope names');
@@ -217,7 +250,7 @@ export function scopesToRequest(meta: DiscoveredOAuth, chosen: unknown, pre: Pre
     if (!meta.scopes.includes(s)) throw new McpConnectorError(`the server does not offer the scope "${s.slice(0, 100)}"`);
   }
   const list = choosable(meta).filter(s => chosen.includes(s));
-  if (list.length === 0 && chosen.some(s => isWithheld(meta.issuer, s))) throw new McpConnectorError('choose at least one scope that termag asks for');
+  if (list.length === 0 && chosen.some(s => !isAllowed(meta.issuer, s))) throw new McpConnectorError('choose at least one scope that termag asks for');
   return withOffline(list);
 }
 

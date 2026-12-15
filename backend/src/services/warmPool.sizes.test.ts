@@ -19,7 +19,7 @@ const flag = vi.hoisted(() => ({
   contexts: [] as Array<{ key: string; ctx: FlagContext }>,
 }));
 
-vi.mock('./featureFlags', () => ({
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()),
   boolVariationForContext: vi.fn(async (_key: string, _ctx: FlagContext, fallback: boolean) => fallback),
   numberVariationForContext: vi.fn(async (key: string, _ctx: FlagContext, fallback: number) => (key === 'box-warm-pool-size' ? flag.poolSize : fallback)),
   stringVariationForContext: vi.fn(async (key: string, ctx: FlagContext, fallback: string) => {

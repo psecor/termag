@@ -18,7 +18,8 @@
 import type { WebClient } from '@slack/web-api';
 import { boolVariation } from '../services/featureFlags';
 import { projectSessionAccess, SessionAccessError } from '../services/sessionAccess';
-import { isKnownMiss, resolveTermagUser } from './userMapping';
+import { isUserSuspended } from '../services/userSuspended';
+import { isKnownMiss, lookupTermagUser } from './userMapping';
 
 export const SLACK_BOT_FLAG = 'slack-bot-enabled';
 
@@ -43,17 +44,28 @@ export async function slackUserAllowed(
  * Slack account the mapping could not check (Slack's call failed), so nothing
  * is known about its termag account.
  */
-export type SlackRefusal = 'no-termag-user' | 'lookup-failed' | 'flag-off';
+export type SlackRefusal = 'no-termag-user' | 'lookup-failed' | 'flag-off' | 'suspended';
 
 export async function slackUserRefusal(
   slackUserId: string,
   client: WebClient,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<SlackRefusal | null> {
-  if (allowedSlackUsers(env.ALLOWED_SLACK_USERS).has(slackUserId)) return null;
-  const user = await resolveTermagUser(slackUserId, client);
+  // Before the list: a suspended person is refused whatever lists them.
+  const user = await lookupTermagUser(slackUserId, client);
+  if (user && await isUserSuspended(user.id)) return 'suspended';
+  if (allowedSlackUsers(env.ALLOWED_SLACK_USERS).has(slackUserId)) {
+    // A lookup that failed says nothing about the account, which may be a suspended person's: not an allow.
+    return !user && !isKnownMiss(slackUserId) ? 'lookup-failed' : null;
+  }
   if (!user) return isKnownMiss(slackUserId) ? 'no-termag-user' : 'lookup-failed';
   return (await boolVariation(SLACK_BOT_FLAG, user, false)) ? null : 'flag-off';
+}
+
+/** Whether the Slack account maps to a termag user who is suspended now; for a re-check after a turn is registered for abort. */
+export async function slackUserSuspended(slackUserId: string, client: WebClient): Promise<boolean> {
+  const user = await lookupTermagUser(slackUserId, client);
+  return !!user && await isUserSuspended(user.id);
 }
 
 /** Where people ask for the flag. */
@@ -70,6 +82,8 @@ export function slackRefusalText(refusal: SlackRefusal): string {
       return `You don't have access to termag's \`/t\` yet, and termag has no account with your Slack email. Sign in to termag with that email, then ask for access in ${SLACK_ACCESS_CHANNEL}.`;
     case 'lookup-failed':
       return `termag couldn't check your access just now. Try again in a minute; if it keeps happening, ask in ${SLACK_ACCESS_CHANNEL}.`;
+    case 'suspended':
+      return 'Your termag access is suspended.';
     case 'flag-off':
       return `You don't have access to termag's \`/t\` yet. Ask for access in ${SLACK_ACCESS_CHANNEL}.`;
   }
@@ -124,6 +138,19 @@ export function slackProjectAccess(
  */
 export function slackChatAllowed(slackUserId: string, env: NodeJS.ProcessEnv = process.env): boolean {
   return allowedSlackUsers(env.ALLOWED_SLACK_USERS).has(slackUserId);
+}
+
+/**
+ * slackChatAllowed for a person who may also be suspended: DMs, @mentions and
+ * the agent-session path (events.ts) go through this, so a listed id whose termag
+ * user is suspended, or whose lookup failed, reaches no executor.
+ */
+export async function slackChatPermitted(
+  slackUserId: string,
+  client: WebClient,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<boolean> {
+  return slackChatAllowed(slackUserId, env) && (await slackUserRefusal(slackUserId, client, env)) === null;
 }
 
 /** One line for the startup log: where access comes from. */

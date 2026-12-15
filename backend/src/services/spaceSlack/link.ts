@@ -20,6 +20,10 @@
  * answer can still come after such a join: under the fallback, membership
  * can't be read without it.
  *
+ * The cap is checked twice: early (6, for a clear refusal before any Slack
+ * call) and again atomically in the store's claimChannel, under the
+ * SpaceSlack row's lock, so concurrent links can't overfill a space.
+ *
  * Pending the M0 spike, two places use the tech spec's fallback:
  *   - [S2] When the bot can't read the members of a public channel it hasn't
  *     joined, it joins first, then reads them (`readMembers`).
@@ -32,7 +36,7 @@
 import { canManage, resolveSpaceAccess } from '../spaces/spaceAccess';
 import type { SpaceRecord, SpaceStore } from '../spaces/spaceStore';
 import {
-  createSpaceChannel, isWorkstreamChannelName, spaceChannelNameProblem, spaceChannelNameRuleText,
+  createSpaceChannel, defaultSpaceChannelName, isWorkstreamChannelName, ownerSpaceChannelName, spaceChannelNameProblem, spaceChannelNameRuleText,
   type SpaceChannelClient,
 } from '../../slack/channels';
 import {
@@ -41,6 +45,7 @@ import {
 } from './enable';
 import type { SpaceSlackLimits } from './limits';
 import type { SpaceChannelRow, SpaceSlackRow, SpaceSlackStore } from './linkStore';
+import { linkArgument, slackEscape, spaceWords, TargetPhrase, targetPhrase, whoCanUse, type TargetWords } from './target';
 
 export type LinkVia = 'slack_command' | 'slack_shortcut' | 'app_home' | 'web' | 'cli';
 export type UnlinkReason = 'owner' | 'archived' | 'removed' | 'ext_shared' | 'disabled' | 'space_deleted' | 'relinked';
@@ -48,7 +53,9 @@ export type LinkRefusal =
   | 'space_channels_off' | 'space_not_found' | 'not_owner' | 'not_in_channel' | 'actor_not_in_slack'
   | 'channel_dm' | 'channel_workstream' | 'channel_ext_shared' | 'channel_archived' | 'channel_linked'
   | 'too_many_channels' | 'private_not_allowed' | 'needs_invite' | 'runner_no_box' | 'not_linked'
-  | 'name_invalid' | 'name_taken' | 'restricted_action' | 'slack_error';
+  | 'name_invalid' | 'name_taken' | 'restricted_action' | 'slack_error'
+  // From the Slack entry points' name resolution (target.ts), before link() runs: they answer with the picker.
+  | 'project_not_found' | 'project_ambiguous';
 
 const SLACK_ENTRY_POINTS: ReadonlySet<LinkVia> = new Set(['slack_command', 'slack_shortcut', 'app_home']);
 
@@ -87,8 +94,8 @@ export interface UnlinkInput {
 }
 
 export type UnlinkResult =
-  | { kind: 'preview'; spaceName: string; channelName: string; threads: number | null; canArchive: boolean }
-  | { kind: 'unlinked'; channel: SpaceChannelRow; spaceName: string; archived: boolean }
+  | { kind: 'preview'; spaceName: string; words: TargetWords; channelName: string; threads: number | null; canArchive: boolean }
+  | { kind: 'unlinked'; channel: SpaceChannelRow; spaceName: string; words: TargetWords; archived: boolean }
   | LinkRefused;
 
 /** What a channel is, from conversations.info. */
@@ -128,6 +135,13 @@ export interface ThreadFreezer {
   freezeAtUnlink(channelId: string, spaceName: string, at: Date): Promise<number>;
   /** The channel's `space` threads, for the unlink preview; null when unknown. */
   spaceThreadCount(channelId: string): Promise<number | null>;
+  /**
+   * Unlinked channels that still have unfrozen `space` threads: an unlink whose
+   * freeze failed after the row was marked. The reconcile freezes them again.
+   */
+  unfrozenUnlinkedChannels?(): Promise<string[]>;
+  /** freezeAtUnlink, but only while the channel's link row is still unlinked (one statement): never a relinked channel's threads. */
+  refreezeUnlinked?(channelId: string, at: Date): Promise<number>;
 }
 
 /** Freezes nothing: for tests and scripts without the database. Production uses threadFreezer.ts. */
@@ -150,28 +164,64 @@ export interface LinkDeps {
   /** termag's own bot user, left out of the bystander count; looked up with auth.test when absent. */
   botUserId?: string;
   ensureOrchestratorProject?: EnableDeps['ensureOrchestratorProject'];
+  /** What Slack calls the space: its project's words, else the team space's (target.ts); space words when absent. */
+  targetWords?(space: { id: string; name: string }): Promise<TargetWords>;
+  /**
+   * Whether the database holds this channel as a session (workstream) channel:
+   * a Project's or a Workstream's slackChannelId (tech spec §18.11). A legacy
+   * `#proj-…` name is one whatever this says.
+   */
+  sessionChannelIds?(channelIds: string[]): Promise<Set<string>>;
   now?: () => Date;
 }
 
-/** What each refusal says, for Slack replies, the API and the CLI. */
-export function refusalText(code: LinkRefusal, ctx: { spaceName?: string; limit?: number; suggestion?: string; error?: string } = {}): string {
-  const space = ctx.spaceName ? `*${ctx.spaceName}*` : 'the space';
+/** A session channel: the database's (by id), or a legacy `#proj-…` name (§18.11). */
+export async function isSessionChannel(deps: Pick<LinkDeps, 'sessionChannelIds'>, channelId: string, name: string | undefined): Promise<boolean> {
+  if (name && isWorkstreamChannelName(name)) return true;
+  return deps.sessionChannelIds ? (await deps.sessionChannelIds([channelId])).has(channelId) : false;
+}
+
+async function wordsFor(deps: LinkDeps, space: { id: string; name: string }): Promise<TargetWords> {
+  if (!deps.targetWords) return spaceWords(space.name);
+  try {
+    return await deps.targetWords(space);
+  } catch (err) {
+    // The words are copy: a failed lookup still links, under the space's name.
+    console.error(`[SPACE-SLACK] Looking up the words for ${space.name} failed:`, slackErrorOf(err));
+    return spaceWords(space.name);
+  }
+}
+
+/**
+ * What each refusal says, for Slack replies, the API and the CLI, in project
+ * words (tech spec §18.1, §18.3): the target is "Ana's *payments* project" or
+ * "the *design* space", and no role names.
+ */
+export function refusalText(code: LinkRefusal, ctx: {
+  spaceName?: string; target?: TargetWords; linkArg?: string; asked?: string; limit?: number; suggestion?: string; error?: string;
+} = {}): string {
+  const target = ctx.target ?? (ctx.spaceName ? spaceWords(ctx.spaceName) : null);
+  const phrase = target ? targetPhrase(target) : 'that project';
   switch (code) {
-    case 'space_channels_off': return 'Linking Slack channels to spaces is not available yet.';
-    case 'space_not_found': return `There is no space named ${ctx.spaceName ?? 'that'} that you are a member of.`;
-    case 'not_owner': return `Only an owner of ${space} can link or unlink its channels.`;
+    case 'space_channels_off': return 'Linking Slack channels to projects is not available yet.';
+    case 'space_not_found': return `There is no project or space called *${slackEscape(ctx.asked ?? ctx.spaceName ?? 'that')}* that you can use.`;
+    case 'project_not_found': return `No project called *${slackEscape(ctx.asked ?? 'that')}*. Pick one:`;
+    case 'project_ambiguous': return `More than one project matches *${slackEscape(ctx.asked ?? 'that')}*. Pick one:`;
+    case 'not_owner': return target?.kind === 'project'
+      ? `You can't link or unlink channels for ${phrase}. Ask ${slackEscape(target.ownerName ?? 'its owner')} to.`
+      : `You can't link or unlink channels for ${phrase}. Ask whoever shares it with you.`;
     case 'not_in_channel': return 'You need to be a member of this channel to link it.';
     case 'actor_not_in_slack': return 'termag can\'t find your Slack account: sign in to termag with the email you use in Slack.';
-    case 'channel_dm': return 'A direct message or group DM can\'t be linked to a space.';
-    case 'channel_workstream': return 'A #proj-… channel belongs to a workstream and can\'t be linked to a space.';
-    case 'channel_ext_shared': return 'A channel shared with another organisation (Slack Connect) can\'t be linked to a space.';
+    case 'channel_dm': return 'A direct message or group DM can\'t be linked to a project.';
+    case 'channel_workstream': return 'This is a session channel, so it can\'t be linked to a project.';
+    case 'channel_ext_shared': return 'A channel shared with another organisation (Slack Connect) can\'t be linked to a project.';
     case 'channel_archived': return 'That channel is archived; unarchive it in Slack first.';
-    case 'channel_linked': return 'This channel is already linked to another space; unlink it there first.';
-    case 'too_many_channels': return `${space} already has ${ctx.limit ?? 'the most'} linked channels; unlink one first.`;
-    case 'private_not_allowed': return 'Private channels can\'t be linked to spaces here.';
-    case 'needs_invite': return `Invite me with \`/invite @termag\`, then run \`/t link ${ctx.spaceName ?? '<space>'}\` again.`;
+    case 'channel_linked': return 'This channel is already linked to another project; unlink it there first.';
+    case 'too_many_channels': return `${target ? TargetPhrase(target) : 'That project'} already has ${ctx.limit ?? 'the most'} linked channels; unlink one first.`;
+    case 'private_not_allowed': return 'Private channels can\'t be linked to projects here.';
+    case 'needs_invite': return `Invite me with \`/invite @termag\`, then run \`/t link ${ctx.linkArg ?? (target ? linkArgument(target) : '<project>')}\` again.`;
     case 'runner_no_box': return 'That box isn\'t one of your live boxes; pick another or a new one.';
-    case 'not_linked': return 'This channel isn\'t linked to a space.';
+    case 'not_linked': return 'This channel isn\'t linked to a project.';
     case 'name_invalid': return ctx.error ?? 'That channel name isn\'t allowed.';
     case 'name_taken': return `That name is taken${ctx.suggestion ? `; try ${ctx.suggestion}` : ''}. To use the existing channel, link it instead.`;
     case 'restricted_action': return 'This workspace doesn\'t let apps create channels: create it in Slack, then link it.';
@@ -221,7 +271,7 @@ async function readMembers(slack: LinkSlackClient, info: SlackChannelInfo, chann
   return { members: await readMembersOnce(slack, channel), joined: true };
 }
 
-interface OwnerCheck { space: SpaceRecord; spaceSlack: SpaceSlackRow | null; firstLink: boolean; limits: SpaceSlackLimits }
+interface OwnerCheck { space: SpaceRecord; spaceSlack: SpaceSlackRow | null; firstLink: boolean; limits: SpaceSlackLimits; words: TargetWords }
 
 async function checkOwner(deps: LinkDeps, spaceName: string, actor: LinkActor): Promise<OwnerCheck | LinkRefused> {
   if (!await deps.channelsEnabled(actor.userId)) return refuse('space_channels_off');
@@ -230,18 +280,19 @@ async function checkOwner(deps: LinkDeps, spaceName: string, actor: LinkActor): 
   const access = space ? resolveSpaceAccess({ kind: 'user', userId: actor.userId }, { space, members, grantedBoxIds: new Set() }) : null;
   // A non-member gets the space's own not-found, so names don't leak.
   if (!space || !access) return refuse('space_not_found', { spaceName });
-  if (!canManage(access)) return refuse('not_owner', { spaceName: space.name });
+  const words = await wordsFor(deps, space);
+  if (!canManage(access)) return refuse('not_owner', { target: words });
   const spaceSlack = await deps.store.spaceSlack(space.id);
   const firstLink = !spaceSlack || !!spaceSlack.disabledAt;
   const runner = firstLink ? actor.userId : spaceSlack!.runnerUserId;
   const limits = await deps.limitsFor(runner, spaceSlack?.limits ?? null);
-  return { space, spaceSlack, firstLink, limits };
+  return { space, spaceSlack, firstLink, limits, words };
 }
 
 async function checkCap(deps: LinkDeps, o: OwnerCheck, isPrivate: boolean): Promise<LinkRefused | null> {
   if (isPrivate && !o.limits.allowPrivate) return refuse('private_not_allowed');
   const count = o.spaceSlack && !o.firstLink ? await deps.store.activeChannelCount(o.spaceSlack.id) : 0;
-  if (count >= o.limits.channelsPerSpace) return refuse('too_many_channels', { spaceName: o.space.name, limit: o.limits.channelsPerSpace });
+  if (count >= o.limits.channelsPerSpace) return refuse('too_many_channels', { target: o.words, limit: o.limits.channelsPerSpace });
   return null;
 }
 
@@ -303,10 +354,12 @@ async function runnerBoxProblem(deps: LinkDeps, o: OwnerCheck, input: LinkInput)
   return !found || found.userId !== input.actor.userId || GONE_BOX_STATUSES.has(found.status) ? refuse('runner_no_box') : null;
 }
 
-function confirmationBlocks(spaceName: string, linkedBySlackId: string | null) {
+/** termag's post in a channel it was just linked to: "linked to Ana's *payments* project", and who can use it. */
+export function confirmationBlocks(words: TargetWords, linkedBySlackId: string | null) {
   const by = linkedBySlackId ? ` by <@${linkedBySlackId}>` : '';
-  const text = `This channel is now linked to the termag space *${spaceName}*${by}.`;
-  const button = (label: string, actionId: string) => ({ type: 'button', text: { type: 'plain_text', text: label }, action_id: actionId, value: spaceName });
+  const text = `This channel is now linked to ${targetPhrase(words)}${by}. ${whoCanUse(words)}`;
+  // The value stays the space's name: the buttons' handlers look the space up by it.
+  const button = (label: string, actionId: string) => ({ type: 'button', text: { type: 'plain_text', text: label }, action_id: actionId, value: words.spaceName });
   return {
     text,
     blocks: [
@@ -318,16 +371,24 @@ function confirmationBlocks(spaceName: string, linkedBySlackId: string | null) {
 }
 
 async function finishLink(deps: LinkDeps, args: {
-  space: SpaceRecord; activation: Activation; channelId: string; teamId: string; name: string; isPrivate: boolean;
-  createdByTermag: boolean; actor: LinkActor; slackId: string | null; via: LinkVia; freeze: boolean;
+  space: SpaceRecord; words: TargetWords; activation: Activation; channelId: string; teamId: string; name: string; isPrivate: boolean;
+  createdByTermag: boolean; actor: LinkActor; slackId: string | null; via: LinkVia; freeze: boolean; limits: SpaceSlackLimits;
 }): Promise<LinkResult> {
   const linkedVia = args.createdByTermag ? 'create' : args.via;
   const { activation } = args;
-  const row = await deps.store.claimChannel({
+  const claim = await deps.store.claimChannel({
     channelId: args.channelId, teamId: args.teamId, spaceSlackId: activation.spaceSlack.id, name: args.name,
     isPrivate: args.isPrivate, createdByTermag: args.createdByTermag, linkedById: args.actor.userId, linkedVia,
-  });
-  if (!row) {
+  }, { maxActive: args.limits.channelsPerSpace });
+  // The cap, enforced again under the SpaceSlack lock: checkCap's count may be stale.
+  if (claim.kind === 'cap') {
+    // Another first link filled the space meanwhile. An activation this link made is undone, unless that
+    // link's channel now holds it (it can't be released): then only this creator completes the enable.
+    const released = activation.created ? await deps.store.releaseSpaceSlack(activation.spaceSlack.id) : false;
+    if (activation.created && !released) await completeEnable(activation.enableDeps, activation.input, activation);
+    return refuse('too_many_channels', { target: args.words, limit: args.limits.channelsPerSpace });
+  }
+  if (claim.kind === 'taken') {
     // Another link won the race: the same space is a no-op, anything else is refused.
     // An activation this link made, and that never got a channel, is undone.
     const released = activation.created ? await deps.store.releaseSpaceSlack(activation.spaceSlack.id) : false;
@@ -342,6 +403,7 @@ async function finishLink(deps: LinkDeps, args: {
     }
     return refuse('channel_linked');
   }
+  const row = claim.row;
   // The channel is claimed: now the enable's audit event and project (or the project's retry).
   await completeEnable(activation.enableDeps, activation.input, activation);
   await deps.spaces.recordEvent({
@@ -350,7 +412,7 @@ async function finishLink(deps: LinkDeps, args: {
   });
   if (deps.slack) {
     try {
-      const posted = await deps.slack.chat.postMessage({ channel: args.channelId, ...confirmationBlocks(args.space.name, args.slackId) });
+      const posted = await deps.slack.chat.postMessage({ channel: args.channelId, ...confirmationBlocks(args.words, args.slackId) });
       if (posted.ts) await deps.store.setConfirmTs(args.channelId, posted.ts);
     } catch (err) {
       // The link stands; only the message is missing.
@@ -381,7 +443,11 @@ async function linkCreate(deps: LinkDeps, input: LinkInput, o: OwnerCheck): Prom
     const roles = await deps.spaces.memberRoles(o.space.id);
     inviteSlackIds = [...(await deps.store.slackIdsOf([...roles.keys()])).values()];
   }
-  const made = await createSpaceChannel({ name: create.name, private: create.private, ownerSlackId, inviteSlackIds }, deps.slack);
+  // The default `trm-<project>` taken: suggest `trm-<project>-<owner>` first (§18.11).
+  const w = o.words;
+  const suggestFirst = w.kind === 'project' && w.ownerUsername && create.name === defaultSpaceChannelName(w.name)
+    ? ownerSpaceChannelName(w.name, w.ownerUsername) : undefined;
+  const made = await createSpaceChannel({ name: create.name, private: create.private, ownerSlackId, inviteSlackIds, suggestFirst }, deps.slack);
   // Slack refused (name_taken, restricted_action, …): nothing was enabled.
   if (!made.ok) return refuse(made.code, { suggestion: made.suggestion, error: made.error });
   const archiveMade = () => deps.slack!.conversations.archive({ channel: made.channelId })
@@ -394,9 +460,10 @@ async function linkCreate(deps: LinkDeps, input: LinkInput, o: OwnerCheck): Prom
     note: `linkedVia=create; from=${input.via}; channel=${made.channelId}; name=#${create.name}; private=${create.private}; invited=${made.invited.length}; failedInvites=${made.failedInvites.length}`,
   });
   const res = await finishLink(deps, {
-    space: o.space, activation, channelId: made.channelId, teamId: input.teamId ?? '', name: create.name, isPrivate: create.private,
-    createdByTermag: true, actor: input.actor, slackId: ownerSlackId, via: input.via, freeze: false,
+    space: o.space, words: o.words, activation, channelId: made.channelId, teamId: input.teamId ?? '', name: create.name, isPrivate: create.private,
+    createdByTermag: true, actor: input.actor, slackId: ownerSlackId, via: input.via, freeze: false, limits: o.limits,
   });
+  // Refused (the cap, filled by another link meanwhile, or the channel taken): leave no orphan.
   if (res.kind === 'refused') { await archiveMade(); return res; }
   return res.kind === 'linked' ? { ...res, failedInvites: made.failedInvites } : res;
 }
@@ -417,7 +484,7 @@ async function linkExisting(deps: LinkDeps, input: LinkInput, o: OwnerCheck): Pr
 
   if (info) {
     if (info.is_im || info.is_mpim) return refuse('channel_dm');
-    if (info.name && isWorkstreamChannelName(info.name)) return refuse('channel_workstream');
+    if (await isSessionChannel(deps, channelId, info.name)) return refuse('channel_workstream');
     if (info.is_ext_shared) return refuse('channel_ext_shared');
     // Slack refuses posts in an archived channel, so it could never answer there.
     if (info.is_archived) return refuse('channel_archived');
@@ -479,7 +546,7 @@ async function linkExisting(deps: LinkDeps, input: LinkInput, o: OwnerCheck): Pr
       bystanders: members ? await bystanderCount(deps, o.space.id, members, await actorSlackId(deps, input.actor)) : null,
     };
   }
-  if (needsInvite) return refuse('needs_invite', { spaceName: o.space.name });
+  if (needsInvite) return refuse('needs_invite', { target: o.words, linkArg: linkArgument(o.words, input.actor.userId) });
   if (!info!.is_member && !joined) {
     try {
       await deps.slack.conversations.join({ channel: channelId });
@@ -491,8 +558,9 @@ async function linkExisting(deps: LinkDeps, input: LinkInput, o: OwnerCheck): Pr
   const activation = await activate(deps, o, input);
   if ('kind' in activation) return activation;
   return finishLink(deps, {
-    space: o.space, activation, channelId, teamId: input.teamId ?? info!.context_team_id ?? '', name: info!.name ?? channelId,
+    space: o.space, words: o.words, activation, channelId, teamId: input.teamId ?? info!.context_team_id ?? '', name: info!.name ?? channelId,
     isPrivate, createdByTermag: false, actor: input.actor, slackId: await actorSlackId(deps, input.actor), via: input.via, freeze: true,
+    limits: o.limits,
   });
 }
 
@@ -507,16 +575,22 @@ export async function link(deps: LinkDeps, input: LinkInput): Promise<LinkResult
 
 /** Preview, then commit, unlinking a channel; `actor: null` is termag itself (archived, removed, …). */
 export async function unlink(deps: LinkDeps, input: UnlinkInput): Promise<UnlinkResult> {
+  // A person's unlink is gated first, so flag-off says "not available" whatever the channel.
+  if (input.actor && !await deps.channelsEnabled(input.actor.userId)) return refuse('space_channels_off');
   const row = await deps.store.channel(input.channelId);
   if (row?.unlinkedAt && input.mode === 'commit') {
     // A retry after an unlink whose freeze failed: an unlinked channel's space
     // threads must all be frozen, so freezing them again is always right.
-    await (deps.freezer ?? noThreadFreezer).freezeAtUnlink(input.channelId, row.name, (deps.now ?? (() => new Date()))());
+    // Guarded where the freezer can: a relink since the row was read keeps its new link's threads.
+    const freezer = deps.freezer ?? noThreadFreezer;
+    const at = (deps.now ?? (() => new Date()))();
+    await (freezer.refreezeUnlinked ? freezer.refreezeUnlinked(input.channelId, at) : freezer.freezeAtUnlink(input.channelId, row.name, at));
   }
   const spaceSlack = row && !row.unlinkedAt ? await deps.store.spaceSlackById(row.spaceSlackId) : null;
   const space = spaceSlack ? await deps.spaces.findSpace(spaceSlack.spaceId) : null;
   if (!row || row.unlinkedAt || !spaceSlack) return refuse('not_linked');
   const spaceName = space?.name ?? spaceSlack.spaceId;
+  const words = space ? await wordsFor(deps, space) : spaceWords(spaceName);
 
   if (input.actor) {
     if (!space) return refuse('not_linked');
@@ -534,7 +608,7 @@ export async function unlink(deps: LinkDeps, input: UnlinkInput): Promise<Unlink
 
   const freezer = deps.freezer ?? noThreadFreezer;
   if (input.mode === 'preview') {
-    return { kind: 'preview', spaceName, channelName: row.name, threads: await freezer.spaceThreadCount(input.channelId), canArchive: row.createdByTermag };
+    return { kind: 'preview', spaceName, words, channelName: row.name, threads: await freezer.spaceThreadCount(input.channelId), canArchive: row.createdByTermag };
   }
 
   const now = (deps.now ?? (() => new Date()))();
@@ -546,7 +620,7 @@ export async function unlink(deps: LinkDeps, input: UnlinkInput): Promise<Unlink
   });
   // termag can't post where it was removed, nor in an archived channel.
   if (deps.slack && input.reason !== 'removed' && input.reason !== 'archived') {
-    await deps.slack.chat.postMessage({ channel: input.channelId, text: `This channel is no longer linked to the termag space *${spaceName}*.` })
+    await deps.slack.chat.postMessage({ channel: input.channelId, text: `This channel is no longer linked to ${targetPhrase(words)}.` })
       .catch(err => console.error(`[SPACE-SLACK] Posting the unlink notice in ${input.channelId} failed:`, slackErrorOf(err)));
   }
   await freezer.freezeAtUnlink(input.channelId, spaceName, now);
@@ -560,5 +634,5 @@ export async function unlink(deps: LinkDeps, input: UnlinkInput): Promise<Unlink
       console.error(`[SPACE-SLACK] Archiving ${input.channelId} after unlink failed:`, slackErrorOf(err));
     }
   }
-  return { kind: 'unlinked', channel: done, spaceName, archived };
+  return { kind: 'unlinked', channel: done, spaceName, words, archived };
 }

@@ -56,15 +56,20 @@ export interface FakeBoxAgent {
  * target with an agent refusal instead (the guard's port_refused, say).
  * `closeDelayMs` holds the dial-back's close that long after the app hangs up,
  * as the box's path through the load balancer and nginx can: until then the
- * relay sees a tunnel that looks open but leads to nothing.
+ * relay sees a tunnel that looks open but leads to nothing. `closeOnLateData`
+ * ends that wait when the relay sends on such a tunnel, as the box's write to
+ * the app's closed socket fails: the relay then learns of that one at once,
+ * while its idle siblings still look open. `openDelayMs` holds each open that
+ * long before the connect, as a slow box does.
  */
-export function fakeBoxAgent(base: () => string, opts: { refuse?: (target: any) => { code: string; reason: string } | null; closeDelayMs?: number } = {}): FakeBoxAgent {
+export function fakeBoxAgent(base: () => string, opts: { refuse?: (target: any) => { code: string; reason: string } | null; closeDelayMs?: number; closeOnLateData?: boolean; openDelayMs?: number } = {}): FakeBoxAgent {
   const opened: unknown[] = [];
   let live = 0;
   const send: AgentTunnelDeps['send'] = async (_boxId, type, payload) => {
     if (type !== 'tunnel-open') throw new Error(`unexpected RPC ${type}`);
     const target = payload.target as { kind?: string; port?: number };
     opened.push(target);
+    if (opts.openDelayMs) await new Promise(r => setTimeout(r, opts.openDelayMs));
     const refusal = opts.refuse?.(target);
     if (refusal) return { ok: false, ...refusal };
     const sock = await new Promise<net.Socket | null>(resolve => {
@@ -96,7 +101,10 @@ export function fakeBoxAgent(base: () => string, opts: { refuse?: (target: any) 
     });
     ws.on('message', data => {
       // As the agent's pipe: once the app has hung up, what arrives is dropped.
-      if (done) return;
+      if (done) {
+        if (opts.closeOnLateData) { try { ws.close(1000); } catch { /* closing */ } }
+        return;
+      }
       if (!sock.write(data as Buffer)) { ws.pause(); sock.once('drain', () => ws.resume()); }
     });
     sock.on('end', end);

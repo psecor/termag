@@ -441,6 +441,24 @@ export function linkTokenFor(secret: string, shareId: string): string {
   return createHmac('sha256', secret).update(`preview-link|${shareId}`).digest('hex').slice(0, 32);
 }
 
+/**
+ * A link share's token as its owner is shown it: made with whichever of
+ * `secrets` (current first) produced the stored hash, so a rotation leaves the
+ * displayed link the one that opens. A share with no stored hash gets the
+ * current secret's token; one whose hash no secret reproduces (its key has left
+ * both stages) has no link to show, and gets null.
+ */
+export function linkTokenForShare(secrets: readonly string[], shareId: string, storedHash?: string | null): string | null {
+  const tokens = secrets.map(s => linkTokenFor(s, shareId));
+  if (!storedHash) return tokens[0];
+  return tokens.find(t => linkTokenHash(t) === storedHash) ?? null;
+}
+
+/** Whether `token` is one of `secrets`' tokens for the share: a link made with a retired key opens nothing. */
+export function linkTokenIssued(secrets: readonly string[], shareId: string, token: string): boolean {
+  return secrets.some(s => linkTokenFor(s, shareId) === token);
+}
+
 export function linkTokenHash(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }

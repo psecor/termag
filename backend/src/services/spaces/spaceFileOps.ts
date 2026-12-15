@@ -15,6 +15,7 @@ import { ancestorsOf } from './spaceInheritance';
 import type { PresignerIdentity, SpaceObjects } from './spaceObjects';
 import { objectKey } from './spacePaths';
 import type { PutCondition } from './spaceMemory';
+import { sessionSecret, sessionSecrets } from '../secrets';
 import { changedBody, currentConflict, isRealVersionId, landedCheck, sameEtag, uploadProofHolds } from './spaceVersions';
 import type { ChargeRef, SpaceRecord, SpaceStore } from './spaceStore';
 import { fileChangeOf, type FileChange } from './spaceFileBus';
@@ -43,6 +44,8 @@ export interface EventExtra {
 
 /** A refusal, with the status and body the spaces API answers it with. */
 export class SpaceOpError extends Error {
+  /** Seconds for a Retry-After header, on a 429 a client should wait out. */
+  retryAfterS?: number;
   constructor(readonly status: number, message: string, readonly code: string, readonly extra: Record<string, unknown> = {}) { super(message); }
 }
 
@@ -53,6 +56,9 @@ export function fail(status: number, message: string, code: string, extra: Recor
 export function notFound(): never {
   fail(404, 'Not found', 'not_found');
 }
+
+/** The actorUserId of the orchestrator's own writes (systemWriter.ts) and spaceSlack's system events. */
+export const SYSTEM_ACTOR = 'system';
 
 export const MAX_FILE_BYTES = 5 * 1024 * 1024 * 1024;
 
@@ -89,7 +95,9 @@ export type SpaceFileOps = ReturnType<typeof spaceFileOps>;
 export function spaceFileOps(deps: SpaceFileOpsDeps) {
   const { store } = deps;
 
-  const proofSecret = () => (deps.uploadSecret ? deps.uploadSecret() : process.env.SESSION_SECRET ?? 'dev-secret');
+  const proofSecret = () => (deps.uploadSecret ? deps.uploadSecret() : sessionSecret());
+  // A proof made before a rotation still holds under the previous secret.
+  const proofSecrets = () => (deps.uploadSecret ? [deps.uploadSecret()] : sessionSecrets());
 
   /** The caller's access to a space, or null when they have none (a 404 to them). */
   async function accessFor(caller: SpaceCaller, space: SpaceRecord): Promise<SpaceAccess | null> {
@@ -204,7 +212,7 @@ export function spaceFileOps(deps: SpaceFileOpsDeps) {
     if (last) {
       const member = (await store.members(loaded.space.id)).find(m => m.userId === last.actorUserId);
       const box = last.actorInstanceId ? (await store.box(last.actorInstanceId))?.name ?? null : null;
-      who = { by: member?.user.email ?? null, box, at: last.at };
+      who = { by: member?.user.email ?? (last.actorUserId === SYSTEM_ACTOR ? 'termag (system)' : null), box, at: last.at };
     }
     const { error, code, ...extra } = changedBody(loaded.space.name, path, condition, now, who);
     fail(412, error, code, extra);
@@ -235,7 +243,7 @@ export function spaceFileOps(deps: SpaceFileOpsDeps) {
     const named = ours ? versions.find(v => !v.deleteMarker && v.etag !== null && sameEtag(v.etag, ours)) : undefined;
     if (!trusted && named && isRealVersionId(named.versionId)) {
       const proof = await objects.uploadProofOf(key, named.versionId!);
-      if (!uploadProofHolds(proofSecret(), proof, { spaceId: loaded.space.id, path, caller: proofCaller(ctx.caller), condition })) {
+      if (!uploadProofHolds(proofSecrets(), proof, { spaceId: loaded.space.id, path, caller: proofCaller(ctx.caller), condition })) {
         await failChanged(loaded, path, condition, versions.find(v => !v.deleteMarker)?.etag ?? null);
       }
     }

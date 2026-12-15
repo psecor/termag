@@ -144,6 +144,8 @@ export function downloadResponseHeaders(path: string, inline: boolean): { conten
 }
 
 const TEXT_EXTENSIONS = [
+  // BPMN: under agent-processes-enabled the file view draws the diagram (frontend chat/bpmnView.tsx).
+  'bpmn',
   'txt', 'md', 'markdown', 'log', 'csv', 'tsv', 'json', 'jsonl', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'xml',
   'sh', 'bash', 'zsh', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'go', 'rs', 'java', 'kt', 'rb', 'php', 'c', 'h',
   'cc', 'cpp', 'hpp', 'cs', 'swift', 'sql', 'css', 'scss', 'tf', 'hcl', 'proto', 'graphql', 'diff', 'patch',

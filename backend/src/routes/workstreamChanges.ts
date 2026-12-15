@@ -4,6 +4,8 @@
 // the box's
 // `git-changes` answer (agent/git-changes.js) for the workstream's checkout,
 // or, given the session's PR branch, for the repository's worktree on it.
+// An ask's chat (`ask-<thread>`, services/askChat.ts) has no worktree: its
+// turns run in the thread's clone on the box, so that clone is what it reads.
 // Behind simple-ui-inflight-changes-enabled, read for the caller.
 //
 // The project's owner, or a user it is shared with; the box is the owner's.
@@ -15,9 +17,11 @@ import { Router, type RequestHandler } from 'express';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../middleware/errors';
 import { prisma } from '../db';
+import { checkoutNameOf } from '../services/checkoutOf';
 import { boolVariation } from '../services/featureFlags';
 import { isProjectAgentConnected, projectAgentCapabilities, sendForProject, type ProjectHost } from '../services/agentRegistry';
-import { projectDirFor } from '../services/tmux';
+import { projectDirFor, type ProjectPathProject } from '../services/tmux';
+import { askCloneDir, resolveProjectRoot } from '../services/projectPaths';
 
 export const GIT_CHANGES_CAPABILITY = 'git-changes-v1';
 const RPC_TIMEOUT_MS = 10_000;
@@ -97,6 +101,18 @@ export function parseChanges(raw: unknown, dir: string): ChangesAnswer {
   };
 }
 
+// askCloneDir lives in services/projectPaths.ts, where the token-usage resolver reads it too.
+export { askCloneDir } from '../services/projectPaths';
+
+/**
+ * The checkout the changes are read from: the workstream's (projectDirFor), or for an ask's chat (`askThreadId`, the
+ * thread whose chat it is) the thread's clone, where its turns run. Null when there is none to read.
+ */
+export function changesDir(project: ProjectPathProject, workstream: string, askThreadId: string | null): string | null {
+  if (!askThreadId) return projectDirFor(project, workstream);
+  return askCloneDir(resolveProjectRoot({ ownerUnixUser: project.user.unixUsername, hostHome: project.instance?.hostHome }), askThreadId);
+}
+
 /** A branch name worth passing to the box, which only compares it: anything else is dropped. */
 export function branchParam(v: unknown): string | null {
   return typeof v === 'string' && /^[A-Za-z0-9._/-]{1,255}$/.test(v) && !v.startsWith('-') && !v.includes('..') ? v : null;
@@ -114,7 +130,7 @@ export interface WorkstreamChangesDeps {
 const defaultDeps: WorkstreamChangesDeps = {
   async enabled(userId) {
     const user = await prisma.user.findUnique({
-      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true },
+      where: { id: userId }, select: { id: true, googleEmail: true, displayName: true, unixUsername: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true },
     });
     return user ? boolVariation('simple-ui-inflight-changes-enabled', user, false) : false;
   },
@@ -124,7 +140,7 @@ const defaultDeps: WorkstreamChangesDeps = {
       include: {
         user: { select: { unixUsername: true } },
         instance: { select: { hostHome: true } },
-        workstreams: { where: { archived: false }, select: { name: true } },
+        workstreams: { where: { archived: false }, select: { id: true, name: true } },
       },
     });
     if (!project || project.archived) return null;
@@ -134,7 +150,12 @@ const defaultDeps: WorkstreamChangesDeps = {
     }
     const known = project.workstreams.length ? project.workstreams.map(w => w.name) : ['main'];
     if (!known.includes(workstream)) return null;
-    return { host: { userId: project.userId, instanceId: project.instanceId }, dir: projectDirFor(project, workstream) };
+    // An ask's chat (its workstream is a thread's) reads the thread's clone.
+    const wsId = project.workstreams.find(w => w.name === workstream)?.id;
+    const thread = wsId ? await prisma.agentThread.findFirst({ where: { chatWorkstreamId: wsId }, select: { id: true } }) : null;
+    // A Restart's continuation reads the checkout it runs in, the session it continues'.
+    const dir = changesDir(project, thread ? workstream : await checkoutNameOf(projectId, workstream), thread?.id ?? null);
+    return dir ? { host: { userId: project.userId, instanceId: project.instanceId }, dir } : null;
   },
   connected: host => isProjectAgentConnected(host),
   capabilities: host => projectAgentCapabilities(host),

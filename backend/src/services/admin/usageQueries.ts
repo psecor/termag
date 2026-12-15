@@ -5,7 +5,7 @@
  */
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../db';
-import type { Range } from './range';
+import { utcRollupRange, type Range } from './range';
 import { modelTokenSourceSql, tokenSourceSql } from './tokenSource';
 
 export const TOKEN_GROUPS = ['day', 'user', 'provider', 'host', 'project', 'model', 'backend'] as const;
@@ -44,7 +44,8 @@ export function parseTokenGroups(raw: string | string[] | undefined): TokenGroup
   return parseGroups(raw, TOKEN_GROUPS, 'day') as TokenGroup[];
 }
 
-export async function tokenReport(range: Range, groupBy: TokenGroup[]): Promise<TokenReport> {
+export async function tokenReport(requestedRange: Range, groupBy: TokenGroup[]): Promise<TokenReport> {
+  const range = utcRollupRange(requestedRange);
   const cols = groupBy.map(g => TOKEN_COL[g]);
   const sel = Prisma.raw(cols.map((c, i) => `${c} AS g${i}`).join(', '));
   const grp = Prisma.raw(cols.join(', '));
@@ -81,13 +82,20 @@ export async function tokenReport(range: Range, groupBy: TokenGroup[]): Promise<
       estimated: Number(r.estTokens ?? 0),
     };
   };
+  const rows = raw.map(r => {
+    const keys = groupBy.map((_, i) => (r[`g${i}`] as string | null) ?? 'unattributed');
+    return { keys, labels: keys.map((k, i) => labels[i].get(k) ?? k), ...shape(r) };
+  });
+  if (requestedRange.timeZone && groupBy.length === 1 && groupBy[0] === 'day') {
+    const present = new Set(rows.map(r => r.keys[0]));
+    for (const key of range.keys) {
+      if (!present.has(key)) rows.push({ keys: [key], labels: [key], ...shape({} as Raw) });
+    }
+  }
   return {
     range: { since: range.sinceKey, until: range.untilKey, days: range.days, dayKeys: 'utc' },
     groupBy,
-    rows: raw.map(r => {
-      const keys = groupBy.map((_, i) => (r[`g${i}`] as string | null) ?? 'unattributed');
-      return { keys, labels: keys.map((k, i) => labels[i].get(k) ?? k), ...shape(r) };
-    }).sort((a, b) => b.total - a.total),
+    rows: rows.sort((a, b) => b.total - a.total),
     totals: shape(totals[0] ?? {} as Raw),
     prior: { total: Number(prior[0]?.total ?? 0) },
     users: Number(users[0]?.n ?? 0),
@@ -122,7 +130,7 @@ export function parseWorktimeGroups(raw: string | string[] | undefined): Worktim
 }
 
 export interface WorktimeReport {
-  range: { since: string; until: string; days: number; dayKeys: 'server-local' };
+  range: { since: string; until: string; days: number; dayKeys: 'server-local' | 'contributor-local' };
   groupBy: WorktimeGroup[];
   rows: Array<{ keys: string[]; agentMs: number; humanMs: number; sessions: number }>;
   totals: { agentMs: number; humanMs: number; sessions: number };
@@ -150,16 +158,23 @@ export async function worktimeReport(range: Range, groupBy: WorktimeGroup[]): Pr
     prisma.$queryRaw<Array<{ username: string }>>`
       SELECT DISTINCT w."username" FROM work_time_entries w
       LEFT JOIN users u ON u."unixUsername" = w."username"
-      WHERE u.id IS NULL AND w."date" >= ${range.worktimeSinceKey}`,
+      WHERE u.id IS NULL AND w."date" >= ${range.worktimeSinceKey} AND w."date" <= ${range.worktimeUntilKey}`,
   ]);
   const n = (x: unknown) => Number(x ?? 0);
+  const rows = raw.map(r => ({
+    keys: groupBy.map((_, i) => String(r[`g${i}`] ?? '')),
+    agentMs: n(r.agentMs), humanMs: n(r.humanMs), sessions: n(r.sessions),
+  }));
+  if (range.timeZone && groupBy.length === 1 && groupBy[0] === 'day') {
+    const present = new Set(rows.map(r => r.keys[0]));
+    for (const key of range.worktimeKeys) {
+      if (!present.has(key)) rows.push({ keys: [key], agentMs: 0, humanMs: 0, sessions: 0 });
+    }
+  }
   return {
-    range: { since: range.worktimeSinceKey, until: range.worktimeUntilKey, days: range.days, dayKeys: 'server-local' },
+    range: { since: range.worktimeSinceKey, until: range.worktimeUntilKey, days: range.days, dayKeys: range.timeZone ? 'contributor-local' : 'server-local' },
     groupBy,
-    rows: raw.map(r => ({
-      keys: groupBy.map((_, i) => String(r[`g${i}`] ?? '')),
-      agentMs: n(r.agentMs), humanMs: n(r.humanMs), sessions: n(r.sessions),
-    })).sort((a, b) => (b.agentMs + b.humanMs) - (a.agentMs + a.humanMs)),
+    rows: rows.sort((a, b) => (b.agentMs + b.humanMs) - (a.agentMs + a.humanMs)),
     totals: { agentMs: n(totals[0]?.agentMs), humanMs: n(totals[0]?.humanMs), sessions: n(totals[0]?.sessions) },
     prior: { agentMs: n(prior[0]?.agentMs), humanMs: n(prior[0]?.humanMs) },
     unknownUsernames: unknown.map(u => u.username).sort(),

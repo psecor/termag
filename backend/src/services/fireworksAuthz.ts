@@ -85,6 +85,11 @@ export function expiredKeyMessage(at: string): string {
 
 const allowed = new Map<string, { box: AuthzBox; at: number }>();
 
+/** Forgets this user's remembered allows, so an offboarding (services/suspension.ts) takes effect on the next call in this process. */
+export function forgetFireworksAllowsFor(userId: string): void {
+  for (const [k, v] of allowed) if (v.box.userId === userId) allowed.delete(k);
+}
+
 function deny(status: number, message: string, audit: string): AuthzDecision {
   return {
     allow: false, status, message, audit,
@@ -144,6 +149,7 @@ export async function decideFireworksRequest(req: FireworksAuthzRequest, deps: F
 
   const box = await deps.boxForToken(token);
   if (!box) return deny(401, 'Unknown or revoked box token', 'unknown box token');
+  if (box.ownerRefusal) return deny(403, box.ownerRefusal, `user=${box.userId} instance=${box.instanceId} owner refused`);
   if (!box.managed) return deny(403, 'Only a termag-managed box can use the Fireworks gateway', `instance=${box.instanceId} not a managed box`);
 
   for (const [k, v] of allowed) if (now() - v.at >= ALLOW_TTL_MS) allowed.delete(k);

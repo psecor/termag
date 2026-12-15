@@ -21,7 +21,9 @@
  * message actually picks one.
  */
 import { getClaudeGatewayConfig } from './claudeGateway';
-import type { FireworksModels } from './fireworksGateway';
+import { normalizeFireworksModelId, type FireworksModels } from './fireworksGateway';
+import { VERCEL_DEFAULT_MODEL, vercelModel } from './vercelModels';
+import { SELFHOST_BACKEND, SELFHOST_MODEL } from './selfhost';
 
 export const CLAUDE_CHAT_TIERS = ['opus', 'sonnet', 'haiku'] as const;
 export type ClaudeChatTier = (typeof CLAUDE_CHAT_TIERS)[number];
@@ -82,7 +84,8 @@ export interface ChatChoice {
 
 /** A stored choice as the chat reads it: a default-backend model that is not a tier is Auto. */
 export function storedChatChoice(backend: string | null | undefined, model: string | null | undefined): ChatChoice {
-  if (backend === 'fireworks') return { backend, model: model ?? null };
+  if (backend === SELFHOST_BACKEND) return { backend, model: SELFHOST_MODEL };
+  if (backend === 'fireworks' || backend === 'vercel') return { backend, model: model ?? null };
   const tier = parseClaudeChatModel(model);
   return { backend: null, model: tier.ok ? tier.model : null };
 }
@@ -95,13 +98,15 @@ export function storedChatChoice(backend: string | null | undefined, model: stri
  * none (or an empty one) keeps the stored tier, or on a chat coming back from
  * Fireworks is no tier, which launches on Sonnet. "auto" is a 400 there. On
  * fireworks, `model` must be one of the sender's fireworks-models
- * (`fireworks`, null when Fireworks is off for them); auto or none is its
- * default. Turns already run are not touched.
+ * (`fireworks`, null when Fireworks is off for them); none or an empty one is
+ * its default. Nexus Auto is the listed `auto` id, not the default: it is a
+ * model choice like any other. Turns already run are not touched.
  */
 export function chatTurnChoice(
   stored: ChatChoice,
   sent: { model?: unknown; backend?: unknown },
   fireworks: FireworksModels | null,
+  claudeVercel = false,
 ): { ok: true; choice: ChatChoice; changed: boolean } | { ok: false; error: string } {
   if (sent.model === undefined && sent.backend === undefined) return { ok: true, choice: stored, changed: false };
   let choice: ChatChoice;
@@ -111,11 +116,23 @@ export function chatTurnChoice(
     choice = { backend: null, model: picked.model ?? (stored.backend ? null : stored.model) };
   } else if (sent.backend === 'fireworks') {
     if (!fireworks) return { ok: false, error: 'Fireworks models are not on for you' };
-    const id = sent.model == null || sent.model === '' || sent.model === 'auto' ? null : sent.model;
-    if (id !== null && !fireworks.models.some(m => m.id === id)) return { ok: false, error: 'that model is not one of your Fireworks models' };
+    // `auto` is Nexus Auto's documented id now, not the old "default" word:
+    // an explicit Auto pick must stay Auto. Empty or absent is the default.
+    const raw = sent.model == null || sent.model === '' ? null : sent.model;
+    const id = typeof raw === 'string' ? normalizeFireworksModelId(raw) : raw;
+    // The list is normally parsed (its ids are normalized), but a caller can
+    // build one from a stored choice: compare both by the id Termag stores.
+    const listed = typeof id === 'string' && fireworks.models.some(m => normalizeFireworksModelId(m.id) === id);
+    if (id !== null && !listed) return { ok: false, error: 'that model is not one of your Fireworks models' };
     choice = { backend: 'fireworks', model: id as string | null };
+  } else if (sent.backend === 'vercel') {
+    // Asks and automations use claude-chat's Gateway backend.
+    if (!claudeVercel) return { ok: false, error: 'Vercel AI Gateway is off for you.' };
+    const model = vercelModel(sent.model ?? VERCEL_DEFAULT_MODEL);
+    if (!model) return { ok: false, error: 'Choose a valid Vercel AI Gateway model.' };
+    choice = { backend: 'vercel', model };
   } else {
-    return { ok: false, error: 'backend must be fireworks, or omitted for the default' };
+    return { ok: false, error: 'Unsupported chat inference backend' };
   }
   return { ok: true, choice, changed: choice.backend !== stored.backend || choice.model !== stored.model };
 }

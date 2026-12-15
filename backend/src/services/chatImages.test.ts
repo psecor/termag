@@ -85,12 +85,18 @@ describe('chatImagesRefusal', () => {
     expect(chatPdfInput(false, [CHAT_IMAGES_CAPABILITY, CHAT_PDFS_CAPABILITY])).toBe(false);
   });
 
-  it("refuses PDFs, and does not offer them, in a chat on another model backend", () => {
+  it.each(['fireworks', 'codex'])("refuses PDFs and omits the PDF composer input on %s", backend => {
     const caps = [CHAT_IMAGES_CAPABILITY, CHAT_PDFS_CAPABILITY];
-    expect(chatImagesRefusal(1, caps, 1, 'fireworks')).toMatchObject({ status: 409, code: 'pdfs-unsupported' });
-    expect(chatImagesRefusal(1, caps, 0, 'fireworks')).toBeNull();
-    expect(chatPdfInput(true, caps, 'fireworks')).toBe(false);
+    expect(chatImagesRefusal(1, caps, 1, backend)).toMatchObject({ status: 409, code: 'pdfs-unsupported' });
+    expect(chatImagesRefusal(1, caps, 0, backend)).toBeNull();
+    expect(chatPdfInput(true, caps, backend)).toBe(false);
     expect(chatPdfInput(true, caps, null)).toBe(true);
+  });
+
+  it('refuses images on a model that takes none, before any runner check', () => {
+    expect(chatImagesRefusal(1, [], 0, 'fireworks', false)).toMatchObject({
+      status: 409, code: 'images-unsupported', error: 'This model only accepts text. Remove the attachments or choose a model with image support.',
+    });
   });
 
   it('offers the composer images only on a runner that takes them', () => {

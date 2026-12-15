@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: two message start events for the same message.
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       Cannot have more than one message event subscription with name 'ci/retry-requested' for scope 'null' -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_start_message_twice" targetNamespace="https://termag/processes/deploy_fail_start_message_twice">
+  <bpmn:message id="msg" name="ci/retry-requested" />
+  <bpmn:process id="deploy_fail_start_message_twice" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start_a"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:startEvent>
+    <bpmn:startEvent id="start_b"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start_a" targetRef="merge" />
+    <bpmn:sequenceFlow id="f2" sourceRef="start_b" targetRef="merge" />
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.merge"></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="merge" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>

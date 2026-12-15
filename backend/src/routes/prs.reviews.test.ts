@@ -37,7 +37,7 @@ function deps(): Deps {
     branches: vi.fn(async () => ({ branches: [], workstreams: [], offline: 0, outdatedAgent: 0, failed: 0 })),
     version: vi.fn(async () => ({ sha: 'a1'.repeat(20), source: 'git' as const })),
     contains: vi.fn(async () => true),
-    mergedHeads: vi.fn(async () => new Set<string>()),
+    mergedHeads: vi.fn(async () => ({ merged: new Set<string>(), checked: new Set<string>() })),
     boxCommits: () => [],
     orchestratorImage: vi.fn(async () => null),
     bakeRuns: vi.fn(async () => []),

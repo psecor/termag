@@ -13,6 +13,7 @@ import { recordCreatedLink } from '../services/workstreamPrs';
 import { AgentStatus } from '../types/index';
 import { validateAgentToken } from './agentTokens';
 import { acceptsScope } from '../services/agentTokenScopes';
+import { bindDirectRequest } from '../services/boxSourceBinding';
 import { getAllNotificationTargets } from '../slack/lts';
 import { getSlackApp } from '../slack/app';
 import { getDiscordClient } from '../discord/app';
@@ -36,6 +37,8 @@ import { sendResult, type RouteResult } from './routeResult';
 import { pushOnWaitingTransition, waitingChatMuted } from '../services/pushWaiting';
 import { settleTurnPost, T3_SERVER_SESSION } from '../services/sessionTurns';
 import { chatStatusSessionFor } from '../services/desktopThreadStatus';
+import { sessionStartApplies, SESSION_START_EVENT } from '../services/sessionStartStatus';
+import { asyncHandler } from '../middleware/errors';
 
 
 const statusTracking = new Map<string, {
@@ -149,7 +152,7 @@ export function statusRouter(): Router {
   const router = Router();
 
   const postStatus: RequestHandler = async (req, res) => {
-    const { session: postedSession, status, message, notify, source, waitingReason, activityScore, tokenBurst, activeTurn, threadId, contextTokens, rateLimited } = req.body as {
+    const { session: postedSession, status, message, notify, source, waitingReason, activityScore, tokenBurst, activeTurn, threadId, contextTokens, rateLimited, event } = req.body as {
       session?: string;
       status?: AgentStatus['status'];
       message?: string;
@@ -162,6 +165,8 @@ export function statusRouter(): Router {
       threadId?: string;
       contextTokens?: number;
       rateLimited?: string | null;
+      /** `session-start`: Claude's SessionStart idle (services/sessionStartStatus.ts). */
+      event?: string;
     };
 
     if (!postedSession) {
@@ -246,6 +251,15 @@ export function statusRouter(): Router {
     // Read before the write: the web push fires on the transition INTO waiting.
     const previousStatus = getAllStatuses().get(statusKey(instanceId, session))?.status;
 
+    // Claude's SessionStart idle only fills an empty or not_running session: a
+    // late one must not end a turn the launch prompt already began. It never
+    // notifies; it reports that the pane is ready, not that work finished.
+    const sessionStart = event === SESSION_START_EVENT;
+    if (sessionStart && !sessionStartApplies(previousStatus, typeof source === 'string' ? source : undefined)) {
+      res.json({ ok: true, ignored: SESSION_START_EVENT, status: getStatus(session, instanceId) });
+      return;
+    }
+
     // The t3 server's own session still takes the post as box activity, as it
     // did before the chat took it: the thread's PreToolUse posts carry no
     // thread id, so they stay there, and only this settles them. No push or
@@ -312,7 +326,7 @@ export function statusRouter(): Router {
     // Notifications to all registered platforms. An owner with pushMutesChat
     // and a live push subscription gets "needs input" on the phone instead;
     // this post is waiting-or-done, so skipping it whole keeps Done intact.
-    if (notify && !(status === 'waiting' && await waitingChatMuted(session, instanceId))) {
+    if (notify && !sessionStart && !(status === 'waiting' && await waitingChatMuted(session, instanceId))) {
       const targets = await getAllNotificationTargets(session, instanceId);
       const timeSinceNotify = existing.lastNotifiedAt ? now - existing.lastNotifiedAt : Infinity;
 
@@ -387,6 +401,11 @@ export function statusRouter(): Router {
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
+      const bound = await bindDirectRequest('STATUS', req, token.instance, token.user);
+      if (!bound.ok) {
+        res.status(403).json({ error: bound.message });
+        return;
+      }
       instanceId = token.instance?.id ?? null;
     } else if (!isLocalPeer(req)) {
       res.status(401).json({ error: 'Unauthorized' });
@@ -403,7 +422,8 @@ export function statusRouter(): Router {
   const heartbeat: RequestHandler = (req, res) => sendResult(res, heartbeatFor(req.user!, req.body));
 
   // POST /api/status/milestone { session, kind, url? } — from the PostToolUse
-  // hook (deploy/termag-status post-tool) when the agent opened or merged a PR.
+  // hook (deploy/termag-status post-tool) or the Codex terminal bridge when the
+  // agent opened or merged a PR.
   // Same trust model as status writes: loopback is the orchestrator's own
   // hooks; remote callers carry the agent token and may only name their own
   // sessions. The UI turns this into "PR opened — Compact / Clear / Keep".
@@ -522,15 +542,15 @@ export function statusRouter(): Router {
     res.json({ ok: true });
   };
 
-  router.post('/', authStatusWrite, postStatus);
-  router.post('/milestone', authStatusWrite, postMilestone);
-  router.post('/edit', authStatusWrite, postEdit);
-  router.post('/mcp', authStatusWrite, postMcp);
-  router.post('/milestone/dismiss', requireAuth, dismissMilestone);
+  router.post('/', authStatusWrite, asyncHandler(postStatus));
+  router.post('/milestone', authStatusWrite, asyncHandler(postMilestone));
+  router.post('/edit', authStatusWrite, asyncHandler(postEdit));
+  router.post('/mcp', authStatusWrite, asyncHandler(postMcp));
+  router.post('/milestone/dismiss', requireAuth, asyncHandler(dismissMilestone));
   router.post('/heartbeat', requireAuth, heartbeat);
   // Was unauthenticated: anyone who knew a session name could read its status.
   // The UI gets status over the WebSocket, so nothing legitimate loses access.
-  router.get('/:session', getStatusHandler);
+  router.get('/:session', asyncHandler(getStatusHandler));
 
   return router;
 }

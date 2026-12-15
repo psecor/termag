@@ -1,3 +1,4 @@
+import { readFileSync } from 'fs';
 import { describe, it, expect } from 'vitest';
 import { Request } from 'express';
 import { isLocalPeer, peerAddress, PEER_HEADER } from './peerAddress';
@@ -74,5 +75,24 @@ describe('peerAddress — spoofing attempts', () => {
 
   it('fails closed when a local caller declares a remote address', () => {
     expect(isLocalPeer(req('127.0.0.1', { [PEER_HEADER]: '10.0.4.45' }))).toBe(false);
+  });
+});
+
+describe('deploy/apache.conf — the Apache gateway restates the peer', () => {
+  // The end-to-end suite (scripts/e2e/) dials the backends directly, so nothing
+  // there can see whether Apache forwards the peer address at all. Pin the
+  // directive statically instead: it has to use ap_expr (%{REMOTE_ADDR}), not
+  // mod_ssl's SSL-variable syntax (%{REMOTE_ADDR}s), which expands to "(null)"
+  // unless mod_ssl is loaded — and then every remote peer reads as same-host.
+  const conf = readFileSync(new URL('../../../deploy/apache.conf', import.meta.url), 'utf8');
+
+  it('sets X-Termag-Peer-Addr from the ap_expr remote address', () => {
+    // Match the directive only; the surrounding comment quotes the bad form.
+    const directive = conf.split('\n').find(line => /^\s*RequestHeader\s+set\s+X-Termag-Peer-Addr\b/i.test(line)) ?? '';
+    expect(directive.toLowerCase()).toContain(PEER_HEADER);
+    // The `expr=` prefix is what makes Apache evaluate the value; without it
+    // the literal text "%{REMOTE_ADDR}" is sent as the header.
+    expect(directive).toContain('expr=%{REMOTE_ADDR}');
+    expect(directive).not.toContain('%{REMOTE_ADDR}s');
   });
 });

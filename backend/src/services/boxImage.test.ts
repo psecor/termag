@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('./featureFlags', () => ({ stringVariation: vi.fn(async () => '') }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), stringVariation: vi.fn(async () => '') }));
 
 const {
   BOX_IMAGE_FLAG, PUBLISHED_IMAGE, boxImageSelectionFor, boxImageSource, fallbackImageSource,

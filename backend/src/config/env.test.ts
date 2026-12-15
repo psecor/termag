@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   databaseUrlFromEnv, applyDerivedDatabaseUrl, pgConnectionFromEnv, buildDatabaseUrl,
   isTruthy, iamAuthEnabled, regionFromRdsHost, iamSigningRegion, pgSslConfig, prismaSslParams,
-  warmPoolConfigFromEnv, otlpDestinationFromEnv,
+  warmPoolConfigFromEnv, otlpDestinationFromEnv, operatonFromEnv,
   DEFAULT_RDS_CA_FILE,
 } from './env';
 
@@ -204,3 +204,29 @@ describe('otlpDestinationFromEnv', () => {
   });
 });
 
+
+describe('operatonFromEnv', () => {
+  const password = 'Local-throwaway-1!';
+  it('is off without both the URL and the password', () => {
+    expect(operatonFromEnv({})).toBeNull();
+    expect(operatonFromEnv({ OPERATON_URL: 'https://engine.internal' })).toBeNull();
+    expect(operatonFromEnv({ OPERATON_REST_PASSWORD: password })).toBeNull();
+    expect(operatonFromEnv({ OPERATON_URL: '  ', OPERATON_REST_PASSWORD: password })).toBeNull();
+  });
+
+  it('adds /engine-rest unless the path ends in it, and uses the termag user', () => {
+    expect(operatonFromEnv({ OPERATON_URL: 'https://engine.internal', OPERATON_REST_PASSWORD: password }))
+      .toEqual({ restUrl: 'https://engine.internal/engine-rest', user: 'termag', password });
+    expect(operatonFromEnv({ OPERATON_URL: 'https://engine.internal/engine-rest/', OPERATON_REST_PASSWORD: password })?.restUrl)
+      .toBe('https://engine.internal/engine-rest');
+    expect(operatonFromEnv({ OPERATON_URL: 'http://127.0.0.1:18080', OPERATON_REST_PASSWORD: password })?.restUrl)
+      .toBe('http://127.0.0.1:18080/engine-rest');
+  });
+
+  it('refuses plain http off loopback, credentials, a query, a fragment and a multi-line password', () => {
+    for (const OPERATON_URL of ['http://engine.internal', 'https://u:p@engine.internal', 'https://engine.internal/?a=1', 'https://engine.internal/#x', 'not a url', 'ftp://127.0.0.1']) {
+      expect(operatonFromEnv({ OPERATON_URL, OPERATON_REST_PASSWORD: password }), OPERATON_URL).toBeNull();
+    }
+    expect(operatonFromEnv({ OPERATON_URL: 'https://engine.internal', OPERATON_REST_PASSWORD: 'a\nb' })).toBeNull();
+  });
+});

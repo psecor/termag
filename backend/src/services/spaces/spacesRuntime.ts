@@ -17,6 +17,7 @@ import { LocalSpaceObjects } from './localSpaceObjects';
 import { presignerObjects, SWEEP_IDENTITY, type PresignerIdentity, type SpaceObjects } from './spaceObjects';
 import { prismaSpaceStore } from './spaceStorePrisma';
 import { spacesSweep } from './spaceSweeper';
+import { systemSpaceWriter } from './systemWriter';
 import { spaceChannelsEnabled } from '../spaceSlack/flags';
 
 const resources = spaceResourcesResolver();
@@ -115,3 +116,10 @@ export function startSpaceFileFeed(clients: () => Iterable<FeedClient>): () => v
 
 export const spaceStore = prismaSpaceStore;
 export const spacesSweeper = spacesSweep(prismaSpaceStore, () => spaceObjects(SWEEP_IDENTITY));
+
+/**
+ * The orchestrator's own write of a space file (systemWriter.ts), recorded as
+ * `file.put` by `system` and sent as a live change. Nothing calls it yet; the
+ * agent-processes dashboard and version writers will.
+ */
+export const writeSpaceFileAsSystem = systemSpaceWriter({ store: prismaSpaceStore, objects: spaceObjects, onFileChange: notifySpaceFileChange });

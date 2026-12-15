@@ -183,6 +183,30 @@ describe('POST /api/cli/v1/token', () => {
     expect(store.sessions.map(s => s.issuedOnBoxId)).toEqual(['i-devbox', null, null, null]);
   });
 
+  it('refuses to sign in an suspended user, answers at once, and leaves no live session', async () => {
+    bob.suspendedAt = new Date(clock);
+    try {
+      const code = codes.issue({ userId: 'bob', deviceName: 'mbp', codeChallenge: pkceChallenge(VERIFIER) }, clock);
+      const res = await call('/api/cli/v1/token', {
+        method: 'POST', signal: AbortSignal.timeout(2000),
+        body: JSON.stringify({ grant_type: 'authorization_code', code, code_verifier: VERIFIER }),
+      });
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ code: 'user_suspended', error: expect.stringContaining('suspended') });
+      expect(store.sessions.filter(s => !s.revokedAt)).toHaveLength(0);
+    } finally { bob.suspendedAt = null; }
+  });
+
+  it('refuses to refresh the sign-in of a user suspended since', async () => {
+    const { token } = await signIn('bob', 'mbp');
+    bob.suspendedAt = new Date(clock);
+    try {
+      const res = await refresh(token);
+      expect(res.status).toBe(401);
+      expect(await res.json()).toMatchObject({ error: expect.stringContaining('suspended') });
+    } finally { bob.suspendedAt = null; }
+  });
+
   it('refuses a reused code, a wrong verifier and other grant types', async () => {
     const code = codes.issue({ userId: 'alice', deviceName: 'mbp', codeChallenge: pkceChallenge(VERIFIER) }, clock);
     const exchange = (verifier: string, grant = 'authorization_code') => call('/api/cli/v1/token', {
@@ -232,7 +256,7 @@ describe('access tokens', () => {
     featuresFor = async () => { throw new Error('the flag source is down'); };
     const res = await call('/api/cli/v1/whoami', { token: alice.accessToken });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ features: { automations: false } });
+    expect(await res.json()).toMatchObject({ features: { automations: false, usageSpend: false, sessionSpend: false } });
     featuresFor = async () => ({ automations: false });
   });
 
@@ -332,7 +356,10 @@ describe('bearer auth', () => {
     expect((await call('/api/cli/v1/whoami', { token })).status).toBe(200);
     expect((await call('/api/cli/v1/whoami', { token: 'tmag_box' })).status).toBe(200);
     expect((await call('/api/cli/v1/whoami', { token: 'something-else' })).status).toBe(401);
-    expect(spanAttributes.filter(a => 'termag.user' in a)).toEqual([{ 'termag.user': 'bob' }, { 'termag.user': 'alice' }]);
+    expect(spanAttributes.filter(a => 'termag.user' in a)).toEqual([
+      { 'termag.user': 'bob', 'termag.user.name': 'bob' },
+      { 'termag.user': 'alice', 'termag.user.name': 'alice' },
+    ]);
   });
 
   it('accepts an owner-bound box token and refuses an ownerless one', async () => {

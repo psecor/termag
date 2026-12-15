@@ -88,6 +88,16 @@ describe('the preview audience core and the link tables stay where they belong',
     expect(importing('previewLinkConfirmations')).toEqual(['index.ts', 'routes/cliPreviewLinksPrisma.ts', 'routes/previewLinkConfirm.ts', 'services/previewLinkRequests.ts', 'services/previewLinksTestStore.ts']);
   });
 
+  it('raw SQL names the tables only in the host store (its codes) and the admin adoption report, which only reads', () => {
+    // services/admin/previewAdoption.ts (/admin/previews): counts for admins, no
+    // access decision. It reads the tables with $queryRaw, so the Prisma-client check above can't see it;
+    // this one can. It never writes, and never selects a token hash.
+    const raw = files.filter((f) => /\bpreview_(?:shares|share_[a-z]+|audiences|audience_[a-z]+|links|link_[a-z]+)\b/.test(f.text)).map((f) => f.path).sort();
+    expect(raw).toEqual(['services/admin/previewAdoption.ts', 'services/previewHostStore.ts']);
+    const report = files.find((f) => f.path === 'services/admin/previewAdoption.ts')!.text;
+    expect(report).not.toMatch(/\b(?:INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b|\$executeRaw|tokenHash|TokenHash|codeHash|idHash/);
+  });
+
   it('no session, terminal, chat, status or MetaTerm access check mentions them', () => {
     for (const path of ['services/sessionAccess.ts', 'services/statusAudience.ts', 'routes/chat.ts', 'routes/sessions.ts', 'routes/sharing.ts', 'routes/status.ts', 'middleware/auth.ts']) {
       const f = files.find((x) => x.path === path);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AuthzBox } from './gatewayAuthz';
+import { OWNER_SUSPENDED_MESSAGE, type AuthzBox } from './gatewayAuthz';
 import {
   apiCatalog, decideApiRequest, GOOGLE_OAUTH, grantConnector, isApiBrokerPath, pathAllowed, providerHosts, type ApiBrokerDeps, type ApiConnector,
 } from './apiBroker';
@@ -170,5 +170,13 @@ describe('providerHosts', () => {
     const hosts = providerHosts();
     expect(hosts.slack['slack.com']).toEqual(['/api/']);
     expect(Object.keys(hosts.google)).toContain('sheets.googleapis.com');
+  });
+});
+
+describe('decideApiRequest, owner suspended', () => {
+  it('refuses with the reason', async () => {
+    const out: AuthzBox = { userId: 'u1', instanceId: 'i1', managed: false, ownerRefusal: OWNER_SUSPENDED_MESSAGE };
+    expect(await ask('/c/google@www.googleapis.com/drive/v3/files', deps({ boxForToken: async () => out })))
+      .toMatchObject({ allow: false, status: 403, message: OWNER_SUSPENDED_MESSAGE });
   });
 });

@@ -51,6 +51,20 @@ describe('shapeBox', () => {
     expect(shapeBox({ ...box, createdFor: 'later' }, true).createdFor).toBeNull();
   });
 
+  it('carries a disk grow that is running or unfinished, and leaves it out otherwise', () => {
+    const g = { state: 'unfinished' as const, toGb: 300, error: 'no space left' };
+    expect(shapeBox({ ...box, diskGiB: 300, diskGrow: g }, true).diskGrow).toEqual(g);
+    expect('diskGrow' in shapeBox({ ...box, diskGiB: 300, diskGrow: null }, true)).toBe(false);
+  });
+
+  it('carries what unsticks a full disk, and leaves it out while the box has room', () => {
+    const full = shapeBox({ ...box, diskGiB: 150, diskUsedPct: 100, lastUpdateOutcome: 'failed', lastUpdateDetail: 'pull=fetch-failed reconcile=clean deps=unchanged agent=unchanged', agentCommitAt: new Date('2026-11-12T00:00:00Z') }, true);
+    expect(full.diskFull).toMatchObject({ usedPct: 100, updateFailed: true, selfHeals: false });
+    expect(full.diskFull!.steps[0]).toContain('sudo journalctl --vacuum-size=100M');
+    expect('diskFull' in shapeBox({ ...box, diskGiB: 150, diskUsedPct: 60 }, true)).toBe(false);
+    expect('diskFull' in shapeBox(box, true)).toBe(false);
+  });
+
   it('carries the size and the type the box launched as', () => {
     expect(shapeBox({ ...box, size: 'small', instanceType: 'r8g.large' }, true)).toMatchObject({ size: 'small', instanceType: 'r8g.large' });
   });

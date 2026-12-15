@@ -161,6 +161,16 @@ describe('runSpawnEndTick', () => {
     expect(second).toMatchObject({ cursor: { id: 'ck0499' }, skip: 1 });
   });
 
+  it("doesn't end a spawn whose launch was claimed after the tick read it", async () => {
+    // Read before its checkout existed (no launch yet, no workstream); the launch is claimed before the end is written.
+    prisma.agentSpawn.findMany.mockResolvedValue([{ ...spawn, launchedAt: null, createdAt: new Date(now - 600_000) }]);
+    prisma.project.findMany.mockResolvedValue([project({ workstreams: [] })]);
+    prisma.agentSpawn.updateMany.mockImplementation(async (a: { where: { launchedAt?: Date | null } }) => ({ count: a.where.launchedAt === null ? 0 : 1 }));
+    expect(await runSpawnEndTick(now)).toBe(0);
+    expect(prisma.agentSpawn.updateMany.mock.calls[0][0]).toMatchObject({ where: { id: 'ck1', endedAt: null, launchedAt: null } });
+    expect(recordSpawnEvent).not.toHaveBeenCalled();
+  });
+
   it('ends at once when its workstream was removed', async () => {
     prisma.project.findMany.mockResolvedValue([project({ workstreams: [] })]);
     expect(await runSpawnEndTick(now)).toBe(1);

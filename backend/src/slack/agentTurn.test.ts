@@ -8,6 +8,7 @@ vi.mock('./executor', () => {
   return { ClaudeRunStopped, executeClaudeCommand: exec.run };
 });
 
+vi.mock('./access', () => ({ slackUserSuspended: vi.fn(async () => false) }));
 import { ClaudeRunStopped } from './executor';
 import { runAgentTurn, type AgentTurn } from './agentTurn';
 import { acceptAgentRuns, agentRuns, MAX_AGENT_RUNS_TOTAL, rememberClaudeSession, setAgentThreadStore, stopAgentRunsForRestart, type AgentThreadStore } from './agentSession';

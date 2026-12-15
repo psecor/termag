@@ -4,7 +4,9 @@
  */
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../db';
-import { distribution, median, WINDOWS, type Basis, type Distribution, type View } from './stats';
+import { calendarDay, calendarMidnight, trailingWeekKey, weeklyWindows, weekKey } from '../admin/range';
+import { calendarTimestamp, utcTimestamp } from '../admin/calendarSql';
+import { concentration, coreThreshold, distribution, median, WINDOWS, type Basis, type Concentration, type Distribution, type View } from './stats';
 import { ingesterStatus, getSettings, rowToGroup, BACKFILL_DAYS } from './ingester';
 import { ALL_REVIEWER_CLASSES, APPROVAL_AGENT_LOGINS, REVIEW_DAYS, REVIEW_PAGE, reviewTrend, reviewWindow, teamReviewTrend, topReviewers, type Reviewer, type RPr, type RReview } from './reviews';
 import { descendantKeys, teamLogins, type StoredMembership, type TeamScope } from './teams';
@@ -96,7 +98,9 @@ export interface WindowSummary {
   /** Every author, on the chosen basis: the "with and without bots" split. */
   byClass: { human: number; agent: number; automation: number };
   agentAssisted: number;
+  /** PRs per person. Kept for the API and MCP; the tab shows `concentration`, and `distribution.contributors` as its contributors column. */
   distribution: Distribution;
+  concentration: Concentration;
 }
 
 /** The repo count a view reports: a group's repos, or the distinct repos a team touched in a window. */
@@ -133,7 +137,7 @@ export async function prSummary(slug: string, view: View, basis: Basis, now = ne
     let agentAssisted = 0;
     for (const r of classes) { if (r.c in byClass) byClass[r.c as keyof typeof byClass] = Number(r.n); agentAssisted += Number(r.assisted); }
     const counts = people.map(p => Number(p.n));
-    windows.push({ days, prs: counts.reduce((s, n) => s + n, 0), opened: Number(both[0]?.opened ?? 0), merged: Number(both[0]?.merged ?? 0), byClass, agentAssisted, distribution: distribution(counts) });
+    windows.push({ days, prs: counts.reduce((s, n) => s + n, 0), opened: Number(both[0]?.opened ?? 0), merged: Number(both[0]?.merged ?? 0), byClass, agentAssisted, distribution: distribution(counts), concentration: concentration(counts) });
   }
   const since = new Date(now.getTime() - Math.max(...WINDOWS) * 86_400_000);
   return {
@@ -166,12 +170,15 @@ export async function prContributors(slug: string, view: View, basis: Basis, day
     GROUP BY 1 ORDER BY n DESC, login ASC`;
   const total = rows.reduce((s, r) => s + Number(r.n), 0);
   const users = await termagByLogin();
+  const cut = coreThreshold(rows.map(r => Number(r.n)));
   // A team view is a roster, not a leaderboard: every login on it appears, zeros included.
   const byLogin = new Map(rows.map(r => [r.login, r]));
   const all = logins ? logins.map(login => byLogin.get(login) ?? { login, n: 0, agent: 0, assisted: 0, sizes: [] as number[] }) : rows;
   const top = all.map(r => ({
     login: r.login, prs: Number(r.n), share: total ? Number(r.n) / total : 0,
     agentPrs: Number(r.agent), agentAssisted: Number(r.assisted), medianSize: median(r.sizes ?? []),
+    /** One of the fewest people with 80% of the window's PRs (stats.concentration). */
+    core: cut > 0 && Number(r.n) >= cut,
     termag: users.get(r.login) ?? null,
   }));
   return {
@@ -181,38 +188,36 @@ export async function prContributors(slug: string, view: View, basis: Basis, day
   };
 }
 
-/** Monday 00:00 UTC on or before `d`. */
-const mondayOf = (d: Date): Date => {
-  const day = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-  return new Date(day - ((new Date(day).getUTCDay() + 6) % 7) * 86_400_000);
-};
-
-export async function prTrend(slug: string, view: View, basis: Basis, weeks = 26, now = new Date(), team?: TeamRoster) {
+export async function prTrend(slug: string, view: View, basis: Basis, weeks = 26, now = new Date(), team?: TeamRoster, timeZone?: string) {
   const repos = await groupRepos(slug);
   if (!repos) return null;
   const v = viewSql(view); const col = dateCol(basis);
-  const since = new Date(now.getTime() - weeks * 7 * 86_400_000);
+  const startKey = timeZone ? trailingWeekKey(now, weeks, timeZone) : weekKey(calendarDay(new Date(now.getTime() - weeks * 7 * 86_400_000)));
+  const since = timeZone ? calendarMidnight(startKey, timeZone) : new Date(now.getTime() - weeks * 7 * 86_400_000);
+  const shape = (week: string, r?: { human: number; agent: number; automation: number; contributors: number; inview: number }) => ({
+    week, human: r?.human ?? 0, agent: r?.agent ?? 0, automation: r?.automation ?? 0, prs: r?.inview ?? 0, contributors: r?.contributors ?? 0,
+  });
   if (!team) {
-    const rows = await prisma.$queryRaw<Array<{ week: Date; human: number; agent: number; automation: number; contributors: number; inview: number }>>`
-      SELECT date_trunc('week', ${col} AT TIME ZONE 'UTC') AS week,
+    const rows = await prisma.$queryRaw<Array<{ week: string; human: number; agent: number; automation: number; contributors: number; inview: number }>>`
+      SELECT to_char(date_trunc('week', ${calendarTimestamp(col, timeZone)}), 'YYYY-MM-DD') AS week,
              COUNT(*) FILTER (WHERE "authorClass" = 'human')::int AS human,
              COUNT(*) FILTER (WHERE "authorClass" = 'agent')::int AS agent,
              COUNT(*) FILTER (WHERE "authorClass" = 'automation')::int AS automation,
              COUNT(DISTINCT CASE WHEN ${v.where} THEN ${v.person} END)::int AS contributors,
              COUNT(*) FILTER (WHERE ${v.where})::int AS inview
-      FROM github_prs WHERE ${inRepos(repos)} AND ${col} >= ${since}
+      FROM github_prs WHERE ${inRepos(repos)} AND ${col} >= ${utcTimestamp(since)} AND ${col} <= ${utcTimestamp(now)}
       GROUP BY 1 ORDER BY 1`;
+    const byWeek = new Map(rows.map(r => [r.week, r]));
     return {
       group: slug, view, basis, weeks,
-      rows: rows.map(r => ({ week: r.week.toISOString().slice(0, 10), human: Number(r.human), agent: Number(r.agent), automation: Number(r.automation), prs: Number(r.inview), contributors: Number(r.contributors) })),
+      rows: timeZone ? weeklyWindows(startKey, now, timeZone).map(w => shape(w.key, byWeek.get(w.key))) : rows.map(r => shape(r.week, r)),
     };
   }
   // A team: each week uses the roster at that week's dates, not one flat roster.
   const rows: Array<{ week: string; human: number; agent: number; automation: number; prs: number; contributors: number }> = [];
-  for (let w = mondayOf(since); w.getTime() <= now.getTime(); w = new Date(w.getTime() + 7 * 86_400_000)) {
-    const until = new Date(Math.min(w.getTime() + 7 * 86_400_000, now.getTime() + 1));
+  for (const { key, from: start, until } of weeklyWindows(startKey, now, timeZone)) {
     // The first Monday can predate `since`; clamp it so the first bucket is the requested window.
-    const from = w.getTime() < since.getTime() ? since : w;
+    const from = start < since ? since : start;
     const logins = rosterIn(team, from, until);
     const [r] = await prisma.$queryRaw<Array<{ human: number; agent: number; automation: number; contributors: number; inview: number }>>`
       SELECT COUNT(*) FILTER (WHERE "authorClass" = 'human')::int AS human,
@@ -220,8 +225,8 @@ export async function prTrend(slug: string, view: View, basis: Basis, weeks = 26
              COUNT(*) FILTER (WHERE "authorClass" = 'automation')::int AS automation,
              COUNT(DISTINCT CASE WHEN ${v.where} THEN ${v.person} END)::int AS contributors,
              COUNT(*) FILTER (WHERE ${v.where})::int AS inview
-      FROM github_prs WHERE ${inRepos(repos)} AND ${col} >= ${from} AND ${col} < ${until}${inTeam(v, logins)}`;
-    rows.push({ week: w.toISOString().slice(0, 10), human: Number(r?.human ?? 0), agent: Number(r?.agent ?? 0), automation: Number(r?.automation ?? 0), prs: Number(r?.inview ?? 0), contributors: Number(r?.contributors ?? 0) });
+      FROM github_prs WHERE ${inRepos(repos)} AND ${col} >= ${utcTimestamp(from)} AND ${col} < ${utcTimestamp(until)}${inTeam(v, logins)}`;
+    rows.push(shape(key, r));
   }
   return { group: slug, view, basis, weeks, rows };
 }
@@ -232,7 +237,8 @@ export async function prTrend(slug: string, view: View, basis: Basis, weeks = 26
  * group's repos where the approval agent has ever approved.
  */
 async function reviewData(repos: GroupScope, since: Date, creditedIn?: readonly string[]): Promise<{ prs: RPr[]; reviews: RReview[]; agentRepos: Set<string> }> {
-  const base = Prisma.sql`${inRepos(repos)} AND ("mergedAt" >= ${since} OR "id" IN (SELECT "prId" FROM github_pr_reviews WHERE "submittedAt" >= ${since}))`;
+  const cutoff = utcTimestamp(since);
+  const base = Prisma.sql`${inRepos(repos)} AND ("mergedAt" >= ${cutoff} OR "id" IN (SELECT "prId" FROM github_pr_reviews WHERE "submittedAt" >= ${cutoff}))`;
   // A team's received reviews: only PRs credited to its people. An empty roster matches nothing.
   const scope = creditedIn === undefined ? base
     : creditedIn.length ? Prisma.sql`${base} AND "creditedLogin" IN (${Prisma.join(creditedIn)})`
@@ -286,15 +292,13 @@ export async function prReviewers(slug: string, days: number, limit = 10, now = 
   };
 }
 
-/** Monday-UTC weeks, the current one partial. */
-export async function prReviewTrend(slug: string, weeks: number, now = new Date()) {
+/** Weeks starting Monday, the current one partial. */
+export async function prReviewTrend(slug: string, weeks: number, now = new Date(), timeZone?: string) {
   const repos = await groupRepos(slug);
   if (!repos) return null;
-  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const monday = today - ((new Date(today).getUTCDay() + 6) % 7) * 86_400_000;
-  const start = new Date(monday - (weeks - 1) * 7 * 86_400_000);
-  const d = await reviewData(repos, start);
-  return { group: slug, weeks, rows: reviewTrend(d.prs, d.reviews, start, now, d.agentRepos) };
+  const start = trailingWeekKey(now, weeks, timeZone);
+  const d = await reviewData(repos, calendarMidnight(start, timeZone));
+  return { group: slug, weeks, rows: reviewTrend(d.prs, d.reviews, calendarMidnight(start), now, d.agentRepos, timeZone) };
 }
 
 /** PRs credited to any of `logins` (for a window's received reviews). */
@@ -357,12 +361,12 @@ export async function prTeamReviewers(slug: string, side: 'given' | 'received', 
 }
 
 /** Weekly reviews given and received by a team, the roster resolved per week. */
-export async function prTeamReviewTrend(slug: string, team: TeamRoster, weeks: number, now = new Date()) {
+export async function prTeamReviewTrend(slug: string, team: TeamRoster, weeks: number, now = new Date(), timeZone?: string) {
   const repos = await groupRepos(slug);
   if (!repos) return null;
-  const start = new Date(mondayOf(now).getTime() - (weeks - 1) * 7 * 86_400_000);
-  const d = await reviewData(repos, start);
-  return { group: slug, team: team.key, weeks, rows: teamReviewTrend(d.prs, d.reviews, (since, until) => rosterIn(team, since, until), start, now) };
+  const start = trailingWeekKey(now, weeks, timeZone);
+  const d = await reviewData(repos, calendarMidnight(start, timeZone));
+  return { group: slug, team: team.key, weeks, rows: teamReviewTrend(d.prs, d.reviews, (since, until) => rosterIn(team, since, until), calendarMidnight(start), now, timeZone) };
 }
 
 export async function prGroups() {

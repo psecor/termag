@@ -22,10 +22,12 @@
  * by side once it is), so the next run's pulls wait, and the log renders
  * from the final row. The row is never held `running` for the uploads.
  */
+import { runTimezone } from './triggerStore';
 import { prisma } from '../../db';
 import { noteAutomationRunActivity } from '../boxActivity';
 import { onChatEvent, type ChatEventSeen } from '../chatRunner';
 import { parseRunReport } from './brief';
+import { turnEnd } from './turnOwners';
 import { noteFailedRun } from './alerts';
 import { finishRunWithEvent } from './notices';
 import { automationLimitsFor } from './limits';
@@ -37,6 +39,9 @@ import { folderOf } from './spaceFolder';
 import { noteSpaceSyncError, pushAfterRun, pushRunLog, spaceFoldersEnabledFor, syncErrorText, type SyncTarget } from './spaceSync';
 import { failureLabel } from './store';
 import { skipReasonLabel } from './admit';
+import { isRunName } from './schedule';
+import { failRoot, rootSpan } from '../tracing/spans';
+import { PROCESS_AUTOMATION_KIND } from './processKind';
 import * as tmux from '../tmux';
 
 interface PendingResult {
@@ -59,9 +64,9 @@ const pending = new Map<string, PendingResult>();
 let unsubscribe: (() => void) | null = null;
 
 /** The run this event speaks for: the relay-verified project and box, and the frame's workstream id. */
-export interface RunRef { projectId: string; instanceId: string; workstreamId: string }
+export interface RunRef { projectId: string; instanceId: string; workstreamId: string; turnId?: string | null }
 
-const pendingKey = (r: Pick<RunRef, 'projectId' | 'workstreamId'>): string => `${r.projectId}:${r.workstreamId}`;
+const pendingKey = (r: Pick<RunRef, 'projectId' | 'workstreamId' | 'turnId'>): string => `${r.projectId}:${r.workstreamId}:${r.turnId ?? ''}`;
 
 function entry(r: RunRef): PendingResult {
   const key = pendingKey(r);
@@ -128,7 +133,12 @@ export async function completeRun(ref: RunRef, exit: { lost?: boolean; exitCode?
   pending.delete(key);
   const run = await findRun(ref.workstreamId);
   if (!run) return;
-  if (run.automation.projectId !== ref.projectId || (run.instanceId && run.instanceId !== ref.instanceId)) {
+  const owner = ref.turnId ? (await prisma.automationRun.findFirst({ where: { turnId: ref.turnId }, select: { id: true } }))?.id : null;
+  if (turnEnd(owner, run.id) === 'leave') {
+    console.log(`[AUTOMATION] ${run.automation.project.name}: a turn-end for run ${owner} on workstream ${ref.workstreamId}, which run ${run.id} has now; left alone`);
+    return;
+  }
+  if ((run.executionProjectId ?? run.automation.projectId) !== ref.projectId || (run.instanceId && run.instanceId !== ref.instanceId)) {
     console.warn(`[AUTOMATION] ${run.automation.project.name}: ignored a turn-end for run ${run.id} from project ${ref.projectId} on box ${ref.instanceId}`);
     return;
   }
@@ -173,13 +183,14 @@ type RunRow = NonNullable<Awaited<ReturnType<typeof findRun>>>;
 /** The run's transfer target, if its automation is in a space and its box and owner are known. */
 async function syncTargetFor(run: RunRow): Promise<SyncTarget | null> {
   const a = run.automation;
-  if (!a.spaceName || !a.project.instanceId) return null;
-  const box = await prisma.instance.findUnique({ where: { id: a.project.instanceId }, select: { id: true, hostHome: true, hostUnixUser: true } });
+  const instanceId = run.instanceId ?? a.project.instanceId;
+  if (!a.spaceName || !instanceId) return null;
+  const box = await prisma.instance.findUnique({ where: { id: instanceId }, select: { id: true, hostHome: true, hostUnixUser: true } });
   const owner = await prisma.user.findUnique({ where: { id: a.userId }, select: { unixUsername: true } });
   if (!box || !owner) return null;
   return {
     runId: run.id, userId: a.userId, projectId: a.projectId, projectName: a.project.name, spaceName: a.spaceName, folder: folderOf(a),
-    host: { userId: a.userId, instanceId: box.id }, box: { id: box.id, hostHome: box.hostHome, hostUnixUser: box.hostUnixUser ?? owner.unixUsername },
+    host: { userId: a.userId, instanceId: box.id }, remoteCheckout: !!run.executionProjectId, box: { id: box.id, hostHome: box.hostHome, hostUnixUser: box.hostUnixUser ?? owner.unixUsername },
     memoryDir: memoryDir(box.hostHome ?? `/home/${owner.unixUsername}`, a.projectId),
   };
 }
@@ -216,9 +227,13 @@ async function queueNotesPush(run: RunRow, opts: { delayMs: number; gate?: Promi
 async function branchSummaryOf(run: RunRow): Promise<BranchSummary> {
   const kept = { commitsAhead: run.commitsAhead, pushed: run.pushed, dirty: run.dirty };
   const a = run.automation;
-  if (kept.commitsAhead !== null || kept.pushed !== null || kept.dirty !== null || !a.project.instanceId || !run.workstream) return kept;
-  const cwd = tmux.projectDirFor({ name: a.project.name, user: { unixUsername: a.project.user.unixUsername }, instance: { hostHome: a.project.instance?.hostHome ?? null } }, run.workstream.name);
-  return summarizeBranch({ userId: a.userId, instanceId: a.project.instanceId }, cwd);
+  if (kept.commitsAhead !== null || kept.pushed !== null || kept.dirty !== null || !run.workstream) return kept;
+  const target = run.executionProjectId
+    ? await prisma.project.findFirst({ where: { id: run.executionProjectId, userId: a.userId, instanceId: run.instanceId }, select: { name: true, instanceId: true, instance: { select: { hostHome: true } } } })
+    : a.project;
+  if (!target?.instanceId) return kept;
+  const cwd = tmux.projectDirFor({ name: target.name, user: { unixUsername: a.project.user.unixUsername }, instance: { hostHome: target.instance?.hostHome ?? null } }, run.workstream.name);
+  return summarizeBranch({ userId: a.userId, instanceId: target.instanceId }, cwd);
 }
 
 /** The run log for a row as it is (or is about to be written). */
@@ -229,7 +244,7 @@ async function runLogText(run: RunRow): Promise<string> {
   const failedOrSkipped = run.state === 'failed' || run.state === 'skipped';
   const summarized = run.commitsAhead !== null || run.pushed !== null || run.dirty !== null;
   return renderRunLog({
-    automationName: run.automation.project.name, logName: runLogName(run), occurrenceLabel: occurrenceLabel(run.scheduledFor, run.automation.timezone),
+    automationName: run.automation.project.name, logName: runLogName(run), occurrenceLabel: occurrenceLabel(run.scheduledFor, await runTimezone(run.automationId, run, run.automation.timezone)),
     trigger: run.trigger, provider: agent?.provider ?? null, model: agent?.model ?? null, state: run.state,
     reasonLabel: failedOrSkipped && run.reason ? (run.state === 'skipped' ? skipReasonLabel(run.reason) : failureLabel(run.reason)) : null,
     summary: run.summary, workstream: run.workstream?.name ?? null, branch: run.branch, prUrl: run.prUrl,
@@ -362,8 +377,11 @@ async function finishRow(run: RunRow, p: PendingResult | undefined, fields: Retu
   await noteAutomationRunActivity(run.instanceId, finishedAt);
   const a = run.automation;
   const failed = fields.state === 'failed';
-  if (failed) {
-    const user = await prisma.user.findUnique({ where: { id: a.userId }, select: { id: true, unixUsername: true, googleEmail: true, displayName: true, defaultAgentProvider: true } });
+  // A process's steps fail through the engine's retries and incidents, never by pausing its hidden automation.
+  if (a.kind === PROCESS_AUTOMATION_KIND) {
+    // Nothing to count.
+  } else if (failed) {
+    const user = await prisma.user.findUnique({ where: { id: a.userId }, select: { id: true, unixUsername: true, googleEmail: true, displayName: true, defaultAgentProvider: true, earlyAccess: true, earlyAccessOff: true } });
     const box = a.project.instanceId ? await prisma.instance.findUnique({ where: { id: a.project.instanceId }, select: { id: true, name: true, kind: true } }) : null;
     const limits = user ? await automationLimitsFor(user, box) : null;
     await noteFailedRun(a.id, a.consecutiveFailures, limits?.pauseAfterFailures ?? Infinity, { id: run.id, reason: fields.reason });
@@ -387,17 +405,14 @@ async function finishRow(run: RunRow, p: PendingResult | undefined, fields: Retu
 export async function reportRun(runId: string, p?: PendingResult | undefined): Promise<void> {
   const run = await prisma.automationRun.findUnique({
     where: { id: runId },
-    include: { automation: { include: { project: { select: { name: true, instanceId: true, slackChannelId: true, repoUrl: true, instance: { select: { hostHome: true } }, user: { select: { unixUsername: true } } } } } }, workstream: { select: { name: true } } },
+    include: { ...RUN_INCLUDE, automation: { include: { project: { select: { ...RUN_INCLUDE.automation.include.project.select, repoUrl: true } } } } },
   });
   if (!run || run.state === 'running' || run.state === 'pending' || run.reportedAt) return;
   const a = run.automation;
   // The branch is summarized once, when the run's own end is reported: a
   // later follow-up turn would otherwise rewrite Changes with its own tree.
-  let changes = { commitsAhead: run.commitsAhead, pushed: run.pushed, dirty: run.dirty };
-  const summarized = run.commitsAhead !== null || run.pushed !== null || run.dirty !== null;
-  if (!summarized && a.project.instanceId && run.workstream) {
-    const cwd = tmux.projectDirFor({ name: a.project.name, user: { unixUsername: a.project.user.unixUsername }, instance: { hostHome: a.project.instance?.hostHome ?? null } }, run.workstream.name);
-    changes = await summarizeBranch({ userId: a.userId, instanceId: a.project.instanceId }, cwd);
+  const changes = await branchSummaryOf(run);
+  if (run.commitsAhead === null && run.pushed === null && run.dirty === null && run.workstream) {
     await prisma.automationRun.update({ where: { id: run.id }, data: changes }).catch(() => {});
   }
   // The run's end is reported once, whether or not there is anywhere to post
@@ -408,17 +423,38 @@ export async function reportRun(runId: string, p?: PendingResult | undefined): P
   if (claimed.count === 0) return;
   if (!a.notifySlack || !a.project.slackChannelId) return;
   const posted = await postRunReport(a.project.slackChannelId, {
-    projectId: a.projectId, projectName: a.project.name, repoUrl: a.project.repoUrl,
+    projectId: a.projectId, runProjectId: run.executionProjectId ?? undefined, projectName: a.project.name, repoUrl: a.project.repoUrl,
     run: { state: run.state, reason: run.reason, summary: run.summary, prUrl: run.prUrl, scheduledFor: run.scheduledFor, costUsd: run.costUsd ?? p?.costUsd ?? null, workstream: run.workstream?.name ?? null },
-    occurrenceLabel: occurrenceLabel(run.scheduledFor, a.timezone), changes, base: null,
+    occurrenceLabel: occurrenceLabel(run.scheduledFor, await runTimezone(a.id, run, a.timezone)), changes, base: null,
   });
   if (!posted) await prisma.automationRun.update({ where: { id: run.id }, data: { reportedAt: null } }).catch(() => {});
+}
+
+/**
+ * The run's brief has begun its turn: its session id goes on the row at the turn's `init`, once, for a run still
+ * live on its own project's box. From here the workstream is the run's for good (a launch the box refused would
+ * have discarded it, runner.ts), so chatGate may hold a person's message for it. The first turn on a
+ * live run's workstream is the brief's: a person's message is refused or held until this is written. Only a run's
+ * workstream (its name) is written for, so other chats' turns cost nothing.
+ */
+export async function noteRunTurnBegan(seen: Pick<ChatEventSeen, 'projectId' | 'instanceId' | 'workstream' | 'workstreamId'> & { turnId?: string | null }, sessionId: string): Promise<void> {
+  if (!isRunName(seen.workstream)) return;
+  const where = { workstreamId: seen.workstreamId, state: 'running', chatSessionId: null, instanceId: seen.instanceId, OR: [{ executionProjectId: seen.projectId }, { executionProjectId: null, automation: { projectId: seen.projectId } }] };
+  // With whose turn this is, for its end (completeRun, turnOwners.ts).
+  await prisma.automationRun.updateMany({ where, data: { chatSessionId: sessionId, ...(seen.turnId ? { turnId: seen.turnId } : {}) } });
 }
 
 /** Subscribe to the chat relay. Every process does this: completion is event-driven, not leader work. */
 export function startAutomationCompletion(): void {
   if (unsubscribe) return;
   unsubscribe = onChatEvent(seen => {
+    const init = seen.event as { type?: unknown; subtype?: unknown; session_id?: unknown } | null;
+    // Only a run's workstream gets the span: other chats' turns open no trace (Bugbot, #2296).
+    if (init?.type === 'system' && init.subtype === 'init' && typeof init.session_id === 'string' && isRunName(seen.workstream)) {
+      // Outside any request: its own root span, as every listener's work is (gotcha o11y-server-tracing; Devin, #2296).
+      void rootSpan('termag.automation.run_turn_began', { 'termag.project_id': seen.projectId }, () => noteRunTurnBegan(seen, init.session_id as string))
+        .catch(err => { failRoot(err); console.warn('[AUTOMATION] could not note a run turn began:', (err as Error).message); });
+    }
     if (!noteEvent(seen)) return;
     const ev = seen.event as { exitCode?: number | null; signal?: string | null; lost?: boolean };
     completeRun(seen, { exitCode: ev.exitCode ?? null, signal: ev.signal ?? null, lost: ev.lost === true })
@@ -433,6 +469,9 @@ export function stopAutomationCompletion(): void {
 }
 
 /** Tests. */
-export function pendingResultFor(projectId: string, workstreamId: string): PendingResult | undefined {
-  return pending.get(pendingKey({ projectId, workstreamId }));
+export function pendingResultFor(projectId: string, workstreamId: string, turnId?: string): PendingResult | undefined {
+  if (turnId !== undefined) return pending.get(pendingKey({ projectId, workstreamId, turnId }));
+  const prefix = `${projectId}:${workstreamId}:`;
+  for (const [k, v] of pending) if (k.startsWith(prefix)) return v;
+  return undefined;
 }

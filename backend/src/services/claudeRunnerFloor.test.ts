@@ -6,7 +6,7 @@ vi.mock('../db', () => ({
   prisma: { hostSoftware: { findMany: vi.fn(async () => [{ hostKey: 'box-v3', version: '2.1.290', ok: true }, { hostKey: 'box-v2', version: '2.1.290', ok: true }]) } },
 }));
 // boolVariation is there only to show it is never called: no on/off flag is read.
-vi.mock('./featureFlags', () => ({ boolVariation: vi.fn(async () => true), jsonVariation: vi.fn() }));
+vi.mock('./featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('./featureFlags')>()), boolVariation: vi.fn(async () => true), jsonVariation: vi.fn() }));
 vi.mock('./toolUpdate/runs', () => ({ requestFloorRun: vi.fn() }));
 
 const ada = { id: 'u1', unixUsername: 'ada' } as never;

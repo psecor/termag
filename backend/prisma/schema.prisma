@@ -26,6 +26,13 @@ model User {
   // src/theme/schema.ts. A fresh row holds {} = all defaults.
   theme                Json      @default("{}")
   slackUserId          String?   @unique
+  /// Their Slack profile photo: the image URL Slack's users.info
+  /// gave, served to browsers through the orchestrator's photo route, never linked to
+  /// directly. NULL: no custom photo, no Slack match, or not looked up yet.
+  slackPhotoUrl        String?
+  /// When the photo was last looked up, found or not, so it is looked up again about
+  /// weekly and a miss isn't asked for on every page. NULL: never looked up.
+  slackPhotoAt         DateTime?
   discordUserId        String?   @unique
   createdAt            DateTime  @default(now())
   // Admin authorization. "member" | "admin". Seeded at startup from the
@@ -34,9 +41,22 @@ model User {
   role                 String    @default("member")
   adminSource          String?
   userSegmentDaily     UserSegmentDaily[]
+  selfhostTurnGrants SelfhostTurnGrant[]
   // Bumped by requireAuth at most once per 5 minutes; the admin directory's
   // "last seen" column. Null for users who have not signed in since it landed.
   lastSeenAt           DateTime?
+  // Set by services/suspension.ts: every sign-in, session and token of a suspended user is
+  // refused (services/ownerAccess.ts) and nothing they own is deleted. Cleared by lifting it.
+  // NULL: not suspended.
+  suspendedAt          DateTime?
+  suspendedReason      String?
+  // Who set the suspension: the admin's email, or 'okta-scim' (routes/scim.ts). SCIM lifts only its own. NULL: not suspended, or set before this was recorded.
+  suspendedBy          String?
+  // Set while a purge (services/suspension.ts purgeUser) of this suspended user runs, so a lift refuses meanwhile. A claim older than the purge's stale limit no longer counts. NULL: no purge running.
+  purgeStartedAt       DateTime?
+  // The latest request whose x-amzn-oidc-data the ALB verified as this person (routes/auth.ts, albSessionBridge),
+  // written at most once per 5 minutes. The admin Users list shows it as Last Okta sign-in. NULL: none seen.
+  lastOktaSignInAt     DateTime?
   // First-run setup wizard finished or skipped; offered while NULL and the user has no projects.
   onboardedAt          DateTime?
   // Where later visits open: "simple" (termag) or "full" (Lab), under
@@ -44,13 +64,27 @@ model User {
   // NULL: not chosen, and each browser keeps its own.
   uiMode               String?
   // When this person answered Lab's toast recommending termag's chat, by
-  // taking it or dismissing it, under chat-ui-nudge-enabled
-  // ; it isn't shown again. NULL: not answered.
+  // taking it or dismissing it (
   chatNudgeDismissedAt DateTime?
   // Where this person's New sessions run when they don't pick a box, under
   // box-placement-enabled: reuse-first (one of their
   // boxes) or fresh-first (New box). NULL: the org default, box-placement-policy.
   boxPlacement         String?
+  // What Enter does in the simple UI's chat composer while the agent works:
+  // steer (send now) or queue
+  // (hold it until the turn ends, or until Enter on an empty composer). NULL: steer.
+  chatSendMode         String?
+  // Primary Qwen sampling temperature. NULL uses the demo voice default.
+  demoVoiceTemperature Float?
+  demoVoiceTemperatureRevision Int @default(0)
+  // Whether this person's long Claude chats are compacted once idle, before
+  // the prompt cache goes cold, under chat-idle-compaction-enabled.
+  // NULL: not chosen, chat-idle-compaction-default.
+  idleCompaction       Boolean?
+  // Whether a page load at termag's bare address (the Okta tile, a bookmark,
+  // the installed app) opens Lab rather than the chat, under
+  // start-in-lab-enabled. NULL: the chat.
+  startInLab           Boolean?
   /// The IANA zone this person's termag clients last reported, so working
   /// time (work_time_entries) is banked by their local day, not the
   /// orchestrator's. NULL until a client reports one: the orchestrator's own.
@@ -59,10 +93,14 @@ model User {
   projects             Project[]
   /// What the person calls their projects: each a name and its repositories.
   userProjects         UserProject[]
+  /// The projects they're a member of, their own included (T9 team projects; services/projectMembers.ts).
+  projectMemberships   UserProjectMember[]
   /// The images their projects' icons can be: read from their repositories, or uploaded.
   projectIcons         ProjectIcon[]
   agentTokens          AgentToken[]
   sharedWithMe         ProjectShare[]        @relation("sharedWithMe")
+  chatMemberships      ChatMember[]          @relation("chatMemberships")
+  chatInvitesSent      ChatMember[]          @relation("chatInvitesSent")
   /// The sessions pinned in their chat sidebar, on every client.
   sessionPins          SessionPin[]
   previewAudiencesOwned PreviewAudience[]    @relation("previewAudiencesOwned")
@@ -79,6 +117,7 @@ model User {
   warpSamples          WarpSample[]
   tokenUsage           TokenUsageDay[]
   tokenUsageModels     TokenUsageModelDay[]
+  tokenUsageHours      TokenUsageHour[]
   instances            Instance[]
   credentials          UserCredential[]
   mcpConnectors        McpConnector[]
@@ -87,13 +126,20 @@ model User {
   cliSessions          CliSession[]
   claudeRunnerSessions ClaudeRunnerSession[]
   claudeSessionEvents  ClaudeSessionEvent[]
+  agentAttempts        AgentAttempt[]
   agentThreads         AgentThread[]
   agentMessages        AgentMessage[]
   prDeferrals          PrDeferral[]
   workstreamPrs        WorkstreamPr[]
+  prFollows            PrFollow[]
+  sessionMessages      SessionMessage[]
+  seatSpendDays        SeatSpendDay[]
+  seatSpendSamples     SeatSpendSample[]
   prReviewGroups       PrReviewGroup[]
   prReviewRounds       PrReviewRound[]
   prGroupSuggestionDismissals PrGroupSuggestionDismissal[]
+  /// The composer tips they've seen, snoozed or dismissed.
+  tipStates                   TipState[]
   agentSpawns          AgentSpawn[]
   /// The session orphaned spawns go to when no ancestor is alive: { projectId, workstream }.
   spawnOrphanHome      Json?
@@ -114,6 +160,13 @@ model User {
   // Simple UI: notify (push, or the open tab) when a chat this user can see
   // finishes its turn. Off until they opt in.
   chatTurnNotify       Boolean               @default(false)
+  /// Settings > Notifications, "Someone comments on your pages":
+  /// the bell's inbox counts their comment notifications, a browser notification copies one
+  /// (push, or the open tab), a Slack DM copies one. All three off: none is written.
+  /// Read only under comment-notifications-enabled.
+  commentNotifyInbox   Boolean               @default(true)
+  commentNotifyBrowser Boolean               @default(true)
+  commentNotifySlack   Boolean               @default(false)
   // Settings > Telemetry: send this person's chat session titles to termag's
   // telemetry as the session.titled product event (docs/agents/observability.md).
   // On until they turn it off.
@@ -122,6 +175,13 @@ model User {
   // of this person's boxes on its own (services/boxIdleNotices.ts). On until
   // they turn it off, here or with the DM's "Stop these messages".
   boxIdleNotify        Boolean               @default(true)
+  /// Try early: the opt-in flags this person switched on for
+  /// themselves, and the ones they switched off though the team's rollout gives
+  /// them, by flag key. Their flag user context carries both, as
+  /// `earlyAccess` and `earlyAccessOff`, filtered to the flags marked optIn in
+  /// src/flags.ts. Written only under try-early-enabled; empty until then.
+  earlyAccess          String[]              @default([])
+  earlyAccessOff       String[]              @default([])
   /// Their My files: one space,
   /// made the first time it's needed, or one they chose. Null until then, and
   /// set null with the space. Not @unique: a unique index on an existing table
@@ -134,6 +194,12 @@ model User {
   /// those grants and keeps the files. On until they turn it off.
   myFilesOnBoxes       Boolean               @default(true)
   pushSubscriptions    PushSubscription[]
+  /// Their inbox.
+  notifications        Notification[]
+  /// Their Macs that copy Mac-only desktop threads to termag.
+  desktopDevices       DesktopDevice[]
+  desktopThreads       DesktopThread[]
+  desktopThreadReplies DesktopThreadReply[]
 
   @@index([myFilesSpaceId])
   @@map("users")
@@ -315,6 +381,8 @@ model ClaudeRunnerSession {
   outputTokens      BigInt?
   cacheReadTokens   BigInt?
   cacheCreateTokens BigInt?
+  /// The 1-hour-TTL part of cacheCreateTokens, when the run's usage post says; null: all 5-minute.
+  cacheCreate1hTokens BigInt?
   usageCalls        Int?
   model             String?
   usageAt           DateTime?
@@ -387,6 +455,9 @@ model AgentToken {
   createdAt   DateTime  @default(now())
   lastUsedAt  DateTime?
   revokedAt   DateTime?
+  // True when suspending the owner (services/suspension.ts) set revokedAt, so lifting the
+  // suspension can bring a box's own token back: a stopped box keeps the token on its disk.
+  revokedBySuspension Boolean @default(false)
   // What the token may do. "agent" (default, every pre-existing row) may open
   // /ws/agent and call the agent-facing REST routes. "admin" is minted from the
   // admin UI, accepted by requireAdmin while its owner still has role=admin,
@@ -413,6 +484,8 @@ model AgentToken {
 }
 
 model Project {
+  /// Home project for a managed automation checkout. Shares are read from this project.
+  automationHomeProjectId String?
   id             String   @id @default(cuid())
   name           String
   description    String?
@@ -523,6 +596,8 @@ model Project {
   browserTabs    BrowserTab[]
   shares         ProjectShare[]
   invites        ProjectInvite[]
+  chatMembers    ChatMember[]
+  chatPeopleMessages ChatPeopleMessage[]
   previewAudiences PreviewAudience[]
   previewLinkConfirmations PreviewLinkConfirmation[]
   previewLinkRequests PreviewLinkRequest[]
@@ -532,6 +607,7 @@ model Project {
   contextSamples ContextSample[]
   tokenUsage     TokenUsageDay[]
   tokenUsageModels TokenUsageModelDay[]
+  tokenUsageHours TokenUsageHour[]
   agentThreads   AgentThread[]
   chatActiveTargets ChatActiveTarget[]
 
@@ -557,6 +633,27 @@ model Project {
 // are resolved server-side from cwdHint/sourceKey against projectDir(); null =
 // unattributed, kept so user totals stay right. Uniqueness is on the RAW bucket
 // (not the resolved project) so rows can be re-resolved later.
+/// One composer tip for one person: when it first showed them, and whether they snoozed it
+/// (until a time) or dismissed it (for good). Read and written only under chat-composer-tips-enabled. No row: never
+/// shown, never answered.
+model TipState {
+  userId  String
+  user    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The tip's id in the browser's registry (frontend/src/chat/tips/registry.ts), e.g. idle-compaction.
+  tipId   String
+  /// When it first showed this person, on any device: at most one new tip a day.
+  shownAt DateTime?
+  /// snooze | dismiss; null while it's only been shown, or after an undo.
+  kind    String?
+  /// A snooze's end. Null for a dismiss, which is for good.
+  until   DateTime?
+  /// The last write.
+  at      DateTime  @default(now()) @updatedAt
+
+  @@id([userId, tipId])
+  @@map("tip_states")
+}
+
 model TokenUsageDay {
   id          String   @id @default(cuid())
   userId      String
@@ -573,10 +670,17 @@ model TokenUsageDay {
   output      BigInt   @default(0)
   cacheRead   BigInt   @default(0)
   cacheCreate BigInt   @default(0)
+  /// The 1-hour-TTL part of cacheCreate (a subset of it), from a usage-scan-v2 agent; 0 for older agents and other harnesses.
+  cacheCreate1h BigInt @default(0)
   reasoning   BigInt   @default(0) // pi only; tagged separately, folded into output at reporting
   calls       Int      @default(0)
   estimated   Boolean  @default(false) // poller rows (context-% × window guess), not real counts
   agentSchema Int      @default(1) // 1 = schema-1 agent (unattributable), 2 = per-directory buckets
+  /// The agent's SCANNER_VERSION (agent/usage-scanner.js) that wrote the row; existing rows are 1 (fix 4).
+  scannerVersion Int   @default(1)
+  /// Claude buckets: a hash of the session files with a line timestamped this day, as the scan that wrote the row saw them (fileSets). Null: no proof.
+  filesHash   String?
+  filesCount  Int?
   scannedAt   DateTime
   updatedAt   DateTime @updatedAt
 
@@ -609,14 +713,174 @@ model TokenUsageModelDay {
   output      BigInt   @default(0)
   cacheRead   BigInt   @default(0)
   cacheCreate BigInt   @default(0)
+  /// The 1-hour-TTL part of cacheCreate, as on token_usage_days.
+  cacheCreate1h BigInt @default(0)
   reasoning   BigInt   @default(0)
   calls       Int      @default(0)
+  /// As on token_usage_days: the scanner version that wrote the row.
+  scannerVersion Int   @default(1)
   scannedAt   DateTime
   updatedAt   DateTime @updatedAt
 
   @@unique([userId, hostKey, provider, date, sourceKey, backend, model])
   @@index([date])
+  @@index([userId, date])
   @@map("token_usage_model_days")
+}
+
+// The same scanned tokens as token_usage_model_days, by UTC hour, for the last
+// 72 hours only: "today" in the
+// viewer's time zone sums the hours since their midnight. Written by the sampler
+// from an agent whose scan reports `hoursSince`; each scan replaces the host's
+// rows from that hour on and deletes the older ones. A host whose agent reports
+// no hours has none (its today falls back to its day rows).
+model TokenUsageHour {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hostKey     String
+  provider    String
+  /// The UTC hour's start; the scanner's `YYYY-MM-DDTHH` key.
+  hour        DateTime
+  sourceKey   String
+  model       String
+  backend     String   @default("")
+  projectId   String?
+  project     Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  workstream  String?
+  input       BigInt   @default(0)
+  output      BigInt   @default(0)
+  cacheRead   BigInt   @default(0)
+  cacheCreate BigInt   @default(0)
+  cacheCreate1h BigInt @default(0)
+  reasoning   BigInt   @default(0)
+  calls       Int      @default(0)
+  scannedAt   DateTime
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, hostKey, provider, hour, sourceKey, backend, model])
+  @@index([userId, hour])
+  @@map("token_usage_hours")
+}
+
+/// One agent attempt: a span of one session's turns on one engine session, model and
+/// effort. A change of model or effort, or a new engine session, starts the next attempt. Insert-only: nothing
+/// updates or deletes a row but its owner's deletion (cascade). projectId and workstreamId are ids, not foreign keys,
+/// so the record outlives the checkout and the session it ran in.
+model AgentAttempt {
+  id            String              @id @default(cuid())
+  /// Who ran it: the session's owner.
+  userId        String
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId     String?
+  workstreamId  String?
+  /// The checkout's repo when it started (owner/name, lowercase); null outside a git checkout.
+  repo          String?
+  /// How the run started: chat | ask | automation | review | spawn.
+  kind          String
+  /// What it was asked to do, when that was known at its start: feature | fix | refactor | perf | docs | test | chore |
+  /// review | other (services/runLedger/taskType.ts). Null when it wasn't; its PR's outcome row says it then.
+  taskType      String?
+  /// The engine: claude | codex | pi | cursor | devin.
+  provider      String
+  /// The model its turns reported, as the engine names it; '' when none said.
+  model         String
+  /// The effort its turns ran at (low | medium | high | xhigh | max); '' is the model's own.
+  effort        String
+  /// The engine's session id; null for one that has none.
+  sessionId     String?
+  startedAt     DateTime
+  createdAt     DateTime            @default(now())
+  turns         AgentAttemptTurn[]
+  prs           AgentAttemptPr[]
+
+  @@index([userId, startedAt])
+  @@index([workstreamId, startedAt])
+  @@index([startedAt])
+  @@map("agent_attempts")
+}
+
+/// One turn of an attempt, as its turn end reported it. Insert-only, one per (attempt, turn): a turn end heard twice
+/// writes nothing. Tokens are the main thread's (the engine's results); costUsd is the whole turn's, its subagents
+/// included. The four split costs are the main thread's share (mainCostUsd) priced by token class
+/// (services/modelPricing.ts weights), so they add up to it; subagentUsd is the rest. Null when the engine said
+/// no cost, or it couldn't be split.
+model AgentAttemptTurn {
+  id               String       @id @default(cuid())
+  attemptId        String
+  attempt          AgentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  turnId           String
+  /// When the turn ended.
+  at               DateTime
+  durationMs       Int?
+  isError          Boolean      @default(false)
+  inputTokens      BigInt       @default(0)
+  cacheWriteTokens BigInt       @default(0)
+  cacheReadTokens  BigInt       @default(0)
+  outputTokens     BigInt       @default(0)
+  costUsd          Float?
+  inputUsd         Float?
+  cacheWriteUsd    Float?
+  cacheReadUsd     Float?
+  outputUsd        Float?
+  subagentUsd      Float?
+
+  @@unique([attemptId, turnId])
+  @@index([at])
+  @@map("agent_attempt_turns")
+}
+
+/// A pull request an attempt produced. Insert-only, one per (attempt, PR). source: session (the session's own PR,
+/// workstream_prs created or branch), ask (agent_thread_prs) or marker (the PR body's termag marker named it).
+model AgentAttemptPr {
+  id        String       @id @default(cuid())
+  attemptId String
+  attempt   AgentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  /// owner/name, lowercase.
+  repo      String
+  number    Int
+  source    String
+  linkedAt  DateTime     @default(now())
+
+  @@unique([attemptId, repo, number])
+  @@index([repo, number])
+  @@map("agent_attempt_prs")
+}
+
+/// A Claude Enterprise seat's spend as its owner's box last read it on one UTC
+/// day: the plan-usage notice the chat relay sees
+/// (services/seatReadings.ts), at most one write per person per 10 minutes, so a
+/// day's row is that day's last reading. Gives the spend pace its history and
+/// keeps the latest reading across restarts.
+model SeatSpendDay {
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// UTC day, YYYY-MM-DD.
+  date         String
+  usedUsd      Float
+  limitUsd     Float
+  limitReached Boolean  @default(false)
+  currency     String   @default("USD")
+  readAt       DateTime
+
+  @@id([userId, date])
+  @@map("seat_spend_days")
+}
+
+/// Each reading of a person's Claude Enterprise seat (services/seatReadings.ts): the account's own
+/// month-to-date spend from Anthropic, at most one per person per 5 minutes, kept 70 days. The spend pace's line and
+/// rate, and its latest reading across restarts. Replaces seat_spend_days (one row a day), which is no longer written.
+model SeatSpendSample {
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt       DateTime
+  usedUsd      Float
+  limitUsd     Float
+  limitReached Boolean  @default(false)
+  currency     String   @default("USD")
+
+  @@id([userId, readAt])
+  @@map("seat_spend_samples")
 }
 
 model ContextSample {
@@ -658,6 +922,10 @@ model Workstream {
   /// app) or `claude` (Claude's title at a turn end). Claude's titles never
   /// replace a person's. Null before the first title.
   sessionTitleSource String?
+  iconChoice     String?
+  iconEmoji      String?
+  iconId         String?
+  icon           ProjectIcon? @relation(fields: [iconId], references: [id], onDelete: SetNull)
   /// The space this chat belongs to, fixed when it starts:
   /// the space New session started it in, else its box's first
   /// granted space when the server first lists it or sends it a message
@@ -687,11 +955,55 @@ model Workstream {
   /// its box and its asks carry on, and one that is working shows anyway. Null:
   /// listed as usual.
   explorerArchivedAt DateTime?
+  /// Why this session's chat is kept read only whatever its project's trust
+  /// (services/chatTrust.ts sessionChatTrust), from New session's Read only on
+  /// a worktree session: `picked`, which
+  /// trusting from inside the session clears, or `fetched`, a tree of freshly
+  /// fetched code the box never records as the project's own, read only for
+  /// good. Null follows the project. Only ever lowers a turn's mode.
+  chatReadOnly   String?
+  /// This session's "Act as an orchestrator", picked on New session for a
+  /// worktree session; null follows its project's (Project.chatOrchestrator).
+  chatOrchestrator Boolean?
+  /// When the owner picked No prompts for this review chat (review-chat-approvals-enabled
+  /// "No prompts"): its turns on the pull request's checkout run without asking, only while the PR's author has write
+  /// access to its repository and the PR is not from a fork, which the server checks at the choice and on every send.
+  /// Null: the review tier, which asks the person before it runs something.
+  chatReviewBypassAt DateTime?
+  /// The pull request that choice was made for, `owner/name#number` lowercased: No prompts holds only while the session
+  /// reviews that PR, so a link that later names another one never inherits it.
+  chatReviewBypassPr String?
+  /// When the session was made, despite its name: nothing moves it on activity, and the Created order, GET
+  /// /api/sessions, the briefing's stale check and the CLI read it as that. Activity is lastActivityAt.
   lastActiveAt   DateTime       @default(now())
+  /// When the session last had real activity (services/sessionActivity.ts): a turn starting, running or
+  /// ending, or a message sent to it; at most a minute behind, never moved by a park or a stop from idle or waiting.
+  /// Null before its first activity since this shipped; readers fall back to lastActiveAt.
+  lastActivityAt DateTime?
+  /// What this session's chat turns have cost, in US dollars: each turn's own cost
+  /// (the chat runner's turn-end costUsd, what the Claude session's running total grew by), added at its turn end.
+  /// An ask's is its chat workstream's. Null before its first counted turn, and for turns from before this.
+  /// Engine-reported dollars only: a turn the engine priced nothing for is the estimate column's, never this one's.
+  costUsd        Float?
+  /// What this session's engine-unpriced chat turns are estimated to have cost, in US dollars: each such turn's
+  /// tokens (the turn-end record's, its main thread's) at its serving model's list price (services/chatTurnCost.ts
+  /// turnEstimateOf). A Fireworks Auto turn's transcript names the model that served it bare. Kept beside costUsd,
+  /// never mixed into it: every reader labels it estimated. Same once-guard (costTurnAt) and null-before-first as
+  /// costUsd.
+  costEstimatedUsd Float?
+  /// The last counted turn's end (its turn-end `at`), so a turn-end heard twice is counted once.
+  costTurnAt     DateTime?
+  /// When its owner kept this agent as a session of its own (an ask's chat or a spawned session; "Keep as a
+  /// session"): the sidebar lists it again, as any session, rather than in its
+  /// parent's agents. Null for any other session, and for an agent that wasn't kept.
+  keptAsSessionAt DateTime?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
   workflows      Workflow[]
   prs            WorkstreamPr[]
+  prFollows      PrFollow[]
+  /// Messages the owner's other sessions sent into this one with `termag send`.
+  sessionMessages SessionMessage[]
   /// The automation run this workstream is; null for every other workstream.
   automationRun  AutomationRun?
   /// The ask thread whose chat this workstream is.
@@ -703,11 +1015,24 @@ model Workstream {
   chatTranscripts ChatTranscript[]
   chatResumes     ChatResume[]
   chatHeldMessages ChatHeldMessage[]
+  selfhostTurnGrants SelfhostTurnGrant[]
+  chatMembers     ChatMember[]
+  chatPeopleMessages ChatPeopleMessage[]
   chatNotices     ChatNotice[]
+  /// The agent process session keys (termag:sessionKey) that run their steps in this session.
+  agentProcessSessions AgentProcessSession[]
+  /// The session this one continues (Hand off with Restart),
+  /// in the same project: it has no worktree or pane of its own and runs in that session's checkout
+  /// (services/threadChat.ts checkoutWorkstreamOf), and the simple UI nests it under that one. Null for every other
+  /// session. Set when the handoff makes it; a source that is deleted leaves it null.
+  handoffFromWorkstreamId String?
+  handoffFrom    Workstream?    @relation("HandoffFrom", fields: [handoffFromWorkstreamId], references: [id], onDelete: SetNull)
+  handoffTo      Workstream[]   @relation("HandoffFrom")
 
   @@unique([projectId, name])
   @@index([projectId])
   @@index([spaceId])
+  @@index([handoffFromWorkstreamId])
   @@map("workstreams")
 }
 
@@ -763,18 +1088,78 @@ model UserProject {
   /// repository's detected icon else its letter; "letter" is the letter tiles
   /// whatever was detected; "image" is `iconId`'s image (automatic once that's gone).
   iconChoice        String?
+  iconEmoji         String?
   /// The image it shows when `iconChoice` is "image": a detected one or an upload.
   iconId            String?
   icon              ProjectIcon?      @relation(fields: [iconId], references: [id], onDelete: SetNull)
   archivedAt        DateTime?
+  /// When it became a team project (T9). Null: personal. `userId` stays its
+  /// creator either way; who may use it is `members` (services/projectMembers.ts).
+  teamAt            DateTime?
   createdAt         DateTime          @default(now())
   updatedAt         DateTime          @updatedAt
   repos             UserProjectRepo[]
   checkouts         Project[]
+  automations       Automation[]
+  /// Its agent processes; none until agent-processes-enabled ships.
+  agentProcesses    AgentProcess[]
+  agentProcessRecords AgentProcessRecord[]
+  members           UserProjectMember[]
+  invites           UserProjectInvite[]
 
   @@unique([userId, nameKey])
   @@index([userId, repoSetKey])
   @@map("user_projects")
+}
+
+/// A person's membership of a UserProject (T9 team projects), the source of
+/// truth for who may use it. Every project has its creator's owner row (the
+/// leader's backfill, then createUserProject); a project with none yet is read
+/// as "userId is the owner" (services/projectMembers.ts). The name is this
+/// person's for it, unique in their list as UserProject's is in its creator's.
+model UserProjectMember {
+  id            String      @id @default(cuid())
+  userProjectId String
+  userProject   UserProject @relation(fields: [userProjectId], references: [id], onDelete: Cascade)
+  userId        String
+  user          User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// owner | editor | viewer (SPACE_ROLES).
+  role          String
+  /// Their name for the project, 1–60 characters; the project's unless they renamed it.
+  name          String
+  /// `name` lowercased: unique per person, as UserProject.nameKey is per creator.
+  nameKey       String
+  /// When they renamed it for themselves: an owner's rename then leaves their name alone.
+  renamedAt     DateTime?
+  /// Who added them (their own id on the creator's row). No foreign key: the row outlives its adder.
+  addedById     String
+  /// When they first opened it after someone else added them: until then the sidebar marks it new (T9-4).
+  seenAt        DateTime?
+  createdAt     DateTime    @default(now())
+
+  @@unique([userProjectId, userId])
+  @@unique([userId, nameKey])
+  @@index([userId])
+  @@map("user_project_members")
+}
+
+/// An email added to a team project before that person has signed in (T9);
+/// claimed into a UserProjectMember the first time they list their projects.
+model UserProjectInvite {
+  id            String      @id @default(cuid())
+  userProjectId String
+  userProject   UserProject @relation(fields: [userProjectId], references: [id], onDelete: Cascade)
+  /// Lowercased.
+  email         String
+  /// owner | editor | viewer (SPACE_ROLES).
+  role          String
+  /// No foreign key, as UserProjectMember.addedById.
+  invitedById   String
+  createdAt     DateTime    @default(now())
+
+  @@unique([userProjectId, email])
+  @@index([email])
+  @@map("user_project_invites")
 }
 
 /// One repository of a UserProject. A new checkout clones every one of them.
@@ -824,6 +1209,7 @@ model ProjectIcon {
   data      Bytes
   createdAt DateTime          @default(now())
   projects  UserProject[]
+  workstreams Workstream[]
   repos     UserProjectRepo[]
 
   @@unique([userId, repoKey, sha256])
@@ -843,6 +1229,19 @@ model Workflow {
   // The model the agent starts on (`--model`): one of services/modelChoices.ts
   // for this provider and backend. Null is the backend's default.
   model     String?
+  // What a session with `backend` and `model` both null (termag's default) last
+  // resolved to (services/inferenceDefault.ts): "fireworks" or "claude", null
+  // when never resolved. A resume keeps it while it is usable, so a
+  // conversation doesn't hop backends when a flag or a box changes. Cleared
+  // with an explicit backend or model. Nullable so an overlapping deploy's old
+  // process can ignore the column.
+  defaultBackend String?
+  // The effort its chat turns run at (`--effort`, services/chatEffort.ts): low,
+  // medium, high, xhigh or max, one its model takes. Null is the model's own
+  // default. Kept, as `model` is, for turns nobody sends by hand: an ask
+  // thread's, an automation's runs. Nullable
+  // so an overlapping deploy's old process can ignore the column.
+  effort    String?
   server    String       @default("localhost") // future: ssh to other servers
   createdAt DateTime     @default(now())
 
@@ -933,6 +1332,9 @@ model SlackAgentThread {
   claudeSessionId String?
   workingDir      String?
   resetAt         DateTime?
+  // Set by a Clear whose chat-reset didn't reach the box (services/spaceSlack/clear.ts), to its session mark;
+  // the next turn, sent where the box's socket is, resets the chats first and clears it. Null: nothing owed.
+  boxResetOwedAt  DateTime?
   runHolder       String?
   runBeatAt       DateTime?
   // What the thread is bound to (slack/session/scope.ts):
@@ -1140,6 +1542,13 @@ model Instance {
   ec2InstanceId String? @unique
   region        String?
   hostname      String? // private DNS or private IP; mostly diagnostic
+  // The EC2 instance's primary private IPv4, from RunInstances or
+  // DescribeInstances (services/boxPrivateIp.ts): written at launch, after a
+  // start, by the power sweep and by the startup backfill. The gateway's
+  // checks bind the box's token to it (services/boxSourceBinding.ts): a token
+  // presented from any other address is a copied token. Null for external
+  // boxes and for a box EC2 has not described yet.
+  privateIp     String?
 
   // Reported by the agent in its `hello` frame on connect: the unix user it
   // runs as and that user's home directory. Both stay null for an agent old
@@ -1177,6 +1586,12 @@ model Instance {
   // (services/boxUpdate.ts). Until the box reports that run (lastUpdateAt),
   // for at most 20 minutes, the lifecycle sweep leaves the box up.
   updatePushedAt    DateTime?
+  // When the box's owner asked for an update by name (`termag box update`,
+  // services/boxUpdate.ts requestOwnerBoxUpdate). The box's own policy check
+  // (boxUpdatePolicy.ts, ownerUpdateOpensPolicy) says yes while this is
+  // recent, whatever box-auto-update-enabled says, and the box's report
+  // clears it (boxUpdateReport.ts) unless the run deferred.
+  ownerUpdateRequestedAt DateTime?
 
   securityGroupId       String? // per-box egress-only SG (also gets an ALB ingress rule)
   iamRoleName            String? // the box's role: its own (== instance-profile name), or the shared one
@@ -1547,6 +1962,11 @@ model ChatTranscript {
   rawCapped    Boolean               @default(false)
   // The chat's live session; older sessions are history.
   current      Boolean               @default(true)
+  // The newest goal the session's stored lines held ({ goal: {...} | null } for a clear), kept apart from the
+  // paged view entries so a box-down history still shows a goal older than the newest ~600 entries. Sealed the way
+  // its chunks are (services/chatTranscriptStore.ts), so its text is not readable from the row alone; null until a
+  // line carries one.
+  latestGoal   Bytes?
   // The checkout's git state at the session's last turn end (services/chatGitState.ts):
   // branch, HEAD, upstream, counts, the open PR. No file names or contents.
   gitState     Json?
@@ -1637,6 +2057,93 @@ model ChatContinueLock {
 // sending it started the new box (or the stopped one), and it goes in, oldest
 // first, once the chat can take it. Kept here, not in the browser, so a closed
 // tab still has it sent.
+/// A person the owner invited into one of their chats, behind
+/// chat-multiplayer-enabled read for the chat's owner. One row per (chat, person), kept through every
+/// answer: `invited` -> `joined` (they accepted) or `declined`; the owner's withdraw of an invite is
+/// `withdrawn`, their remove of a member `removed`, and a member leaving on their own `left`. A re-invite
+/// turns any ended row back into `invited`. Only a `joined` row reaches the chat, and only that chat:
+/// never its project's terminals, files or other sessions (services/chatMembers.ts).
+model ChatMember {
+  id              String      @id @default(cuid())
+  projectId       String
+  project         Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// `chat` (one workstream's chat), the only scope built. `project` (every chat in it) is reserved: it will need
+  /// workstreamId relaxed and its own key, since (workstreamId, userId) is the only one (Bugbot, #2665).
+  scope           String      @default("chat")
+  /// The chat. Required, so (workstreamId, userId) keeps one row per person per chat.
+  workstreamId    String
+  workstream      Workstream  @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User        @relation("chatMemberships", fields: [userId], references: [id], onDelete: Cascade)
+  invitedById     String
+  invitedBy       User        @relation("chatInvitesSent", fields: [invitedById], references: [id], onDelete: Cascade)
+  /// invited | joined | declined | withdrawn | removed | left
+  status          String      @default("invited")
+  /// May answer the chat's approvals (Allow / Deny), as the owner can. The owner's switch; off by default.
+  canApprove      Boolean     @default(false)
+  /// Legacy, no longer read or written: there is no Can wake, a joined member always wakes the owner's box (
+  /// 2026-12-08). Left in place, since dropping a column is destructive.
+  canWake         Boolean     @default(true)
+  /// When the owner confirmed inviting into a chat on Full access (the invite is refused without it).
+  fullAccessAckAt DateTime?
+  invitedAt       DateTime    @default(now())
+  /// When the invitee accepted or declined.
+  answeredAt      DateTime?
+  /// When the row left `joined` or `invited` for an ended state, and who ended it.
+  endedAt         DateTime?
+  endedById       String?
+  updatedAt       DateTime    @updatedAt
+
+  @@unique([workstreamId, userId])
+  @@index([userId, status])
+  @@index([projectId])
+  @@map("chat_members")
+}
+
+/// A chat member woke the owner's stopped box by sending to the chat (Can wake): who, which box,
+/// which chat, and when. The owner is told of each. No foreign keys, so a removed member's or a terminated
+/// box's wakes stay on record.
+/// A people-only message in a shared chat: one person's
+/// words to the others in the chat, not to the agent. It never wakes the box or starts a turn; the orchestrator
+/// keeps it, shows it to everyone in the chat, and gives the agent every one not yet given with the next message
+/// sent to it.
+model ChatPeopleMessage {
+  id           String     @id @default(cuid())
+  projectId    String
+  workstreamId String
+  senderId     String
+  text         String
+  /// Who it is for: `people` (the people in the chat; the agent gets it as context with the next message sent to it).
+  /// A string, not an enum, so another audience (one the agent never gets) needs no migration.
+  audience     String     @default("people")
+  /// The browser's id for the send, so the same send posted again is the row already there. Not unique (db push).
+  sendId       String?
+  /// When it went to the agent with a message sent to it; null until then.
+  toAgentAt    DateTime?
+  createdAt    DateTime   @default(now())
+  project      Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  workstream   Workstream @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
+
+  @@index([workstreamId, createdAt])
+  @@map("chat_people_messages")
+}
+
+model ChatBoxWake {
+  id           String   @id @default(cuid())
+  instanceId   String
+  projectId    String
+  workstreamId String
+  /// The member who woke it.
+  userId       String
+  /// The box's owner, who was told.
+  ownerId      String
+  at           DateTime @default(now())
+
+  @@index([instanceId, at])
+  @@index([ownerId, at])
+  @@map("chat_box_wakes")
+}
+
 model ChatHeldMessage {
   id           String     @id @default(cuid())
   projectId    String
@@ -1655,12 +2162,40 @@ model ChatHeldMessage {
   imageTypes   String[]   @default([])
   // When a start of the chat's box was asked for it (on send, or by held delivery once a stopping box stopped).
   boxStartedAt DateTime?
+  // The sender's id for the send (a new session's first message carries one): the same send held again is the row
+  // already there (chatHeld.ts holdMessage), and delivery hands the box this id (else the row's own), so the box takes
+  // it once (agent/chat-send-ids.js). No unique index: boot-time db push won't add one (schemaDestructiveCheck), and
+  // the box's own check covers two rows that slip past holdMessage's.
+  sendId       String?
+  // Only a message from the authenticated browser send route may authorize Self-hosted.
+  selfhostAuthorized Boolean @default(false)
+  // Sent to wait for a turn of its own, never into a running one (Queue, `delivery: 'queue'`, routes/chat.ts
+  // chatSendDelivery): delivery sends it the same way, so it never joins a turn an earlier held message started.
+  queue        Boolean    @default(false)
   createdAt    DateTime   @default(now())
   project      Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   workstream   Workstream @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
 
   @@index([workstreamId, createdAt])
   @@map("chat_held_messages")
+}
+
+model SelfhostTurnGrant {
+  id           String     @id @default(cuid())
+  tokenHash    String     @unique
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workstreamId String
+  workstream   Workstream @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
+  boxId        String
+  model        String
+  createdAt    DateTime   @default(now())
+  expiresAt    DateTime
+
+  @@index([expiresAt])
+  @@index([userId])
+  @@index([workstreamId])
+  @@map("selfhost_turn_grants")
 }
 
 // A line in a chat's timeline that is neither the person's nor the agent's:
@@ -1783,6 +2318,15 @@ model OrchestratorLease {
   holderLabel String
   claimedAt   DateTime
   heartbeatAt DateTime
+  // The holder this row's holder displaced, once that one has seen it and
+  // drains; every claim resets it. Read by the new holder to tell a planned
+  // takeover from an unplanned one (services/orchestratorTakeover.ts).
+  releasedBy  String?
+  // The holder this row's current holder displaced, from the claim that
+  // displaced it. Only this holder may set releasedBy (a compare-and-set in
+  // services/orchestratorLeasePrisma.ts), so an older holder's late drain
+  // cannot overwrite the newer predecessor's mark.
+  displacedBy String?
 
   @@map("orchestrator_leases")
 }
@@ -1852,6 +2396,8 @@ model AgentThread {
 
   @@index([originUserId, updatedAt])
   @@index([projectId])
+  // The asks a chat sent: the per-workstream spend map's fold (services/usageSpendSessions.ts).
+  @@index([parentProjectId, parentWorkstream])
   @@map("agent_threads")
 }
 
@@ -1868,13 +2414,34 @@ model AgentMessage {
   workstream       String
   instanceId       String
   hop              Int
-  // The Claude tier (opus | sonnet | haiku) it asked for with `termag ask
-  // --model` until it starts, then the one its turn launched on; null for none
+  // The requested or inherited ask model until launch, then the one its
+  // turn launched on; null for none
   // (the box's default). With `modelIgnored` set, the one it asked for, which
   // its turn could not take (it ran on the box's default), and why: an older
-  // box agent, a headless run.
+  // box agent, a headless run; or, with `modelFallback` set, the inherited
+  // preference it could not apply, the turn having run on `model` (the
+  // thread's stored choice).
   model            String?
   modelIgnored     String?
+  // model is an inherited preference until startRun atomically records the launch decision.
+  modelInheritancePending Boolean @default(false)
+  // `modelIgnored` says an inherited preference did not apply, and `model` is the fallback it ran on
+  // (not the ignored preference). Steering reads `model`, where an ignored explicit --model means the
+  // box's default.
+  modelFallback Boolean @default(false)
+  // Its model was termag's default for asks (ask-default-model, a Fireworks
+  // one), not one anyone asked for: a start that can't run it on Fireworks
+  // runs on the box's default Claude model instead of failing, and the
+  // thread's chat keeps it as a default (Workflow.defaultBackend), never as an
+  // explicit pick. Also set on a follow-up whose turn a thread's Fireworks
+  // default decided. services/askDefault.ts.
+  modelDefaulted   Boolean        @default(false)
+  // The effort it asked for with `termag ask --effort` until it starts, then
+  // the one its turn ran at; null for none (the model's default). With
+  // `effortIgnored` set, the one it asked for, and why its turn could not take
+  // it (an older box agent, a model that takes none). services/chatEffort.ts.
+  effort           String?
+  effortIgnored    String?
   // A2A's TaskState names: submitted | working | completed | failed | canceled,
   // plus superseded: a follow-up went into its running turn (supersededById).
   status           String      @default("submitted")
@@ -1972,6 +2539,22 @@ model AgentBundle {
   @@map("agent_bundles")
 }
 
+/// A GitHub answer about immutable commits, for the PR pipeline's release
+/// lookups (services/githubCommitFacts.ts): whether one commit contains
+/// another, or a short SHA's full SHA. Kept across restarts so a deploy does
+/// not make each heavy user's next PR load ask GitHub again; never stale,
+/// pruned after FACT_TTL_DAYS.
+model GithubCommitFact {
+  /// `contains:<repo>:<running>...<commit>` or `resolve:<repo>:<short>`.
+  key       String   @id
+  /// `1` or `0` for contains, the full SHA for resolve.
+  value     String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("github_commit_facts")
+}
+
 // ── PR analytics ─────────────────────────────────────
 // Pull requests of the repos the repo groups include, ingested from GitHub
 // with one admin's stored gh token (pr_analytics_settings.tokenUserId).
@@ -2019,6 +2602,8 @@ model GithubPr {
   /// When reviews were stored for this PR; null on rows from before reviews were read.
   reviewsReadAt  DateTime?
   reviews        GithubPrReview[]
+  outcome        GithubPrOutcome?
+  linksFrom      GithubPrLink[]
 
   @@unique([repo, number])
   @@index([repo, mergedAt])
@@ -2044,6 +2629,75 @@ model GithubPrReview {
   @@index([submittedAt])
   @@index([reviewerLogin, submittedAt])
   @@map("github_pr_reviews")
+}
+
+/// What happened to a PR: the signals the run ledger scores a change by, beyond
+/// github_prs' own state and reviews. Derived: the PR ingester rewrites it on every read of the PR, so it is never
+/// edited by hand and can be rebuilt from GitHub. Agent and human PRs alike, for the human base rate.
+model GithubPrOutcome {
+  prId                String   @id
+  pr                  GithubPr @relation(fields: [prId], references: [id], onDelete: Cascade)
+  /// The body carries termag's marker (<!-- termag: ... -->): a box agent opened it. Its model, effort and task
+  /// below are null on a marker from before they were added (2a/5) as on a PR without one.
+  termagMarker        Boolean  @default(false)
+  markerModel         String?
+  markerEffort        String?
+  markerTask          String?
+  /// The marker's task, else the title's conventional type mapped onto the same list (feat -> feature, ci -> chore, ...).
+  taskType            String
+  /// Distinct head commits that got a review from anyone but the author.
+  reviewRounds        Int      @default(0)
+  /// CHANGES_REQUESTED reviews by people.
+  humanChangeRequests Int      @default(0)
+  /// Review threads people started.
+  humanReviewThreads  Int      @default(0)
+  /// Review threads Cursor Bugbot started.
+  bugbotFindings      Int      @default(0)
+  /// Review threads other review bots (Devin, ...) started.
+  botFindings         Int      @default(0)
+  /// Commits on the PR, merges of the base branch left out.
+  commits             Int      @default(0)
+  /// Of those, commits with no agent Co-authored-by trailer: a person stepping in. Counted for agent PRs only.
+  humanCommits        Int      @default(0)
+  /// GitHub Actions on the PR's first head that had any Actions runs (its first commits often have none):
+  /// pass | fail; null when no head had any, or they hadn't finished.
+  ciFirstPush         String?
+  /// Actions check runs run again on the same commit, across the PR's heads.
+  ciReruns            Int      @default(0)
+  /// When the outcome pass last read the signals above from GitHub; null until it has (the marker and task type
+  /// come with every read of the PR, the signals with the pass's own read once it merges or closes).
+  signalsAt           DateTime?
+  /// When the outcome pass last asked GitHub for them, read or not: a PR whose read failed, or whose CI was still
+  /// running, waits a while from here before it is asked again. The ingester's own writes leave it alone.
+  signalsTriedAt      DateTime?
+  /// When the blame pass last blamed this fix PR's changed lines back to the PRs that wrote them (github_pr_links,
+  /// source blame); null until it has, and for a PR that isn't a merged fix.
+  blameAt             DateTime?
+  computedAt          DateTime @updatedAt
+
+  @@map("github_pr_outcomes")
+}
+
+/// One PR naming another as what it fixes, follows up or reverts. Derived like
+/// github_pr_outcomes, from the later PR (fromPrId). source: trailer (a `Fixes: #N` or `Follow-up to #N` line),
+/// body (a closing keyword or other mention), revert (GitHub's Revert title or body), or blame (the fix's changed
+/// lines blamed back to the squash commit that wrote them; a candidate only, never counted as verified).
+model GithubPrLink {
+  id       String   @id @default(cuid())
+  fromPrId String
+  from     GithubPr @relation(fields: [fromPrId], references: [id], onDelete: Cascade)
+  /// The earlier PR, owner/name lowercase and its number.
+  toRepo   String
+  toNumber Int
+  /// fixes | follow-up | reverts
+  kind     String
+  source   String
+  /// When the later PR merged, or opened while it is open.
+  at       DateTime
+
+  @@unique([fromPrId, toRepo, toNumber, kind, source])
+  @@index([toRepo, toNumber])
+  @@map("github_pr_links")
 }
 
 /// Per-repo ingestion state: survives restarts and feeds the ingest status.
@@ -2179,6 +2833,11 @@ model SpendSettings {
   modelMix      Json     @default("{}")
   /// The default prices and pools were created once; deleting them does not bring them back.
   seeded        Boolean  @default(false)
+  /// The newest DEFAULT_PRICES version the settings have taken (spend/config.ts PRICES_VERSION):
+  /// a bump tops up the price table's missing default rows once, for orchestrators that seeded earlier.
+  /// Default 1, not 0: a row that predates this column already holds the v1 catalog, and a 0 would
+  /// send the top-up after v1 too, restoring any default an admin deleted.
+  pricesVersion Int      @default(1)
   updatedAt     DateTime @updatedAt
 
   @@map("spend_settings")
@@ -2266,6 +2925,179 @@ model WorkstreamPr {
   @@id([userId, repo, number])
   @@index([workstreamId])
   @@map("workstream_prs")
+}
+
+/// A session following a pull request: termag watches
+/// the PR from the server, and when something changes (checks, comments, Bugbot,
+/// conflicts, approvals) it sends the session one batched update. Behind
+/// session-follow-enabled. One row per session and PR; unfollowing, a merge or a
+/// close ends it (endedAt) rather than deleting it, so an ended follow is not
+/// started again by itself.
+/// A message one of a person's sessions, or their CLI on a laptop, sent into another of their own chat sessions with
+/// `termag send`. It goes in as the owner's own prompt, framed as one `<termag-message>`
+/// element; this row is its record: who sent it and from where, where it went, the conversation it is part of, and
+/// what the chat's send answered. The chat draws a "Message from" bubble only for an id recorded here as sent into
+/// that session, so a typed lookalike stays plain text. The text itself is not kept.
+model SessionMessage {
+  /// Chosen by the CLI (8-40 of [a-z0-9]), so a retried send names the same message; also the chat send's sendId.
+  id                 String     @id
+  senderUserId       String
+  sender             User       @relation(fields: [senderUserId], references: [id], onDelete: Cascade)
+  /// Who it is from (the element's `from`): `--from`, else the sending session's title or address, else "your
+  /// laptop" from a laptop sign-in or "a CLI on <box>" from a box's own credential.
+  label              String
+  /// box | device: the credential that sent it, and for a box credential its box.
+  credential         String
+  senderInstanceId   String?
+  /// The sending session, when the orchestrator checked it is the sender's own live one (on the sending box, for a
+  /// box credential); null from a laptop shell or for a claim it could not check.
+  senderProjectId    String?
+  senderWorkstreamId String?
+  /// Where a reply goes (`ws:<workstream id>`, the element's `sender`): the checked sending session, else
+  /// `--reply-to`; null for none, and then the element says reply="none".
+  replyTo            String?
+  /// The session it was sent into.
+  workstreamId       String
+  workstream         Workstream @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
+  projectId          String
+  /// The first message of its conversation (its own id when it isn't a reply), the message it answers (`--re`), and
+  /// its place in the conversation (1 for the first). Recorded, never capped.
+  conversationId     String
+  inReplyToId        String?
+  hop                Int        @default(1)
+  /// False for `--no-reply`: the element says reply="none".
+  replyExpected      Boolean    @default(true)
+  /// The message's own text, in UTF-8 bytes (not the element around it).
+  textBytes          Int
+  /// SHA-256 (hex) of the exact prompt it went in as, the whole <termag-message> element: the chat draws the
+  /// bubble only for a user message whose text hashes to this, so a copy of the element with other text, pasted
+  /// under a real id, stays plain. Null on a row from before this column; such a row draws no bubble.
+  textSha256         String?
+  /// What the chat's send answered: sending (not answered yet) | sent (a turn) | queued (behind the running one) |
+  /// live (into the running turn) | held (its box is waking) | refused, with the reason in outcomeDetail.
+  outcome            String     @default("sending")
+  outcomeDetail      String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  @@index([workstreamId, createdAt])
+  @@index([conversationId])
+  @@map("session_messages")
+}
+
+model PrFollow {
+  id           String     @id @default(cuid())
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The session: the chat's workstream.
+  workstreamId String
+  workstream   Workstream @relation(fields: [workstreamId], references: [id], onDelete: Cascade)
+  /// GitHub owner/name, lowercased.
+  repo         String
+  number       Int
+  /// act (the agent acts on the update) | tell (it only reports it).
+  instruction  String     @default("act")
+  /// opened (the session opened the PR) | manual (a person followed it).
+  source       String
+  /// What the PR looked like at the last read: what the next read is compared with.
+  snapshot     Json?
+  /// The changes seen since the last update was sent, not yet delivered.
+  pending      Json?
+  /// When the oldest pending change was seen.
+  pendingSince DateTime?
+  /// The last GitHub read of the PR.
+  checkedAt    DateTime?
+  /// When the last update was sent to the session.
+  deliveredAt  DateTime?
+  /// Set when the follow ends; endReason is merged | closed | unfollowed | gone.
+  endedAt      DateTime?
+  endReason    String?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  @@unique([workstreamId, repo, number])
+  @@index([userId, endedAt])
+  @@map("pr_follows")
+}
+
+/// A person's Mac running the termag desktop, which copies its Mac-only threads
+/// (ones on the Mac itself, on no box) to termag so termag web can list and read
+/// them and queue a reply. `key` is the desktop's
+/// own random id for itself, unique per person; `name` is the Mac's name, which
+/// web shows ("On <name>"). Deleted, with every copy, when the person turns the
+/// desktop's sync off. Read and written only under desktop-mac-threads-enabled.
+model DesktopDevice {
+  id         String          @id @default(cuid())
+  userId     String
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key        String
+  name       String
+  /// When the Mac last uploaded or pulled: web says it is asleep or offline once this is old.
+  lastSeenAt DateTime        @default(now())
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  threads    DesktopThread[]
+
+  @@unique([userId, key])
+  @@map("desktop_devices")
+}
+
+/// One Mac-only thread's copy: its title, status and transcript, replaced whole
+/// on each upload. `entries` is the transcript as termag web's chat entries
+/// (JSON), at most 1 MiB, sealed with the chat transcript store's key under
+/// (purpose, deviceId, threadId), so a copy moved onto another row never opens;
+/// unsealed only where CHAT_TRANSCRIPT_ALLOW_PLAINTEXT (e2e, dev). The owner's
+/// only (`userId`, the device's): no share reaches it.
+model DesktopThread {
+  id              String               @id @default(cuid())
+  deviceId        String
+  device          DesktopDevice        @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The desktop's own thread id.
+  threadId        String
+  title           String
+  /// idle, working or waiting, as the Mac last said.
+  status          String
+  /// The local project's name the thread is in (a folder's name, never its path), for web's grouping.
+  projectName     String?
+  entries         Bytes
+  sealed          Boolean
+  entryCount      Int
+  /// Bytes of the entries before sealing.
+  bytes           Int
+  /// The Mac cut older entries to fit the cap.
+  truncated       Boolean              @default(false)
+  /// When the thread last changed, by the Mac's clock.
+  threadUpdatedAt DateTime
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  replies         DesktopThreadReply[]
+
+  @@unique([deviceId, threadId])
+  @@index([userId, updatedAt])
+  @@map("desktop_threads")
+}
+
+/// A reply sent from termag web to a Mac-only thread. It waits here until the
+/// Mac pulls it (`claimedAt`, taken again once stale) and starts it as the
+/// thread's turn (`deliveredAt`); web never reaches the Mac. `error`: the Mac
+/// couldn't start it; shown, not retried. As a held chat message's, the text is
+/// stored as sent. Only the thread's owner sends one.
+model DesktopThreadReply {
+  id              String        @id @default(cuid())
+  desktopThreadId String
+  thread          DesktopThread @relation(fields: [desktopThreadId], references: [id], onDelete: Cascade)
+  senderId        String
+  sender          User          @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  text            String
+  claimedAt       DateTime?
+  deliveredAt     DateTime?
+  error           String?
+  createdAt       DateTime      @default(now())
+
+  @@index([desktopThreadId, createdAt])
+  @@map("desktop_thread_replies")
 }
 
 /// A named, ordered list of pull requests the user reviews together
@@ -2387,6 +3219,10 @@ model Space {
   invites     SpaceInvite[]
   charges     SpaceCharge[]
   fileShares  SpaceFileShare[]
+  /// Comments pinned to parts of its HTML pages (PageComment).
+  comments    PageComment[]
+  /// Inbox rows about its comments (Notification); they go with the space.
+  notifications Notification[]
   listings    ProjectSpace[]
   /// The chats that belong to this space (Workstream.spaceId).
   workstreams Workstream[]
@@ -2396,8 +3232,114 @@ model Space {
   userProject UserProject?
   /// The person whose My files this space is (User.myFilesSpaceId, milestone 8): one at most.
   myFilesOf   User[]           @relation("myFiles")
+  /// The agent processes that live in this space (AgentProcess.spaceId).
+  agentProcesses AgentProcess[]
 
   @@map("spaces")
+}
+
+/// One comment on part of a page: a thread's
+/// first comment carries the anchor and its resolved state, and each reply
+/// names its thread. Access is the space's: anyone who can read it (viewers
+/// included) may comment, reply, resolve and reopen; a person removes their own
+/// comments and an editor or owner anyone's. Comments follow their file on a
+/// move (a file share doesn't) and go with it on a delete (as a share does).
+model PageComment {
+  id              String        @id @default(cuid())
+  spaceId         String
+  space           Space         @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  /// What is commented on: `file`, a space file at `path` (normalized, never a folder). Kept as a
+  /// string so a later target (a preview, a hosted app) needs no migration.
+  targetKind      String        @default("file")
+  path            String
+  /// The thread's first comment, for a reply; null on the first comment itself.
+  threadId        String?
+  thread          PageComment?  @relation("PageCommentThread", fields: [threadId], references: [id], onDelete: Cascade)
+  replies         PageComment[] @relation("PageCommentThread")
+  /// Inbox rows about this thread (on a first comment), and the rows whose newest comment this is.
+  notifications   Notification[] @relation("NotificationThread")
+  latestOf        Notification[] @relation("NotificationLatestComment")
+  /// Where on the page, on a thread's first comment only: the element's id when it has one, its
+  /// structural path, a text quote with prefix and suffix, and a fingerprint of the element, so the
+  /// thread is found again after the page changes (frontend/src/pageComments/anchor.ts). Never changed.
+  anchor          Json?
+  /// Plain text, at most 4000 characters; rendered as text, never as HTML.
+  body            String
+  authorUserId    String
+  /// Set when a box token wrote it: the box's agent, acting with its owner's role.
+  actorInstanceId String?
+  createdAt       DateTime      @default(now())
+  /// On a thread's first comment: when, and by whom, it was resolved. Reopen clears both.
+  resolvedAt      DateTime?
+  resolvedById    String?
+  /// The box whose agent resolved it, when a box token did (with its owner's role, in resolvedById). Reopen clears it.
+  resolvedByInstanceId String?
+  /// On a thread's first comment, once someone sent it to one of their agent sessions (page-comments-send-enabled):
+  /// when, by whom, the batch it went in, the session (its project and
+  /// workstream, and the name the sender's composer gave it) and how it stands: `working`, `replied` or `done`. All
+  /// null until then, and again when the send didn't reach the session.
+  sentAt           DateTime?
+  sentById         String?
+  sentBatch        String?
+  sentToProjectId  String?
+  sentToWorkstream String?
+  sentToName       String?
+  sentState        String?
+  /// The chat turn that took the thread's batch, as the box's answer to the batch's send named it: the turn
+  /// whose end settles the batch (services/pageComments/sentSettle.ts), kept here so a restart doesn't lose it. Null
+  /// until the box names one, and cleared with the other sent fields.
+  sentTurnId       String?
+
+  @@index([spaceId, targetKind, path, createdAt])
+  @@index([threadId])
+  @@index([sentToProjectId, sentToWorkstream, sentState])
+  @@map("page_comments")
+}
+
+/// One inbox row per recipient per group: a burst in one comment
+/// thread is one row whose count goes up. Built generic (`kind`, `groupKey`) so other kinds can move
+/// in later; the first version writes only `comment` rows, under comment-notifications-enabled. No
+/// comment text is kept here: the inbox reads the newest comment, the anchor and the path from
+/// page_comments when it serves the list, so a removed comment's text leaves with it.
+model Notification {
+  id              String       @id @default(cuid())
+  /// The recipient.
+  userId          String
+  user            User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// `comment` in the first version.
+  kind            String
+  /// What collapses a burst into this row: `comment-thread:<threadId>`.
+  groupKey        String
+  /// Why they got it: `reply` or `new-thread`. Keeps its first value while the row stays unread.
+  reason          String
+  /// Access is checked against it on every read.
+  spaceId         String?
+  space           Space?       @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  /// The thread's first comment.
+  threadId        String?
+  thread          PageComment? @relation("NotificationThread", fields: [threadId], references: [id], onDelete: Cascade)
+  /// The newest comment that touched it.
+  latestCommentId String?
+  latestComment   PageComment? @relation("NotificationLatestComment", fields: [latestCommentId], references: [id], onDelete: SetNull)
+  /// Up to three `{ userId, instanceId? }`, newest first, for "Maya Chen and your agent".
+  actors          Json         @default("[]")
+  /// Comments since the row was last read.
+  unreadCount     Int          @default(0)
+  lastEventAt     DateTime
+  /// Null while unread.
+  readAt          DateTime?
+  /// The last web push for this group, for its cooldown (wave 2).
+  pushedAt        DateTime?
+  /// The Slack DM for this unread run (wave 3); cleared when the row goes unread again.
+  slackSentAt     DateTime?
+  createdAt       DateTime     @default(now())
+
+  @@unique([userId, groupKey])
+  @@index([userId, readAt, lastEventAt])
+  @@index([spaceId])
+  @@index([threadId])
+  @@index([latestCommentId])
+  @@map("notifications")
 }
 
 /// One file shared read-only with anyone signed in to termag.
@@ -2643,6 +3585,9 @@ model SpaceSlackPending {
   slackId   String
   message   String
   queuedAt  DateTime @default(now())
+  /// Claimed by a drain that is running it (services/spaceSlack/wake.ts): the row stays, so its thread's later
+  /// turns wait behind it in every process, until the run settles (deleted) or fails (cleared again).
+  claimedAt DateTime?
 
   @@index([spaceId, queuedAt])
   @@map("space_slack_pending")
@@ -2786,7 +3731,7 @@ model ToolAutoUpdateState {
 /// The latest client version each user was seen with, per client kind.
 model ClientVersion {
   userId     String
-  kind       String // web | mobile | cli | tui | metaterm
+  kind       String // web | mobile | cli | cli-go | tui | metaterm | desktop
   version    String
   lastSeenAt DateTime
 
@@ -2817,6 +3762,10 @@ model AgentSpawn {
   childProjectId   String?
   childProjectName String
   childWorkstream  String
+  /// The child workstream's row, once its create made it. A later
+  /// workstream that takes the same name isn't this spawn's. No foreign key, like the parent's: an id
+  /// that names no row is a child that went away. Null on rows from before it, and before the create.
+  childWorkstreamId String?
   childInstanceId  String?
   provider         String
   /// First line of the task.
@@ -2861,6 +3810,7 @@ model AgentSpawn {
   @@index([rootSpawnId])
   @@index([parentProjectId, parentWorkstream])
   @@index([childProjectName, childWorkstream])
+  @@index([childWorkstreamId])
   @@map("agent_spawns")
 }
 
@@ -3068,15 +4018,21 @@ model Automation {
   projectId           String    @unique
   project             Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
   userId              String
-  /// 5-field cron, normalised (services/automations/schedule.ts).
-  schedule            String
-  /// IANA zone the schedule is read in.
-  timezone            String
+  /// LEGACY: the first schedule trigger's
+  /// 5-field cron, dual-written on every save so an older orchestrator (an
+  /// overlap deploy, a rollback) reads the truth. With no schedule trigger it
+  /// is NEVER_SCHEDULE (services/automations/triggerStore.ts), never null:
+  /// the older client reads it as a required string. New code reads
+  /// AutomationTrigger.
+  schedule            String?
+  /// LEGACY, as schedule: the first schedule trigger's IANA zone (UTC beside NEVER_SCHEDULE).
+  timezone            String?
   /// The owner's text; the brief wraps it (services/automations/brief.ts).
   prompt              String
   /// chat: each run is a chat-runner turn on the box (the default). t3: each run calls a
   /// T3 Code scheduled task's webhook on the box's t3 server, which starts its thread there;
-  /// its hook is in user_credentials as `t3h-<id>`.
+  /// its hook is in user_credentials as `t3h-<id>`. process: an agent
+  /// process's hidden automation, never listed, whose runs are its agent steps.
   kind                String    @default("chat")
   /// The T3 scheduled task a t3 automation starts, as the box's t3 server names it.
   t3TaskId            String?
@@ -3087,15 +4043,29 @@ model Automation {
   prOnChange          Boolean   @default(true)
   /// Start a stopped or hibernated box for a run.
   wakeBox             Boolean   @default(false)
+  /// An owned box ID or auto. Null keeps legacy automations on the project box.
+  runBox              String?
   maxRunMinutes       Int       @default(60)
+  /// How many of its runs may be running at once (admit.ts). Null: one, and a run due while another runs is
+  /// skipped (every chat and t3 automation). A process's hidden automation (kind 'process') sets it, and its
+  /// runs wait as pending for a slot instead of being skipped.
+  maxConcurrentRuns   Int?
   /// Finished runs beyond this many lose their worktree; the rows stay.
   keepRuns            Int       @default(20)
+  /// The project the automation belongs to: its page names it, its notes
+  /// may live in the project's Project files, and a kept run is listed with the project's sessions. Null is a
+  /// projectless automation (every row before the rework). Not its own Project row's userProjectId: that would list
+  /// the automation's checkout among the project's checkouts.
+  userProjectId       String?
+  userProject         UserProject? @relation(fields: [userProjectId], references: [id], onDelete: SetNull)
   /// The space the automation lives in: its folder holds the notes mirror, state, run logs and outputs (services/automations/spaceSync.ts).
   spaceName           String?
   /// The folder in spaceName (no leading or trailing slash): .termag/automations/<id>, written when a space is attached (services/automations/spaceFolder.ts); null with no space. A row from before the fixed folder keeps its old one (automations/<name>, a chosen one, or automations/<projectId>) until scripts/moveAutomationFolders.ts moves it.
   spaceFolder         String?
   /// The box whose SpaceBox grant to spaceName this automation added (spaceSync.ts); removed again when the mirror is unwound.
   mirrorGrantBoxId    String?
+  /// Additional grants the mirror added on the managed run checkouts.
+  remoteMirrorGrantBoxIds String[] @default([])
   /// Post each finished run's report to the project's Slack channel (services/automations/report.ts).
   notifySlack         Boolean   @default(false)
   /// Keyword alert (services/automations/alerts.ts): a finished run whose STATUS summary starts with alertPrefix,
@@ -3128,17 +4098,23 @@ model Automation {
   boxStartFailures    Int       @default(0)
   boxStartFailingSince DateTime?
   boxStartError       String?
-  /// Cached from the schedule on every save and after every occurrence.
+  /// The soonest next occurrence over the schedule triggers, cached for lists
+  /// and for an older orchestrator's scheduler; null = no schedule trigger.
   nextRunAt           DateTime?
-  /// The newest occurrence the scheduler has enumerated (decision 7).
+  /// LEGACY, as schedule: the first schedule trigger's lastOccurrence.
   lastOccurrence      DateTime?
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
   notices             AutomationNotice[]
   runs                AutomationRun[]
+  triggers            AutomationTrigger[]
+  events              AutomationEvent[]
+  /// The process whose agent steps this hidden automation carries (kind 'process').
+  agentProcess        AgentProcess?
 
   @@index([userId])
   @@index([enabled, nextRunAt])
+  @@index([userProjectId])
   @@map("automations")
 }
 
@@ -3171,15 +4147,85 @@ model AutomationNotice {
   @@map("automation_notices")
 }
 
+/// One of an automation's triggers: a
+/// source of runs, ORed with the automation's others. Kind `schedule` is a
+/// cron the leader's minute scheduler enumerates; kind `webhook` is a secret
+/// URL another tool POSTs to ("Incoming webhook"). Run now is not stored.
+model AutomationTrigger {
+  id             String     @id @default(cuid())
+  automationId   String
+  automation     Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  /// schedule | webhook
+  kind           String
+  /// The trigger as the CLI prints it, normalised (services/automations/triggers.ts): `schedule[0 9 * * 1-5] tz=UTC`, `webhook settle=10s`.
+  spec           String
+  /// schedule: the 5-field cron, normalised (schedule.ts).
+  cron           String?
+  /// schedule: the IANA zone the cron is read in.
+  timezone       String?
+  /// schedule: the next occurrence, cached on every save and after every pass.
+  nextRunAt      DateTime?
+  /// schedule: the newest occurrence the scheduler has enumerated (decision 7).
+  lastOccurrence DateTime?
+  /// webhook: the SHA-256 (hex) of the URL's secret, checked in constant time; the secret itself is sealed in the
+  /// owner's credential store as `awt-<id>` (services/automations/incomingWebhook.ts). Null while revoked.
+  secretHash     String?
+  /// webhook: when the URL was revoked; its calls answer 404 until a rotate mints a new secret.
+  revokedAt      DateTime?
+  /// webhook: how long a run waits after its first event for more to merge into it; null = the default.
+  settleSeconds  Int?
+  /// webhook: the last call that was accepted.
+  lastEventAt    DateTime?
+  createdAt      DateTime   @default(now())
+
+  @@index([automationId])
+  @@index([kind, nextRunAt])
+  @@map("automation_triggers")
+}
+
+/// Something that arrived for an automation: one accepted call to a
+/// webhook trigger, and what became of it. The inbound side; the outbound outbox is AutomationNotice.
+model AutomationEvent {
+  id           String     @id @default(cuid())
+  automationId String
+  automation   Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+  /// The trigger it came through; no foreign key, so a deleted trigger's events stay.
+  triggerId    String?
+  /// webhook
+  kind         String
+  /// `<triggerId>:` and then `sig:<v1>` | `id:<delivery header>` | `body:<sha256>:<10-minute bucket>`: a repeat is a duplicate.
+  dedupeKey    String
+  receivedAt   DateTime   @default(now())
+  contentType  String?
+  /// The body: parsed JSON, or `{ "text": … }`; at most 64 KiB.
+  payload      Json
+  bytes        Int
+  /// queued | started (led its run) | merged (went into a run another event started) | skipped
+  state        String
+  /// skipped: paused | expired
+  reason       String?
+  /// The run it started or was merged into.
+  runId        String?
+  /// How many later calls repeated its dedupe key (answered 200 duplicate, nothing stored), and when the last came.
+  repeats      Int        @default(0)
+  lastRepeatAt DateTime?
+
+  @@unique([automationId, dedupeKey])
+  @@index([automationId, receivedAt])
+  @@index([state, receivedAt])
+  @@index([runId])
+  @@map("automation_events")
+}
+
 /// One occurrence of an automation: a run (its workstream and chat turn), or
 /// why no run happened.
 model AutomationRun {
   id            String     @id @default(cuid())
   automationId  String
   automation    Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
-  /// schedule | manual
+  /// schedule | manual | webhook | process (an agent process's step, services/agentProcesses/attempts.ts)
   trigger       String
-  /// The occurrence minute, or the click time for a manual run.
+  /// The occurrence minute, the click time for a manual run, or its first event's arrival for a webhook run.
   scheduledFor  DateTime
   /// pending | running | done | blocked | needs_input | failed | skipped
   state         String
@@ -3191,8 +4237,20 @@ model AutomationRun {
   workstreamId  String?    @unique
   workstream    Workstream? @relation(fields: [workstreamId], references: [id], onDelete: SetNull)
   instanceId    String?
+  /// A managed checkout on the run box. Null uses the automation project.
+  executionProjectId String?
+  /// Only one worker may resolve placement or create the checkout for this run.
+  placementClaimedAt DateTime?
+  /// Snapshot of Auto wake behavior, including while the run is pending.
+  autoPlaced Boolean @default(false)
   /// Claude's session id from the turn's init event.
   chatSessionId String?
+  /// The relay's id of the turn its brief began (the init event's), so a late end of that turn finishes this run and
+  /// no other (automations/turnOwners.ts).
+  turnId        String?
+  /// The brief its caller built, sent as the turn's message in place of the automation's own
+  /// (runner.ts startRun). Only a process step's run has one; null builds it from the automation's prompt.
+  brief         String?
   /// The text after STATUS: in the run's last message.
   summary       String?
   branch        String?
@@ -3212,11 +4270,26 @@ model AutomationRun {
   finishedAt    DateTime?
   /// The worktree was removed (keepRuns, or the owner's Retire); the row stays.
   retiredAt     DateTime?
+  /// The keepRuns sweep's failed removals of this run's worktree in a row; at MAX_RETIRE_FAILURES
+  /// (services/automations/runRetire.ts) the sweep stops asking, and only the owner's Retire removes it.
+  retireFailures Int      @default(0)
+  /// The last failed removal's error (git's refusal, as the agent answered it), for the owner and the logs.
+  retireError   String?
+  /// The owner kept this run (Keep in project): keepRuns never retires it, and it is listed with its
+  /// automation's project's sessions rather than under Automations. Null for every other run.
+  keptAt        DateTime?
+  /// When the current pending wait began, after a stale placement claim was released (scheduler.ts
+  /// decideAndStart). Null = the wait began at createdAt. Kept apart from createdAt so recovering a
+  /// placement does not rewrite the creation time that orders the run in history (store.ts runView).
+  pendingSince  DateTime?
+  /// The agent process step this run carries (AgentProcessAttempt.automationRunId); null for every other run.
+  agentProcessAttempt AgentProcessAttempt?
   createdAt     DateTime   @default(now())
 
   @@unique([automationId, scheduledFor, trigger])
   @@index([automationId, createdAt])
   @@index([state, startedAt])
+  @@index([turnId])
   @@map("automation_runs")
 }
 
@@ -3755,7 +4828,8 @@ model Feedback {
   id                   String    @id @default(cuid())
   /// The caller: a box credential's owner, or the signed-in person.
   reporterUserId       String
-  /// `box` (the box's own credential) or `device` (a `termag login`).
+  /// `box` (the box's own credential), `device` (a `termag login`) or `web` (a
+  /// browser session, Try early's Send feedback).
   credential           String
   boxId                String?
   projectId            String?
@@ -3771,6 +4845,9 @@ model Feedback {
   body                 String
   /// praise | problem | idea | other
   kind                 String    @default("other")
+  /// The opt-in flag it is about, when it was sent from that feature's row in
+  /// Try early; null for everything else.
+  feature              String?
   /// The kinds of secret-shaped strings replaced before storing (secretPatterns.ts).
   redacted             String[]  @default([])
   /// new | seen
@@ -3804,4 +4881,272 @@ model SharedRoleDeny {
   @@id([roleName, ec2InstanceId])
   @@index([releaseAfter])
   @@map("shared_role_denies")
+}
+
+// ── Agent processes (agent-processes-enabled) ──────────
+// termag's side of a BPMN process run by Operaton. The engine keeps process
+// instances, tasks, timers and history; these tables keep what it doesn't: the
+// process and its approved definition versions, the records that start and
+// correlate instances, each agent step's attempt, the session each
+// termag:sessionKey runs in, and the outbox for Slack and space writes. Nothing
+// reads them until the agent processes routes and worker land. Person ids
+// (createdById, requestedById, approvedById) and ledger ids (agentAttemptId) are
+// plain strings, without foreign keys, like the run ledger.
+
+/// One process: a BPMN process definition key `ap_<id>` in Operaton, its
+/// documents under `.termag/processes/<slug>/` in the project's files space.
+model AgentProcess {
+  id                String                @id @default(cuid())
+  userProjectId     String
+  userProject       UserProject           @relation(fields: [userProjectId], references: [id], onDelete: Cascade)
+  /// The project's files space, where its documents live and whose editors and owners approve its versions.
+  spaceId           String
+  space             Space                 @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+  /// `.termag/processes/<slug>/`, unique per space.
+  slug              String
+  /// Operaton's process definition key, `ap_<id>`.
+  engineKey         String                @unique
+  /// Operaton's tenant id: the UserProject id.
+  tenantId          String
+  /// The template the interview started from, if any, and its version.
+  templateKey       String?
+  templateVersion   Int?
+  /// The version running new instances; null until the first deploy.
+  deployedVersionId String?               @unique
+  deployedVersion   AgentProcessVersion?  @relation("AgentProcessDeployed", fields: [deployedVersionId], references: [id], onDelete: SetNull)
+  /// The hidden automation (Automation.kind 'process') that carries its agent.* steps.
+  automationId      String?               @unique
+  automation        Automation?           @relation(fields: [automationId], references: [id], onDelete: SetNull)
+  /// Whose identity its steps run as: `owner`, or `service:<id>` once service accounts land.
+  identity          String                @default("owner")
+  /// A mirror of the engine's definition suspension, for lists; the engine's is what counts.
+  suspendedAt       DateTime?
+  createdById       String
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  versions          AgentProcessVersion[] @relation("AgentProcessVersions")
+  records           AgentProcessRecord[]
+  attempts          AgentProcessAttempt[]
+  sessions          AgentProcessSession[]
+  notices           AgentProcessNotice[]
+
+  @@unique([spaceId, slug])
+  @@index([userProjectId])
+  @@map("agent_processes")
+}
+
+/// One proposed or deployed definition version. A person approves every one
+/// before it deploys; its BPMN (and DMN) are files in the space under versions/<n>/.
+model AgentProcessVersion {
+  id                 String        @id @default(cuid())
+  processId          String
+  process            AgentProcess  @relation("AgentProcessVersions", fields: [processId], references: [id], onDelete: Cascade)
+  /// termag's number, from 1; the engine's own is engineVersion.
+  version            Int
+  /// interview | person-request | agent-proposal | hand-written
+  source             String
+  /// The person who asked for it: their confirming the diff approves it.
+  requestedById      String?
+  /// The AgentProcessAttempt (the steward's) that wrote it.
+  authorAttemptId    String?
+  /// The agent's summary of the change, shown with the diagram diff.
+  summary            String
+  /// Content hashes and space versions of the files.
+  bpmnSha            String
+  dmnSha             String?
+  bpmnSpaceVersionId String
+  dmnSpaceVersionId  String?
+  /// The role files as proposed ({ role: text }): what a step of this version is told, whatever the space holds
+  /// later. Null on a version proposed before roles were kept with it.
+  roles              Json?
+  /// The checker's result: { ok, violations[], lint[] }.
+  checker            Json
+  /// draft | checked | awaiting-approval | approved | rejected | deployed | superseded
+  state              String
+  /// The engine user task that asks the process's approvers about an agent's proposal.
+  approvalTaskId     String?
+  approvedById       String?
+  approvedAt         DateTime?
+  engineDeploymentId String?
+  engineDefinitionId String?
+  engineVersion      Int?
+  createdAt          DateTime      @default(now())
+  /// The process this version is deployed for (AgentProcess.deployedVersionId).
+  deployedFor        AgentProcess? @relation("AgentProcessDeployed")
+
+  @@unique([processId, version])
+  @@index([processId, state])
+  @@map("agent_process_versions")
+}
+
+/// A record: something that came in (an alert, a PR event, a manual start) or
+/// went out (a link an agent set). Insert-only, kept 180 days. Its keys and
+/// entities are what messages correlate on and lookback searches (GIN indexes).
+model AgentProcessRecord {
+  id            String                 @id @default(cuid())
+  /// The project the record belongs to: every process of the project starts on it, correlates it, looks it back and sees it in briefs.
+  userProjectId String
+  userProject   UserProject            @relation(fields: [userProjectId], references: [id], onDelete: Cascade)
+  /// Provenance only: the process it was input to or written by, if any.
+  processId     String?
+  process       AgentProcess?          @relation(fields: [processId], references: [id], onDelete: SetNull)
+  kind       String
+  /// in | out
+  direction  String
+  /// The adapter or attempt that made it.
+  producer   String
+  /// How far its text is trusted; outside text is always fenced as data in a brief.
+  trust      String
+  keys       String[]
+  entities   String[]
+  payload    Json
+  summary    String
+  dedupeKey  String
+  receivedAt DateTime               @default(now())
+  deliveries AgentProcessDelivery[]
+
+  @@unique([userProjectId, dedupeKey])
+  @@index([keys], type: Gin)
+  @@index([entities], type: Gin)
+  @@index([userProjectId, kind, receivedAt])
+  @@index([processId])
+  @@index([receivedAt])
+  @@map("agent_process_records")
+}
+
+/// One delivery of a record to the engine (an instance start or a message
+/// correlation) and what came of it. A no-match is held and offered again when
+/// a matching message subscription opens, since Operaton drops early messages.
+model AgentProcessDelivery {
+  id                String             @id @default(cuid())
+  recordId          String
+  record            AgentProcessRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  messageName       String
+  /// The correlation keys and variables sent.
+  correlation       Json
+  /// started | correlated | no-match | refused
+  result            String
+  processInstanceId String?
+  at                DateTime           @default(now())
+
+  @@index([recordId])
+  @@index([result, at])
+  @@map("agent_process_deliveries")
+}
+
+/// One fetch-and-lock of an agent.* external task, to its complete or
+/// handleFailure. The engine's lock is the lease; leaseToken is what the
+/// agent's tools present. The run it went out as is automationRunId.
+model AgentProcessAttempt {
+  id                String               @id @default(cuid())
+  processId         String
+  process           AgentProcess         @relation(fields: [processId], references: [id], onDelete: Cascade)
+  processInstanceId String
+  businessKey       String?
+  externalTaskId    String
+  activityId        String
+  topic             String
+  /// The composition the service task declares.
+  role              String
+  roleVersion       Int
+  model             String
+  effort            String
+  additions         Json?
+  /// The task's termag:sessionKey; null runs in a fresh session of its own.
+  sessionKey        String?
+  /// The keyed session it ran in (AgentProcessSession); null with no key.
+  sessionId         String?
+  session           AgentProcessSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  automationRunId   String?              @unique
+  automationRun     AutomationRun?       @relation(fields: [automationRunId], references: [id], onDelete: SetNull)
+  /// The run ledger's AgentAttempt, no foreign key.
+  agentAttemptId    String?
+  /// sha256 of the lease token; the token itself is never stored. Null once the attempt has ended.
+  leaseToken        String?              @unique
+  lockUntil         DateTime
+  /// starting | deferred | running | completing | asking (live and claimed) | completed | asked | failed | lost
+  /// (ended); the transitions are attempts.ts MOVES.
+  state             String
+  /// The declared outcome it completed with.
+  outcome           String?
+  /// The agent's own reason for its outcome (`termag process result --why`): plain text, at most 500 characters,
+  /// required when the step declares two or more outcomes. Untrusted: the agent wrote it.
+  why               String?
+  /// When the result was claimed (`claimResult`), cleared if the claim is released. Orders the reasons the next step is
+  /// given; `finishedAt` is set only when the attempt ends.
+  resultAt          DateTime?
+  retriesLeft       Int?
+  startedAt         DateTime             @default(now())
+  finishedAt        DateTime?
+  /// When the sessions this attempt's instance ran in were archived (the
+  /// instance ended: their workstreams stopped and hidden, never deleted).
+  /// Null: not yet, or the instance is still running.
+  sessionArchivedAt DateTime?
+
+  @@index([externalTaskId])
+  @@index([sessionArchivedAt])
+  @@index([processId, startedAt])
+  @@index([state, lockUntil])
+  @@index([sessionId])
+  @@map("agent_process_attempts")
+}
+
+/// The termag session a termag:sessionKey runs in, per process instance: agent
+/// steps of one instance with the same key run as turns in this one session, on
+/// its box, so a later step keeps an earlier one's context. A step with no key
+/// gets a fresh session and no row here. When the session's box is gone, the
+/// next keyed step starts a new session (with a summary of the old one) and this
+/// row moves to it, keeping the one it replaced.
+model AgentProcessSession {
+  id                   String                @id @default(cuid())
+  processId            String
+  process              AgentProcess          @relation(fields: [processId], references: [id], onDelete: Cascade)
+  processInstanceId    String
+  sessionKey           String
+  /// The session (workstream) and the checkout and box it runs on. Null
+  /// workstream: the session was deleted; the next keyed step replaces it.
+  workstreamId         String?
+  workstream           Workstream?           @relation(fields: [workstreamId], references: [id], onDelete: SetNull)
+  projectId            String
+  instanceId           String
+  /// The last replacement: when, why (`box_gone`, `session_gone`), and the
+  /// session and box it replaced. Null: still the first session.
+  replacedAt           DateTime?
+  replacedReason       String?
+  replacedWorkstreamId String?
+  replacedInstanceId   String?
+  /// How many times the session was replaced.
+  replacements         Int                   @default(0)
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  attempts             AgentProcessAttempt[]
+
+  @@unique([processInstanceId, sessionKey])
+  @@index([processId])
+  @@index([workstreamId])
+  @@index([instanceId])
+  @@map("agent_process_sessions")
+}
+
+/// The outbox for a process's Slack messages and space writes: deduped,
+/// retried with backoff, claimed by one worker at a time.
+model AgentProcessNotice {
+  id            String       @id @default(cuid())
+  processId     String
+  process       AgentProcess @relation(fields: [processId], references: [id], onDelete: Cascade)
+  /// slack.usertask | slack.digest | space.dashboard | space.version
+  kind          String
+  dedupeKey     String       @unique
+  payload       Json
+  attempts      Int          @default(0)
+  nextAttemptAt DateTime     @default(now())
+  claimedUntil  DateTime?
+  doneAt        DateTime?
+  failedAt      DateTime?
+  lastError     String?
+  slackTs       String?
+
+  @@index([processId])
+  @@index([doneAt, failedAt, nextAttemptAt])
+  @@map("agent_process_notices")
 }

@@ -36,7 +36,19 @@ export interface FeedbackInput extends ClientContext, ClaimedPlace {
   redacted: string[];
 }
 
-export interface FeedbackRow extends Omit<FeedbackInput, 'projectId' | 'workstream'>, Reporter {
+/**
+ * Who it came from. Reporter's credential plus `web`: a browser session, for
+ * feedback sent from a Try early row, which has no box,
+ * project or agent, or from the chat composer, which has the chat's project.
+ */
+export type FeedbackReporter = Omit<Reporter, 'credential'> & { credential: Reporter['credential'] | 'web' };
+
+/** What the store writes: the parsed input and, from a Try early row, the opt-in flag it is about. */
+export type FeedbackRecord = FeedbackInput & { feature?: string | null };
+
+export interface FeedbackRow extends Omit<FeedbackInput, 'projectId' | 'workstream'>, FeedbackReporter {
+  /** The opt-in flag it is about (Try early's Send feedback); null for the rest. */
+  feature: string | null;
   id: string;
   status: FeedbackStatus;
   seenAt: Date | null;
@@ -47,6 +59,8 @@ export interface FeedbackRow extends Omit<FeedbackInput, 'projectId' | 'workstre
 export interface FeedbackFilter {
   statuses?: FeedbackStatus[];
   kinds?: FeedbackKind[];
+  /** Opt-in flag keys: only feedback about one of them. */
+  features?: string[];
   search?: string;
   limit: number;
 }
@@ -54,13 +68,15 @@ export interface FeedbackFilter {
 export interface FeedbackStore {
   countRecent(key: { boxId: string | null; userId: string }, since: Date): Promise<number>;
   resolveReporter: ResolveReporter;
-  create(input: FeedbackInput, reporter: Reporter): Promise<FeedbackRow>;
+  create(input: FeedbackRecord, reporter: FeedbackReporter): Promise<FeedbackRow>;
   /** At most `limit`, newest first. */
   list(filter: FeedbackFilter): Promise<FeedbackRow[]>;
   get(id: string): Promise<FeedbackRow | null>;
   /** Sets the status; `seen` records who and when, `new` clears them. */
   setStatus(id: string, status: FeedbackStatus, actorId: string, at: Date): Promise<FeedbackRow>;
   countsByStatus(): Promise<Record<string, number>>;
+  /** How much feedback each feature has had (Try early's), for the list's feature filter. */
+  countsByFeature(): Promise<Record<string, number>>;
   names(ids: { users: string[]; boxes: string[]; projects: string[] }): Promise<{ users: Record<string, string>; boxes: Record<string, string>; projects: Record<string, string> }>;
 }
 
@@ -107,12 +123,52 @@ function listOf<T extends string>(raw: unknown, allowed: readonly T[], name: str
   return { ok: parts.length ? parts as T[] : undefined };
 }
 
-/** ?status=new,seen&kind=…&q=…&limit= for the admin list. */
+const FEATURE_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** A browser session's reporter (Try early's Send feedback): the person, no box, project or agent. */
+export function webReporter(userId: string): FeedbackReporter {
+  return { reporterUserId: userId, credential: 'web', boxId: null, projectId: null, workstream: null, threadId: null, boxAgentCommit: null, boxAgentCapabilities: [] };
+}
+
+/**
+ * What a Try early row sends ({ body, kind? }): the same checks and redaction
+ * as `termag feedback`, and nothing else the CLI may claim (agent, CLI version,
+ * project), which a browser has no way to know.
+ */
+export function parseWebFeedback(raw: unknown): Parsed<FeedbackInput> {
+  const b = (raw ?? {}) as Record<string, unknown>;
+  return parseFeedbackInput({ body: b.body, kind: b.kind });
+}
+
+/**
+ * What the chat composer's Send feedback sends ({ body, projectId, workstream }):
+ * Try early's checks plus the chat it was sent from, which the reporter
+ * resolver keeps only when it is the person's own (chatFeedbackReporter).
+ */
+export function parseChatFeedback(raw: unknown): Parsed<FeedbackInput> {
+  const b = (raw ?? {}) as Record<string, unknown>;
+  return parseFeedbackInput({ body: b.body, kind: b.kind, projectId: b.projectId, workstream: b.workstream });
+}
+
+/**
+ * The chat composer's reporter: the person from their browser session, with the
+ * chat's project, workstream, ask thread and box checked as for a `termag login`
+ * with no box (the resolver's rules, services/cliReporterPrisma.ts), stored as `web`.
+ */
+export async function chatFeedbackReporter(resolve: ResolveReporter, userId: string, claimed: ClaimedPlace): Promise<FeedbackReporter> {
+  return { ...await resolve({ reporterUserId: userId, credential: 'device', boxId: null }, claimed), credential: 'web' };
+}
+
+/** ?status=new,seen&kind=…&feature=…&q=…&limit= for the admin list. */
 export function parseFeedbackFilter(query: Record<string, unknown>): Parsed<FeedbackFilter> {
   const statuses = listOf(query.status, STATUSES, 'status');
   if ('error' in statuses) return statuses;
   const kinds = listOf(query.kind, KINDS, 'kind');
   if ('error' in kinds) return kinds;
+  const features = query.feature === undefined || query.feature === ''
+    ? undefined
+    : (Array.isArray(query.feature) ? query.feature : [query.feature]).flatMap(v => String(v).split(',')).map(f => f.trim()).filter(Boolean);
+  if (features?.some(f => f.length > 80 || !FEATURE_KEY.test(f))) return { error: 'feature is a flag key, lowercase words joined by hyphens' };
   const q = str(query.q)?.trim() ?? '';
   if (q.length > LIMITS.search) return { error: `q is at most ${LIMITS.search} characters` };
   const limitRaw = query.limit === undefined || query.limit === '' ? MAX_LIST : Number(query.limit);
@@ -121,6 +177,7 @@ export function parseFeedbackFilter(query: Record<string, unknown>): Parsed<Feed
     ok: {
       ...(statuses.ok ? { statuses: statuses.ok } : {}),
       ...(kinds.ok ? { kinds: kinds.ok } : {}),
+      ...(features?.length ? { features } : {}),
       ...(q ? { search: q } : {}),
       limit: Math.min(limitRaw, MAX_LIST),
     },

@@ -17,7 +17,7 @@ vi.mock('../services/agentRegistry', () => ({
   sendForProject: vi.fn(),
 }));
 const flag = vi.hoisted(() => ({ on: true }));
-vi.mock('../services/featureFlags', () => ({ boolVariation: vi.fn(async () => flag.on) }));
+vi.mock('../services/featureFlags', async importOriginal => ({ ...(await importOriginal<typeof import('../services/featureFlags')>()), boolVariation: vi.fn(async () => flag.on) }));
 vi.mock('../slack/channels', () => ({ createChannelFor: vi.fn(async () => null), archiveChannel: vi.fn() }));
 vi.mock('../slack/lts', () => ({ setNotificationTarget: vi.fn(), renameNotificationTargets: vi.fn() }));
 
@@ -29,11 +29,11 @@ const {
 } = await import('./workstreams');
 const ALLOW = { allowFetch: true };
 
-const USER = { id: 'u1', unixUsername: 'psecor' } as Express.User;
+const USER = { id: 'u1', unixUsername: 'ada' } as Express.User;
 const PROJECT = {
   id: 'p1', userId: 'u1', name: 'termag', kind: 'normal', instanceId: 'box1', setupStatus: 'none',
   repoUrl: 'https://github.com/example-org/termag.git',
-  user: { unixUsername: 'psecor' }, instance: { hostHome: '/home/psecor', status: 'ready' },
+  user: { unixUsername: 'ada' }, instance: { hostHome: '/home/ada', status: 'ready' },
 };
 const send = vi.mocked(registry.sendForProject);
 const caps = vi.mocked(registry.projectAgentCapabilities);

@@ -132,4 +132,21 @@ describe('aggregateBoxCost', () => {
     expect(r.reconcile).toMatchObject({ days: ['2026-10-26'], estimatedDays: 1, meteredHours: 24, billedHours: 24, notMeteredUsd: 2 });
     expect(r.reconcile!.meteredUsd).toBeCloseTo(4.8);
   });
+
+  it('groups by the local day while applying UTC rates and taking the latest volume', () => {
+    const r = aggregateBoxCost({
+      range, boxes, users, meteredFrom: null,
+      rows: [
+        row({ day: '2026-10-25', billingDay: '2026-10-25', idleSec: H, lastHour: new Date('2026-10-25T23:00:00Z'), volumeGb: 100 }),
+        row({ day: '2026-10-25', billingDay: '2026-10-26', idleSec: H, lastHour: new Date('2026-10-26T00:00:00Z'), volumeGb: 200 }),
+      ],
+      rates: ratesByDay(range.keys, [
+        { day: '2026-10-25', key: 'm9g.2xlarge', usd: 0.1 },
+        { day: '2026-10-26', key: 'm9g.2xlarge', usd: 0.2 },
+      ]),
+    });
+    expect(r.days[0].compute).toBeCloseTo(0.3);
+    expect(r.days[1].compute).toBe(0);
+    expect(r.boxes[0].volumeGb).toBe(200);
+  });
 });

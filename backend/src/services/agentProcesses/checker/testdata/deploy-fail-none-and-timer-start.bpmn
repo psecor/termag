@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fails: a none start event and a timer start event in one process (two none starts, or two timer starts, are refused the same way).
+     Operaton 2.2.2, POST /engine-rest/deployment/create: 400 ParseException
+       multiple none start events or timer start events not supported on process definition -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+  xmlns:operaton="http://operaton.org/schema/1.0/bpmn"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  id="defs_deploy_fail_none_and_timer_start" targetNamespace="https://termag/processes/deploy_fail_none_and_timer_start">
+  <bpmn:process id="deploy_fail_none_and_timer_start" isExecutable="true" operaton:historyTimeToLive="P180D">
+    <bpmn:startEvent id="start" />
+    <bpmn:startEvent id="weekly"><bpmn:timerEventDefinition><bpmn:timeCycle>R/P7D</bpmn:timeCycle></bpmn:timerEventDefinition></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="merge" />
+    <bpmn:sequenceFlow id="f2" sourceRef="weekly" targetRef="merge" />
+    <bpmn:serviceTask id="merge" name="Merge" operaton:type="external" operaton:topic="op.merge"></bpmn:serviceTask>
+    <bpmn:sequenceFlow id="f3" sourceRef="merge" targetRef="end" />
+    <bpmn:endEvent id="end" />
+  </bpmn:process>
+</bpmn:definitions>
