@@ -1,0 +1,29 @@
+[Unit]
+Description=termag: keep the root disk below saturation (Bazel hygiene from 60%, the reclaim from 95%)
+After=termag-reconcile.service
+
+# Only on a launched box (an agent config, as termag-claude-update-boot.service
+# checks): a bake has none, and its checks refuse units they don't expect.
+ConditionPathExists=|%h/src/termag/agent/agent.config.json
+ConditionPathExists=|%h/.termag/agent.config.json
+ConditionPathExists=|%h/.config/termag/agent.config.json
+
+[Service]
+# Started by termag-disk-hygiene.timer every 6 h. Before it, nothing on a box
+# ran between its start and its next box update, so a box that stayed up for a
+# week filled with Bazel output bases and repository contents nobody reclaimed
+# (2026-11-23). termag-reconcile --disk-hygiene does nothing under 60 % used;
+# from there the disk-cache trim, deploy/termag-bazel-hygiene (stale output
+# bases, old repository contents cache entries), and from 95 % the root
+# reclaim (deploy/termag-disk-reclaim, through sudo -n). Each yields to the
+# owner's bazel commands. No [Install]: the timer is what termag-reconcile
+# enables.
+Type=oneshot
+Environment=TERMAG_HYGIENE_TRIGGER=timer
+# From the checkout, like termag-box-update.service: a pull changes the next run.
+ExecStart=%h/src/termag/deploy/termag-reconcile --disk-hygiene --wait 900
+SuccessExitStatus=0 1
+TimeoutStartSec=45min
+# Behind everything the owner runs.
+Nice=19
+IOSchedulingClass=idle

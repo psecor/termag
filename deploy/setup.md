@@ -64,7 +64,7 @@ cd ../frontend && npm install && npm run build
 
 ## 3. Apache
 
-Add to your VirtualHost (requires `a2enmod proxy proxy_http proxy_wstunnel`):
+Add to your VirtualHost (requires `a2enmod proxy proxy_http proxy_wstunnel headers`):
 
 ```apache
 # WebSocket must come before the regular ProxyPass
@@ -72,6 +72,16 @@ ProxyPass        /termag/ws  ws://localhost:3040/termag/ws
 ProxyPassReverse /termag/ws  ws://localhost:3040/termag/ws
 ProxyPass        /termag     http://localhost:3040/termag
 ProxyPassReverse /termag     http://localhost:3040/termag
+
+# Every upstream peer is loopback behind this proxy; state the real one, as
+# nginx's X-Termag-Peer-Addr does (backend/src/auth/peerAddress.ts). Without
+# it termag reads every remote caller as same-host (and every remote agent as a
+# host-mode agent). `set` overwrites a client-supplied value, so the header
+# cannot be forged. The value is an ap_expr expression (`expr=` needs Apache
+# >= 2.4.10): `%{REMOTE_ADDR}s` is mod_ssl's SSL-variable syntax and expands to
+# "(null)" unless mod_ssl is loaded, whereas `%{REMOTE_ADDR}` is the ap_expr
+# variable holding the peer address.
+RequestHeader set X-Termag-Peer-Addr "expr=%{REMOTE_ADDR}"
 ```
 
 ## 4. Systemd services
@@ -332,6 +342,41 @@ restart. It falls back on, so a deployment without a flag source keeps its bot.
 While a flag source is configured but has not delivered its flags yet (a slow
 start, or the flag source down at boot), Slack stays off.
 
+### Letting notifications through
+
+A second switch, `slack-notifications-enabled`, read for the same context, lets
+two kinds of call through in a workspace or org where `slack-interactions-enabled`
+is off, and nothing else:
+
+- person lookups: `users.lookupByEmail` and `users.info`;
+- one-person DMs from the bot: `conversations.open` for one user, then
+  `chat.postMessage` to that user or `D…` DM (no thread, no broadcast, no legacy
+  attachments, and no control but link buttons) and `chat.update` in the DM.
+
+Only calls made through `slackNotifier` (`services/slackInteractionsFlag.ts`)
+count, and today only two callers use it: Slack photos
+and multiplayer chat's invite and "woke your box" DMs.
+Every other sender (briefings, box-idle notices, Claude runner notices, preview
+share and link DMs, collaboration cards, automation reports and alerts, the home
+tab, space channels) stays refused even when its call has the same shape.
+Nothing inbound changes: events, slash commands, buttons, shortcuts and views
+are still acked and dropped, so a link button in a DM opens its link, shows no
+error, and runs nothing.
+
+| `slack-interactions-enabled` | `slack-notifications-enabled` | The app's Web API client |
+| --- | --- | --- |
+| on | (not read) | everything, as before |
+| off | on | `auth.test`, and `slackNotifier`'s lookups and DMs |
+| off | off | `auth.test` only |
+
+So notifications only adds to a workspace with interactions off: turning
+interactions off still leaves termag doing nothing interactive in Slack, and
+turning notifications off as well stops the lookups and DMs. An unknown
+workspace is off for both. It falls back off, and is off while the flag source
+has not delivered its flags, for the same reason as the first switch: in a
+workspace that is off, an unknown must keep the bot quiet. Without the flag source
+at all the first switch falls back on, so nothing is refused anyway.
+
 ### Who can use the bot
 
 `/t` answers people the feature flag `slack-bot-enabled` is on for, on the
@@ -366,7 +411,7 @@ starts (`[SLACK] Who may use the bot: …`).
 1. Create a Slack app at https://api.slack.com/apps
 2. Enable Socket Mode
 3. Add Bot Token Scopes: `app_mentions:read`, `chat:write`, `chat:write.public`, `channels:manage`, `channels:read`, `channels:history`, `channels:join`, `commands`, `im:history`, `im:read`, `im:write`, `files:read`, `files:write`, `reactions:read`, `reactions:write`, `users:read`, `users:read.email`, `assistant:write`, and for spaces in Slack `groups:read`, `groups:history`, `groups:write`
-4. Subscribe to bot events: `app_home_opened`, `app_mention`, `message.channels`, `message.im`, `reaction_added`, `agent_session_stopped`, `app_context_changed`, and for spaces in Slack `message.groups`, `member_joined_channel`, `member_left_channel`, `channel_left`, `group_left`, `channel_archive`, `group_archive`, `channel_unarchive`, `group_unarchive`, `channel_rename`, `group_rename`, `channel_shared`
+4. Subscribe to bot events: `app_home_opened`, `app_mention`, `message.channels`, `message.im`, `reaction_added`, `agent_session_stopped`, `app_context_changed`, and for spaces in Slack `message.groups`, `member_joined_channel`, `member_left_channel`, `channel_left`, `group_left`, `channel_archive`, `group_archive`, `channel_unarchive`, `group_unarchive`, `channel_rename`, `group_rename`, `channel_shared`, `channel_unshared`
 5. Add slash commands: `/t`, and `/termag` (an alias of `/t`, the same handler)
 6. Add message shortcuts with callback ids `link_to_space` and `save_to_space`
 7. Install to workspace, and reinstall after every scope or event change
@@ -397,14 +442,15 @@ shows **Working…** and a Stop button, the reply streams in, the thread gets it
 first line as its title, and each thread keeps its own Claude session (resumed
 while the active project stays the same). Also subscribe to the
 `agent_session_stopped` bot event, or Stop has nothing to deliver it, and
-reinstall. `deploy/slack-app-manifest.yaml` already has `assistant:write`,
-`files:write` and `agent_session_stopped` (spaces in Slack need them); the
-agent view itself is still added by hand. In a hand-written manifest:
+reinstall. `deploy/slack-app-manifest.yaml` already has the agent view, `assistant:write`,
+`files:write` and `agent_session_stopped` (Slack rejects a manifest that
+subscribes to `app_context_changed` without `features.agent_view`). In a
+hand-written manifest:
 
 ```yaml
 features:
   agent_view:
-    agent_description: Runs Claude Code in your active termag project.
+    agent_description: Starts a new termag session from Slack.
     suggested_prompts:
       - title: Tour this repo
         message: Give me a short tour of this repository.
@@ -480,6 +526,33 @@ Some agent features need a paid Slack plan or a Developer Program sandbox.
 - `/t projects` — list your own and shared projects
 - `/t ls` — list the tmux sessions on each of your boxes that is up (and on a
   per-user agent)
+- `/t link <project>` (or `/t project link <project>`) — link this channel to a
+  termag project, after a preview only you see; Link commits it. Your own
+  project is its name, someone else's is `owner/project`, a team space is its
+  name, and a name termag can't find gets a picker. On the first channel the
+  preview also picks the box its orchestrator runs on
+- `/t unlink` (or `/t project unlink`) — unlink this channel from its project,
+  after a preview
+- `/t project` — which project this channel is linked to, by whom, and its
+  runner (`/t projects`, plural, still lists your projects)
+
+`/termag` is an alias of `/t`: the same handler, so every form above works
+under both. A dev app renames it with `SLACK_COMMAND_ALIAS` (as `SLACK_COMMAND`
+renames `/t`). Slack says "project" (a channel links to the project's Project
+files space underneath); a team space no project owns reads "the *name* space".
+The three words are gated by the `space-channels-enabled` flag, read for the
+person's termag account, not by `slack-bot-enabled`: off, they answer "not
+available". Linking needs someone who can manage the project's files and is in
+the channel; a private channel needs termag invited first (`/invite @termag`).
+
+The same link is offered in two other places, with the same preview and
+checks: the **Link to a project…** message shortcut (`link_to_space`) on any
+message, which links that message's channel, and App Home's **Link a channel
+to a project** button (shown where the flag is on), which picks the channel
+too. Both open a modal with the same picker as `/t link`: the projects whose
+channels you can link, then Other spaces (team spaces). The shortcut's
+callback id stays `link_to_space`, and `save_to_space` is labelled **Save to
+project files**: ids aren't copy, and renaming them needs a reinstall.
 
 A command word counts only in the form above (`backend/src/slack/slashCommand.ts`),
 in any casing (phones capitalise `/t Projects`). Any other text is sent to the

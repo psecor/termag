@@ -1,0 +1,16 @@
+# Every 6 hours, and 20 minutes after boot (the start's own trim and reconcile
+# go first), with up to 30 minutes of spread so a fleet started together does
+# not walk its caches at once. termag-reconcile enables it (enable=enable,
+# core) and starts it on a box that got it mid-session.
+[Unit]
+Description=termag: disk hygiene every 6 hours
+
+[Timer]
+OnBootSec=20min
+OnUnitInactiveSec=6h
+RandomizedDelaySec=30min
+AccuracySec=5min
+Unit=termag-disk-hygiene.service
+
+[Install]
+WantedBy=default.target

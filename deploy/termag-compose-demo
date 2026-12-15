@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Compose ordered scene clips and narration into a browser-playable MP4."""
+
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+FPS = 25
+SAMPLE_RATE = 48000
+
+
+def media_tools(work):
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        return lambda tool: [tool]
+    if not shutil.which("docker"):
+        raise ValueError("Install full FFmpeg and ffprobe or make Docker available on this box.")
+    return lambda tool: [
+        "docker", "run", "--rm", "--network", "none",
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "-v", f"{work}:/work", "-w", "/work",
+        "--entrypoint", tool, "linuxserver/ffmpeg",
+    ]
+
+
+def run(tools, work, tool, args, failure):
+    result = subprocess.run(
+        tools(tool) + args, cwd=work, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, check=False,
+    )
+    if result.returncode:
+        raise ValueError(failure)
+    return result.stdout
+
+
+def duration(tools, work, name, kind, scene_number):
+    path = work / name
+    if Path(name).name != name or path.is_symlink() or not path.is_file():
+        raise ValueError(f"Scene {scene_number}: put each input file beside the manifest.")
+    label = "audio" if kind == "a" else "video"
+    result = run(tools, work, "ffprobe", [
+        "-v", "error", "-select_streams", f"{kind}:0",
+        "-show_entries", "stream=codec_type:format=duration,format_name",
+        "-of", "json", f"./{name}",
+    ], f"Scene {scene_number}: could not read the {label}.")
+    info = json.loads(result)
+    streams = info.get("streams", [])
+    media = info.get("format", {})
+    seconds = float(media.get("duration", "nan"))
+    if not streams or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"Scene {scene_number}: expected a non-empty media stream.")
+    if kind == "a" and media.get("format_name") != "wav":
+        raise ValueError(f"Scene {scene_number}: narration must be a WAV file.")
+    return seconds
+
+
+def verify_video(tools, work, name):
+    # Read only a local video container. Decode both tracks and inspect the
+    # audio samples, since the mere presence of an audio stream proves little.
+    demuxer = {".mp4": "mov", ".webm": "matroska"}.get(Path(name).suffix.lower())
+    if not demuxer:
+        raise ValueError("Choose a local MP4 or WebM video.")
+    command = tools("ffmpeg") + [
+        "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream",
+        "-protocol_whitelist", "file,pipe", "-f", demuxer, "-i", f"./{name}",
+        "-map", "0:v:0", "-f", "null", "-",
+        "-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "s32le", "-",
+    ]
+    has_signal = False
+    with subprocess.Popen(command, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as decoder:
+        for samples in iter(lambda: decoder.stdout.read(65536), b""):
+            has_signal = has_signal or bool(samples.strip(b"\0"))
+        if decoder.wait():
+            raise ValueError("The video could not be decoded with both video and audio tracks.")
+    if not has_signal:
+        raise ValueError("The video has a silent audio track.")
+
+
+def compose(manifest):
+    work = manifest.parent
+    if work.stat().st_mode & 0o077:
+        raise ValueError("Use a private scratch directory (mode 0700) outside the checkout.")
+    tools = media_tools(work)
+    scenes = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(scenes, list) or not scenes:
+        raise ValueError("The manifest must contain an ordered array of scenes.")
+    inputs = []
+    filters = []
+    for i, scene in enumerate(scenes):
+        number = i + 1
+        if not isinstance(scene, dict) or not all(
+            isinstance(scene.get(key), str) and scene[key] for key in ("video", "audio")
+        ):
+            raise ValueError(f"Scene {number}: supply video and audio filenames.")
+        video, audio = scene["video"], scene["audio"]
+        video_length = duration(tools, work, video, "v", number)
+        audio_length = duration(tools, work, audio, "a", number)
+        start = scene.get("start", 0)
+        if type(start) not in (int, float) or not 0 <= start < video_length:
+            raise ValueError(f"Scene {number}: start must be within the video.")
+        frames = math.ceil(max(video_length - start, audio_length + 0.25) * FPS)
+        samples = frames * SAMPLE_RATE // FPS
+        inputs.extend(["-i", f"./{video}", "-i", f"./{audio}"])
+        # Use exact frame/sample counts so each next scene starts with its own
+        # narration. Leave room for AAC reconstruction peaks and a short tail.
+        filters.extend([
+            # Shift the playback cue to zero and round timestamps up so the
+            # frame visible at zero survives. Keep the input track offset.
+            # Pad before resampling so a cue within the final frame emits video.
+            f"[{2*i}:v]tpad=stop_mode=clone:stop_duration={video_length},"
+            f"settb=AVTB,setpts=PTS-{start}/TB,fps={FPS}:start_time=0:round=up,"
+            "scale=1440:900:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            "pad=1440:900:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+            f"tpad=stop_mode=clone:stop={frames},trim=end_frame={frames}[v{i}]",
+            f"[{2*i+1}:a]aresample={SAMPLE_RATE},aformat=channel_layouts=mono,"
+            f"volume=-3dB,asetpts=N/SR/TB,apad=whole_len={samples},atrim=end_sample={samples}[a{i}]",
+        ])
+    pairs = "".join(f"[v{i}][a{i}]" for i in range(len(scenes)))
+    filters.append(f"{pairs}concat=n={len(scenes)}:v=1:a=1[v][a]")
+
+    destination = work / "demo.mp4"
+    if destination.exists() and any(
+        destination.samefile(work / scene[key]) for scene in scenes for key in ("video", "audio")
+    ):
+        raise ValueError("demo.mp4 is reserved for the composed video.")
+    handle, name = tempfile.mkstemp(dir=work, suffix=".mp4")
+    os.close(handle)
+    output = Path(name)
+    try:
+        run(tools, work, "ffmpeg", [
+            "-nostdin", "-v", "error", "-y", *inputs,
+            "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
+            "-map", "[v]", "-map", "[a]", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-threads:v", "4",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", output.name,
+        ], "Encoding failed. Check that full FFmpeg or Docker is available and all clips decode.")
+        verify_video(tools, work, output.name)
+        output.replace(destination)
+    finally:
+        output.unlink(missing_ok=True)
+    print(destination)
+
+
+if __name__ == "__main__":
+    verify_only = len(sys.argv) == 3 and sys.argv[1] == "--verify"
+    if len(sys.argv) != 2 and not verify_only:
+        sys.exit("Usage: termag-compose-demo /path/to/scenes.json | --verify /path/to/final-video")
+    try:
+        os.umask(0o077)
+        target = Path(sys.argv[-1]).resolve(strict=True)
+        if verify_only:
+            if not target.is_file():
+                raise ValueError("Choose an existing local video file.")
+            verify_video(media_tools(target.parent), target.parent, target.name)
+            print("Video and audio decoded with a non-silent signal. Review playback for audible narration.")
+        else:
+            compose(target)
+    except (OSError, TypeError, OverflowError, json.JSONDecodeError):
+        sys.exit("Could not read the requested file or process the video.")
+    except ValueError as error:
+        sys.exit(str(error))

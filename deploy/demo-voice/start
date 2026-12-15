@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=/usr/local/lib/termag/demo-voice
+run=/run/termag-demo-voice
+venv=/var/lib/termag-demo-voice/venv
+"$base/check-storage" --mount-only
+export TERMAG_DEMO_VOICE_TOKEN
+TERMAG_DEMO_VOICE_TOKEN=$(<"$run/token")
+cd "$base"
+case ${1:-} in
+  runtime)
+    # The progress stream refreshes the writer watchdog while synthesis is live.
+    exec "$venv/bin/gunicorn" --config "$base/writer.conf.py" --bind "unix:$run/sockets/writer.sock" \
+      --umask 0o007 --workers 1 --worker-class sync --backlog 8 --timeout 270 --no-control-socket 'qwen_model:app_from_env()'
+    ;;
+  status)
+    exec "$venv/bin/gunicorn" --bind "unix:$run/sockets/status.sock" --umask 0o007 \
+      --workers 1 --worker-class sync --backlog 8 --timeout 5 --no-control-socket 'service:status_app_from_env()'
+    ;;
+  *) exit 2 ;;
+esac

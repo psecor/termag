@@ -1,4 +1,4 @@
-# The GitHub CLI's updater (docs/tool-updates.md, "The GitHub CLI: a root
+# The GitHub CLI's updater ("The GitHub CLI: a root
 # recipe"). Installed as /etc/sudoers.d/termag-gh-update (0440) by
 # deploy/termag-gh-update-setup.
 #

@@ -12,6 +12,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 CHECKS="$here/nginx/termag-checks.conf"
 GATEWAY="$here/nginx/termag-gateway.conf"
 SETUP="$here/../packer/scripts/orchestrator-setup.sh"
+PROXY_CONF="$here/nginx/termag-proxy.conf"
 failed=0
 fail() { printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"; failed=1; }
 
@@ -40,8 +41,61 @@ if code "$CHECKS" | grep -qE 'ssl|X-Termag-Agent-Tls'; then
   fail 'no TLS or header trust on the listener' 'none' "$(code "$CHECKS" | grep -E 'ssl|X-Termag-Agent-Tls' | head -1)"
 fi
 
+# A check's allow carries the credential the gateway forwards (an OAuth access
+# token up to 8 KiB, static headers up to 24 KiB). nginx's default
+# proxy_buffer_size is one page (4k): a bigger header block is its 502, an
+# empty 503 at the box (Atlassian's MCP route). Server-wide, so every check
+# gets it, and no location may set its own smaller one.
+got="$(code "$CHECKS" | sed -n '/^server {/,/location/p' | grep -E '^\s*proxy_(buffer_size|buffers|busy_buffers_size) ' | tr -s ' ' | sed 's/^ //' | tr '\n' '|')"
+want='proxy_buffer_size 64k;|proxy_buffers 8 64k;|proxy_busy_buffers_size 128k;|'
+[ "$got" = "$want" ] || fail "the checks listener reads an allow's headers whole, up to 64k, before any location" "$want" "$got"
+got="$(code "$CHECKS" | grep -cE '^\s*proxy_buffer' || true)"
+[ "$got" = 2 ] || fail 'no check location sets its own proxy_buffer_size or proxy_buffers' 2 "$got"
+got="$(code "$PROXY_CONF" | grep -cE 'proxy_(buffer_size|buffers|busy_buffers_size)' || true)"
+[ "$got" = 0 ] || fail 'the shared proxy snippet never shrinks the buffers the checks listener sets' 0 "$got"
+
 got="$(code "$GATEWAY" | sed -n '/location \^~ \/termag\/internal\/ {/,/}/p' | grep -c 'return 404;')"
 [ "$got" = 1 ] || fail ':3040 answers /termag/internal/ with 404 on the main host' 1 "$got"
+
+# The boxes' listener (deploy/nginx/termag-internal-boxes.conf):
+# :3042 behind terraform's internal boxes ALB. The marker and the source address
+# are blanked on every upstream by the shared snippet and set only here, after
+# the include, from the LAST X-Forwarded-For entry (the one the ALB appended).
+BOXES="$here/nginx/termag-internal-boxes.conf"
+got="$(code "$BOXES" | grep -E '^\s*listen' | tr -s ' ' | sed 's/^ //')"
+[ "$got" = 'listen 3042;' ] || fail 'the boxes listener is :3042' 'listen 3042;' "$got"
+got="$(code "$PROXY_CONF" | grep -cE 'proxy_set_header X-Termag-Box-(Alb|Source-Ip) "";')"
+[ "$got" = 2 ] || fail 'termag-proxy.conf blanks X-Termag-Box-Alb and -Source-Ip' 2 "$got"
+got="$(code "$BOXES" | grep -c 'proxy_set_header X-Termag-Box-Alb 1;')"
+[ "$got" = 5 ] || fail 'every proxied boxes location marks the request' 5 "$got"
+# shellcheck disable=SC2016  # the nginx variable is literal text here
+got="$(code "$BOXES" | grep -c 'proxy_set_header X-Termag-Box-Source-Ip $termag_xff_last;')"
+[ "$got" = 5 ] || fail 'every one sets the source from the last X-Forwarded-For entry' 5 "$got"
+got="$(code "$GATEWAY" | grep -cE 'X-Termag-Box-(Alb|Source-Ip)' || true)"
+[ "$got" = 0 ] || fail ':3040 never sets the boxes markers' 0 "$got"
+got="$(code "$CHECKS" | grep -cE 'X-Termag-Box-(Alb|Source-Ip)' || true)"
+[ "$got" = 0 ] || fail ':3041 never sets the boxes markers' 0 "$got"
+got="$(code "$BOXES" | grep -c 'return 404;')"
+[ "$got" = 4 ] || fail '/termag/internal/, the preview landing, an incoming webhook path and everything outside /termag/ are 404' 4 "$got"
+got="$(printf '%s\n%s\n' termag-gateway.conf termag-internal-boxes.conf | LC_ALL=C sort | head -1)"
+[ "$got" = termag-gateway.conf ] || fail 'the boxes conf loads after the gateway conf, whose log formats it uses' termag-gateway.conf "$got"
+got="$(grep -c 'termag-internal-boxes.conf' "$SETUP")"
+[ "$got" -ge 2 ] || fail 'the orchestrator image installs and enables the boxes listener' '>=2' "$got"
+
+# A preview confirmation's id, and an Actions log ticket, are secrets in the
+# request line, and nginx's error log quotes the whole request line on an
+# upstream failure. Every listener that proxies the confirm page, the CLI's
+# confirmation poll or a ticket logs only crit and above there, as :3040 does,
+# and the boxes listener never serves the preview landing (its path carries a
+# link token).
+for loc in '/termag/previews/confirm/' '/termag/api/cli/v1/preview-links/confirmations/' '/termag/api/cli/v1/github-broker/actions-logs/'; do
+  for conf in "$GATEWAY" "$BOXES"; do
+    got="$(code "$conf" | awk -v want="location ^~ $loc {" '{ l=$0; sub(/^ +/, "", l) } l == want { f=1 } f && /error_log \/var\/log\/nginx\/error.log crit;/ { print "crit"; exit } f && /^ *}/ { exit }')"
+    [ "$got" = crit ] || fail "$(basename "$conf") logs $loc at crit only (its secret is in the request line nginx's error log quotes)" crit "$got"
+  done
+done
+got="$(code "$BOXES" | awk '{ l=$0; sub(/^ +/, "", l) } l == "location ^~ /termag/previews/ {" { f=1 } f && /return 404;/ { print "404"; exit } f && /^ *}/ { exit }')"
+[ "$got" = 404 ] || fail 'the boxes listener answers the preview landing paths with 404' 404 "$got"
 
 # The preview-host markers:
 # the shared snippet clears both on every upstream, and only the preview
@@ -60,7 +114,8 @@ got="$(code "$GATEWAY" | grep -c 'X-Termag-Preview-Host 1')"
 [ "$got" = 1 ] || fail 'nothing but the preview block sets the marker' 1 "$got"
 got="$(printf '%s\n' "$preview" | grep -c 'include /etc/nginx/snippets/termag-preview-server-name\*.conf;')"
 [ "$got" = 1 ] || fail 'the preview block takes its server_name from the rendered snippet' 1 "$got"
-got="$(printf '%s\n' "$preview" | grep -cE '^\s*location ')"
+# @termag_booting is a named location: no request path selects it.
+got="$(printf '%s\n' "$preview" | grep -E '^\s*location ' | grep -cv '^\s*location @termag_booting {$')"
 [ "$got" = 1 ] || fail 'no location is special on a preview host (SR3)' 1 "$got"
 if code "$GATEWAY" | grep -q 'server_name ~^preview'; then
   fail 'the bare preview.<zone> block from #166 is gone' 'absent' 'present'
@@ -81,6 +136,7 @@ if command -v nginx >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && comman
   free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
   port=$(free_port)
   echo_port=$(free_port)
+  checks_port=$(free_port)
   # An upstream that answers with the path and headers it got.
   cat >"$W/echo.py" <<'PY'
 import http.server, json, sys
@@ -90,6 +146,24 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
+        # A check's allow, as services/mcpAuthz.ts sends one: the routing
+        # headers, and the connector's headers split at the 8 KiB cap per
+        # header, n bytes of values in all.
+        n = int(self.headers.get("x-test-header-bytes") or 0)
+        if n:
+            for k in ("user", "instance", "mcp-connector"):
+                self.send_header("x-termag-" + k, "c" * 25)
+            self.send_header("x-termag-mcp-relink", 'MCP server "x" is not linked. Link it at https://termag.example.test/settings/mcp?server=' + "c" * 25)
+            self.send_header("x-termag-mcp-upstream", "https://mcp.example.test:443/" + "p" * 2000)
+            i = 0
+            # An OAuth connector's allow: one authorization header, the token at its cap.
+            if self.headers.get("x-test-oauth"):
+                self.send_header("x-termag-mcp-h-authorization", "Bearer " + "a" * n)
+                n = 0
+            while n > 0:
+                self.send_header("x-termag-mcp-h-h%d" % i, "a" * min(n, 8192))
+                n -= 8192
+                i += 1
         self.end_headers()
         self.wfile.write(body)
     def log_message(self, *a):
@@ -112,6 +186,10 @@ PY
       -e "s#127.0.0.1:3100#127.0.0.1:$echo_port#" \
       -e "s#/var/log/nginx/#$W/logs/#" \
       "$GATEWAY" >"$W/gateway.conf"
+  sed -e "s#listen 3041;#listen 127.0.0.1:$checks_port;#" \
+      -e "s#/etc/nginx/snippets/#$W/snippets/#" \
+      -e "s#127.0.0.1:3100#127.0.0.1:$echo_port#" \
+      "$CHECKS" >"$W/checks.conf"
   cat >"$W/nginx.conf" <<EOF
 daemon off;
 worker_processes 1;
@@ -126,6 +204,7 @@ http {
     uwsgi_temp_path $W/tmp/uwsgi;
     scgi_temp_path $W/tmp/scgi;
     include $W/gateway.conf;
+    include $W/checks.conf;
 }
 EOF
   if nginx -p "$W" -c "$W/nginx.conf" -e "$W/logs/error.log" -t >"$W/t.out" 2>&1; then
@@ -133,6 +212,31 @@ EOF
     npid=$!
     for _ in $(seq 1 50); do curl -sf -o /dev/null "http://127.0.0.1:$port/termag/" && break; sleep 0.1; done
     ask() { curl -s -H "Host: $1" -H 'X-Termag-Preview-Host: forged' -H 'X-Termag-Preview-Name: forged' "http://127.0.0.1:$port$2"; }
+    # An allow as big as the backend can send (an OAuth token at its 8 KiB
+    # cap, or 24 KiB of static headers, with its routing headers) passes the
+    # checks listener whole;
+    # nginx's default 4k buffer made it a 502, Envoy's empty 503.
+    # Status and headers both: every byte of the connector's headers arrives.
+    for case in 5000 8192 24576 oauth:8192; do
+      n=${case#oauth:}
+      want="$n auth=-"
+      oauth=
+      set -- -H "x-test-header-bytes: $n"
+      # "Bearer " is 7 more bytes on the token, which must arrive as itself, under its own name.
+      [ "$case" = "$n" ] || { set -- "$@" -H 'x-test-oauth: 1'; oauth=1; want="$((n + 7)) auth=ok"; }
+      got="$(curl -s -o /dev/null -D - "$@" "http://127.0.0.1:$checks_port/termag/internal/mcp-authz/c/x" |
+        python3 -c 'import sys
+lines = sys.stdin.read().split("\r\n")
+status = lines[0].split(" ")[1] if lines[0] else "none"
+sent = sum(len(l.split(": ", 1)[1]) for l in lines if l.lower().startswith("x-termag-mcp-h-"))
+up = sum(1 for l in lines if l.lower().startswith("x-termag-mcp-upstream: "))
+auth = "-"
+if sys.argv[2]:
+    vals = [l.split(": ", 1)[1] for l in lines if l.lower().startswith("x-termag-mcp-h-authorization: ")]
+    auth = "ok" if vals == ["Bearer " + "a" * int(sys.argv[1])] else "bad"
+print(status, sent, "auth=" + auth, up)' "$n" "$oauth")"
+      [ "$got" = "200 $want 1" ] || fail "the checks listener passes a whole allow carrying $case bytes of connector headers" "200 $want 1" "$got"
+    done
     field() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["headers"].get(sys.argv[1], "<absent>"))' "$1"; }
     got="$(ask my-app.previews.test /termag/api/projects | field x-termag-preview-host)"
     [ "$got" = 1 ] || fail 'a preview host reaches the backend with the marker set' 1 "$got"
@@ -165,9 +269,11 @@ else
 fi
 
 # The box confirmation's id (preview links, SR11) is the key to its sealed
-# share URL: both paths it travels in are logged through termag_redacted's
-# map, and their error log, which quotes the request line, is crit only.
-for path in '/termag/previews/confirm/' '/termag/api/cli/v1/preview-links/confirmations/'; do
+# share URL, and an Actions log ticket is the whole credential for its log:
+# every path they travel in is logged through
+# termag_redacted's map, and its error log, which quotes the request line, is
+# crit only.
+for path in '/termag/previews/confirm/' '/termag/api/cli/v1/preview-links/confirmations/' '/termag/api/cli/v1/github-broker/actions-logs/'; do
   esc=$(printf '%s' "$path" | sed 's#/#\\/#g')
   # The raw file: the rule's regex holds a #, which code() would read as a comment.
   # shellcheck disable=SC2016 # the map's own $1 and $2, literally

@@ -29,6 +29,9 @@
 #                                     # posts the first prompt's first line
 #                                     # once as the session's title (the
 #                                     # once-marker is claimed before posting)
+#   termag-status pre-tool            # PreToolUse hook JSON on stdin: posts
+#                                     # `working`, as `working` does; read so a
+#                                     # desktop thread's post names its thread
 #   termag-status post-tool           # PostToolUse hook JSON on stdin: posts
 #                                     # `working`, plus a milestone when the
 #                                     # tool was a Bash `gh pr create|merge`,
@@ -62,8 +65,11 @@
 #   termag-status --mcp-of[-failure]  # hook JSON on stdin → "<server> <tool>
 #                                     # <outcome> <session_id>" for an mcp__
 #                                     # call, else nothing; POSTs nothing (tests)
-#   termag-status session-start       # SessionStart hook: ~/.local/bin onto
-#                                     # $CLAUDE_ENV_FILE, POSTs nothing
+#   termag-status session-start       # SessionStart hook JSON on stdin:
+#                                     # ~/.local/bin onto $CLAUDE_ENV_FILE,
+#                                     # and for source startup|resume|clear
+#                                     # `idle` marked event:"session-start",
+#                                     # POSTed in the background
 #   termag-status --print-endpoint    # resolve and print, POST nothing
 #   termag-status --print-auth        # 'token: present|absent', never the token
 #
@@ -71,10 +77,12 @@
 #   --source <id>            status source, e.g. pi-ext:pi. Omitted =
 #                            the historical payload, which the server books as
 #                            Claude -- the Claude hooks rely on exactly that.
-#                            Under Devin (DEVIN_PROJECT_DIR set) a source-less
-#                            status call posts nothing: Devin imports the
-#                            Claude hooks, and its own (deploy/devin-hooks.json)
-#                            post with --source devin-hooks.
+#                            Under Devin (DEVIN_PROJECT_DIR set) or Cursor
+#                            (stdin JSON carries cursor_version), a source-less
+#                            status call posts nothing: both import the Claude
+#                            hooks, and their own (deploy/devin-hooks.json,
+#                            deploy/cursor-hooks.json) post with their own
+#                            --source.
 #   --reason approval|user_input   waitingReason for `waiting`
 #   --message <text>         trimmed to 200 chars
 #   --notify                 ask the server to notify (Slack/Discord needs-input)
@@ -130,11 +138,36 @@ MODE=${1:-}
 # ~/.local/bin (termag, termag-status, gh wrappers) is missing whenever claude
 # was started from a shell or service that didn't have it.
 LOCAL_BIN_LINE='if [ -d "$HOME/.local/bin" ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac; fi'
+#
+# It also posts `idle`, marked `event: "session-start"`: Claude Code runs the
+# hook only once it is past its startup questions (folder trust, the API-key
+# question) and at its prompt, so a fresh pane reports itself rather than
+# having no status until its first turn ends. Only for source startup, resume
+# and clear: compact can fire mid-turn. The server applies it only to a
+# session with no status or not_running (routes/status.ts), since this post
+# can land after the UserPromptSubmit of a launch that carries a prompt. The
+# hook runs in the foreground of Claude's start, so the POST is made by a
+# copy of this script in the background, and Claude never waits on curl.
 if [ "$MODE" = session-start ]; then
   f=${CLAUDE_ENV_FILE:-}
-  [ -n "$f" ] || exit 0
-  grep -qxF "$LOCAL_BIN_LINE" "$f" 2>/dev/null || printf '%s\n' "$LOCAL_BIN_LINE" >> "$f" 2>/dev/null
-  exit 0
+  if [ -n "$f" ] && [ -z "${TERMAG_STATUS_SESSION_START_BG:-}" ]; then
+    grep -qxF "$LOCAL_BIN_LINE" "$f" 2>/dev/null || printf '%s\n' "$LOCAL_BIN_LINE" >> "$f" 2>/dev/null
+  fi
+  INPUT=$(cat)
+  command -v jq >/dev/null 2>&1 || exit 0
+  case $(printf '%s' "$INPUT" | jq -r '.source // empty' 2>/dev/null) in
+    startup|resume|clear) ;;
+    *) exit 0 ;;
+  esac
+  case " $* " in
+    *" --print-payload "*) ;;
+    *)
+      if [ -z "${TERMAG_STATUS_SESSION_START_BG:-}" ]; then
+        printf '%s' "$INPUT" | TERMAG_STATUS_SESSION_START_BG=1 "$0" session-start "$@" >/dev/null 2>&1 &
+        exit 0
+      fi
+      ;;
+  esac
 fi
 
 # t3-guard: a UserPromptSubmit hook, run in the foreground so its exit code
@@ -271,36 +304,152 @@ if [ "$MODE" = "--print-auth" ]; then
   exit 0
 fi
 
-# Remove heredoc bodies from a shell command: after a line containing
-# <<WORD / <<-WORD / <<'WORD' / <<"WORD", skip lines up to and including the
-# terminator (leading whitespace tolerated, as with <<-). Portable awk: the
-# regex is built from strings so no \x escapes are needed.
+# Set OP_DASH / OP_DELIM from the first genuine heredoc opener in `line` and
+# return 1, or return 0 when the line has none. The global `quote` carries an
+# unterminated single or double quote across lines, the globals `nframes` /
+# `fkind` / `fdepth` / `fenter` carry open command substitutions, and the global
+# `depth` carries the paren depth of an arithmetic expansion, because all span
+# newlines. Models the shell rule: `<<` is an operator only outside quotes, not
+# backslash-escaped, not a `<<<` here-string (which reads no body), and not
+# inside an arithmetic expansion ($(( ... )) or (( ... ))), where `1<<8` is a
+# shift; a # at a word start begins a comment, so nothing after it on the line
+# runs. Tracking the word keeps an escaped space (`foo\ #bar`) in the word.
+# Command substitution ($( ... ) and backticks) runs a nested shell even inside
+# double quotes, so its `<<` is still an operator: the enclosing quote is
+# suspended while the nested context is scanned. ${...} and case patterns are
+# not modelled. The delimiter is the whole shell word (hyphens included) and
+# may be quoted or bare. Not a full shell parser: arithmetic is tracked by
+# balancing parens only.
 strip_heredocs() {
   awk -v q="'" '
-    BEGIN { term = ""; re = "<<-?[[:space:]]*[\"" q "]?[A-Za-z_][A-Za-z0-9_]*[\"" q "]?" }
-    term != "" {
-      line = $0; sub(/^[[:space:]]+/, "", line)
-      if (line == term) term = ""
-      next
-    }
-    {
-      if (match($0, re)) {
-        t = substr($0, RSTART, RLENGTH); sub(/^<<-?[[:space:]]*/, "", t); gsub(/["\047]/, "", t); term = t
+    function opener(line,    n, i, c, wordStart, j, op, d, m) {
+      n = length(line)
+      # A fresh line starts a new word, unless a carried quote holds the
+      # previous one open.
+      wordStart = (quote == "")
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1)
+        if (depth > 0) {
+          if (c == "\\") { i += 2; continue }
+          if (c == "(") { depth++; i++; continue }
+          if (c == ")") { depth--; i++; continue }
+          i++; continue
+        }
+        if (quote != "") {
+          if (quote == "\"" && c == "\\") { i += 2; continue }
+          if (c == quote) { quote = ""; i++; continue }
+          # Command substitution runs a nested shell even inside double
+          # quotes: suspend the quote and scan its contents as shell.
+          if (quote == "\"" && c == "`") {
+            nframes++; fkind[nframes] = "backtick"; fenter[nframes] = quote
+            quote = ""; wordStart = 1; i++; continue
+          }
+          if (quote == "\"" && c == "$" && substr(line, i, 2) == "$(" && substr(line, i, 3) != "$((") {
+            nframes++; fkind[nframes] = "paren"; fdepth[nframes] = 1; fenter[nframes] = quote
+            quote = ""; wordStart = 1; i += 2; continue
+          }
+          i++; continue
+        }
+        if (c == "\\") { wordStart = 0; i += 2; continue }
+        if (c == "\"" || c == q) { quote = c; wordStart = 0; i++; continue }
+        # A # at a word start begins a shell comment: the rest of the line
+        # never runs, so no opener can follow. A # inside a word (or after an
+        # escaped space, which is part of the word) is literal text.
+        if (c == "#" && wordStart) return 0
+        if (c == "$" && substr(line, i, 3) == "$((") { depth = 2; wordStart = 0; i += 3; continue }
+        if (c == "(" && substr(line, i, 2) == "((") { depth = 2; wordStart = 0; i += 2; continue }
+        if (c == "<" && substr(line, i+1, 1) == "<" && (i == 1 || substr(line, i-1, 1) != "<")) {
+          op = "<<"
+          j = i + 2
+          if (substr(line, j, 1) == "-") { op = "<<-"; j++ }
+          if (substr(line, j, 1) == "<") { wordStart = 0; i++; continue }
+          while (substr(line, j, 1) == " " || substr(line, j, 1) == "\t") j++
+          d = substr(line, j, 1)
+          if (d == "\"" || d == q) {
+            m = j + 1
+            while (m <= n && substr(line, m, 1) != d) m++
+            if (m > n) { wordStart = 0; i++; continue }
+            OP_DELIM = substr(line, j+1, m-j-1)
+          } else {
+            m = j
+            while (m <= n && substr(line, m, 1) ~ /[A-Za-z0-9_.-]/) m++
+            if (m == j) { wordStart = 0; i++; continue }
+            OP_DELIM = substr(line, j, m-j)
+          }
+          OP_DASH = (op == "<<-")
+          return 1
+        }
+        # A nested command substitution closes on its own token and hands
+        # control back to the context it was entered from.
+        if (nframes > 0 && fkind[nframes] == "paren") {
+          if (c == "(") { fdepth[nframes]++; wordStart = 1; i++; continue }
+          if (c == ")") {
+            fdepth[nframes]--
+            i++
+            if (fdepth[nframes] == 0) { quote = fenter[nframes]; nframes--; wordStart = 0 }
+            continue
+          }
+        } else if (nframes > 0 && c == "`") {
+          quote = fenter[nframes]; nframes--; wordStart = 0; i++; continue
+        }
+        if (c == "`") {
+          nframes++; fkind[nframes] = "backtick"; fenter[nframes] = ""
+          wordStart = 1; i++; continue
+        }
+        # Whitespace and the metacharacters that end a token start a new word;
+        # anything else continues the current one.
+        if (c == " " || c == "\t" || c == ";" || c == "&" || c == "|" || c == "(") { wordStart = 1; i++; continue }
+        wordStart = 0
+        i++
       }
-      print
+      return 0
+    }
+    { line[NR] = $0 }
+    END {
+      # quote, the command-substitution frame stack (nframes plus the
+      # fkind/fdepth/fenter arrays) and the arithmetic `depth` are global so
+      # all span newlines.
+      quote = ""
+      nframes = 0
+      depth = 0
+      i = 1
+      while (i <= NR) {
+        if (!opener(line[i])) { print line[i]; i++; continue }
+        # Keep the operator line: a command can feed the heredoc itself.
+        print line[i]
+        end = 0
+        for (j = i + 1; j <= NR; j++) {
+          cand = line[j]
+          if (OP_DASH) sub(/^\t+/, "", cand)
+          if (cand == OP_DELIM) { end = j; break }
+        }
+        # No terminator: every line that follows is fed to the command, not
+        # run, so it is body text and never a command.
+        if (end) {
+          # Body lines are literal text, not shell, so they never change the
+          # scanning state. A substitution or quote the opener line sat inside
+          # stays open across the body: leave quote/nframes/depth exactly as
+          # opener left them, or the closer after the terminator is misread as
+          # a new open.
+          i = end + 1
+        } else {
+          i = NR + 1
+        }
+      }
     }'
 }
 
 # --- milestone classification -------------------------------------------------
 # A PostToolUse payload describes one tool call. The only ones we care about
-# are shell commands (Claude's Bash, Devin's exec) that open or merge a PR; the
-# PR URL is in the tool output. Prints "<kind> <url>" (url may be "-") or
-# nothing. Only the classification and URL ever leave the box -- never the
-# command text itself.
+# are shell commands (Claude's Bash, Devin's exec, Cursor's Shell) that open or
+# merge a PR; the PR URL is in the tool output. Prints "<kind> <url>" (url may
+# be "-") or nothing. Only the classification and URL ever leave the box --
+# never the command text itself.
 classify_tool() {
   local input=$1 tool cmd out kind url
   tool=$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null) || return 0
-  case $tool in Bash|exec) ;; *) return 0 ;; esac
+  case $tool in Bash|exec|Shell) ;; *) return 0 ;; esac
   cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null) || return 0
   [ -n "$cmd" ] || return 0
   # grep's ^ is line-anchored, so a heredoc BODY that merely documents
@@ -317,6 +466,17 @@ classify_tool() {
   elif printf '%s' "$cmd" | grep -Eq '(^|[;&|(]|\|\||&&)[[:space:]]*gh[[:space:]]+pr[[:space:]]+merge([[:space:]]|$)'; then
     kind=pr_merged
   else
+    return 0
+  fi
+  # `gh pr create --dry-run` opens nothing: it prints the proposed title and
+  # body, and a body that names an existing PR's URL (a stack's parent, a
+  # revert) would otherwise read as a PR this call opened. Excluded by the
+  # flag, read up to the next command so only that invocation's flags count;
+  # termag-pr-create passes its flags through to gh, so it is covered too.
+  # A command that previews and then creates for real is missed rather than
+  # risked: the preview's URL would come first in the output.
+  if [ "$kind" = pr_created ] \
+     && printf '%s' "$cmd" | grep -Eq '(^|[[:space:]])(gh[[:space:]]+pr[[:space:]]+create|([^[:space:];&|()]*/)?termag-pr-create)[^;&|]*[[:space:]]--dry-run(=true)?([[:space:];&|]|$)'; then
     return 0
   fi
   # tool_response is a string for Bash in some Claude Code versions and an
@@ -337,16 +497,29 @@ classify_tool() {
   # merged ... when all requirements are met") and "... was already merged".
   # Without evidence there is no milestone -- better to miss a prompt than to
   # announce a PR that doesn't exist.
-  out=$(printf '%s' "$input" | jq -r --arg kind "$kind" '
-    (.tool_response // "") | if type == "object" then
-      (if $kind == "pr_created" then (.stdout // .output // "" | tostring)
-       else ([.stdout, .stderr, .output] | map(select(. != null) | tostring) | join("\n")) end)
-    else tostring end' 2>/dev/null) || out=
-  # Devin's exec answers {success, output, error}: stdout and stderr together
-  # in .output, closed by an "Exit code: N" line, and success is true for a
-  # command that ran and failed. So the exit code is the evidence there.
-  if [ "$tool" = exec ]; then
-    [ "$(printf '%s\n' "$out" | awk 'NF { last = $0 } END { print last }')" = 'Exit code: 0' ] || return 0
+  if [ "$tool" = Shell ]; then
+    # Cursor's Shell tool sends .tool_output as a JSON-encoded string (or object)
+    # carrying {output, exitCode}. A failed run exits non-zero and can still
+    # mention an existing PR URL, so require exitCode == 0.
+    out=$(printf '%s' "$input" | jq -r --arg kind "$kind" '
+      (.tool_output // null)
+      | if type == "string" then (fromjson? // null) else . end
+      | select(type == "object" and .exitCode == 0)
+      | if $kind == "pr_created" then (.stdout // .output // "" | tostring)
+        else ([.stdout, .stderr, .output] | map(select(. != null) | tostring) | join("\n")) end' 2>/dev/null) || out=
+    [ -n "$out" ] || return 0
+  else
+    out=$(printf '%s' "$input" | jq -r --arg kind "$kind" '
+      (.tool_response // "") | if type == "object" then
+        (if $kind == "pr_created" then (.stdout // .output // "" | tostring)
+         else ([.stdout, .stderr, .output] | map(select(. != null) | tostring) | join("\n")) end)
+      else tostring end' 2>/dev/null) || out=
+    # Devin's exec answers {success, output, error}: stdout and stderr together
+    # in .output, closed by an "Exit code: N" line, and success is true for a
+    # command that ran and failed. So the exit code is the evidence there.
+    if [ "$tool" = exec ]; then
+      [ "$(printf '%s\n' "$out" | awk 'NF { last = $0 } END { print last }')" = 'Exit code: 0' ] || return 0
+    fi
   fi
   url=
   if [ "$kind" = pr_merged ]; then
@@ -377,7 +550,7 @@ edit_of() {
   [ -n "$file" ] || return 0
   case $file in
     /*) ;;
-    *) cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null) || return 0
+    *) cwd=$(printf '%s' "$input" | jq -r '(.cwd | select(type == "string" and length > 0)) // (.workspace_roots[0] | select(type == "string" and length > 0)) // empty' 2>/dev/null) || return 0
        [ -n "$cwd" ] || return 0
        file="$cwd/$file" ;;
   esac
@@ -626,6 +799,10 @@ if [ -z "$SESSION" ]; then
   fi
 fi
 [ -n "$SESSION" ] || exit 0
+# A desktop thread's start says nothing about the project's tmux agent pane it
+# is filed under (t3_session): that pane may still be a shell or Claude's trust
+# question, and the session-start idle is what lets a box type into it.
+[ "$MODE" = session-start ] && [ -n "$IN_T3" ] && exit 0
 
 ENDPOINT=$(resolve_endpoint)
 
@@ -654,6 +831,23 @@ extras() {
     + (if $rl == "null" then {rateLimited:null} elif $rl != "" then {rateLimited:$rl} else {} end)'
 }
 
+# Read hook stdin once up front for every stdin-reading mode, and drop
+# source-less calls from Cursor: Cursor imports ~/.claude/settings.json without
+# setting a CURSOR_* env var, but every Cursor hook payload carries
+# cursor_version (Claude Code never sends it). Cursor's own hooks
+# (deploy/cursor-hooks.json, merged by termag-reconcile) send --source
+# cursor-hooks, so dropping source-less Cursor calls prevents both double posts
+# and mis-booking Cursor working time as Claude's.
+INPUT=
+case $MODE in
+  pre-tool|post-tool|post-tool-failure|prompt-submit|stop|permission-request|session-end|notification)
+    INPUT=$(cat)
+    if [ -z "$SOURCE" ] && printf '%s' "$INPUT" | jq -e '(.cursor_version // "") | (type == "string" and length > 0)' >/dev/null 2>&1; then
+      exit 0
+    fi
+    ;;
+esac
+
 case $MODE in
   working|idle|not_running|waiting)
     PAYLOAD=$(jq -nc --arg s "$SESSION" --arg st "$MODE" --argjson x "$(extras)" '{session:$s,status:$st} + $x')
@@ -666,11 +860,16 @@ case $MODE in
     # e.g. a non-numeric --context-tokens leaves only {session}: nothing to send.
     [ "$(printf '%s' "$PAYLOAD" | jq 'del(.session, .source) | length')" -gt 0 ] || exit 0
     ;;
+  pre-tool)
+    # PreToolUse, read in the foreground (see `notification`) only so a desktop
+    # thread's post names its thread like every other hook's (below): the post
+    # is the plain `working` the old PreToolUse line sent.
+    PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"working"} + $x')
+    ;;
   post-tool)
     # Read stdin in the foreground (see `notification` below for why). Always
     # post `working`, as the old PostToolUse line did; additionally post a
     # milestone when the tool call opened or merged a PR.
-    INPUT=$(cat)
     PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"working"} + $x')
     CLASS=$(classify_tool "$INPUT")
     if [ -n "$CLASS" ]; then
@@ -689,7 +888,6 @@ case $MODE in
     # PostToolUseFailure, registered for mcp__ tools only: the call is over
     # but the turn goes on, so `working`, plus agent.mcp.used with outcome
     # error. Read in the foreground (see `notification`).
-    INPUT=$(cat)
     PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"working"} + $x')
     MCP_USE=$(mcp_of "$INPUT" error)
     ;;
@@ -702,7 +900,6 @@ case $MODE in
     # the order id the runner wrapper exported. The server cuts the line to
     # 120 characters and keeps the first title it gets. Never a status payload
     # field: prompt text belongs on the run row only.
-    INPUT=$(cat)
     PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"working"} + $x')
     if [ -n "${CLAUDE_CODE_REMOTE_SESSION_ID:-}" ] && [ -n "${TERMAG_CLAUDE_RUNNER_ORDER:-}" ]; then
       TITLE_MARKER=${TERMAG_CLAUDE_RUNNER_DIR:-$HOME/.termag/claude-runner}/$TERMAG_CLAUDE_RUNNER_ORDER.titled
@@ -719,6 +916,11 @@ case $MODE in
       fi
     fi
     ;;
+  session-start)
+    # Past Claude's startup questions and at its prompt (the block at the top
+    # read the payload into INPUT and kept only startup, resume and clear).
+    PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"idle",event:"session-start"} + $x')
+    ;;
   stop)
     # The Stop payload, read in the foreground (see `notification`). Posts
     # `idle`, as the old Stop line did. Inside a Claude Code cloud session on a
@@ -726,7 +928,6 @@ case $MODE in
     # cumulative usage (usage_payload): once per turn, newest post wins on the
     # server, so a lost post costs nothing; the runner's post-session hook
     # posts once more at the end.
-    INPUT=$(cat)
     PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"idle"} + $x')
     if [ -n "${CLAUDE_CODE_REMOTE_SESSION_ID:-}" ] && [ -n "${TERMAG_CLAUDE_RUNNER_ORDER:-}" ]; then
       T=$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null) || T=
@@ -738,7 +939,6 @@ case $MODE in
     # (smart mode's own approvals fire nothing). Read in the foreground (see
     # `notification`). The message names the tool, never its input: a command
     # line can carry secrets, and this text reaches Slack.
-    INPUT=$(cat)
     TOOL=$(printf '%s' "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null) || TOOL=
     [ -n "$MESSAGE" ] || MESSAGE="Needs your permission to use ${TOOL:-a tool}"
     [ -n "$REASON" ] || REASON=approval
@@ -746,10 +946,10 @@ case $MODE in
     PAYLOAD=$(jq -nc --arg s "$SESSION" --argjson x "$(extras)" '{session:$s,status:"waiting"} + $x')
     ;;
   session-end)
-    # Devin's SessionEnd. `/clear` (reason clear, then a new SessionStart) and
-    # resume end a session but not the process: it waits at its prompt.
-    # Anything else (prompt_input_exit, logout) means it exited.
-    INPUT=$(cat)
+    # Devin's / Cursor's SessionEnd. `/clear` (reason clear, then a new
+    # SessionStart) and resume end a session but not the process: it waits at
+    # its prompt. Anything else (prompt_input_exit, completed, logout) means it
+    # exited.
     case $(printf '%s' "$INPUT" | jq -r '.reason // empty' 2>/dev/null) in
       clear|resume) ST=idle ;;
       *)            ST=not_running ;;
@@ -759,7 +959,6 @@ case $MODE in
   notification)
     # Read stdin in the foreground: the caller backgrounds the POST, not this
     # read, or Claude Code can close the pipe before we get the payload.
-    INPUT=$(cat)
     if [ -n "${TERMAG_STATUS_DEBUG:-}" ]; then
       mkdir -p "$HOME/.cache/termag-status"
       printf '%s\n' "$INPUT" > "$HOME/.cache/termag-status/last-notification.json"
@@ -790,8 +989,11 @@ fi
 if [ -n "$IN_T3" ]; then
   THREAD=
   [ -n "${INPUT:-}" ] && THREAD=$(printf '%s' "$INPUT" | jq -r '(.session_id // empty) | tostring | select(test("^[A-Za-z0-9._:-]{1,128}$"))' 2>/dev/null)
-  PAYLOAD=$(printf '%s' "$PAYLOAD" | jq -c --arg src "${SOURCE:-t3:claude}" --arg t "${THREAD:-}" \
-    '. + {source: $src} + (if $t != "" then {threadId: $t} else {} end)') || exit 0
+  # `hook: pre-tool`: this box's PreToolUse names the thread too, so every one of the
+  # thread's posts does, and the server may file them all under the thread's own chat.
+  HOOK=; [ "$MODE" = pre-tool ] && [ -n "$THREAD" ] && HOOK=pre-tool
+  PAYLOAD=$(printf '%s' "$PAYLOAD" | jq -c --arg src "${SOURCE:-t3:claude}" --arg t "${THREAD:-}" --arg h "$HOOK" \
+    '. + {source: $src} + (if $t != "" then {threadId: $t} else {} end) + (if $h != "" then {hook: $h} else {} end)') || exit 0
 fi
 
 if [ -n "$PRINT_PAYLOAD" ]; then

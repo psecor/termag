@@ -149,6 +149,9 @@ scratch-volume pair, hibernation) is a failed check.
   interactive shells.
   Tools that want to know they run on a termag box read it; the hostname is
   no signal.
+  A third line sources `~/.local/share/termag/pane-shell.zsh` in an
+  interactive zsh inside tmux, so a `claude` or `pi` typed in a pane follows
+  the workstream's model backend (`deploy/termag-pane-shell`).
 - **Home-path index** (`scripts/index-home-paths.sh`, the last provisioner):
   `/var/lib/termag-bake/home-paths/` lists every symlink under `~termag` whose
   target is inside the home and every text file under the toolchain dirs that

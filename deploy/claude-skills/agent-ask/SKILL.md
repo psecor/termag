@@ -5,7 +5,8 @@ description: Ask another termag project's agent a question, or have it make a ch
 
 # Asking another project's agent
 
-termag can run a one-off Claude Code turn **on another project's box**, in a
+termag can run a one-off agent turn **on another project's box** (Claude Code,
+or Codex or Fireworks when `--model` or a default below picks it), in a
 fresh clone of that project's committed code, and hand you the answer.
 Address the target as `box/project` or `box/project@workstream` (existing
 termag workstreams; `main` when left out). An ask always names a project,
@@ -13,6 +14,10 @@ which identifies its box (the `box/` part only tells two same-named projects
 apart). You may ask only projects you own on boxes you own: a project shared
 with you, or one on someone else's box, is refused (`not_owner`). termag
 checks that, not you.
+
+An ask never reaches a session's conversation: it runs in a fresh clone. To
+message a session itself (tell it something, ask it about its own work, hand
+it your result), use the `agent-send` skill (`termag send`).
 
 You ask with the `termag` CLI (MetaTerm has no ask tools):
 
@@ -62,27 +67,42 @@ one, at most 60 characters, e.g. `--title "Members-only file composer
 you write yourself, never prompt text. A follow-up keeps the name; pass
 `--title` with `--thread` only to rename the thread.
 
-**Pick the model with `--model opus|sonnet|haiku`** when the user asked for
-one, or the task needs more (or less) than the default. The thread keeps it:
-follow-ups run on it without `--model`, and one with `--model` switches the
-thread. Without it the ask runs on the thread's model, else the box's
-default. A `termag: warning: --model … was ignored` line means an older
-orchestrator or box agent ran it on the default; say so in your answer.
+**Pick the model with `--model opus|sonnet|haiku`, or `--model codex:<model>`**
+(for example, `codex:gpt-6.2-sol`), when the user asked for one, or the task
+needs more (or less) than the default. The thread keeps it: follow-ups run on
+it without `--model`, and one with `--model` switches the thread. Explicit
+Codex is refused if the target cannot run it. Without `--model` the ask runs on
+the thread's model, else (a new thread) termag's default for the person's
+asks, unless your chat runs on Fireworks or Codex, or the project on
+Fireworks, which it then starts on; else your chat's model, else the project's,
+else the box's default. A Codex or Fireworks choice inherited from the asking
+chat and queued for a box that is not connected keeps the parent's
+submission-time model, and is checked when the box takes the ask. A
+`termag: warning: --model … was ignored` line means an older orchestrator or
+box agent ran it on the default; say so in your answer.
 
-**Claude stays the default; Fireworks is opt-in.** `--model fireworks:<model>`
-(e.g. `fireworks:kimi-k3`, or `fireworks` alone for the person's default) runs
-the ask on an open-weight model on Fireworks through termag's gateway. Use it
-only when the user asks for Fireworks or a named open model (a cheaper
-summary, a comparison of models); keep code changes and PR work on Claude.
-The thread keeps it like a tier, and `--model sonnet` takes it back to Claude.
-When it can't run there, the ask is refused (`termag: rejected: …`,
+**termag's default may be Fireworks.** termag can set a default model for a
+person's asks (the `ask-default-model` flag), often an open-weight model
+on Fireworks that costs a fraction of Claude; a `termag: this new thread runs
+on …, termag's default for your asks` line says it applied. Leave `--model`
+out and let it apply, code changes and PRs included. Pass `--model opus` only
+when the task needs Claude: the user asked for Claude, the change is hard to
+get right (subtle concurrency, security-sensitive code, a large refactor, a
+design decision), or a run on the default already fell short on it. A default
+the box can't run is skipped, with a `termag: note:` line saying why.
+
+`--model fireworks:<model>` (e.g. `fireworks:kimi-k3`, or `fireworks` alone
+for the person's default) picks a Fireworks model yourself, when the user asks
+for Fireworks or a named open model. The thread keeps it like a tier, and
+`--model sonnet` takes it back to Claude. When a Fireworks model you named
+can't run there, the ask is refused (`termag: rejected: …`,
 `fireworks_unavailable`: the flags, the person's model list, or a box that
 needs `termag-box-update`) rather than run on Claude: tell the user, and ask
 on a Claude model only if they agree.
 
 Each ask starts or continues a **thread**. Keep the thread id from the reply
 and pass it (`--thread <id>`) for follow-ups: the target resumes
-the same Claude session in the same clone, so it remembers what it did.
+the same agent session in the same clone, so it remembers what it did.
 Only whoever started a thread can continue it, one turn at a time. A
 follow-up names the same `box/project[@workstream]` as the thread's first
 ask; termag refuses any other target (`thread_mismatch`).
@@ -276,9 +296,9 @@ termag box rm "$name" --yes                      # when you no longer need it
   stop would end them: leave it running, never retry with `--force`, don't
   remove it either (a removal ends them too), and tell the user. Try the
   stop again later.
-- Your box's own credentials may remove only the boxes it created. If you
-  forget, the box is stopped once idle but never removed: tell the user it is
-  left stopped.
+- Your box's own credentials may stop, change (`termag box set`) or remove
+  only the boxes it created. If you forget, the box is stopped once idle but
+  never removed: tell the user it is left stopped.
 
 ## Code changes become a draft PR
 
@@ -336,11 +356,15 @@ the target:
   it.
 
 The PR's description comes from the run: termag tells it that it may write
-one (an optional `# Title` line, then what changed and why, how it was tested,
-open questions) to the file in `TERMAG_ASK_PR_BODY_FILE`, outside the git
-tree. Without one, termag builds it from the commit messages, so when you ask
-for a change, ask for clear commit messages too. termag's provenance sits
+one (an optional `# Title` line, then the `termag-pr` skill's short format:
+`## Summary`, `## Demo`, `## Technical design decisions`, `## Needs your
+attention` when something does, and the rest in a `<details>` block) to the
+file in `TERMAG_ASK_PR_BODY_FILE`, outside the git tree. The description is
+for the reviewer, not the handoff: the full result goes to the space, or to
+the reply when there is none. Without one, termag builds it from the commit
+messages, so when you ask for a change, ask for clear commit messages too. termag's provenance sits
 under the description, and each follow-up on the thread updates the body.
+Before publishing, generate the `## Decisions` table from this PR's decisions file and update it on every later publish.
 Text you add to the PR outside termag's markers is kept. The title is set
 only when the PR is opened. To work on the change yourself:
 `git fetch origin termag-<you>/<thread> && git switch termag-<you>/<thread>`
@@ -452,6 +476,10 @@ one, and pass it on to the user.
 
 The run gets this skill too. Beyond its prompt:
 
+- **Links are full URLs** in your handoff, reply and PR bodies: a PR as
+  `https://github.com/<owner>/<repo>/pull/<n>`, never `#123` or
+  `repo#123` (the reader may follow several repos), and a space file as the
+  link `termag space url <space:path>` prints, not a bare `space:path`.
 - **Fetch first**, at the start and again before your last commit: fetch the
   PR's GitHub head and fast-forward `ask` to it ("Code changes become a draft
   PR"). Someone else may have pushed.
@@ -471,7 +499,7 @@ The run gets this skill too. Beyond its prompt:
   Record UI with the person's flags on (the ones they run with, not only the
   PR's own), or it shows a UI they don't see. In a video, use the demo kit's
   spotlight where there is one: one region at a time, matching its caption.
-  Name the demo link in the PR's `## Demo` section.
+  Name the demo link in the PR's `## Demo` section, right after `## Summary`.
 - **Small traps:**
   - no `.orig`, `.rej` or other merge leftovers in a commit: check `git
     status --porcelain`, and `git add` the files you meant;

@@ -2,10 +2,12 @@
 # Provisions a termag ORCHESTRATOR AMI. Runs once at AMI bake time.
 #
 # Unlike the box setup, the termag source is NOT cloned here — Packer's `file`
-# provisioner has already uploaded the CI checkout to /tmp/termag-src. This
-# script installs the runtime deps, stages the source to /opt/termag, and
-# pre-builds the backend + frontend so the running instance only needs to
-# render .env, start Postgres, and launch the service.
+# provisioner has already uploaded the CI checkout, packed by
+# orchestrator-pack.sh, to /tmp/termag-src.tgz. This script installs the
+# runtime deps, unpacks the source to /opt/termag, and makes sure the backend +
+# frontend are built (CI normally built them already; see "Build" below) so the
+# running instance only needs to render .env, start Postgres, and launch the
+# service.
 #
 # Environment variables (set by Packer):
 #   TERMAG_BAKED_SHA   git SHA of the baked source (for traceability)
@@ -167,6 +169,7 @@ apt_get install -y \
     software-properties-common \
     python3 \
     python3-pip \
+    python3-venv \
     postgresql-client \
     rsync \
     nftables \
@@ -230,9 +233,17 @@ sudo usermod -aG docker termag
 # Prune the dirs that aren't part of the runtime image to keep the AMI lean.
 # ─────────────────────────────────────────────────────────────────────────────
 sudo rm -rf /opt/termag
-sudo mv /tmp/termag-src /opt/termag
+sudo install -d -m 0755 /opt/termag
+sudo tar -xzf /tmp/termag-src.tgz -C /opt/termag --no-same-owner
+sudo rm -f /tmp/termag-src.tgz
 sudo rm -rf /opt/termag/.git /opt/termag/packer /opt/termag/terraform /opt/termag/relay
-# Drop any node_modules that rode along from a local checkout — we install clean.
+# The dedicated voice host opts in through its own cloud-init. Regular
+# orchestrators carry the launchers but never attach voice state or load Qwen.
+# The asset install itself runs after the /usr/local/lib/termag staging below,
+# which replaces that tree.
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin termag-voice
+# A backstop: orchestrator-pack.sh already leaves these and node_modules out
+# of the tarball. We install clean.
 sudo rm -rf /opt/termag/backend/node_modules /opt/termag/frontend/node_modules /opt/termag/agent/node_modules
 sudo chown -R termag:termag /opt/termag
 
@@ -243,19 +254,54 @@ echo "${TERMAG_BAKED_SHA}" | sudo -u termag tee /opt/termag/.termag-baked-sha >/
 # backend (which also serves the built frontend's dist/), so both are baked.
 # `npm ci` uses the committed lockfiles; `db:generate` runs `prisma generate`
 # so the Prisma client + query engine are present in the image.
+#
+# publish-ami.yml builds both dists on the runner first (JavaScript, the same
+# on any architecture) and marks the checkout .termag-prebuilt with the commit
+# it built. When that marker names the commit being baked and both dists are
+# there, only what has to match the builder is done here: the backend's
+# node_modules and Prisma engine (arm64) and the agent's. That skipped about
+# eight of the bake's ten build minutes (run 46914074000: backend tsc 3 min,
+# frontend tsc + vite 5 min), and with no frontend build here, the frontend's
+# node_modules (870 MB in a local checkout) never lands in the image; the backend serves only
+# frontend/dist. Without the marker (a local packer build) both are built here
+# as before, with a heap limit: vite's default one on this 8 GiB builder ran
+# out in "rendering chunks" (run 46940951335).
 # ─────────────────────────────────────────────────────────────────────────────
-sudo -u termag -H bash <<'EOF'
+PREBUILT=false
+if [ -f /opt/termag/.termag-prebuilt ] \
+   && [ "$(cat /opt/termag/.termag-prebuilt)" = "${TERMAG_BAKED_SHA}" ] \
+   && [ -f /opt/termag/backend/dist/index.js ] && [ -f /opt/termag/frontend/dist/index.html ]; then
+  PREBUILT=true
+  log "backend/dist and frontend/dist were built by CI for ${TERMAG_BAKED_SHA}; not rebuilding them"
+else
+  log "no CI build for ${TERMAG_BAKED_SHA}; building backend + frontend on the builder"
+fi
+sudo -u termag -H env PREBUILT="$PREBUILT" bash <<'EOF'
 set -euo pipefail
 cd /opt/termag/backend
 npm ci
 npm run db:generate
-npm run build
 cd /opt/termag/frontend
-npm ci
-npm run build
+if [ "$PREBUILT" = true ]; then
+  # orchestrator-pack.sh leaves the dictation model out of the upload; fetch
+  # it (pinned, hash-checked) and move it where vite would have copied it
+  # (moved, not copied: the backend serves only dist, and a second copy is
+  # 79 MB more for the snapshot).
+  node scripts/speech-assets.mjs
+  rm -rf dist/speech
+  mv public/speech dist/speech
+else
+  (cd /opt/termag/backend && npm run build)
+  npm ci
+  NODE_OPTIONS=--max-old-space-size=4096 npm run build
+  rm -rf node_modules
+fi
 # Each user's host agent runs this checkout's agent (deploy/termag-agent-host.service).
 cd /opt/termag/agent
 npm ci --omit=dev
+# npm's download cache: every tarball the installs above fetched, which nothing
+# on the host reads again.
+npm cache clean --force
 EOF
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -372,6 +418,12 @@ sudo visudo -cf /etc/sudoers.d/93-termag-claude-orchestrator-update
 grep -qx '[0-9]\+\.[0-9]\+\.[0-9]\+' /usr/local/lib/termag/claude-code-floor
 sudo systemctl daemon-reload
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Install after host staging replaces /usr/local/lib/termag. Bake the verified
+# dependencies and checkpoint once. The host-storage gate owns runtime startup.
+# ─────────────────────────────────────────────────────────────────────────────
+sudo bash /opt/termag/deploy/demo-voice/install /opt/termag
+
 # Key-only SSH: keys are what gate Session Manager SSH.
 printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' | sudo tee /etc/ssh/sshd_config.d/10-termag-keys-only.conf >/dev/null
 sudo chmod 0644 /etc/ssh/sshd_config.d/10-termag-keys-only.conf
@@ -397,6 +449,11 @@ sudo ln -sf ../sites-available/termag-gateway.conf /etc/nginx/sites-enabled/term
 # checks ALB. It needs no certificate: the ALB terminates TLS.
 sudo install -m 644 /opt/termag/deploy/nginx/termag-checks.conf /etc/nginx/sites-available/termag-checks.conf
 sudo ln -sf ../sites-available/termag-checks.conf /etc/nginx/sites-enabled/termag-checks.conf
+# :3042 serves the box paths for terraform's internal boxes ALB, which shows the
+# backend the box's own address. Its name sorts after
+# termag-gateway.conf, whose log formats it uses.
+sudo install -m 644 /opt/termag/deploy/nginx/termag-internal-boxes.conf /etc/nginx/sites-available/termag-internal-boxes.conf
+sudo ln -sf ../sites-available/termag-internal-boxes.conf /etc/nginx/sites-enabled/termag-internal-boxes.conf
 sudo install -m 644 /opt/termag/deploy/nginx/termag-proxy.conf /etc/nginx/snippets/termag-proxy.conf
 sudo install -m 755 /opt/termag/deploy/termag-apps-boot /usr/local/bin/termag-apps-boot
 sudo install -m 644 /opt/termag/deploy/termag-apps.service /etc/systemd/system/termag-apps.service

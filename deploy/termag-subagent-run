@@ -57,7 +57,9 @@
 #
 # Usage: termag-subagent-run [--prepare | --report | --fail] <job.json> [<result.json> | <reason>]
 #
-# Env (tests): TERMAG_SUBAGENT_ROOT (default ~/.termag/subagent),
+# Env: TERMAG_STATE_DIR, the starting agent's state folder (agent/state-dir.js;
+#   default ~/.termag), and TERMAG_AGENT_CONFIG, the config its report goes through.
+# Env (tests): TERMAG_SUBAGENT_ROOT (default $TERMAG_STATE_DIR/subagent),
 #   TERMAG_SUBAGENT_CLAUDE (the claude binary), TERMAG_SUBAGENT_KILL_GRACE_S,
 #   TERMAG_SUBAGENT_CHECKOUT_WAIT_S, TERMAG_SUBAGENT_LOCK_WAIT_S,
 #   TERMAG_AGENT_CONFIG
@@ -91,7 +93,7 @@ case ${1:-} in
 esac
 job=${1:-}
 arg2=${2:-}
-STATE=$HOME/.termag/subagent
+STATE=${TERMAG_STATE_DIR:-$HOME/.termag}/subagent
 ROOT=${TERMAG_SUBAGENT_ROOT:-$STATE}
 THREAD_TTL_MIN=${TERMAG_SUBAGENT_THREAD_TTL_MIN:-4320}
 KILL_GRACE_S=${TERMAG_SUBAGENT_KILL_GRACE_S:-10}
@@ -210,6 +212,12 @@ num_turns=null
 is_error=false
 reason=
 bundle_sent=false
+# A turn the orchestrator defaulted to Fireworks (ask-backend-fallback-v1): where it
+# ran, and whether Fireworks could not start here so Claude served it (ask-chat.js
+# withFallbackNotice). Empty for every other turn.
+ran_on=
+fell_back=false
+fallback_reason=
 
 # cut_utf8 <bytes> <file>: the first <bytes> of a file, without a split character.
 cut_utf8() {
@@ -292,12 +300,15 @@ post_result() {
       --argjson isError "$is_error" --arg reason "$reason" --arg base "$base" --arg repo "$repo" \
       --argjson bundle "$bundle_sent" --rawfile prBody "$work/pr-body.cut" --slurpfile prDescs "$work/pr-descs.json" \
       --slurpfile pushes "$work/pushes.json" --slurpfile unpushed "$work/unpushed.json" \
+      --arg ranOn "$ran_on" --argjson fellBack "$fell_back" --arg fallbackReason "$fallback_reason" \
       'def opt: if . == "" then null else . end;
        {result: $result, sessionId: ($sid | opt), isError: $isError, numTurns: $turns,
         exitReason: ($reason | opt), baseSha: ($base | opt), repo: ($repo | opt), bundle: $bundle,
         prDescription: ($prBody | opt), prDescriptions: ($prDescs[0] // {})}
        + (if $pushes[0] == null then {} else {pushes: $pushes[0]} end)
-       + (if $unpushed[0] == null then {} else {unpushed: $unpushed[0]} end)') \
+       + (if $unpushed[0] == null then {} else {unpushed: $unpushed[0]} end)
+       + (if $ranOn == "" then {} else {ranOn: $ranOn} end)
+       + (if $fellBack then {fellBack: true, fallbackReason: $fallbackReason} else {} end)') \
       || body='{"result":"","isError":true,"numTurns":null,"exitReason":"termag-subagent-run could not encode the reply","bundle":false}'
     printf '%s' "$body" > "$work/result.json"
     # Bytes, not ${#body}: that counts characters in a UTF-8 locale.
@@ -356,12 +367,15 @@ sweep() {
 
 # A pane checkout leaves the project `none` (askable) while its fetch still
 # runs, so the first ask on a new box can arrive before the dir, the repo or
-# its first commit. Give the checkout time to land before judging it.
+# its first commit. Give the checkout time to land before judging it. A job may
+# name its own budget (checkoutWaitS, a person's message whose send is awaited
+# on a 60 s RPC), else it is CHECKOUT_WAIT_S.
 wait_for_checkout() {
+  local budget=${1:-$CHECKOUT_WAIT_S}
   local waited=0
   until git -C "$cwd" rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1; do
-    [ "$waited" -ge "$CHECKOUT_WAIT_S" ] && return 0
-    [ "$waited" = 0 ] && log "waiting up to ${CHECKOUT_WAIT_S}s for the checkout in $cwd to land"
+    [ "$waited" -ge "$budget" ] && return 0
+    [ "$waited" = 0 ] && log "waiting up to ${budget}s for the checkout in $cwd to land"
     sleep 2
     waited=$((waited + 2))
   done
@@ -728,7 +742,7 @@ convert_for_push() {
   # its message). A resumed session was told to commit on `ask`, leave the
   # publishing to termag and write TERMAG_ASK_PR_BODY_FILE; none of that holds
   # now, and a turn that goes on believing it commits, stops, and pushes nothing.
-  notice="termag converted this thread's clone for pushing before this turn: the \`ask\` branch is now \`$push_branch\` (and each \`pr/<name>\` is now \`$push_branch-<name>\`), and the clone has an \`origin\`. What you were told earlier about committing on \`ask\` and termag publishing it no longer holds: termag publishes nothing at the end of a turn now, and TERMAG_ASK_PR_BODY_FILE and TERMAG_ASK_PR_DIR are no longer set. Commit on \`$push_branch\` and push it yourself (\`git push origin HEAD:$push_branch\`), including any commits an earlier turn left unpushed. To change a pull request's description, write it to a file and run \`termag-pr-body <file> > <marked> && gh pr edit <n> --body-file <marked>\` (the termag-pr skill); don't pipe it into \`--body-file -\`, because gh still runs when termag-pr-body fails and an empty stdin blanks the description."
+  notice="termag converted this thread's clone for pushing before this turn: the \`ask\` branch is now \`$push_branch\` (and each \`pr/<name>\` is now \`$push_branch-<name>\`), and the clone has an \`origin\`. What you were told earlier about committing on \`ask\` and termag publishing it no longer holds: termag publishes nothing at the end of a turn now, and TERMAG_ASK_PR_BODY_FILE and TERMAG_ASK_PR_DIR are no longer set. Commit on \`$push_branch\` and push it yourself (\`git push origin HEAD:$push_branch\`), including any commits an earlier turn left unpushed. To change a pull request's description, write the new body to a file and run \`termag-pr-body --pr <n> <file> > <marked> && gh pr edit <n> --body-file <marked>\` (the termag-pr skill), from the pull request's checkout: --pr reads the current description and changes only the part between termag's markers, keeping what anyone else added around them. Don't pipe it into \`--body-file -\`, because gh still runs when termag-pr-body fails and an empty stdin blanks the description."
 }
 
 # Sets base, repo, resume and fresh (true when the clone was made now). The
@@ -741,8 +755,14 @@ fresh=false
 notice=
 prepare_thread() {
   sweep
-  # A person's message goes to a thread whose checkout is long there.
-  if [ "$(jq -r '.waitForCheckout' "$job")" != false ]; then [ -n "$cwd" ] && wait_for_checkout; fi
+  # A person's message goes to a thread whose checkout is long there, unless its send found the checkout still
+  # landing: then the job names the shorter budget its 60 s RPC allows (ask-chat.js PERSON_SEND_PREPARE_WAIT_S).
+  if [ "$(jq -r '.waitForCheckout' "$job")" != false ]; then
+    checkout_wait=$CHECKOUT_WAIT_S
+    want_wait=$(field checkoutWaitS)
+    case $want_wait in ''|*[!0-9]*) ;; *) checkout_wait=$want_wait ;; esac
+    [ -n "$cwd" ] && wait_for_checkout "$checkout_wait"
+  fi
   [ -n "$cwd" ] && [ -d "$cwd" ] || fail "the project checkout $cwd does not exist"
   git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || fail "$cwd is not a git checkout"
 
@@ -987,10 +1007,15 @@ report() {
     jq -j '.result' "$work/claude.json" > "$work/reply"
     session=$(jq -r '.session_id // empty' "$work/claude.json")
     num_turns=$(jq -r '.num_turns // "null" | tostring' "$work/claude.json")
+    ran_on=$(jq -r 'if .ranOn == "fireworks" or .ranOn == "claude" then .ranOn else empty end' "$work/claude.json")
+    if [ -n "$ran_on" ] && [ "$(jq -r '.fellBack == true' "$work/claude.json")" = true ]; then
+      fell_back=true
+      fallback_reason=$(jq -r '.fallbackReason // "" | tostring | .[0:300]' "$work/claude.json")
+    fi
     # A model API error comes back as is_error with subtype "success" and the
     # error as the result: name it from the result, not the subtype.
     [ "$(jq -r '.is_error // false' "$work/claude.json")" = true ] && { is_error=true; reason=$(jq -r '
-      (.result // "" | tostring | split("\n")[0] | .[0:200]) as $first
+      (.result // "" | tostring | sub("^(\\[termag: [^\n]*\\]\n+)+"; "") | split("\n")[0] | .[0:200]) as $first
       | if (.subtype // "success") != "success" then "Claude Code ended with \(.subtype)"
         elif ($first | test("^API Error")) then "Claude Code ended with an API error: \($first | sub("^API Error:? *"; ""))"
         elif $first != "" then "Claude Code ended with an error: \($first)"

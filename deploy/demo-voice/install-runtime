@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Build the immutable production runtime once, during the orchestrator bake.
+set -euo pipefail
+umask 077
+base=${1:?runtime source required}
+cache=${2:?runtime cache required}
+revision=5d83992436eae1d760afd27aff78a71d676296fc
+install -d -m 0755 "$cache"
+rm -rf "$cache/venv" "$cache/model"
+build=$(mktemp -d "$cache/.build.XXXXXX")
+trap 'rm -rf "$build"' EXIT
+/usr/bin/python3.12 -m venv "$cache/venv"
+/usr/bin/python3.12 -m venv "$build/installer"
+export PATH="$build/installer/bin:$PATH" UV_NO_CACHE=1 HF_HOME="$build/hub"
+export VIRTUAL_ENV="$build/installer"
+python -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
+  -r "$base/requirements-orchestrator-build.txt"
+# Build Qwen from its hash-verified source using those exact build wheels.
+mkdir "$build/wheels"
+python "$base/build_qwen_wheel.py" --no-build-isolation "$build/wheels"
+wheel=$(realpath "$build"/wheels/qwen_tts-*.whl)
+read -r wheel_hash _ < <(sha256sum "$wheel")
+cat "$base/requirements-orchestrator.txt" >"$build/runtime.txt"
+printf 'qwen-tts @ file://%s --hash=sha256:%s\n' "$wheel" "$wheel_hash" >>"$build/runtime.txt"
+# The hash-pinned SoX wrapper is a source distribution. Seed its build tools
+# and forbid an isolated build from resolving any extra dependencies.
+awk '!/^uv @/' "$base/requirements-orchestrator-build.txt" >"$build/build-tools.txt"
+uv pip install --python "$cache/venv/bin/python" --require-hashes --no-deps -r "$build/build-tools.txt"
+uv pip sync --python "$cache/venv/bin/python" --strict --require-hashes --no-build-isolation "$build/runtime.txt"
+uv pip check --python "$cache/venv/bin/python"
+mapfile -t model_files < <(cut -c67- "$base/model-orchestrator.sha256")
+HF_HUB_DISABLE_XET=1 "$cache/venv/bin/hf" download Qwen/Qwen3-TTS-12Hz-0.6B-Base \
+  "${model_files[@]}" --revision "$revision" --local-dir "$cache/model"
+(cd "$cache/model" && sha256sum --check --status "$base/model-orchestrator.sha256")
+rm -rf "$cache/model/.cache"
+chmod -R a+rX "$cache/venv" "$cache/model"

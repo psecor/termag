@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Install root-owned launch files in the production orchestrator AMI.
+set -euo pipefail
+source_tree=${1:?source tree required}
+getent group _termag-voice >/dev/null || groupadd --system _termag-voice
+id -u _termag-voice >/dev/null 2>&1 || useradd --system --gid _termag-voice --no-create-home --shell /usr/sbin/nologin _termag-voice
+install -d -m 0755 /usr/local/lib/termag/demo-voice /etc/systemd/system/termag.service.d
+for file in qwen_languages.json localized_readings.json build_qwen_wheel.py qwen_model.py reference_styles.py requirements-orchestrator.txt requirements-orchestrator-build.txt model-orchestrator.sha256 service.py synthesis_progress.py; do
+  install -m 0644 "$source_tree/voice-runtime/$file" /usr/local/lib/termag/demo-voice/
+done
+install -m 0644 "$source_tree/deploy/demo-voice/writer.conf.py" /usr/local/lib/termag/demo-voice/
+for file in prepare start check-storage install-runtime; do
+  install -m 0755 "$source_tree/deploy/demo-voice/$file" /usr/local/lib/termag/demo-voice/
+done
+install -m 0644 "$source_tree"/deploy/demo-voice/*.service "$source_tree"/deploy/demo-voice/*.timer "$source_tree"/deploy/demo-voice/*.slice /usr/lib/systemd/system/
+install -m 0644 "$source_tree/deploy/demo-voice/backend.conf" /etc/systemd/system/termag.service.d/demo-voice.conf
+cache=/var/lib/termag-demo-voice
+install -d -m 0755 "$cache"
+rm -f "$cache/installed"
+systemctl daemon-reload
+# This build is optional. Keep staging, systemd and cleanup errors fatal.
+if /usr/local/lib/termag/demo-voice/install-runtime /usr/local/lib/termag/demo-voice "$cache"; then
+  install -m 0644 /dev/null "$cache/installed"
+  systemctl enable termag-demo-voice-prepare.timer
+else
+  printf 'WARNING: demo voice runtime build failed; publishing the base AMI without voice. Retry the orchestrator bake after fixing the installer error above.\n' >&2
+  rm -rf "$cache/venv" "$cache/model" "$cache"/.build.*
+  systemctl disable termag-demo-voice-prepare.timer
+fi

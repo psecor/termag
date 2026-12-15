@@ -1,0 +1,642 @@
+#!/usr/bin/env bash
+# termag-bazel-hygiene — give back the Bazel space nothing else on a box
+# reclaims: stale output bases and old repository-contents cache entries. Run
+# as the box user (termag-reconcile calls it); never as root.
+#
+# Why this exists: the 20 GB bound on ~/.cache/bazel-disk and the
+# root reclaim (deploy/termag-disk-reclaim: journald, Docker) leave two Bazel
+# stores that only grow. On a box on 2026-11-23: the image's baked
+# webapp output base, 7 GB at /var/lib/termag-bazel/webapp; a base per
+# checkout or worktree that built, 6-12 GB each, under
+# ~/.cache/bazel/_bazel_<user>/ (Bazel keys a base on the md5 of the workspace
+# path, so a new path is a new base, and only termag-claude-runner ever removed
+# one, for its own session checkouts); and the repository contents cache
+# ~/.cache/bazel-repo-contents, 4 GB (11 GB on a fresh image). Bazel collects
+# the contents cache itself (entries unused for 14 days) but only in a server
+# that has been idle for a while, so a box that never builds, or one that
+# ships it in its image, never does.
+#
+# Two tiers, picked by how full the root is (df /):
+#   under TERMAG_HYGIENE_DISK_PCT (60) % used   nothing; says so
+#   hygiene, from 60 %       output bases idle 14 days, the unclaimed baked
+#                            base after 14 days, contents-cache entries unused
+#                            14 days (Bazel's own default, so nothing goes that
+#                            Bazel would have kept)
+#   reclaim, from TERMAG_LOW_DISK_PCT (95) %
+#                            output bases and the unclaimed baked base idle
+#                            24 hours, contents-cache entries unused 3 days
+# In both, always: an output base whose workspace is gone (the runner's own
+# orphan rule, for every base now, not only its sessions'), and a base a
+# deleter moved aside (<base>.rm.*) and did not finish.
+#
+# What keeps a build safe (each is checked again right before a removal):
+#   * a bazel command of the user under way (a client process, the same test
+#     as packer/scripts/prune-bazel-disk-cache.sh's PRUNE_YIELD): nothing starts
+#     while one runs, and the run stops between two items when one starts;
+#   * an output base is never touched with a live server in it
+#     (server/server.pid.txt), with its lock file held (the client's), or
+#     with any sign of use in the last TERMAG_BAZEL_RECENT_HOURS (24): the
+#     newest mtime of the base, command.log (rewritten by every command),
+#     lock, server/ and the base's own entries. 24 h because a workday's
+#     builds always fall inside it, and an idle server ends after 3 h
+#     (--max_idle_secs' default), so a base 24 h quiet has no server and no
+#     build that will miss it today;
+#   * a base is removed the way termag-claude-runner does it: renamed aside to
+#     <base>.rm.<pid> first, atomically, so a bazel started a moment later
+#     finds the path free and builds a fresh base (from the disk cache, about
+#     30 s for webapp, per docs/agents/gotchas.md), then made writable and
+#     deleted. A link to the baked base takes the base with it, like the
+#     runner. This is `bazel clean --expunge` without starting a server;
+#   * the contents cache is never touched while any bazel server of the user
+#     is up (a server's external/ links point into it and it remembers them),
+#     and only under its gc_lock, taken without waiting, the lock Bazel's own
+#     collection takes. An entry is <hash>/<uuid> plus <uuid>.recorded_inputs,
+#     whose mtime Bazel sets on every use; old ones go as Bazel's own
+#     collection removes them: the .recorded_inputs first (the entry is no
+#     longer a hit), then the tree via _trash/ (or in place when it cannot be
+#     moved); a tree left without its .recorded_inputs goes after the same
+#     window by its own mtime. Re-fetchable by definition.
+#   * the unclaimed baked base's window counts from no earlier than the box's
+#     setup (the agent config's mtime): the image's files carry the bake's
+#     mtimes, and a box from an older image must not lose its warm base before
+#     its first webapp checkout could claim it.
+#
+# Deliberately not touched: ~/.cache/bazel-disk (its own bound and trim),
+# /var/lib/termag-bazel/gomodcache (the module cache every webapp build
+# reads, GOMODCACHE in /etc/bazel.bazelrc; ~350 MB, grows slowly), Bazel's
+# install bases and repository (download) cache under the output user root,
+# ~/ccr/kept (may hold uncommitted work), anything root's, Docker.
+#
+# Usage:
+#   termag-bazel-hygiene [--budget SECONDS] [--trigger WORD]
+#     --budget   stop starting new removals after this long (default 900;
+#                one in progress finishes)
+#     --trigger  what the report says started it: timer, box-update,
+#                low-disk, manual (default)
+#
+# Output: one line per item removed or left ("bazel-hygiene: ..."), then a
+# last line "bazel-hygiene: freed N MiB (<tier>: ...); U% used, F MiB free",
+# which termag-box-update reads. When a tier ran it posts one report to the
+# orchestrator (POST /api/box-update/disk-hygiene with the agent token, which
+# records a box.disk.hygiene product event). Exit 0 whatever happened.
+#
+# Env: TERMAG_HYGIENE_DISK_PCT, TERMAG_LOW_DISK_PCT, TERMAG_BAZEL_RECENT_HOURS,
+# TERMAG_BAZEL_OUTPUT_USER_ROOT (the only root when set; default Bazel's
+# ~/.cache/bazel/_bazel_<user> plus any startup --output_user_root in
+# TERMAG_BAZEL_SYSTEM_RC, default /etc/bazel.bazelrc, or ~/.bazelrc),
+# TERMAG_BAKED_OUTPUT_ROOT (default /var/lib/termag-bazel), TERMAG_AGENT_CONFIG;
+# for the test TERMAG_HYGIENE_PROC, TERMAG_HYGIENE_DF_PATH, TERMAG_HYGIENE_NOW.
+
+set -u
+PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
+
+BUDGET=900
+TRIGGER=manual
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --budget) shift; BUDGET="${1:-}" ;;
+    --trigger) shift; TRIGGER="${1:-}" ;;
+    -h|--help) awk 'NR > 1 && /^set -u$/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'unknown flag: %s (try --help)\n' "$1" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$BUDGET" in ''|*[!0-9]*) BUDGET=900 ;; esac
+case "$TRIGGER" in timer|box-update|low-disk|manual) ;; *) TRIGGER=manual ;; esac
+HYGIENE_PCT="${TERMAG_HYGIENE_DISK_PCT:-60}"
+LOW_PCT="${TERMAG_LOW_DISK_PCT:-95}"
+RECENT_HOURS="${TERMAG_BAZEL_RECENT_HOURS:-24}"
+case "$HYGIENE_PCT" in ''|*[!0-9]*) HYGIENE_PCT=60 ;; esac
+case "$LOW_PCT" in ''|*[!0-9]*) LOW_PCT=95 ;; esac
+case "$RECENT_HOURS" in ''|*[!0-9]*) RECENT_HOURS=24 ;; esac
+DF_PATH="${TERMAG_HYGIENE_DF_PATH:-/}"
+
+say() { printf 'bazel-hygiene: %s\n' "$*"; }
+used_pct() { df -Pm "$DF_PATH" 2>/dev/null | awk 'NR == 2 { sub(/%$/, "", $5); if ($5 ~ /^[0-9]+$/) print $5 }'; }
+free_mib() { df -Pm "$DF_PATH" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
+
+used=$(used_pct)
+if [ -z "$used" ]; then
+  say 'df cannot say how full / is; nothing done'
+  exit 0
+fi
+if [ "$used" -lt "$HYGIENE_PCT" ]; then
+  say "${used}% used, under ${HYGIENE_PCT}%; nothing to do"
+  exit 0
+fi
+TIER=hygiene
+[ "$used" -lt "$LOW_PCT" ] || TIER=reclaim
+free_before=$(free_mib)
+
+# The repository contents cache: ~/.bazelrc's last --repo_contents_cache, as
+# the box setup writes it (tilde form). None set, none pruned.
+RCC=$(sed -n 's/^[a-z]\{1,\}[[:space:]]\{1,\}--repo_contents_cache=\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' "$HOME/.bazelrc" 2>/dev/null | tail -1)
+case "$RCC" in \~/*) RCC="$HOME/${RCC#\~/}" ;; /*) ;; *) RCC= ;; esac
+
+# The output user roots: TERMAG_BAZEL_OUTPUT_USER_ROOT alone when set; else
+# Bazel's default (for $USER and for the password entry's name, when they
+# differ) and any startup --output_user_root the system rc or ~/.bazelrc names,
+# as termag-credentials' bazel_output_roots reads them. Boxes ship without one.
+output_roots() {
+  if [ -n "${TERMAG_BAZEL_OUTPUT_USER_ROOT:-}" ]; then printf '%s\n' "$TERMAG_BAZEL_OUTPUT_USER_ROOT"; return; fi
+  printf '%s\n' "$HOME/.cache/bazel/_bazel_$(id -un)"
+  [ -z "${USER:-}" ] || printf '%s\n' "$HOME/.cache/bazel/_bazel_$USER"
+  cat "${TERMAG_BAZEL_SYSTEM_RC:-/etc/bazel.bazelrc}" "$HOME/.bazelrc" 2>/dev/null \
+    | sed -n 's/^startup[[:space:]]\{1,\}--output_user_root=\([^[:space:]]\{1,\}\)[[:space:]]*$/\1/p' \
+    | sed "s#^~/#$HOME/#" | grep '^/' || true
+}
+
+# When this box was set up: the agent config's mtime (cloud-init writes it at
+# provision). The unclaimed baked base's grace counts from no earlier than
+# this, so a box launched from an older image doesn't find its base already
+# "idle" for the image's age. No config, no floor.
+box_since() {
+  local c
+  for c in "${TERMAG_AGENT_CONFIG:-}" "$HOME/src/termag/agent/agent.config.json" \
+           "$HOME/.termag/agent.config.json" "$HOME/.config/termag/agent.config.json"; do
+    if [ -n "$c" ] && [ -e "$c" ]; then stat -c %Y "$c" 2>/dev/null; return 0; fi
+  done
+}
+
+if ! command -v python3 >/dev/null 2>&1; then
+  say 'no python3; nothing done'
+  exit 0
+fi
+
+out=$(TIER="$TIER" BUDGET="$BUDGET" RECENT_HOURS="$RECENT_HOURS" RCC="$RCC" \
+  USER_ROOTS="$(output_roots | awk 'NF && !seen[$0]++')" BOX_SINCE="$(box_since)" \
+  BAKED_ROOT="${TERMAG_BAKED_OUTPUT_ROOT:-/var/lib/termag-bazel}" \
+  PROC="${TERMAG_HYGIENE_PROC:-/proc}" NOW="${TERMAG_HYGIENE_NOW:-}" \
+  python3 -I - <<'PY'
+import errno, fcntl, json, os, re, stat, sys, time
+
+tier = os.environ["TIER"]
+budget = int(os.environ["BUDGET"])
+recent = int(os.environ["RECENT_HOURS"]) * 3600
+rcc = os.environ.get("RCC") or ""
+user_roots = [r for r in os.environ.get("USER_ROOTS", "").split("\n") if r]
+box_since = float(os.environ["BOX_SINCE"]) if os.environ.get("BOX_SINCE", "").isdigit() else 0.0
+baked_root = os.environ["BAKED_ROOT"]
+proc = os.environ["PROC"]
+now = float(os.environ["NOW"]) if os.environ.get("NOW") else time.time()
+DAY = 86400
+base_idle = 14 * DAY if tier == "hygiene" else recent
+rcc_age = 14 * DAY if tier == "hygiene" else 3 * DAY
+deadline = time.monotonic() + budget
+MD5 = re.compile(r"^[0-9a-f]{32}$")
+RM = re.compile(r"^[0-9a-f]{32}\.rm\.[0-9]+$")
+# The repository contents cache's own layout (Bazel 9): <sha256 hex>/<uuid>
+# and <uuid>.recorded_inputs. Nothing else in the directory is touched, so a
+# --repo_contents_cache pointed at a directory that holds other things loses
+# none of them.
+RCC_HASH = re.compile(r"^[0-9a-f]{64}$")
+RCC_ENTRY = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+freed = {"outputBases": 0, "bakedBase": 0, "repoContents": 0}
+counts = {"outputBasesRemoved": 0, "repoEntriesRemoved": 0}
+stopped = "none"
+
+def say(msg):
+    print("bazel-hygiene: " + msg, flush=True)
+
+def mib(n):
+    return "%d MiB" % (n // 1048576)
+
+def mine(st):
+    return st.st_uid == os.getuid()
+
+def bazel_procs():
+    """(client pid or None, any server alive) for this user's bazel processes."""
+    client, server = None, False
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return None, False
+    for pid in pids:
+        d = os.path.join(proc, pid)
+        try:
+            if os.stat(d).st_uid != os.getuid():
+                continue
+            with open(os.path.join(d, "comm")) as f:
+                comm = f.read().strip()
+            with open(os.path.join(d, "cmdline"), "rb") as f:
+                argv0 = f.read().split(b"\0", 1)[0]
+        except OSError:
+            continue
+        if argv0.startswith(b"bazel("):  # a server's title, idle or not
+            server = True
+        elif comm in ("bazel", "bazelisk"):
+            client = client or pid
+    return client, server
+
+def pid_alive(pidfile):
+    try:
+        with open(pidfile) as f:
+            pid = int(f.read().strip() or "0")
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+def last_used(base):
+    newest = 0.0
+    for p in [base, os.path.join(base, "command.log"), os.path.join(base, "lock"), os.path.join(base, "server")]:
+        try:
+            newest = max(newest, os.lstat(p).st_mtime)
+        except OSError:
+            pass
+    try:
+        for e in os.scandir(base):
+            try:
+                newest = max(newest, e.stat(follow_symlinks=False).st_mtime)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return newest
+
+def try_lock(path):
+    """Both lock kinds Bazel and its client may use, without waiting: fd, or None when held."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return -1
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+def tree_bytes_and_writable(path):
+    total = 0
+    for d, dirs, files in os.walk(path):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+        for f in files:
+            p = os.path.join(d, f)
+            try:
+                st = os.lstat(p)
+                total += st.st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+def remove_tree(path):
+    import shutil
+    n = tree_bytes_and_writable(path)
+    shutil.rmtree(path, ignore_errors=True)
+    return n
+
+def build_running():
+    global stopped
+    if stopped == "bazel-command":
+        return True
+    client, _ = bazel_procs()
+    if client:
+        stopped = "bazel-command"
+        say("a bazel command is running (pid %s); stopping here, the next run goes on" % client)
+        return True
+    return False
+
+def out_of_time():
+    global stopped
+    if stopped == "budget":
+        return True
+    if time.monotonic() >= deadline:
+        stopped = "budget"
+        say("budget of %ds spent; the rest waits for the next run" % budget)
+        return True
+    return False
+
+def resolve_baked(base):
+    """The baked base a user-root link points to, when it is one directly under the baked root."""
+    if not os.path.islink(base):
+        return None
+    t = os.path.realpath(base)
+    if os.path.dirname(t) == os.path.realpath(baked_root) and os.path.isdir(t) and ".rm." not in os.path.basename(t):
+        return t
+    return None
+
+def remove_base(base, why, bucket):
+    """Move aside under the base's lock, then delete. Returns True when removed."""
+    target = resolve_baked(base)
+    real = target or base
+    if pid_alive(os.path.join(real, "server", "server.pid.txt")):
+        say("left %s: a bazel server is live in it" % base)
+        return False
+    fd = try_lock(os.path.join(real, "lock"))
+    if fd is None:
+        say("left %s: its lock is held" % base)
+        return False
+    try:
+        if build_running():
+            return False
+        # The baked base first: when it cannot move, the link stays and the
+        # claim with it, so nothing is left behind unlinked and unreachable.
+        target_aside = None
+        if target:
+            target_aside = "%s.rm.%d" % (target, os.getpid())
+            try:
+                os.rename(target, target_aside)
+            except OSError as e:
+                say("left %s: could not move its baked base %s aside (%s)" % (base, target, e.strerror))
+                return False
+        aside = "%s.rm.%d" % (base, os.getpid())
+        try:
+            os.rename(base, aside)
+        except OSError as e:
+            if target_aside:
+                try:
+                    os.rename(target_aside, target)
+                except OSError:
+                    pass  # stays aside; the next run removes the .rm.* tree
+            say("left %s: could not move it aside (%s)" % (base, e.strerror))
+            return False
+    finally:
+        if fd not in (None, -1):
+            os.close(fd)
+    n = 0
+    if os.path.islink(aside):
+        os.unlink(aside)
+    else:
+        n += remove_tree(aside)
+    if target_aside:
+        n += remove_tree(target_aside)
+        bucket = "bakedBase"
+        try:
+            os.unlink(target + ".claimed-by")  # the claim went with the base
+        except OSError:
+            pass
+    freed[bucket] += n
+    counts["outputBasesRemoved"] += 1
+    taken = " and the image's baked base %s it linked to" % target if target_aside else ""
+    say("removed %s%s (%s), %s" % (base, taken, why, mib(n)))
+    return True
+
+def claimed_link(base):
+    """True when a link in an output user root resolves to this baked base."""
+    real = os.path.realpath(base)
+    for root in user_roots:
+        try:
+            names = os.listdir(root)
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(root, name)
+            if MD5.match(name) and os.path.islink(p) and os.path.realpath(p) == real:
+                return True
+    return False
+
+def output_bases():
+    seen = set()
+    for root in user_roots:
+        real = os.path.realpath(root)
+        if real in seen or not os.path.isdir(root):
+            continue
+        seen.add(real)
+        if not output_bases_in(root):
+            return
+
+def output_bases_in(user_root):
+    """One output user root's bases. False once the run must stop."""
+    for name in sorted(os.listdir(user_root)):
+        if build_running() or out_of_time():
+            return False
+        base = os.path.join(user_root, name)
+        if RM.match(name):
+            if os.path.islink(base):
+                if not os.path.exists(base):
+                    os.unlink(base)
+                continue
+            if not pid_alive(os.path.join(base, "server", "server.pid.txt")):
+                n = remove_tree(base)
+                freed["outputBases"] += n
+                say("removed %s (left aside by an earlier delete), %s" % (base, mib(n)))
+            continue
+        if not MD5.match(name):
+            continue  # install/, cache/: Bazel's own, not output bases
+        real = resolve_baked(base) or base
+        if not os.path.isdir(real):
+            continue
+        try:
+            with open(os.path.join(real, "DO_NOT_BUILD_HERE")) as f:
+                ws = f.read().strip()
+        except OSError:
+            ws = ""
+        idle = now - last_used(real)
+        if idle < recent:
+            continue
+        if ws and not os.path.isdir(ws):
+            remove_base(base, "its workspace %s is gone" % ws, "outputBases")
+        elif idle >= base_idle:
+            remove_base(base, "unused for %d days" % (idle // DAY), "outputBases")
+    return True
+
+def baked_bases():
+    if not os.path.isdir(baked_root):
+        return
+    for name in sorted(os.listdir(baked_root)):
+        if build_running() or out_of_time():
+            return
+        base = os.path.join(baked_root, name)
+        try:
+            st = os.lstat(base)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or not mine(st):
+            continue
+        if ".rm." in name:
+            if not pid_alive(os.path.join(base, "server", "server.pid.txt")):
+                n = remove_tree(base)
+                freed["bakedBase"] += n
+                say("removed %s (left aside by an earlier delete), %s" % (base, mib(n)))
+            continue
+        # An output base (the bake's DO_NOT_BUILD_HERE), not the module cache beside it.
+        if not os.path.isfile(os.path.join(base, "DO_NOT_BUILD_HERE")):
+            continue
+        claim = os.path.join(baked_root, name + ".claimed-by")
+        why = "no project claimed it in %d days"
+        if os.path.exists(claim):
+            why = "its claim's link is gone; unused for %d days"
+            if claimed_link(base):
+                continue  # a project has it: its link in the user root is an output base like any other
+            # A claim whose link is gone (an older delete removed the link and
+            # not the base): no build can reach it; the same windows apply.
+        # Unclaimed since the later of its last use and this box's setup: the
+        # image's mtimes are the bake's, as old as the image.
+        since = max(last_used(base), box_since)
+        try:
+            since = max(since, os.lstat(claim).st_mtime)  # a claim being made right now
+        except OSError:
+            pass
+        idle = now - since
+        if idle < max(recent, base_idle):
+            continue
+        if pid_alive(os.path.join(base, "server", "server.pid.txt")):
+            continue
+        aside = "%s.rm.%d" % (base, os.getpid())
+        try:
+            os.rename(base, aside)
+        except OSError:
+            continue
+        n = remove_tree(aside)
+        try:
+            os.unlink(claim)
+        except OSError:
+            pass
+        freed["bakedBase"] += n
+        counts["outputBasesRemoved"] += 1
+        say("removed the image's baked output base %s (%s), %s" % (base, why % (idle // DAY), mib(n)))
+
+def repo_contents():
+    global stopped
+    if not rcc or not os.path.isdir(rcc) or os.path.islink(rcc):
+        return
+    if build_running() or out_of_time():
+        return
+    _, server = bazel_procs()
+    if server:
+        stopped = stopped if stopped != "none" else "bazel-server"
+        say("left the repository contents cache: a bazel server is up (it holds links into it)")
+        return
+    lock_path = os.path.join(rcc, "gc_lock")
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        say("left the repository contents cache: no gc_lock to take")
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        say("left the repository contents cache: its gc_lock is held")
+        return
+    try:
+        trash = os.path.join(rcc, "_trash")
+        if os.path.isdir(trash):
+            for t in os.listdir(trash):
+                freed["repoContents"] += remove_tree(os.path.join(trash, t)) if os.path.isdir(os.path.join(trash, t)) else 0
+        os.makedirs(trash, exist_ok=True)
+        for h in sorted(os.listdir(rcc)):
+            hd = os.path.join(rcc, h)
+            if not RCC_HASH.match(h) or os.path.islink(hd) or not os.path.isdir(hd):
+                continue
+            for f in sorted(os.listdir(hd)):
+                if not f.endswith(".recorded_inputs") or not RCC_ENTRY.match(f[: -len(".recorded_inputs")]):
+                    continue
+                if build_running() or out_of_time():
+                    return
+                ri = os.path.join(hd, f)
+                try:
+                    age = now - os.lstat(ri).st_mtime
+                except OSError:
+                    continue
+                if age < rcc_age:
+                    continue
+                entry = os.path.join(hd, f[: -len(".recorded_inputs")])
+                try:
+                    os.unlink(ri)
+                except OSError:
+                    continue
+                if os.path.isdir(entry) and not os.path.islink(entry):
+                    dest = os.path.join(trash, "%s-%s" % (h[:16], os.path.basename(entry)))
+                    try:
+                        os.rename(entry, dest)
+                    except OSError:
+                        dest = entry  # not movable: delete it where it is, its marker is gone already
+                    freed["repoContents"] += remove_tree(dest)
+                counts["repoEntriesRemoved"] += 1
+            # An entry tree whose .recorded_inputs is gone (a run stopped
+            # between the two) is no hit for Bazel any more: it goes after the
+            # same window, by its own mtime.
+            for f in sorted(os.listdir(hd)):
+                entry = os.path.join(hd, f)
+                if not RCC_ENTRY.match(f) or os.path.exists(entry + ".recorded_inputs"):
+                    continue
+                try:
+                    st = os.lstat(entry)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(st.st_mode) or now - st.st_mtime < rcc_age:
+                    continue
+                if build_running() or out_of_time():
+                    return
+                freed["repoContents"] += remove_tree(entry)
+                counts["repoEntriesRemoved"] += 1
+            try:
+                os.rmdir(hd)  # empty now
+            except OSError:
+                pass
+        if counts["repoEntriesRemoved"]:
+            say("removed %d repository contents cache entries unused for %d days or more, %s"
+                % (counts["repoEntriesRemoved"], rcc_age // DAY, mib(freed["repoContents"])))
+    finally:
+        os.close(fd)
+
+output_bases()
+baked_bases()
+repo_contents()
+print("JSON " + json.dumps({"stopped": stopped, **counts, **{k + "MiB": v // 1048576 for k, v in freed.items()}}))
+PY
+)
+json=$(printf '%s\n' "$out" | sed -n 's/^JSON //p' | tail -1)
+printf '%s\n' "$out" | grep -v '^JSON ' || true
+[ -n "$json" ] || json='{"stopped":"error","outputBasesRemoved":0,"repoEntriesRemoved":0,"outputBasesMiB":0,"bakedBaseMiB":0,"repoContentsMiB":0}'
+
+free_after=$(free_mib)
+used_after=$(used_pct)
+freed=0
+if [ -n "$free_before" ] && [ -n "$free_after" ] && [ "$free_after" -gt "$free_before" ]; then freed=$((free_after - free_before)); fi
+say "freed $freed MiB ($TIER tier from ${used}% used); ${used_after:-?}% used, ${free_after:-?} MiB free"
+
+# ── the report (box.disk.hygiene) ───────────────────────────────────────────
+# As termag-box-update's: the agent config's token on curl's stdin, 5 s, never
+# retried; an orchestrator without the route answers 404 and nothing changes.
+find_agent_config() {
+  local c
+  for c in "${TERMAG_AGENT_CONFIG:-}" "$HOME/src/termag/agent/agent.config.json" \
+           "$HOME/.termag/agent.config.json" "$HOME/.config/termag/agent.config.json"; do
+    if [ -n "$c" ] && [ -r "$c" ]; then printf '%s' "$c"; return 0; fi
+  done
+  return 1
+}
+report() {
+  local config token url body code
+  command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || { say 'report: not posted: no curl or jq'; return 0; }
+  config=$(find_agent_config) || { say 'report: not posted: no agent config'; return 0; }
+  token=$(jq -r '.token // empty' "$config" 2>/dev/null) || token=
+  url=$(jq -r '.termag_url // empty' "$config" 2>/dev/null) || url=
+  [ -n "$token" ] && [ -n "$url" ] || { say 'report: not posted: no token or termag_url'; return 0; }
+  url=${url%%\?*}
+  case $url in ws://*) url="http://${url#ws://}" ;; wss://*) url="https://${url#wss://}" ;; esac
+  case $url in */ws/agent) url="${url%/ws/agent}/api/box-update/disk-hygiene" ;; *) say 'report: not posted: termag_url does not end in /ws/agent'; return 0 ;; esac
+  body=$(printf '%s' "$json" | jq -c --arg tier "$TIER" --arg trigger "$TRIGGER" \
+    --argjson ub "$used" --arg ua "${used_after:-}" --arg fb "${free_before:-}" --arg fa "${free_after:-}" \
+    '{event: "disk-hygiene", tier: $tier, trigger: $trigger, usedPctBefore: $ub} + .
+     + (if $ua != "" then {usedPctAfter: ($ua | tonumber)} else {} end)
+     + (if $fb != "" then {freeBeforeMiB: ($fb | tonumber)} else {} end)
+     + (if $fa != "" then {freeAfterMiB: ($fa | tonumber)} else {} end)' 2>/dev/null) || { say 'report: not posted: could not build it'; return 0; }
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+    | curl -s -m 5 -K - -o /dev/null -w '%{http_code}' -X POST "$url" -H 'Content-Type: application/json' -d "$body" 2>/dev/null) || code=
+  case "$code" in
+    204) say 'report: posted' ;;
+    404) say 'report: not posted: the orchestrator predates it (404)' ;;
+    *) say "report: not posted: HTTP ${code:-unreachable}" ;;
+  esac
+}
+report
+exit 0

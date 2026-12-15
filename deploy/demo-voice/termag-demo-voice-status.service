@@ -1,0 +1,30 @@
+[Unit]
+Description=Read-only demo voice profile status
+ConditionPathExists=/var/lib/termag-demo-voice/installed
+PartOf=termag-demo-voice.service
+Requires=termag-demo-voice.service
+After=termag-demo-voice.service
+BindsTo=srv-termag.mount
+After=srv-termag.mount
+StartLimitIntervalSec=0
+
+[Service]
+Slice=system-termagvoice.slice
+User=_termag-voice
+Group=_termag-voice
+RestrictAddressFamilies=AF_UNIX
+WorkingDirectory=/usr/local/lib/termag/demo-voice
+Environment=PYTHONDONTWRITEBYTECODE=1 TERMAG_DEMO_VOICE_STATE=/srv/termag/demo-voice
+Environment=TERMAG_DEMO_VOICE_READY=/run/termag-demo-voice/sockets/writer-ready
+# Verify the actual /home bind outside the worker mount namespace.
+ExecCondition=+/usr/local/lib/termag/demo-voice/check-storage
+ExecStart=/usr/local/lib/termag/demo-voice/start status
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/termag-demo-voice/sockets
+PrivateTmp=true
+Nice=5

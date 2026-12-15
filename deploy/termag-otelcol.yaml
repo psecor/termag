@@ -171,10 +171,13 @@ processors:
 
   # Credentials that can reach these logs, masked before anything leaves the
   # host. The one known case is the agent token in nginx's request line
-  # (/termag/ws/agent?token=tmag_...); a preview box confirmation's id (the
+  # (/termag/ws/agent?token=tmag_...), an incoming webhook's secret (whin_...,
+  # in /termag/api/hooks/<trigger>/<secret>); a preview box confirmation's id (the
   # key to its sealed share URL, in /termag/previews/confirm/<id> and the CLI's
   # /termag/api/cli/v1/preview-links/confirmations/<id>) is masked too, behind
-  # the gateway's own redacted log format (SR11), and so are a preview link's
+  # the gateway's own redacted log format (SR11), as is an Actions log ticket
+  # (/termag/api/cli/v1/github-broker/actions-logs/<payload>.<hmac>, the whole
+  # credential for one log while it lasts), and so are a preview link's
   # token (/termag/previews/<name>/<token>) and a reverify ticket=; the rest is
   # defence in depth for an error message that echoes a URL, a header or a
   # connection string.
@@ -188,7 +191,9 @@ processors:
           - replace_pattern(log.body, "(?i)((?:^|[?&;])(?:token|access_token|id_token|refresh_token|code|ticket|next|state|key|api_key|apikey|secret|client_secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\\s\"']+", "$${1}REDACTED")
           - replace_pattern(log.body, "(/termag/previews/[a-z0-9-]+/)[A-Za-z0-9_-]{22}([^A-Za-z0-9_-]|$)", "$${1}REDACTED$${2}")
           - replace_pattern(log.body, "tmag_[A-Za-z0-9_-]+", "tmag_REDACTED")
+          - replace_pattern(log.body, "whin_[A-Za-z0-9_-]+", "whin_REDACTED")
           - replace_pattern(log.body, "(/termag/(?:previews/confirm|api/cli/v1/preview-links/confirmations)/)[A-Za-z0-9_-]+", "$${1}REDACTED")
+          - replace_pattern(log.body, "(/termag/api/cli/v1/github-broker/actions-logs/)[A-Za-z0-9._-]+", "$${1}REDACTED")
           - replace_pattern(log.body, "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]{8,}", "$${1} REDACTED")
           - replace_pattern(log.body, "(?i)\\b((?:authorization|proxy-authorization|cookie|set-cookie|x-amzn-oidc-data|x-amzn-oidc-accesstoken)\"?\\s*[:=]\\s*\"?)[^\"\\r\\n]+", "$${1}REDACTED")
           - replace_pattern(log.body, "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]+", "REDACTED_JWT")
@@ -198,6 +203,40 @@ processors:
           - replace_pattern(log.body, "\\bsk-ant-[A-Za-z0-9_-]{10,}", "REDACTED_ANTHROPIC_KEY")
           - replace_pattern(log.body, "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", "REDACTED_AWS_KEY_ID")
           - replace_pattern(log.body, "(?i)\\b((?:postgres(?:ql)?|mysql|redis|amqps?|mongodb(?:\\+srv)?)://[^:/@\\s]+:)[^@\\s]+@", "$${1}REDACTED@")
+
+  # nginx's access-log line, as attributes, so a query or an alert can say
+  # nginx.status=502 rather than scan every message for " 502 ". The line is
+  # one of the gateway's two formats (deploy/nginx/termag-gateway.conf,
+  # termag_redacted and termag_agent_ws); the timings at its end (rt= us= urt=)
+  # are optional, so a line from before they were added still gives the rest.
+  # The body is not changed, and this runs after transform/redact, so what it
+  # reads is already masked. The path is the request target up to its query
+  # string, which never becomes an attribute. Attributes, not metric labels:
+  # the path holds ids, and there is no metric derived from it. Upstream
+  # status and time are nginx's last attempt when it tried more than one
+  # ("502, 200"); the message keeps the whole list. A line that doesn't
+  # parse (error.log, a format this doesn't know) keeps its body and gets
+  # none of these.
+  #   nginx.status (int), nginx.status_class ("5xx"), nginx.request.method,
+  #   nginx.request.path, nginx.request_time (double, seconds),
+  #   nginx.upstream.status (int), nginx.upstream_response_time (double, seconds)
+  transform/nginx:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - 'IsString(log.body) and log.attributes["log.source"] == "nginx" and IsString(log.attributes["log.file.path"]) and IsMatch(log.attributes["log.file.path"], "/access\\.log$")'
+        statements:
+          - 'set(log.cache["line"], ExtractPatterns(log.body, "^\\S+ - \\S+ \\[[^\\]]*\\] \"(?P<method>[A-Z]*) (?P<path>[^?\"]*?)(?:\\?[^\"]*)? [^\" ]*\" (?P<status>[0-9]{3}) [0-9]+ \"[^\"]*\" \"[^\"]*\"(?: token=\\S+)?(?: rt=(?P<rt>[0-9.]+) us=(?P<us>.*) urt=(?P<urt>.*))?$"))'
+          - 'set(log.attributes["nginx.status"], Int(log.cache["line"]["status"])) where log.cache["line"]["status"] != nil'
+          - 'set(log.attributes["nginx.status_class"], Concat([Substring(log.cache["line"]["status"], 0, 1), "xx"], "")) where log.cache["line"]["status"] != nil'
+          - 'set(log.attributes["nginx.request.method"], log.cache["line"]["method"]) where log.cache["line"]["method"] != nil and log.cache["line"]["method"] != ""'
+          - 'set(log.attributes["nginx.request.path"], log.cache["line"]["path"]) where log.cache["line"]["path"] != nil and log.cache["line"]["path"] != ""'
+          - 'set(log.attributes["nginx.request_time"], Double(log.cache["line"]["rt"])) where log.cache["line"]["rt"] != nil and log.cache["line"]["rt"] != ""'
+          - 'set(log.cache["us"], ExtractPatterns(log.cache["line"]["us"], "(?P<last>[0-9]{3})$")) where log.cache["line"]["us"] != nil'
+          - 'set(log.attributes["nginx.upstream.status"], Int(log.cache["us"]["last"])) where log.cache["us"]["last"] != nil'
+          - 'set(log.cache["urt"], ExtractPatterns(log.cache["line"]["urt"], "(?P<last>[0-9]+(?:\\.[0-9]+)?)$")) where log.cache["line"]["urt"] != nil'
+          - 'set(log.attributes["nginx.upstream_response_time"], Double(log.cache["urt"]["last"])) where log.cache["urt"]["last"] != nil'
 
   # The same masking for the backend's spans. Defence in depth: the backend's
   # ScrubbingExporter strips query strings, message text and client
@@ -215,7 +254,9 @@ processors:
           - replace_all_patterns(span.attributes, "value", "(?i)((?:^|[?&;])(?:token|access_token|id_token|refresh_token|code|ticket|next|state|key|api_key|apikey|secret|client_secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\\s\"']+", "$${1}REDACTED")
           - replace_all_patterns(span.attributes, "value", "(/termag/previews/[a-z0-9-]+/)[A-Za-z0-9_-]{22}([^A-Za-z0-9_-]|$)", "$${1}REDACTED$${2}")
           - replace_all_patterns(span.attributes, "value", "tmag_[A-Za-z0-9_-]+", "tmag_REDACTED")
+          - replace_all_patterns(span.attributes, "value", "whin_[A-Za-z0-9_-]+", "whin_REDACTED")
           - replace_all_patterns(span.attributes, "value", "(/termag/(?:previews/confirm|api/cli/v1/preview-links/confirmations)/)[A-Za-z0-9_-]+", "$${1}REDACTED")
+          - replace_all_patterns(span.attributes, "value", "(/termag/api/cli/v1/github-broker/actions-logs/)[A-Za-z0-9._-]+", "$${1}REDACTED")
           - replace_all_patterns(span.attributes, "value", "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]{8,}", "$${1} REDACTED")
           - replace_all_patterns(span.attributes, "value", "(?i)\\b((?:authorization|proxy-authorization|cookie|set-cookie|x-amzn-oidc-data|x-amzn-oidc-accesstoken)\"?\\s*[:=]\\s*\"?)[^\"\\r\\n]+", "$${1}REDACTED")
           - replace_all_patterns(span.attributes, "value", "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]+", "REDACTED_JWT")
@@ -228,7 +269,9 @@ processors:
           - replace_pattern(span.status.message, "(?i)((?:^|[?&;])(?:token|access_token|id_token|refresh_token|code|ticket|next|state|key|api_key|apikey|secret|client_secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\\s\"']+", "$${1}REDACTED")
           - replace_pattern(span.status.message, "(/termag/previews/[a-z0-9-]+/)[A-Za-z0-9_-]{22}([^A-Za-z0-9_-]|$)", "$${1}REDACTED$${2}")
           - replace_pattern(span.status.message, "tmag_[A-Za-z0-9_-]+", "tmag_REDACTED")
+          - replace_pattern(span.status.message, "whin_[A-Za-z0-9_-]+", "whin_REDACTED")
           - replace_pattern(span.status.message, "(/termag/(?:previews/confirm|api/cli/v1/preview-links/confirmations)/)[A-Za-z0-9_-]+", "$${1}REDACTED")
+          - replace_pattern(span.status.message, "(/termag/api/cli/v1/github-broker/actions-logs/)[A-Za-z0-9._-]+", "$${1}REDACTED")
           - replace_pattern(span.status.message, "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]{8,}", "$${1} REDACTED")
           - replace_pattern(span.status.message, "(?i)\\b((?:authorization|proxy-authorization|cookie|set-cookie|x-amzn-oidc-data|x-amzn-oidc-accesstoken)\"?\\s*[:=]\\s*\"?)[^\"\\r\\n]+", "$${1}REDACTED")
           - replace_pattern(span.status.message, "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]+", "REDACTED_JWT")
@@ -246,7 +289,9 @@ processors:
           - replace_all_patterns(spanevent.attributes, "value", "(?i)((?:^|[?&;])(?:token|access_token|id_token|refresh_token|code|ticket|next|state|key|api_key|apikey|secret|client_secret|password|passwd|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=)[^&\\s\"']+", "$${1}REDACTED")
           - replace_all_patterns(spanevent.attributes, "value", "(/termag/previews/[a-z0-9-]+/)[A-Za-z0-9_-]{22}([^A-Za-z0-9_-]|$)", "$${1}REDACTED$${2}")
           - replace_all_patterns(spanevent.attributes, "value", "tmag_[A-Za-z0-9_-]+", "tmag_REDACTED")
+          - replace_all_patterns(spanevent.attributes, "value", "whin_[A-Za-z0-9_-]+", "whin_REDACTED")
           - replace_all_patterns(spanevent.attributes, "value", "(/termag/(?:previews/confirm|api/cli/v1/preview-links/confirmations)/)[A-Za-z0-9_-]+", "$${1}REDACTED")
+          - replace_all_patterns(spanevent.attributes, "value", "(/termag/api/cli/v1/github-broker/actions-logs/)[A-Za-z0-9._-]+", "$${1}REDACTED")
           - replace_all_patterns(spanevent.attributes, "value", "(?i)\\b(bearer|basic)\\s+[A-Za-z0-9._~+/=-]{8,}", "$${1} REDACTED")
           - replace_all_patterns(spanevent.attributes, "value", "(?i)\\b((?:authorization|proxy-authorization|cookie|set-cookie|x-amzn-oidc-data|x-amzn-oidc-accesstoken)\"?\\s*[:=]\\s*\"?)[^\"\\r\\n]+", "$${1}REDACTED")
           - replace_all_patterns(spanevent.attributes, "value", "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]+", "REDACTED_JWT")
@@ -290,6 +335,7 @@ service:
         - transform/journald
         - filter/noise
         - transform/redact
+        - transform/nginx
         - resourcedetection
         - resource/termag
         - resource/destination

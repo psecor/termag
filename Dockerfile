@@ -36,8 +36,9 @@ COPY frontend frontend
 # The commit being built (CI passes github.sha): stamped into the web bundle,
 # which has no .git here (frontend/vite.config.ts buildSha).
 ARG TERMAG_BAKED_SHA=
+# Vite's sourcemap generation and chunk rendering exceed Node's default heap in the CI container.
 RUN cd backend && npm run db:generate && npm run build \
- && cd ../frontend && TERMAG_BAKED_SHA="${TERMAG_BAKED_SHA}" npm run build
+ && cd ../frontend && NODE_OPTIONS=--max-old-space-size=4096 TERMAG_BAKED_SHA="${TERMAG_BAKED_SHA}" npm run build
 
 # ── prod-deps: production node_modules with the Prisma client generated in place ──
 # Done in its own stage (rather than pruning the build stage) so the generated

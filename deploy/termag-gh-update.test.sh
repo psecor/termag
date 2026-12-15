@@ -1,6 +1,6 @@
 #!/bin/sh
-# Tests deploy/termag-gh-update, the box's GitHub CLI updater (a root recipe,
-# docs/tool-updates.md), on deploy/termag-tool-update-lib, with apt-get,
+# Tests deploy/termag-gh-update, the box's GitHub CLI updater (a root recipe),
+# on deploy/termag-tool-update-lib, with apt-get,
 # apt-cache, dpkg-query, getent, gh and the orchestrator (curl) stubbed on
 # PATH, run as this user (TERMAG_GH_AS_USER=1, which only a run that is not
 # root reads):

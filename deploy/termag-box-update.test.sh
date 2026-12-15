@@ -29,6 +29,10 @@
 #     the agent token on curl's stdin, and does nothing unless the answer is a
 #     200 saying enabled: no config, a no, an error and an unreadable body are
 #     each a no; a run without the flag asks nobody
+#   * a nearly full disk (under 2 GiB free) is trimmed first: the waited
+#     disk-cache trim runs before the fetch, with the run's temporary files on a
+#     tmpfs, so a full root that the trim can free pulls; one it can't still
+#     fails the fetch and says so; --check only says what an update would do
 #
 # git is real (a bare origin and a clone), and so is node (the dependency check
 # is a node script); systemctl, tmux, npm, curl, the TUI installer and
@@ -126,9 +130,39 @@ EOF
 cat > "$STUB/reconcile" <<'EOF'
 #!/bin/sh
 echo "reconcile $*" >> "$LOG"
+[ -z "${TERMAG_AGENT_WS_URL:-}" ] || echo "url-for-reconcile $* [$TERMAG_AGENT_WS_URL]" >> "$LOG"
+case "${1:-} ${2:-}" in
+  '--trim-disk-cache --wait')
+    # The waited trim of a nearly full disk: it records the TMPDIR it got, and
+    # frees what $STATE/trim-frees says (KiB free after it).
+    echo "trim-env TMPDIR=${TMPDIR:-unset}" >> "$LOG"
+    echo "trim-env TERMAG_LOW_DISK_PCT=${TERMAG_LOW_DISK_PCT:-unset}" >> "$LOG"
+    echo "trim-env TERMAG_HYGIENE_TRIGGER=${TERMAG_HYGIENE_TRIGGER:-unset}" >> "$LOG"
+    if [ -f "$STATE/trim-frees" ]; then
+      cat "$STATE/trim-frees" > "$STATE/df-avail"; rm -f "$STATE/full"
+      echo 'disk-cache trim: finished after 3s, down to the 20G bound'
+    else
+      echo 'disk-cache trim: finished after 1s, down to the 20G bound'
+    fi
+    # The reclaim the waited trim hands a still-full disk to: $STATE/reclaim
+    # says how it goes (frees: to 20 GiB free and 85 % used; no-sudo,
+    # no-marker, not-launched: why it did not run).
+    case "$(cat "$STATE/reclaim" 2>/dev/null)" in
+      frees) echo 20971520 > "$STATE/df-avail"; echo 85 > "$STATE/df-used"; rm -f "$STATE/full"
+             echo 'disk-reclaim: journald: freed 3072 MiB'
+             echo 'disk-reclaim: freed 15360 MiB; 85% used, 20480 MiB free' ;;
+      no-sudo) echo 'disk-reclaim: not run: no passwordless sudo' ;;
+      hygiene-frees) echo 20971520 > "$STATE/df-avail"; echo 85 > "$STATE/df-used"; rm -f "$STATE/full"
+             echo 'bazel-hygiene: freed 15360 MiB (reclaim tier from 96% used); 85% used, 20480 MiB free'
+             echo 'disk-reclaim: 85% used, under 95%; nothing to do' ;;
+      no-marker) echo 'disk-reclaim: not run: no box marker' ;;
+      not-launched) echo 'disk-reclaim: not run: not on a launched box' ;;
+    esac
+    exit 0 ;;
+esac
 case "${1:-}" in
   --check) [ -f "$STATE/check-note" ] && cat "$STATE/check-note" >&2; [ "$(cat "$STATE/drift")" = 0 ] && exit 0; echo 'DRIFT: termag-status differs'; exit 1 ;;
-  '') if [ -f "$STATE/guest-reconciled" ]; then echo 'reconciled: /etc/profile.d/termag-box.sh (the box marker)'; else echo 'reconciled: termag-status'; fi; echo 0 > "$STATE/drift" ;;
+  '') if [ -f "$STATE/url-reconciled" ]; then echo "reconciled: termag_url on the orchestrator URL in $HOME/.config/termag/agent.config.json"; elif [ -f "$STATE/url-left" ]; then echo "termag-reconcile: left $HOME/.config/termag/agent.config.json on the legacy orchestrator URL: the orchestrator offered no URL" >&2; echo 'reconciled: termag-status'; elif [ -f "$STATE/guest-reconciled" ]; then echo 'reconciled: /etc/profile.d/termag-box.sh (the box marker)'; else echo 'reconciled: termag-status'; fi; echo 0 > "$STATE/drift" ;;
 esac
 EOF
 # termag-hooks-update records its call and the env step 2b hands it; its
@@ -162,6 +196,18 @@ rc=$(cat "$STATE/policy-rc" 2>/dev/null || echo 0)
 [ "$rc" = 0 ] || exit "$rc"
 cat "$STATE/policy"
 EOF
+# df answers for the home with $STATE/df-avail KiB free and $STATE/df-used %
+# used: 100 GiB and 1 % unless a test says otherwise, so only the low-disk tests
+# take step 0b.
+cat > "$STUB/df" <<'EOF'
+#!/bin/sh
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/root 154894020 1 %s %s%% /\n' "$(cat "$STATE/df-avail" 2>/dev/null || echo 104857600)" "$(cat "$STATE/df-used" 2>/dev/null || echo 1)"
+EOF
+cat > "$STUB/systemd-run" <<'SRUN'
+#!/bin/sh
+echo "systemd-run $*" >> "$LOG"
+exit "$(cat "$STATE/systemd-run-rc" 2>/dev/null || echo 0)"
+SRUN
 chmod 755 "$STUB"/*
 
 reset_state() {
@@ -174,8 +220,10 @@ reset_state() {
   echo 0 > "$STATE/drift"
   : > "$STATE/sessions"
   rm -f "$STATE/npm-rc" "$STATE/restart-rc" "$STATE/policy-rc" "$STATE/report-code" "$STATE/hooks-apply-rc"
+  rm -f "$STATE/df-avail" "$STATE/df-used" "$STATE/trim-frees" "$STATE/full" "$STATE/reclaim"
   echo current > "$STATE/hooks"
   printf '{"enabled":true}\n' > "$STATE/policy"
+  rm -f "$STATE/agent-url" "$STATE/systemd-run-rc"
   : > "$LOG"
 }
 
@@ -227,9 +275,12 @@ age_all
 
 head_of() { git -C "$CHECKOUT" rev-parse HEAD; }
 
+# The file the agent writes with the URL it connected with (agent/box-update.js).
+TERMAG_AGENT_URL_FILE="$STATE/agent-url"; export TERMAG_AGENT_URL_FILE
+
 run() {
   HOME="$HOME_DIR" TERMAG_CHECKOUT="$CHECKOUT" TERMAG_STATE_DIR="$HOME_DIR/.termag" \
-    TERMAG_RECONCILE="$STUB/reconcile" TERMAG_HOOKS_UPDATE="$STUB/hooks-update" PATH="$STUB:$PATH" "$SCRIPT" "$@" 2>&1
+    TERMAG_BOX_UPDATE_MIGRATE_FILE="$STATE/migrate" TERMAG_RECONCILE="$STUB/reconcile" TERMAG_HOOKS_UPDATE="$STUB/hooks-update" PATH="$STUB:$PATH" "$SCRIPT" "$@" 2>&1
 }
 
 # ── a current box: nothing to do ────────────────────────────────────────────
@@ -241,6 +292,7 @@ has 'says the checkout is current' "$out" 'pull: current at'
 has 'reconcile --check runs first' "$(cat "$LOG")" 'reconcile --check'
 got="$(grep -c '^reconcile $' "$LOG")"
 [ "$got" = 0 ] || fail 'no reconcile apply when --check is clean' 0 "$got"
+has 'starts the disk-cache trim on a current box too' "$(cat "$LOG")" 'reconcile --trim-disk-cache'
 has 'says nothing the agent runs changed' "$out" 'nothing it runs changed since it started'
 lacks 'no restart on a current box' "$(cat "$LOG")" 'restart'
 lacks 'no npm on a current box' "$(cat "$LOG")" 'npm'
@@ -327,6 +379,59 @@ has 'a current box reports current' "$(cat "$LOG")" '"outcome":"current"'
 has 'the report carries each step' "$(cat "$LOG")" '"pull":"current","reconcile":"clean","deps":"unchanged","agent":"unchanged"'
 has 'the report puts the token on stdin' "$(cat "$LOG")" '[header = "Authorization: Bearer tmag_test"]'
 
+# ── a migration-only run (the agent's marker): reconcile on the checkout as it is ──
+# The orchestrator's ask for a box already on the image commit must not move that box to main.
+reset_state
+echo 1 > "$STATE/drift"; touch "$STATE/url-reconciled"
+age_all
+before=$(head_of)
+printf '{"enabled":true,"agentWsUrl":"wss://orch.example.test/termag/ws/agent"}\n' > "$STATE/policy"
+upstream_change deploy/termag-status 'status-migrate' 'status for the migration test'
+touch "$STATE/migrate"
+out="$(run --when-enabled)"
+[ "$(head_of)" = "$before" ] || fail 'a migration-only run does not pull' "$before" "$(head_of)"
+has 'a migration-only run says it did not pull' "$out" 'pull: skipped: URL migration only'
+has 'a migration-only run reconciles with the delivered URL' "$(cat "$LOG")" 'url-for-reconcile  [wss://orch.example.test/termag/ws/agent]'
+has 'a migration-only run restarts the agent for the moved termag_url' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+[ ! -e "$STATE/migrate" ] || fail 'the marker is consumed' '(gone)' "$(ls "$STATE/migrate")"
+lacks 'a migration-only run installs no dependencies' "$(cat "$LOG")" 'npm'
+rm -f "$STATE/url-reconciled"
+# Without the marker the same box pulls.
+reset_state
+out="$(run --when-enabled)"
+[ "$(head_of)" = "$(git -C "$ORIGIN" rev-parse main)" ] || fail 'without the marker the update pulls' "$(git -C "$ORIGIN" rev-parse main)" "$(head_of)"
+# A run that stops before it acts (opted out, or the orchestrator says no) does not use up the marker.
+reset_state
+touch "$STATE/migrate"
+touch "$HOME_DIR/.config/termag/no-auto-update"
+out="$(run --when-enabled)"
+rm -f "$HOME_DIR/.config/termag/no-auto-update"
+[ -e "$STATE/migrate" ] || fail 'an opted-out run leaves the marker' '(present)' '(gone)'
+printf '{"enabled":false,"reason":"flag-off"}\n' > "$STATE/policy"
+out="$(run --when-enabled)"
+[ -e "$STATE/migrate" ] || fail 'a run the orchestrator refuses leaves the marker' '(present)' '(gone)'
+rm -f "$STATE/migrate"
+# A run by hand (no --when-enabled) is not the start the marker was left for: it pulls, and leaves the marker alone.
+reset_state
+touch "$STATE/migrate"
+upstream_change deploy/termag-status 'status-by-hand' 'status for the by-hand test'
+out="$(run)"
+[ "$(head_of)" = "$(git -C "$ORIGIN" rev-parse main)" ] || fail 'a run by hand pulls despite a marker' "$(git -C "$ORIGIN" rev-parse main)" "$(head_of)"
+[ -e "$STATE/migrate" ] || fail 'a run by hand leaves the marker' '(present)' '(gone)'
+rm -f "$STATE/migrate"
+# A marker older than the start it was left for is stale: it is removed and the run pulls.
+reset_state
+touch -d '1 hour ago' "$STATE/migrate"
+out="$(run --when-enabled)"
+[ "$(head_of)" = "$(git -C "$ORIGIN" rev-parse main)" ] || fail 'a stale marker does not skip the pull' "$(git -C "$ORIGIN" rev-parse main)" "$(head_of)"
+[ ! -e "$STATE/migrate" ] || fail 'a stale marker is removed' '(gone)' '(present)'
+# --check leaves the marker for the run that acts.
+reset_state
+touch "$STATE/migrate"
+out="$(run --check)"
+[ -e "$STATE/migrate" ] || fail '--check leaves the marker' '(present)' '(gone)'
+rm -f "$STATE/migrate"
+
 # ── a deploy/-only change: pull + reconcile, no restart ─────────────────────
 reset_state
 echo 1 > "$STATE/drift"
@@ -338,8 +443,9 @@ has 'logs the pull range' "$out" "pull: $(printf '%s' "$before" | cut -c1-12)..$
 has 'reconcile reports the drift' "$out" 'DRIFT: termag-status'
 has 'reconcile applies' "$out" 'reconciled: termag-status'
 has 'reconcile is checked again' "$out" 'reconcile: clean'
-got="$(grep -c '^reconcile' "$LOG")"
+got="$(grep -v -e '--trim-disk-cache' "$LOG" | grep -c '^reconcile')"
 [ "$got" = 3 ] || fail 'reconcile: --check, apply, --check' 3 "$got"
+has 'then the disk-cache trim' "$(cat "$LOG")" 'reconcile --trim-disk-cache'
 lacks 'a deploy-only change does not restart the agent' "$(cat "$LOG")" 'restart'
 has 'says why not' "$out" 'nothing it runs changed'
 
@@ -372,6 +478,187 @@ age_all
 out="$(run)"
 has 'a reconcile of the box marker or guest setup restarts the agent' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
 has 'names the reconciled guest setup as the reason' "$out" 'restarted termag-agent.service (the guest browser setup (reconciled this run; the agent reads its guest environment only at start)'
+reset_state
+age_all
+
+# ── a reconcile that moved termag_url from the legacy URL restarts the agent ─
+# The orchestrator's policy answer carries its box URL; the run hands it to
+# termag-reconcile, and the agent (which reads termag_url only at start) is
+# restarted by this same, separate unit.
+reset_state
+printf '{"enabled":true,"agentWsUrl":"wss://orch.example.test/termag/ws/agent"}\n' > "$STATE/policy"
+echo 1 > "$STATE/drift"; touch "$STATE/url-reconciled"
+age_all
+out="$(run --when-enabled)"
+has 'the delivered URL reaches reconcile --check' "$(cat "$LOG")" 'url-for-reconcile --check [wss://orch.example.test/termag/ws/agent]'
+has 'the delivered URL reaches the reconcile itself' "$(cat "$LOG")" 'url-for-reconcile  [wss://orch.example.test/termag/ws/agent]'
+has 'a moved termag_url restarts the agent' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+has 'names termag_url as the reason' "$out" 'restarted termag-agent.service (termag_url (reconciled this run; the agent reads it only at start)'
+rm -f "$STATE/url-reconciled"
+# A reconcile that left a legacy config alone (its one-line notice) moved nothing: an unchanged
+# agent is not restarted for it.
+reset_state
+printf '{"enabled":true,"agentWsUrl":"wss://orch.example.test/termag/ws/agent"}\n' > "$STATE/policy"
+echo 1 > "$STATE/drift"; touch "$STATE/url-left"
+age_all
+out="$(run --when-enabled)"
+has 'the notice reaches the log' "$out" 'left '
+lacks 'a legacy config left alone does not restart the agent' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+rm -f "$STATE/url-left"
+# An answer without a URL, a no, and a run by hand deliver nothing, and the
+# next run does not inherit an earlier answer's.
+reset_state
+out="$(run --when-enabled)"
+lacks 'an answer without a URL delivers none' "$(cat "$LOG")" 'url-for-reconcile'
+reset_state
+printf '{"enabled":true,"agentWsUrl":"wss://orch.example.test/termag/ws/agent"}\n' > "$STATE/policy"
+out="$(run)"
+lacks 'a hand run delivers none' "$(cat "$LOG")" 'url-for-reconcile'
+reset_state
+age_all
+
+# ── an agent running on another URL than its config restarts, until it has ──
+# (agent/box-update.js writes the URL it connected with; the config's
+# termag_url is read only at start, so an earlier run's held-back restart
+# would otherwise be forgotten once the file was rewritten)
+reset_state
+age_all
+CONFIG_URL='wss://orch.example.test/termag/ws/agent'
+out="$(run)"
+lacks 'no URL file (an older agent): no restart' "$(cat "$LOG")" 'restart'
+printf '%s\n' "$CONFIG_URL" > "$STATE/agent-url"
+out="$(run)"
+lacks 'the running agent matches the config (query ignored): no restart' "$(cat "$LOG")" 'restart'
+has 'and says nothing it runs changed' "$out" 'nothing it runs changed since it started'
+# Rewritten config, restart postponed by a live cloud session...
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run)"
+lacks 'a differing URL postponed by a live runner does not restart' "$(cat "$LOG")" 'systemctl --user restart'
+has 'the postponement names termag_url' "$out" 'termag_url (the running agent connected with ws://agent.termag.example.com:3040/termag/ws/agent'
+has 'and the live session' "$out" 'deferring the restart while a Claude Code cloud session is live'
+has 'a URL restart held back arms a retry' "$(cat "$LOG")" "systemd-run --user --quiet --collect --unit=termag-box-update-retry-"
+has 'the retry only asks for the held-back restart, 30 minutes on' "$(cat "$LOG")" " --on-active=30min $CHECKOUT/deploy/termag-box-update --restart-only"
+# A retry that cannot be armed does not fail the run.
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+echo 1 > "$STATE/systemd-run-rc"
+out="$(run)"; rc=$?
+[ "$rc" = 0 ] || fail 'a retry that cannot be armed does not fail the run' 0 "$rc"
+# No URL difference: nothing held back for it, no retry.
+reset_state
+age_all
+printf '%s\n' "$CONFIG_URL" > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run)"
+lacks 'no URL difference: no retry armed' "$(cat "$LOG")" 'systemd-run'
+# Back to the held-back case for the next-update check below.
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run)"
+# The update that itself rewrote termag_url (reconcile moved it; the agent has no URL file,
+# or an agent/ file changed too) and is held back arms the retry as well.
+reset_state
+echo 1 > "$STATE/drift"; touch "$STATE/url-reconciled"
+age_all
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run)"
+has 'a rewrite held back by a live runner arms the retry' "$(cat "$LOG")" 'systemd-run --user --quiet --collect --unit=termag-box-update-retry-'
+rm -f "$STATE/url-reconciled"
+# --restart-only: no policy ask, no pull, no reconcile; restarts only for a URL difference.
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '{"enabled":false,"reason":"flag-off"}\n' > "$STATE/policy"
+out="$(run --restart-only)"
+has '--restart-only restarts an agent on another URL, flag off' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+has '--restart-only names the URL' "$out" 'restarted termag-agent.service (termag_url (the running agent connected with ws://agent.termag.example.com:3040/termag/ws/agent'
+lacks '--restart-only asks no policy' "$(cat "$LOG")" 'box-update/policy'
+got="$(grep -c '^reconcile' "$LOG")"
+[ "$got" = 0 ] || fail '--restart-only runs no reconcile' 0 "$(cat "$LOG")"
+lacks '--restart-only pulls nothing' "$out" 'pull: current'
+reset_state
+age_all
+printf '%s\n' "$CONFIG_URL" > "$STATE/agent-url"
+touch "$CHECKOUT/agent/agent.js"
+out="$(run --restart-only)"
+lacks '--restart-only with the URL matching restarts nothing, even for a newer agent file' "$(cat "$LOG")" 'systemctl --user restart'
+age_all
+# An agent that predates the URL file: a config rewritten after the agent started counts as
+# a difference (restart-only only), a config older than the agent does not.
+reset_state
+age_all
+rm -f "$STATE/agent-url"
+touch -d '2099-01-01 00:00:00 UTC' "$AGENT_CONFIG"
+out="$(run --restart-only)"
+has '--restart-only: no URL file and a config newer than the agent restarts it' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+reset_state
+age_all
+rm -f "$STATE/agent-url"
+touch -d "$OLD" "$AGENT_CONFIG"
+out="$(run --restart-only)"
+lacks '--restart-only: no URL file and a config older than the agent restarts nothing' "$(cat "$LOG")" 'systemctl --user restart'
+# Stale agent dependencies (a failed install) block the retry as they block an update.
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+WSPKG="$CHECKOUT/agent/node_modules/ws/package.json"; cp "$WSPKG" "$WORK/ws-package.json.bak"
+printf '{"name":"ws","version":"0.0.1"}\n' > "$WSPKG"
+out="$(run --restart-only)"
+lacks '--restart-only with stale agent dependencies does not restart' "$(cat "$LOG")" 'systemctl --user restart'
+has '--restart-only names the dependencies' "$out" 'dependencies did not install'
+cp "$WORK/ws-package.json.bak" "$WSPKG"
+age_all
+# A no-op retry posts no report (the update's own report stands); a restart posts one.
+reset_state
+age_all
+printf '%s\n' "$CONFIG_URL" > "$STATE/agent-url"
+out="$(run --restart-only)"
+lacks 'a --restart-only that does nothing posts no report' "$(cat "$LOG")" 'box-update/report'
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+out="$(run --restart-only)"
+has 'a --restart-only that restarts posts its report' "$(cat "$LOG")" 'box-update/report'
+has 'and the report says updated' "$(cat "$LOG")" '"outcome":"updated"'
+# An agent without the URL file, held back by a live runner, re-arms the retry too.
+reset_state
+age_all
+rm -f "$STATE/agent-url"
+touch -d '2099-01-01 00:00:00 UTC' "$AGENT_CONFIG"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run --restart-only)"
+has 'a held-back restart of an agent without the URL file re-arms the retry' "$(cat "$LOG")" 'termag-box-update --restart-only'
+touch -d "$OLD" "$AGENT_CONFIG"
+# Held back again, it re-arms itself.
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run --restart-only)"
+has '--restart-only held back by a live runner arms the next retry' "$(cat "$LOG")" 'termag-box-update --restart-only'
+reset_state
+age_all
+printf '%s\n' 'ws://agent.termag.example.com:3040/termag/ws/agent' > "$STATE/agent-url"
+printf '%s\n' 'alice-webapp-agent' 'alice-claude-runner-s3-ord_1-r' > "$STATE/sessions"
+out="$(run)"
+# ...the next update, nothing else changed, restarts it.
+: > "$LOG"
+printf '%s\n' 'alice-webapp-agent' > "$STATE/sessions"
+out="$(run)"
+has 'the next update restarts the agent for the URL' "$(cat "$LOG")" 'systemctl --user restart termag-agent.service'
+has 'and says why' "$out" 'restarted termag-agent.service (termag_url (the running agent connected with ws://agent.termag.example.com:3040/termag/ws/agent'
+# --check reports it as a restart that would happen.
+: > "$LOG"
+out="$(run --check)"
+has '--check reports the URL restart' "$out" 'would restart termag-agent.service (termag_url'
+lacks '--check restarts nothing' "$(cat "$LOG")" 'systemctl --user restart'
 reset_state
 age_all
 
@@ -554,7 +841,7 @@ lacks '--check installs nothing' "$(cat "$LOG")" 'npm'
 [ "$(installed_version ws)" = 8.17.0 ] || fail '--check leaves the tree alone' 8.17.0 "$(installed_version ws)"
 [ "$(head_of)" = "$before" ] || fail '--check does not pull' "$before" "$(head_of)"
 got="$(grep -c '^reconcile' "$LOG")"
-[ "$got" = 1 ] || fail '--check runs only reconcile --check' 1 "$got"
+[ "$got" = 1 ] || fail '--check runs only reconcile --check (no trim)' 1 "$got"
 lacks '--check restarts nothing' "$(cat "$LOG")" 'restart'
 out="$(run)"
 touch -d "$OLD" "$CHECKOUT/agent/agent.js" "$CHECKOUT/agent/package-lock.json" "$CHECKOUT/agent/node_modules"
@@ -741,36 +1028,157 @@ out="$(run)"
 has 'the shipped launcher with literal HOME is recognized' "$(cat "$LOG")" 'systemctl --user restart'
 age_all
 
-# ── the TUI ─────────────────────────────────────────────────────────────────
-TUI_LOG="$WORK/tui-calls"; : > "$TUI_LOG"; export TUI_LOG
-mkdir -p "$CHECKOUT/tui"
-cat > "$CHECKOUT/tui/install.sh" <<'EOF'
+# ── a nearly full disk ────────────────────────────────────────────
+# A full root fails the fetch ("failed to write object", pull=fetch-failed),
+# and the trim step 2 starts came too late to help. Step 0b trims first. git's
+# fetch is wrapped here to fail like a full disk while $STATE/full exists; the
+# reconcile stub's waited trim removes it when it frees space.
+FULL_STUB="$WORK/full-stub"
+mkdir -p "$FULL_STUB" "$WORK/not-tmpfs"
+REAL_GIT=$(command -v git)
+cat > "$FULL_STUB/git" <<GITEOF
 #!/bin/sh
-echo "$*" >> "$TUI_LOG"
-case " $* " in *' --check '*) [ -e "$STATE/tui-current" ] && exit 0; echo 'STALE: tui/dist'; exit 1 ;; esac
-touch "$STATE/tui-current"
-EOF
+case " \$* " in
+  *' fetch '*)
+    echo 'git fetch' >> "\$LOG"
+    if [ -e "\$STATE/full" ]; then
+      echo 'error: unable to create temporary file: No space left on device' >&2
+      echo 'fatal: failed to write object' >&2
+      exit 128
+    fi ;;
+esac
+exec "$REAL_GIT" "\$@"
+GITEOF
+chmod 755 "$FULL_STUB/git"
+run_full() {
+  (PATH="$FULL_STUB:$PATH"; TERMAG_TMPFS_DIRS="$WORK/not-tmpfs /dev/shm"; export PATH TERMAG_TMPFS_DIRS; run "$@")
+}
+shm_is_tmpfs=
+[ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] && shm_is_tmpfs=1
+first12() { printf '%s' "$1" | cut -c1-12; }
+
+# Plenty of space: no step 0b.
 reset_state
-out="$(run)"
-[ ! -s "$TUI_LOG" ] || fail 'a TUI never built is left alone' '(no calls)' "$(cat "$TUI_LOG")"
-mkdir -p "$CHECKOUT/tui/dist"; : > "$CHECKOUT/tui/dist/index.js"
+out="$(run_full)"
+lacks 'no low-disk step with space to spare' "$out" 'disk:'
+lacks 'and no waited trim' "$(cat "$LOG")" '--wait'
+lacks 'and no disk in the report' "$(cat "$LOG")" '"disk":'
+
+# 0.5 GiB free, which the trim takes to 40: trimmed first, then the pull goes through.
 reset_state
-out="$(run)"
-has 'a built TUI is rebuilt when stale' "$(cat "$TUI_LOG")" "--quiet --node $STUB/node"
-has 'and reported' "$out" 'tui: rebuilt'
-: > "$TUI_LOG"
-out="$(run)"
-got="$(grep -c -- '--quiet' "$TUI_LOG")"
-[ "$got" = 0 ] || fail 'a current TUI is only checked' 0 "$(cat "$TUI_LOG")"
-# On a branch the TUI is not even checked: its installer runs npm ci too.
-rm -f "$STATE/tui-current"
-git -C "$CHECKOUT" checkout -q -b tui-branch
-: > "$TUI_LOG"
-out="$(run)"
-[ ! -s "$TUI_LOG" ] || fail 'a branch never builds the TUI' '(no calls)' "$(cat "$TUI_LOG")"
-has 'and says so' "$out" "tui: left alone: on branch 'tui-branch'"
-git -C "$CHECKOUT" checkout -q main
-git -C "$CHECKOUT" branch -q -D tui-branch
+echo 524288 > "$STATE/df-avail"
+echo 41943040 > "$STATE/trim-frees"
+touch "$STATE/full"
+upstream_change deploy/termag-status 'status-full-1' 'a change a full box needs'
+before_full=$(head_of)
+out="$(run_full)"
+has 'a nearly full disk is noticed' "$out" 'disk: 0.5 GiB free (1% used), under 2 GiB or at 95%; trimming the Bazel disk cache before the pull'
+has 'the trim is waited for' "$(cat "$LOG")" 'reconcile --trim-disk-cache --wait 300'
+has 'its outcome is logged' "$out" '  disk-cache trim: finished after 3s'
+has 'and the space after it' "$out" 'disk: 40.0 GiB free now'
+trim_at=$(grep -n -e '--wait 300' "$LOG" | head -1 | cut -d: -f1)
+fetch_at=$(grep -n '^git fetch' "$LOG" | head -1 | cut -d: -f1)
+if [ -z "$trim_at" ] || [ -z "$fetch_at" ] || [ "$trim_at" -ge "$fetch_at" ]; then
+  fail 'the trim comes before the fetch' 'trim line < fetch line' "trim=$trim_at fetch=$fetch_at"
+fi
+has 'then the pull goes through' "$out" "pull: $(first12 "$before_full")..$(first12 "$(git -C "$ORIGIN" rev-parse main)")"
+[ "$(head_of)" = "$(git -C "$ORIGIN" rev-parse main)" ] || fail 'the full box pulled' "$(git -C "$ORIGIN" rev-parse main)" "$(head_of)"
+has 'and the report says pulled' "$(cat "$LOG")" '"pull":"pulled:1"'
+has 'and that the trim was enough, with the space before and after' "$(cat "$LOG")" '"disk":"trimmed","diskFreeBeforeMiB":512,"diskFreeAfterMiB":40960,"diskUsedPct":1'
+has 'the waited trim is handed the reclaim threshold' "$(cat "$LOG")" 'trim-env TERMAG_LOW_DISK_PCT=95'
+if [ -n "$shm_is_tmpfs" ]; then
+  has 'the trim got a tmpfs TMPDIR' "$(cat "$LOG")" 'trim-env TMPDIR=/dev/shm'
+  has 'and the run says where its temporary files go' "$out" "disk: this run's temporary files go to /dev/shm (tmpfs)"
+fi
+got="$(grep -c '^reconcile --trim-disk-cache$' "$LOG")"
+[ "$got" = 1 ] || fail "step 2's plain trim still follows (a no-op while the waited one runs)" 1 "$got"
+
+# Full of something the trim can't free: the fetch fails as before, and the report says so.
+reset_state
+echo 524288 > "$STATE/df-avail"
+touch "$STATE/full"
+upstream_change deploy/termag-status 'status-full-2' 'another change'
+out="$(run_full)"
+has 'trimmed first here too' "$(cat "$LOG")" 'reconcile --trim-disk-cache --wait 300'
+has 'the fetch still fails on a disk the trim could not free' "$out" 'pull: fetch failed'
+has 'and the report says fetch-failed' "$(cat "$LOG")" '"outcome":"failed","pull":"fetch-failed"'
+has 'and still-low' "$(cat "$LOG")" '"disk":"still-low","diskFreeBeforeMiB":512,"diskFreeAfterMiB":512'
+
+# At 96 % used with 5 GiB free (the boxes the gauge showed): 0b runs on the
+# percentage alone, and a reclaim that frees space reports reclaimed.
+reset_state
+echo 5242880 > "$STATE/df-avail"
+echo 96 > "$STATE/df-used"
+echo frees > "$STATE/reclaim"
+out="$(run_full)"
+has 'a disk at 96% takes step 0b though it has 5 GiB free' "$out" 'disk: 5.0 GiB free (96% used), under 2 GiB or at 95%'
+has "the reclaim's lines are logged" "$out" '  disk-reclaim: freed 15360 MiB; 85% used, 20480 MiB free'
+has 'and the report says reclaimed' "$(cat "$LOG")" '"disk":"reclaimed","diskFreeBeforeMiB":5120,"diskFreeAfterMiB":20480,"diskUsedPct":85'
+
+# Only the Bazel hygiene freed it (stale output bases): reclaimed too, and the
+# waited trim is told it runs for a box update.
+reset_state
+echo 5242880 > "$STATE/df-avail"
+echo 96 > "$STATE/df-used"
+echo hygiene-frees > "$STATE/reclaim"
+out="$(run_full)"
+has "the hygiene's lines are logged" "$out" '  bazel-hygiene: freed 15360 MiB (reclaim tier from 96% used)'
+has 'a run the hygiene freed reports reclaimed' "$(cat "$LOG")" '"disk":"reclaimed"'
+has 'the hygiene is told it runs for a box update' "$(cat "$LOG")" 'trim-env TERMAG_HYGIENE_TRIGGER=box-update'
+
+# No passwordless sudo: nothing reclaimed, and the report says why.
+reset_state
+echo 524288 > "$STATE/df-avail"
+echo 99 > "$STATE/df-used"
+echo no-sudo > "$STATE/reclaim"
+out="$(run_full)"
+has 'a box without sudo reports still-low:no-sudo' "$(cat "$LOG")" '"disk":"still-low:no-sudo"'
+
+# A reclaim skipped for want of the box marker, or off a launched box, says so
+# too, so the fleet can tell it from one that ran and freed too little.
+for why in no-marker not-launched; do
+  reset_state
+  echo 524288 > "$STATE/df-avail"
+  echo 99 > "$STATE/df-used"
+  echo "$why" > "$STATE/reclaim"
+  out="$(run_full)"
+  has "a skipped reclaim reports still-low:$why" "$(cat "$LOG")" "\"disk\":\"still-low:$why\""
+done
+
+# TERMAG_LOW_DISK_PCT moves the percentage gate.
+reset_state
+echo 5242880 > "$STATE/df-avail"
+echo 96 > "$STATE/df-used"
+out="$(TERMAG_LOW_DISK_PCT=98 run_full)"
+lacks 'at 96% under a 98% gate there is no step 0b' "$out" 'disk:'
+lacks 'and no disk in the report' "$(cat "$LOG")" '"disk":'
+
+# The threshold and the wait come from the environment; a value that is not a number is the default.
+reset_state
+echo 3145728 > "$STATE/df-avail"
+out="$(TERMAG_LOW_DISK_GIB=4 TERMAG_LOW_DISK_TRIM_WAIT=20 run_full)"
+has 'TERMAG_LOW_DISK_GIB raises the threshold' "$out" 'disk: 3.0 GiB free (1% used), under 4 GiB'
+has 'TERMAG_LOW_DISK_TRIM_WAIT sets the wait' "$(cat "$LOG")" 'reconcile --trim-disk-cache --wait 20'
+reset_state
+echo 3145728 > "$STATE/df-avail"
+out="$(TERMAG_LOW_DISK_GIB=lots run_full)"
+lacks 'a threshold that is not a number is the 2 GiB default' "$out" 'disk:'
+
+# --check says what an update would do, trims nothing, and counts the trim as
+# something to do (exit 1) on a box that is otherwise current (Devin, #2175).
+reset_state
+run_full >/dev/null
+reset_state
+echo 524288 > "$STATE/df-avail"
+out="$(run_full --check)"
+rc=$?
+has '--check names the low disk' "$out" 'disk: 0.5 GiB free (1% used); an update would trim the Bazel disk cache before its pull'
+lacks '--check starts no trim' "$(cat "$LOG")" '--trim-disk-cache'
+[ "$rc" = 1 ] || fail '--check exits 1 when only the low-disk trim is pending' 1 "$rc"
+reset_state
+out="$(run_full --check)"
+rc=$?
+[ "$rc" = 0 ] || fail '--check on the same current box with room to spare exits 0' 0 "$rc ($out)"
 
 # ── argument handling ───────────────────────────────────────────────────────
 run --nope >/dev/null 2>&1
@@ -778,7 +1186,7 @@ rc=$?
 [ "$rc" = 2 ] || fail 'unknown flag exits 2' 2 "$rc"
 
 if [ "$failures" -eq 0 ]; then
-  echo 'PASS: pull guards, reconcile, Claude hooks, agent restart gating, deps, --check, TUI, --when-enabled'
+  echo 'PASS: pull guards, reconcile, Claude hooks, agent restart gating, deps, --check, --when-enabled, a nearly full disk'
   exit 0
 fi
 echo "$failures failure(s)"

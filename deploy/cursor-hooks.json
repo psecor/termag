@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "[ \"$TERMAG_SPACE_MEMORY_MANAGED\" = 1 ] || { [ -x \"$HOME/.local/bin/termag\" ] && \"$HOME/.local/bin/termag\" space memory context --hook sessionStart --refresh 60s 2>/dev/null; } || true",
+        "timeout": 20
+      },
+      {
+        "command": "printf '{}\\n'; \"$HOME/.local/bin/termag-status\" idle --source cursor-hooks </dev/null >/dev/null 2>&1 &"
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" prompt-submit --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" pre-tool --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" post-tool --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" post-tool-failure --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ],
+    "stop": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" stop --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "INPUT=$(cat); printf '{}\\n'; printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" session-end --source cursor-hooks >/dev/null 2>&1 &"
+      }
+    ]
+  }
+}

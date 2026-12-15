@@ -1,9 +1,15 @@
 ---
 name: termag-handoff
-description: Write a handoff for the next agent and hand this termag session off (clear, compact or restart, optionally on another agent). Use when termag types "[termag] Hand off requested", when the user asks to hand off, start fresh with a handoff, or restart the agent (new MCP servers, tools, settings or another provider), or when your context is large and the work is at a natural break.
+description: Write a handoff for the next agent and hand this termag session off (clear, compact or restart, optionally on another agent). Use when termag types "[termag] Hand off requested", when the user asks to hand off, start fresh with a handoff, or restart the agent (new MCP servers, tools, settings or another provider). Never on your own initiative, or because your context is large.
 ---
 
 # Handing off a termag session
+
+Never start or propose a handoff on your own, or because your context is large
+(Claude Code compacts a full context itself). Run this skill only when termag
+types `[termag] Hand off requested…`, or the user explicitly asks to hand off,
+start fresh with a handoff, or restart the agent (new MCP servers, tools,
+settings or another provider).
 
 A handoff replaces this conversation for the next agent in this pane. termag
 clears or restarts the pane and gives the next agent your handoff as its first
@@ -24,7 +30,7 @@ termag types `[termag] Hand off requested: … handoffId <id>`. Then:
 If the tool says the text looks like a secret, rewrite it without the value
 (name where the secret lives instead) and call it again.
 
-## When you or the user start it
+## When the user asks for it
 
 Call `mcp__metaterm__handoff` with:
 
@@ -34,8 +40,7 @@ Call `mcp__metaterm__handoff` with:
 - `body`: the handoff, written first, so termag does not have to ask for it.
 - `note` (optional): one line for the next agent.
 
-Propose it to the user before calling it unless they asked. Claude Code asks
-for approval on every call. After it returns, end your turn and do nothing
+Claude Code asks for approval on every call. After it returns, end your turn and do nothing
 else.
 
 ## The format
@@ -64,7 +69,8 @@ Traps found: commands that mislead, flaky tests, environment quirks.
 Numbered, the first one concrete enough to start on immediately.
 
 ## Refs
-Files, docs, PRs, Jira keys, commands worth rerunning.
+Files, docs, PRs, Jira keys, commands worth rerunning. PRs as full
+GitHub URLs, never a bare #123.
 ```
 
 Write the facts the next agent cannot cheaply recover: decisions and their

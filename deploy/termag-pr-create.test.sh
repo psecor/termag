@@ -18,6 +18,8 @@
 #
 # Run: sh deploy/termag-pr-create.test.sh
 set -u
+# A chat turn on a box exports these (agent/chat-runner.js turnSessionEnv); every case says its own.
+unset TERMAG_MODEL TERMAG_EFFORT
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
@@ -54,7 +56,7 @@ PWNED="$WORK/pwned"
 # a box it is termag-bash-env, which sets GH_HOST to the real broker.
 NOHOST="$WORK/no-gh-host"
 run() {
-  env -u BASH_ENV -u GH_HOST -u GH_REPO TERMAG_PR_CREATE_GH_HOST_FILE="$NOHOST" \
+  env -u BASH_ENV -u GH_HOST -u GH_REPO -u TERMAG_MODEL -u TERMAG_EFFORT TERMAG_PR_CREATE_GH_HOST_FILE="$NOHOST" \
     TERMAG_BOX_ID=b TERMAG_PROJECT=p PATH="$STUB:$PATH" "$BIN/termag-pr-create" "$@"
 }
 
@@ -73,12 +75,22 @@ want="$(printf '%s\n' 'ARG<pr>' 'ARG<create>' 'ARG<--title>' \
 got="$(cat "$GH_LOG")"
 [ "$got" = "$want" ] || fail 'gh gets the title as one argument and the flags' "$want" "$got"
 
-want="$(printf '%s\n' "$(cat "$WORK/body")" | env TERMAG_BOX_ID=b TERMAG_PROJECT=p "$BIN/termag-pr-body")"
+want="$(printf '%s\n' "$(cat "$WORK/body")" | env -u TERMAG_MODEL -u TERMAG_EFFORT TERMAG_BOX_ID=b TERMAG_PROJECT=p "$BIN/termag-pr-body" --task fix)"
 got="$(cat "$GH_STDIN")"
 [ "$got" = "$want" ] || fail 'gh reads the marked body verbatim' "$want" "$got"
 case "$got" in *"
 EOF
 "*) : ;; *) fail 'a body line reading EOF survives' 'EOF line' "$got" ;; esac
+
+# ── the title's type is the marker's task ───────────────────────────────────
+for pair in 'feat(chat): x:feature' 'fix: x:fix' 'Revert "feat: x":fix' 'revert: x:fix' 'docs(site): x:docs' \
+  'perf(chat)!: x:perf' 'ci: x:chore' 'build(deps): x:chore' 'Chat: x:other' 'no type at all:other' 'FEAT: x:feature'; do
+  title=${pair%:*} task=${pair##*:}
+  printf '%s\n' "$title" > "$WORK/title"
+  run "$WORK/title" "$WORK/body" >/dev/null
+  got="$(grep '^<!-- termag:' "$GH_STDIN")"
+  [ "$got" = "<!-- termag: box=b project=p task=$task -->" ] || fail "title '$title' is task $task" "task=$task" "$got"
+done
 
 # ── a body file named like a flag ───────────────────────────────────────────
 printf 'dash body\n' > "$WORK/-body"

@@ -1,4 +1,4 @@
-# The AWS CLI v2's updater (docs/tool-updates.md, "The AWS CLI v2: the second root
+# The AWS CLI v2's updater ("The AWS CLI v2: the second root
 # recipe"). Installed as /etc/sudoers.d/termag-aws-update (0440) by
 # deploy/termag-aws-update-setup.
 #

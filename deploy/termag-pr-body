@@ -13,23 +13,47 @@
 #   ...body...
 #   <!-- TERMAG_PR_BODY_END -->
 #
-#   <!-- termag: box=<id> project=<name> [ask=<thread-id>] -->
+#   <!-- termag: box=<id> project=<name> [ask=<thread-id>] [automation=<automation-id>] [model=<m>] [effort=<e>] [task=<t>] -->
 #   <sub>Opened from termag</sub>
+#
+# An automation's footer links "automation" to its stable termag Lab page.
 #
 # A body that already carries the markers is unwrapped first, so running it
 # again (say, for `gh pr edit`) never stacks a second footer. A missing,
 # unreadable or blank body is an error (exit 1, nothing on stdout), so it can
 # never stand in for a PR description; write to a file and edit only on
 # success, since a pipe into `gh pr edit --body-file -` runs gh regardless.
+# So is a body that quotes the END marker on a line of its own, or outside
+# text carrying a marker line: wrapped anyway, the next rewrite would split
+# at the quoted line, so the description is left alone instead.
+#
+# With --pr <n> the PR's current description is read first (`gh pr view`, so
+# run it from the PR's checkout) and only the part between the markers is
+# replaced: text anyone added around them on GitHub — a review bot's summary
+# block, branch and commit preview links, storybook links — stays as it is,
+# and the marker keeps its own model, effort and task when this run sets
+# none (a chat turn's own model and effort still go on the marker, the way
+# the server's publish puts the run's there). The FILE is then just the new
+# body between the markers. A description with no markers — a PR not opened
+# from termag, or an empty one — is refused rather than replaced wholesale:
+# nothing is printed, so the `&& gh pr edit` in the recipe does not run and
+# the PR is left as it was.
 #
 # Usage:
-#   termag-pr-body [--box <id>] [--project <name>] [--ask <thread-id>] [FILE]
+#   termag-pr-body [--box <id>] [--project <name>] [--ask <thread-id>] [--task <type>] [--pr <n>] [FILE]
 #     FILE   the body; stdin when absent or `-`
 #
 # Defaults:
 #   box      TERMAG_BOX_ID, else the EC2 instance id from IMDS, else the
 #            short hostname
 #   ask      TERMAG_ASK_THREAD (an ask run sets it), else none
+#   automation  TERMAG_AUTOMATION_ID (a visible automation's run sets it), else
+#            the marker's own, else none
+#   model    TERMAG_MODEL, effort TERMAG_EFFORT (a chat turn sets them to
+#            its chosen model and effort), else the marker's own, else none
+#   task     --task (termag-pr-create passes the title's type), else the
+#            marker's own, else none: feature fix refactor perf docs test
+#            chore review other; anything else is dropped
 #   project  TERMAG_PROJECT, else the <name> in .../termag/projects/<name>/
 #            of the working directory (a workstream's .worktrees/<ws> below
 #            it included), else the git checkout's directory name
@@ -39,18 +63,26 @@ set -euo pipefail
 
 BEGIN='<!-- TERMAG_PR_BODY_BEGIN -->'
 END='<!-- TERMAG_PR_BODY_END -->'
+FOOTER_PREFIX='<sub>Opened from termag'
 FOOTER='<sub>Opened from termag</sub>'
 
 box=${TERMAG_BOX_ID:-}
 project=${TERMAG_PROJECT:-}
 ask=${TERMAG_ASK_THREAD:-}
+automation=${TERMAG_AUTOMATION_ID:-}
+model=${TERMAG_MODEL:-}
+effort=${TERMAG_EFFORT:-}
+task=''
+pr=''
 file='-'
 while [ $# -gt 0 ]; do
   case $1 in
     --box) box=${2-}; shift 2 ;;
     --project) project=${2-}; shift 2 ;;
     --ask) ask=${2-}; shift 2 ;;
-    -h|--help) sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --task) task=${2-}; shift 2 ;;
+    --pr) pr=${2-}; shift 2 ;;
+    -h|--help) sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; [ $# -gt 0 ] && file=$1; break ;;
     -?*) printf 'termag-pr-body: unknown option %s\n' "$1" >&2; exit 2 ;;
     *) file=$1; shift ;;
@@ -96,29 +128,173 @@ else
 fi
 [ -n "${body//[[:space:]]/}" ] || die "the body is empty; refusing to print a blank PR description"
 
+# --pr: read the PR's current description, and rewrite only the part between
+# the markers. Everything outside them — text a bot or a person added on
+# GitHub, a review summary block, preview links — stays as it is. This is what
+# the server's replaceMarkedBody (services/askPublish.ts) does when an ask run
+# updates a PR; here it is the box's default too, so a rewritten description
+# never drops what others appended to it.
+current=''
+if [ -n "$pr" ]; then
+  command -v gh >/dev/null 2>&1 || die '--pr needs gh to read the pull request'
+  # The template emits the body without adding a newline. The sentinel keeps
+  # command substitution from stripping newlines that belong to the body.
+  current=$(gh pr view "$pr" --json body --template '{{.body}}' && printf '.') \
+    || die "could not read PR $pr's description (gh pr view failed; run it from the PR's checkout); nothing was printed, so gh pr edit does not run"
+  current=${current%.}
+fi
+
+# A text this script already marked: a BEGIN line and, after it, an END line.
+# An END quoted above the block is text, not the block's end, and a BEGIN with
+# no END after it is not a marked text at all (Bugbot and Devin on #2423).
+marked() {
+  printf '%s\n' "$1" | awk -v b="$BEGIN" -v e="$END" '
+    state == 0 && $0 == b { state = 1; next }
+    state == 1 && $0 == e { ok = 1; exit }
+    END { exit !ok }'
+}
+
+# For a live body, return the metadata line number. If a note comes first,
+# require a unique marker in the suffix before any footer.
+# Input-file wrapping still reads only the first nonblank line after END.
+marker_of() {
+  printf '%s\n' "$1" | awk -v b="$BEGIN" -v e="$END" -v f="$FOOTER_PREFIX" -v mode="${2-}" '
+    function emit(line, number) { if (mode == "number") print number; else print line }
+    state == 0 && $0 == b { state = 1; next }
+    state == 1 && $0 == e { state = 2; next }
+    state == 2 && /^[[:space:]]*$/ { next }
+    state == 2 {
+      if (mode != "footer" && $0 ~ /^<!-- termag: .* -->$/) { emit($0, NR); exit }
+      if (!mode) exit
+      state = 3
+    }
+    state == 3 {
+      text = $0
+      if (!fence) sub(/^ ? ? ?([-+*]|[0-9]+[.)])[ \t]+/, "", text)
+    }
+    state == 3 && match(text, /^ ? ? ?(```+|~~~+)/) {
+      run = substr(text, 1, RLENGTH)
+      sub(/^ +/, "", run)
+      rest = substr(text, RLENGTH + 1)
+      char = substr(run, 1, 1)
+      if (!fence && (char == "~" || index(rest, "`") == 0)) {
+        fence = char; width = length(run); next
+      }
+      if (fence == char && length(run) >= width && rest ~ /^[[:space:]]*$/) fence = ""
+      next
+    }
+    state == 3 && fence { next }
+    state == 3 && index($0, f) == 1 { if (mode == "footer") print NR; exit }
+    state == 3 && mode == "number" && /^<!-- termag: .* -->$/ { count++; candidate = $0; number = NR }
+    END { if (count == 1) emit(candidate, number) }' || true
+}
+
+# One part of a marked text: 0 before BEGIN, 1 the body between the markers,
+# 2 after the footer. A bot may append onto the footer line; the footer is
+# dropped, its text kept.
+part_of() {
+  printf '%s\n' "$2" | awk -v b="$BEGIN" -v e="$END" -v f="$FOOTER_PREFIX" -v want="$1" '
+    state == 0 && $0 == b { state = 1; next }
+    state == 1 && $0 == e { state = 2; next }
+    state == 2 && /^<!-- termag: .* -->$/ { next }
+    state == 2 && index($0, f) == 1 {
+      sub(/^<sub>Opened from termag( · <a href="[^"]+">automation<\/a>)?<\/sub>/, "")
+      if ($0 ~ /^[[:space:]]*$/) next
+    }
+    state == 2 && !seen && /^[[:space:]]*$/ { next }
+    state == 2 { seen = 1 }
+    state == want { print }'
+}
+
+# Keep the live text on either side of the metadata line. The extra input
+# newline gives us a record for each final newline.
+live_layout() {
+  printf '%s\n' "$1" | awk -v b="$BEGIN" -v e="$END" -v marker="$2" -v part="$3" '
+    marker && part == "tail" { if (NR > marker) printf "\n%s", $0; next }
+    state == 0 && $0 == b { state = 1; next }
+    state == 1 && $0 == e { state = 2; next }
+    part == "prefix" { if (state == 2 && NR <= marker) printf "\n%s", NR == marker ? "" : $0; next }
+    state == 2 { printf "\n%s", $0 }'
+}
+
 # Unwrap a body this script already marked. Text someone added on GitHub
 # before BEGIN stays before it; text after the footer stays after the new one.
-before='' after=''
-if printf '%s\n' "$body" | grep -qxF "$BEGIN" && printf '%s\n' "$body" | grep -qxF "$END"; then
-  part() {
-    printf '%s\n' "$body" | awk -v b="$BEGIN" -v e="$END" -v f="$FOOTER" -v want="$1" '
-      state == 0 && $0 == b { state = 1; next }
-      state == 1 && $0 == e { state = 2; next }
-      state == 2 && /^<!-- termag: .* -->$/ { next }
-      # A bot may append onto the footer line; drop the footer, keep its text.
-      state == 2 && index($0, f) == 1 { $0 = substr($0, length(f) + 1); if ($0 ~ /^[[:space:]]*$/) next }
-      state == 2 && !seen && /^[[:space:]]*$/ { next }
-      state == 2 { seen = 1 }
-      state == want { print }'
-  }
-  before=$(part 0)
-  after=$(part 2)
-  body=$(part 1)
+# With --pr the PR's own outside text and marker are the ones that count: the
+# FILE is only the new body between the markers, and its own outside text and
+# marker give way to the PR's.
+before='' after='' old='' live_tail='' marker_prefix=$'\n\n'
+# The marker check is gated on --pr, not on the fetched text: an empty
+# description (gh succeeds, prints nothing) has no markers either and is
+# refused the same way, so the chained gh pr edit never runs (Bugbot on #2423).
+if [ -n "$pr" ]; then
+  marked "$current" || die "PR $pr's description has no termag markers (a PR not opened from termag, or an empty one), so it was left alone; to rewrite it, follow the termag-pr skill's rule for a description without markers"
+  marker_line=$(marker_of "$current" number)
+  if [ -n "$marker_line" ]; then
+    old=$(printf '%s\n' "$current" | sed -n "${marker_line}p")
+    marker_prefix=$(live_layout "$current" "$marker_line" prefix && printf '.')
+    marker_prefix=${marker_prefix%.}
+  fi
+  before=$(part_of 0 "$current")
+  live_tail=$(live_layout "$current" "$marker_line" tail && printf '.')
+  live_tail=${live_tail%.}
 fi
+if marked "$body"; then
+  if [ -z "$current" ]; then
+    old=$(marker_of "$body")
+    before=$(part_of 0 "$body")
+    after=$(part_of 2 "$body")
+  fi
+  body=$(part_of 1 "$body")
+fi
+
+# What goes to GitHub must stay unambiguous, or the next rewrite splits at the
+# wrong marker and keeps superseded text as outside text for ever (Devin on
+# #2423): a fresh body that quotes the END marker on a line of its own would
+# sit inside the marked part once wrapped, and a description whose outside
+# text carries a marker line splits at that line. Refuse instead; nothing is
+# printed, so the recipe's gh pr edit does not run. A quoted END above the
+# block stays allowed — no parser ever counts it.
+if printf '%s\n' "$body" | grep -qxF "$END"; then
+  die "the body quotes the END marker on a line of its own; reword or indent that line, or every later rewrite of this PR would split at it"
+fi
+if printf '%s\n' "$before" | grep -qxF "$BEGIN" \
+   || printf '%s\n%s\n' "$marker_prefix" "$live_tail$after" | grep -qxF -e "$BEGIN" -e "$END"; then
+  die "a termag marker sits on a line of its own outside the marked part, so where the marked part starts or ends is ambiguous; the description was left alone — fix it by hand and re-run"
+fi
+
+# The marker's own automation, model, effort and task stay when this run says none.
+field() { printf '%s\n' "$old" | tr ' ' '\n' | sed -n "s/^$1=//p" | head -n 1; }
+[ -n "$automation" ] || automation=$(field automation)
+[ -n "$model" ] || model=$(field model)
+[ -n "$effort" ] || effort=$(field effort)
+[ -n "$task" ] || task=$(field task)
+
+case $task in
+  ''|feature|fix|refactor|perf|docs|test|chore|review|other) ;;
+  *) printf 'termag-pr-body: unknown task %s, left out (feature fix refactor perf docs test chore review other)\n' "$task" >&2; task='' ;;
+esac
 
 meta="box=$(clean "$box") project=$(clean "$project")"
 [ -z "$ask" ] || meta="$meta ask=$(clean "$ask")"
+automation=$(clean "$automation")
+if [ -n "$automation" ]; then
+  meta="$meta automation=$automation"
+  FOOTER="<sub>Opened from termag · <a href=\"https://app.termag.example.com/termag/labs/automations/$automation\">automation</a></sub>"
+fi
+[ -z "$model" ] || meta="$meta model=$(clean "$model")"
+[ -z "$effort" ] || meta="$meta effort=$(clean "$effort")"
+[ -z "$task" ] || meta="$meta task=$task"
 
 [ -z "$before" ] || printf '%s\n\n' "$before"
-printf '%s\n%s\n%s\n\n<!-- termag: %s -->\n%s\n' "$BEGIN" "$body" "$END" "$meta" "$FOOTER"
-[ -z "$after" ] || printf '\n%s\n' "$after"
+printf '%s\n%s\n%s%s<!-- termag: %s -->' "$BEGIN" "$body" "$END" "$marker_prefix" "$meta"
+if [ -n "$live_tail" ]; then
+  if [ -z "$(marker_of "$current" footer)" ]; then
+    printf '\n%s' "$FOOTER"
+    # A reference definition cannot interrupt the restored footer paragraph.
+    [[ $live_tail == $'\n\n'* || $live_tail == $'\n' ]] || printf '\n'
+  fi
+  printf '%s' "$live_tail"
+else
+  printf '\n%s\n' "$FOOTER"
+  [ -z "$after" ] || printf '\n%s\n' "$after"
+fi

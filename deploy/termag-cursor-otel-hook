@@ -22,7 +22,11 @@
 # TERMAG_OTEL_REPLAY_ID (set by termag-agent-otel for a browser-started launch),
 # TERMAG_PROJECT / TERMAG_WORKSTREAM (set by the orchestrator ahead of the
 # launch: the pane's project and workstream, on the resource as
-# termag.project and termag.workstream; both or neither, ids only).
+# termag.project and termag.workstream; both or neither, ids only),
+# TERMAG_SESSION_KIND (overrides the record's termag.session.kind when set),
+# TERMAG_WORK_DIR / TERMAG_SPAWN_* (for termag-credentials work-resource;
+# without TERMAG_WORK_DIR, the hook uses workspace_roots[0] from the payload
+# because Cursor runs user hooks with PWD=~/.cursor).
 set -u
 
 printf '{}\n'
@@ -33,6 +37,15 @@ endpoint=$(jq -r '.endpoint // empty' "$record" 2>/dev/null)
 resource=$(jq -r '.resourceAttributes // empty' "$record" 2>/dev/null)
 [[ $endpoint =~ ^https://[A-Za-z0-9.:-]+$ ]] && [[ $resource =~ ^[A-Za-z0-9._=,-]+$ ]] || exit 0
 
+payload=$(head -c 1048576)
+
+kind=${TERMAG_SESSION_KIND:-}
+case $kind in
+  interactive|chat|ask|cloud|external|oneshot)
+    resource=${resource//termag.session.kind=interactive/termag.session.kind=$kind}
+    ;;
+esac
+
 replay=${TERMAG_OTEL_REPLAY_ID:-}
 case $replay in *[!A-Za-z0-9]*) replay= ;; esac
 if [ ${#replay} -lt 20 ] || [ ${#replay} -gt 64 ]; then replay=; fi
@@ -42,9 +55,37 @@ resource="$resource,service.name=termag-cursor-session,termag.agent=cursor,terma
 project=${TERMAG_PROJECT:-} workstream=${TERMAG_WORKSTREAM:-}
 [[ $project =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [[ $workstream =~ ^[A-Za-z0-9_-]{1,64}$ ]] \
   && resource="$resource,termag.project=$project,termag.workstream=$workstream"
+
+# The session's work: repo,
+# branch, commit and spawn ids from termag-credentials work-resource. Cursor
+# runs user hooks from ~/.cursor, so prefer TERMAG_WORK_DIR, else the hook
+# payload's workspace_roots[0] / cwd.
+credentials_script() {
+  local self=$0 real d
+  case $self in */*) ;; *) self=$(command -v -- "$self" 2>/dev/null) || self= ;; esac
+  if [ -n "$self" ]; then
+    real=$(readlink -f -- "$self" 2>/dev/null) || real=
+    for d in ${real:+"$(dirname -- "$real")"} "$(dirname -- "$self")"; do
+      [ -x "$d/termag-credentials" ] && { printf '%s' "$d/termag-credentials"; return 0; }
+    done
+  fi
+  command -v termag-credentials 2>/dev/null
+}
+work_dir=${TERMAG_WORK_DIR:-}
+if [ -z "$work_dir" ]; then
+  work_dir=$(printf '%s' "$payload" | jq -r '(.workspace_roots[0] | select(type == "string" and length > 0)) // (.cwd | select(type == "string" and length > 0)) // empty' 2>/dev/null) || work_dir=
+fi
+work=
+if creds=$(credentials_script) && [ -n "$creds" ]; then
+  if [ -n "$work_dir" ]; then
+    work=$(TERMAG_WORK_DIR="$work_dir" "$creds" work-resource 2>/dev/null </dev/null) || work=
+  else
+    work=$("$creds" work-resource 2>/dev/null </dev/null) || work=
+  fi
+fi
+[[ $work =~ ^(,[A-Za-z0-9._]+=[A-Za-z0-9._/-]+)+$ ]] && resource="$resource$work"
 [ -n "$replay" ] && resource="$resource,termag.replay.id=$replay"
 
-payload=$(head -c 1048576)
 body=$(printf '%s' "$payload" | jq -c --arg res "$resource" --arg now "$(date +%s%N)" '
   def attr($k; $v):
     if $v == null or $v == "" then empty

@@ -32,7 +32,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME/.local/bin/termag-status\" working >/dev/null 2>&1 &"
+            "command": "INPUT=$(cat); printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" pre-tool >/dev/null 2>&1 &"
           }
         ]
       }

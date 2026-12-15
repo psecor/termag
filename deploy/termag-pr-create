@@ -11,7 +11,9 @@
 # It reads the title's first line, marks the body with termag-pr-body, and
 # runs `gh pr create --title <title> --body-file -`. Neither text is ever
 # parsed by a shell. Flags that would replace the title or body (--title,
-# --body, --body-file, --fill*, --template, --web) are refused.
+# --body, --body-file, --fill*, --template, --web) are refused. The title's
+# conventional type (feat, fix, ...) goes on the marker as its task
+# (Task types).
 #
 # When the branch's remote is configured as the GitHub broker URL itself
 # (https://<GH_HOST>/<owner>/<repo>.git) rather than github.com rewritten to
@@ -132,5 +134,16 @@ while IFS= read -r line; do target+=("$line"); done < <(broker_target "$@")
 
 # Mark the body before gh starts: piped, gh would run even when
 # termag-pr-body fails, and open the PR with an empty description.
-body=$("$pr_body" -- "$body_file") || exit
+# The run ledger's task type from the title's conventional type: `feat(x): ...` is feature.
+type=$(printf '%s' "$title" | sed -n 's/^\([A-Za-z]*\)[(:!].*/\1/p' | tr '[:upper:]' '[:lower:]')
+# GitHub's Revert button titles its PR `Revert "<title>"`.
+case $title in 'Revert "'*) type=revert ;; esac
+case $type in
+  feat) task=feature ;;
+  fix|revert) task=fix ;;
+  refactor|perf|docs|test) task=$type ;;
+  chore|ci|build|style|deps) task=chore ;;
+  *) task=other ;;
+esac
+body=$("$pr_body" --task "$task" -- "$body_file") || exit
 printf '%s\n' "$body" | gh pr create --title "$title" --body-file - "$@" ${target[@]+"${target[@]}"}

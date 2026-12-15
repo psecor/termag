@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-  initialState, parseDestination, reduce, toOtlp,
+  initialState, parseDestination, parseTraceparent, reduce, toOtlp,
   type Destination, type PiEventLike, type Span, type State,
 } from './termag-otel-core.ts';
 
@@ -41,6 +41,8 @@ export default function termagOtel(pi: ExtensionAPI): void {
   let state: State = initialState();
   let pending: Span[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let parent = parseTraceparent(process.env.TERMAG_TRACEPARENT);
+  delete process.env.TERMAG_TRACEPARENT;
   const newId = (bytes: 8 | 16): string => randomBytes(bytes).toString('hex');
 
   const flush = (): Promise<void> => {
@@ -58,7 +60,8 @@ export default function termagOtel(pi: ExtensionAPI): void {
 
   const handle = (ev: PiEventLike): Promise<void> => {
     try {
-      const r = reduce(state, ev, Date.now(), newId);
+      const r = reduce(state, ev, Date.now(), newId, ev.type === 'agent_start' ? parent : undefined);
+      if (ev.type === 'agent_start') parent = undefined;
       state = r.state;
       if (dest && r.spans.length) pending.push(...r.spans);
       if (ev.type === 'agent_end' || ev.type === 'session_shutdown') return flush();
@@ -75,7 +78,7 @@ export default function termagOtel(pi: ExtensionAPI): void {
   on('session_start', (ev, ctx) => {
     let sessionId: string | undefined;
     try {
-      dest = parseDestination(readRecord(), process.env.TERMAG_OTEL_REPLAY_ID, process.env.TERMAG_PI_AGENT);
+      dest = parseDestination(readRecord(), process.env.TERMAG_OTEL_REPLAY_ID, process.env.TERMAG_PI_AGENT, process.env.TERMAG_SESSION_KIND);
       sessionId = (ctx as { sessionManager?: { getSessionId?: () => string } } | undefined)?.sessionManager?.getSessionId?.();
     } catch { dest = null; }
     return handle({ ...(ev as PiEventLike), type: 'session_start', sessionId });

@@ -154,25 +154,29 @@ build {
 
   provisioner "shell" {
     // Wait until cloud-init has finished its work — apt locks are otherwise
-    // a flaky failure mode early in the build. Also pre-create the upload
-    // target for the file provisioner below: a trailing-slash source copies
-    // the directory *contents*, which requires the destination to already
-    // exist — scp won't create it and otherwise fails with
-    // "scp: /tmp/termag-src: Not a directory".
+    // a flaky failure mode early in the build.
     inline = [
       "echo 'Waiting for cloud-init...'",
       "cloud-init status --wait || true",
-      "mkdir -p /tmp/termag-src",
     ]
   }
 
+  // Ship the CI checkout itself — no clone, no PAT — as one tarball, packed
+  // here on the machine running packer (scripts/orchestrator-pack.sh): the file
+  // provisioner copies a directory file by file over the SSM tunnel, which
+  // took two minutes for the checkout's ~5,400 files. setup.sh unpacks it to
+  // /opt/termag. It carries backend/dist and frontend/dist when CI built them
+  // (publish-ami.yml), and setup.sh then skips building them on the builder.
+  provisioner "shell-local" {
+    inline = ["bash '${path.root}/scripts/orchestrator-pack.sh' '${path.root}/..' '${path.root}/termag-src.tgz'"]
+  }
+
   provisioner "file" {
-    // Ship the CI checkout itself — no clone, no PAT. The trailing slash means
-    // "copy the contents of the repo root into /tmp/termag-src" (which the
-    // shell provisioner above creates). setup.sh then stages it to /opt/termag
-    // and prunes the non-runtime dirs.
-    source      = "${path.root}/../"
-    destination = "/tmp/termag-src"
+    source      = "${path.root}/termag-src.tgz"
+    destination = "/tmp/termag-src.tgz"
+    // `generated = true`: the tarball does not exist at `packer validate`
+    // time; the shell-local step above writes it during the build.
+    generated = true
   }
 
   provisioner "shell" {
@@ -180,8 +184,16 @@ build {
     environment_vars = [
       "TERMAG_BAKED_SHA=${var.termag_baked_sha}",
     ]
-    // Long install — apt + two npm builds can take a while.
+    // Long install — apt, and two npm builds when CI did not prebuild them.
     timeout = "30m"
   }
 
+
+  // Last: hand the blocks the bake wrote and then deleted (npm's cache, apt's
+  // lists, /tmp) back to EBS, so CreateImage snapshots only what the image
+  // keeps. The wait for the AMI was the bake's longest step (12 minutes in run
+  // 46914074000). The same trick as the box bake; never fatal.
+  provisioner "shell" {
+    inline = ["sudo fstrim -av || echo 'fstrim failed; the snapshot is just bigger'"]
+  }
 }

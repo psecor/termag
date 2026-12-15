@@ -1,0 +1,34 @@
+[Unit]
+Description=Termag demo voice model and single profile writer
+ConditionPathExists=/var/lib/termag-demo-voice/installed
+Requisite=termag-demo-voice-prepare.service
+Wants=termag-demo-voice-status.service
+After=termag-demo-voice-prepare.service
+BindsTo=srv-termag.mount
+After=srv-termag.mount
+StartLimitIntervalSec=0
+
+[Service]
+Slice=system-termagvoice.slice
+User=_termag-voice
+Group=_termag-voice
+RestrictAddressFamilies=AF_UNIX
+WorkingDirectory=/usr/local/lib/termag/demo-voice
+Environment=HF_HUB_OFFLINE=1 TERMAG_DEMO_VOICE_THREADS=4
+Environment=PYTHONDONTWRITEBYTECODE=1 HF_HOME=/run/termag-demo-voice/sockets
+# Librosa uses Numba's compiled cache. Keep it writable under ProtectSystem.
+Environment=NUMBA_CACHE_DIR=/run/termag-demo-voice/sockets/numba
+Environment=TERMAG_DEMO_VOICE_MODEL=/var/lib/termag-demo-voice/model
+Environment=TERMAG_DEMO_VOICE_STATE=/srv/termag/demo-voice
+# Verify the actual /home bind outside the worker mount namespace.
+ExecCondition=+/usr/local/lib/termag/demo-voice/check-storage
+ExecStart=/usr/local/lib/termag/demo-voice/start runtime
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/termag/demo-voice /run/termag-demo-voice/sockets
+PrivateTmp=true
+Nice=5

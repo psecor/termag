@@ -76,7 +76,7 @@ LOG="$WORK/calls"
 mkdir -p "$HOME/.config/termag" "$STUB" "$TSTATE"
 : > "$LOG"
 export LOG TSTATE
-unset TERMAG_SUBAGENT_ROOT
+unset TERMAG_SUBAGENT_ROOT TERMAG_STATE_DIR
 ROOT="$HOME/.termag/subagent"
 
 TOKEN=tmag_testtoken0123456789
@@ -349,6 +349,23 @@ has 'and answers' "$(jq -r .result "$TSTATE/result.json")" 'the answer'
 EMPTY="$HOME/empty"; git init -q -b main "$EMPTY"
 TERMAG_SUBAGENT_CHECKOUT_WAIT_S=2 run "$(job runiiii0002 threadiiii02 '{"cwd":"'"$EMPTY"'"}')"
 has 'an empty checkout is reported' "$(jq -r .result "$TSTATE/result.json")" 'has no commits'
+# A person's message whose send found the checkout still landing names a shorter wait of its own
+# (checkoutWaitS, inside the send's 60 s RPC), and prepare waits on that, not on the runner's.
+LATE2="$HOME/late2"
+( sleep 2; git init -q -b main "$LATE2" \
+    && git -C "$LATE2" -c user.name=o -c user.email=owner@example.com commit -q --allow-empty -m first ) &
+TERMAG_SUBAGENT_CHECKOUT_WAIT_S=30 run --prepare "$(job '' threadiiii03 '{"cwd":"'"$LATE2"'","waitForCheckout":true,"checkoutWaitS":5}')"
+eq 'a person send prepares once its own wait lands' "$?" 0
+wait
+has "on the job's budget, not the runner's" "$(cat "$TSTATE/stderr")" 'waiting up to 5s'
+lacks "not the runner's 30s" "$(cat "$TSTATE/stderr")" 'waiting up to 30s'
+# One whose short budget runs out fails at once as a checkout with no commits, not after the runner's wait.
+EMPTY2="$HOME/empty2"; git init -q -b main "$EMPTY2"
+started=$(date +%s)
+TERMAG_SUBAGENT_CHECKOUT_WAIT_S=30 run --prepare "$(job '' threadiiii04 '{"cwd":"'"$EMPTY2"'","waitForCheckout":true,"checkoutWaitS":0}')"
+eq 'a person send past its own budget fails' "$?" 1
+has 'reported as a checkout with no commits' "$(cat "$TSTATE/stderr")" 'has no commits'
+[ "$(( $(date +%s) - started ))" -lt 10 ] || fail "the job's budget bounds the wait" 'under 10s' 'longer'
 
 # ── no claude on the box ─────────────────────────────────────────────────────────────
 TERMAG_SUBAGENT_CLAUDE='' NVM_DIR="$WORK/no-nvm" PATH="$STUB:/usr/bin:/bin" run "$(job rundddd0001 threaddddd01)"; eq 'no claude exits 1' "$?" 1
@@ -421,6 +438,29 @@ printf '{"type":"result","subtype":"success","is_error":true,"result":"API Error
 run --report "$J" "$HOME/result-k4.json"
 eq 'an API error is an error' "$(jq -r .isError "$TSTATE/result.json")" true
 eq 'naming the API error, not "success"' "$(jq -r .exitReason "$TSTATE/result.json")" 'Claude Code ended with an API error: The system encountered an unexpected error during processing. Try your request again.'
+# A turn termag defaulted to Fireworks (ask-backend-fallback-v1) says where it ran: the result
+# carries it on, so the orchestrator keeps a thread whose box fell back on Claude.
+lacks 'an ordinary turn names no backend' "$(jq -c 'keys' "$TSTATE/result.json")" 'ranOn'
+J=$(job runkkkk0005 threadkkkk01)
+printf '{"type":"result","subtype":"success","is_error":false,"result":"on claude","ranOn":"claude","fellBack":true,"fallbackReason":"fireworks is not ready on this box: skipped on this box"}\n' > "$HOME/result-k5.json"
+run --report "$J" "$HOME/result-k5.json"
+eq 'a fallen-back turn ran on Claude' "$(jq -r .ranOn "$TSTATE/result.json")" claude
+eq 'and says it fell back' "$(jq -r .fellBack "$TSTATE/result.json")" true
+eq 'and why' "$(jq -r .fallbackReason "$TSTATE/result.json")" 'fireworks is not ready on this box: skipped on this box'
+# An error after a fallback: the summary is the error, not the notice line the reply leads with.
+J=$(job runkkkk0008 threadkkkk01)
+printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"[termag: Fireworks, termag'"'"'s default, could not start on this box (skipped), so this turn ran on Claude.]\n\nAPI Error: overloaded","ranOn":"claude","fellBack":true,"fallbackReason":"skipped"}' > "$HOME/result-k8.json"
+run --report "$J" "$HOME/result-k8.json"
+eq 'an error after a fallback is named by the error' "$(jq -r .exitReason "$TSTATE/result.json")" 'Claude Code ended with an API error: overloaded'
+J=$(job runkkkk0006 threadkkkk01)
+printf '{"type":"result","subtype":"success","is_error":false,"result":"on fireworks","ranOn":"fireworks"}\n' > "$HOME/result-k6.json"
+run --report "$J" "$HOME/result-k6.json"
+eq 'a turn that ran on Fireworks says so' "$(jq -r .ranOn "$TSTATE/result.json")" fireworks
+eq 'with no fallback' "$(jq -r 'has("fellBack")' "$TSTATE/result.json")" false
+J=$(job runkkkk0007 threadkkkk01)
+printf '{"type":"result","subtype":"success","is_error":false,"result":"odd","ranOn":"bedrock","fellBack":true}\n' > "$HOME/result-k7.json"
+run --report "$J" "$HOME/result-k7.json"
+eq 'an unknown backend is not passed on' "$(jq -r '[has("ranOn"), has("fellBack")] | tostring' "$TSTATE/result.json")" '[false,false]'
 J=$(job runkkkk0003 threadkkkk01)
 run --fail "$J" 'the chat runner refused the turn'; eq '--fail exits 1' "$?" 1
 eq '--fail is an error reply' "$(jq -r .isError "$TSTATE/result.json")" true
@@ -655,7 +695,7 @@ lacks "not onto the thread's branch" "$(jq -r .result "$TSTATE/result.json")" "g
 eq 'and listed as unpushed, so the orchestrator records why nothing was published' "$(jq -c '.unpushed | sort_by(.branch)' "$TSTATE/result.json")" "[{\"branch\":\"$CB\",\"commits\":1,\"to\":\"$CB\"},{\"branch\":\"$CB-notes\",\"commits\":2,\"to\":\"$CB-notes\"}]"
 # The converting turn is told: its resumed session was told to commit on ask and leave publishing to termag.
 has 'the converting turn is told ahead of its prompt' "$(cat "$TSTATE/claude-stdin")" "the \`ask\` branch is now \`$CB\`"
-has 'that TERMAG_ASK_PR_BODY_FILE is gone, and how to edit a PR body' "$(cat "$TSTATE/claude-stdin")" 'termag-pr-body <file> > <marked> && gh pr edit <n> --body-file <marked>'
+has 'that TERMAG_ASK_PR_BODY_FILE is gone, and how to edit a PR body' "$(cat "$TSTATE/claude-stdin")" 'termag-pr-body --pr <n> <file> > <marked> && gh pr edit <n> --body-file <marked>'
 has 'and the prompt follows' "$(cat "$TSTATE/claude-stdin")" 'please fix it'
 runp "$(job runconv0003 threadconv001 '{"pushBranch":"'"$CB"'","resumeSessionId":"sess-1"}')"
 eq 'a later turn is not told again' "$(cat "$TSTATE/claude-stdin")" 'please fix it'
@@ -825,6 +865,13 @@ run "$(job rungggg0001 threadgggg01)"
 [ -d "$OLD" ] && fail 'idle thread swept' removed kept
 [ -d "$HOME/.claude/projects/$SLUG" ] && fail "and its Claude transcripts" removed kept
 [ -d "$HOME/.claude/projects/-keep-me" ] || fail "other projects' transcripts kept" kept removed
+# A second agent's state folder (agent/state-dir.js): its threads, jobs and logs
+# live there, and the default folder is never touched.
+SD="$WORK/stage-state"
+TERMAG_STATE_DIR="$SD" run "$(job runstate0001 threadstate1)"; eq 'a run under TERMAG_STATE_DIR exits 0' "$?" 0
+[ -d "$SD/subagent/threads/threadstate1/repo/.git" ] || fail 'its clone is under the state folder' present absent
+[ -d "$SD/subagent/jobs" ] && [ -d "$SD/subagent/logs" ] || fail 'and so are its jobs and logs folders' present absent
+[ -e "$ROOT/threads/threadstate1" ] && fail 'and nothing goes to ~/.termag/subagent' absent present
 printf '{"runId":"../x"}' > "$HOME/bad.json"
 run "$HOME/bad.json"; eq 'bad job exits 2' "$?" 2
 lacks 'without reporting' "$(cat "$LOG")" 'curl'

@@ -44,8 +44,10 @@ usage() { sed -n '5,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 agent=${1:-}; [ $# -gt 0 ] && shift
 replay=
+bedrock_chat=false
 while [ $# -gt 0 ]; do
   case $1 in
+    --bedrock-chat) bedrock_chat=true; shift ;;
     --replay) replay=${2:-}; shift 2 || usage ;;
     --) shift; break ;;
     *) usage ;;
@@ -84,6 +86,12 @@ fi
 for v in $(compgen -e); do
   case $v in OTEL_EXPORTER_OTLP_*|OTEL_LOG_*|OTEL_SERVICE_NAME) unset "$v" ;; esac
 done
+if [ "$agent" = codex ] && [ "$bedrock_chat" = true ]; then
+  # The record's kind was written for a pane. The managed Responses launch has its own kind.
+  kind=chat
+  if [ "${TERMAG_SESSION_KIND:-}" = ask ]; then kind=ask; fi
+  resource=${resource//termag.session.kind=interactive/termag.session.kind=$kind}
+fi
 resource="$resource,service.name=termag-$agent-session,termag.agent=$agent"
 project=${TERMAG_PROJECT:-} workstream=${TERMAG_WORKSTREAM:-}
 [[ $project =~ ^[A-Za-z0-9_-]{1,64}$ ]] && [[ $workstream =~ ^[A-Za-z0-9_-]{1,64}$ ]] \
@@ -152,7 +160,8 @@ codex_top() {  # a top-level string key of config.toml, before its first table
 inference=
 case $agent in
   codex)
-    case $(codex_top model_provider) in ''|openai) inference=openai ;; *) inference=custom ;; esac
+    case $(codex_top model_provider) in ''|openai) inference=openai ;; vercel) inference=vercel ;; fireworks) inference=fireworks ;; *) inference=custom ;; esac
+    if [ "$bedrock_chat" = true ]; then inference=bedrock; fi
     inf_model=$(model_arg "$@"); [ -n "$inf_model" ] || inf_model=$(codex_top model) ;;
   devin) inference=devin; inf_model=$(model_arg "$@") ;;
 esac

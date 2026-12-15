@@ -3,9 +3,8 @@
 # termag-reconcile installs for Claude Code and pi: the two copies agree and
 # are in the reconcile table, the description says when to file and when not
 # to, the body has the minimal-repro, no-secrets, one-per-bug and carry-on
-# rules, every flag it shows is one `termag bug report` takes, agent-ask and
-# agent-orchestrator point to it, and none of them sends an agent to read
-# reports back: they are write-only from the CLI.
+# rules, and the admin workflow uses CLI options. The filing instructions
+# and referring skills do not require a search before filing.
 #
 # Run: sh deploy/termag-bug-report-skill.test.sh
 set -eu
@@ -52,32 +51,42 @@ has() {
 }
 has 'when to file, and when not to' "$body" '## When to use it' '**termag itself**' 'refuses something and gives no reason' \
   'you found a workaround. File it anyway' "Don't file one for:" 'your own mistakes' "the repository's tests or build failing" 'a third-party outage'
-has 'write-only, duplicates are the admins'"'"'' "$body" 'write-only from the CLI' 'mark duplicates' 'even if someone may have filed it already'
+has 'file even if another report may exist' "$body" 'Admins mark duplicates' 'even if someone may have filed it already'
+has 'the description advertises admin commands' "$description" 'admins on their own box' '`termag bug list`' '`termag bug show`' '`termag bug triage`'
+has 'admin workflow' "$body" '## Work with an existing report' 'admin on their own box' "box's own credential" 'Calls that pass that gate are audited; a refused call is not' \
+  'termag bug list --q' "report's ID" 'termag bug show <id>' 'its history' 'Confirm that the symptoms and repro match' \
+  'Reference the report ID' 'termag bug triage <id> --link' 'leaves the status as it is' \
+  "verified the fix" 'termag bug triage <id> --status fixed --note' 'Keep secrets out of the note.'
 has 'a minimal repro, then one report per bug' "$body" '## How' '**Write a minimal repro**' 'what you expected, what happened' 'the exact error text' \
   'one report per bug' 'termag bug report --title'
 has 'never include secrets' "$body" '## Never include secrets' 'No tokens, keys' '[redacted: …]' "Don't rely on it"
 has 'carry on with a workaround and name the id' "$body" '## Then carry on' 'workaround' 'Put the report id in your handoff'
 
-# Every option the skill shows is one the CLI takes (--search is gh's, in the
-# broker example).
+# Check options against the command that owns them. --search belongs to gh.
 spec="$here/../cli/src/bug.ts"
-for opt in $(grep -oE -- '--[a-z][a-z-]+' "$CLAUDE" | grep -vx -- '--search' | sort -u); do
-  case "$opt" in
-    --title|--area|--severity|--command|--error-file) ;;
-    *) fail 'the skill shows only options termag bug report takes' '--title --area --severity --command --error-file' "$opt" ;;
-  esac
-  grep -qF -- "$(printf '%s' "$opt" | sed 's/^--//'): { type:" "$spec" \
-    || grep -qF -- "'$(printf '%s' "$opt" | sed 's/^--//')': { type:" "$spec" \
-    || fail "cli/src/bug.ts still declares $opt" "$opt" '(not an option in bug.ts)'
-done
+check_options() {
+  command="$1" text="$2"
+  options="$(sed -n "/^  'bug $command': {/,/^  },/p" "$spec")"
+  for opt in $(printf '%s\n' "$text" | grep -oE -- '--[a-z][a-z-]+' | grep -vx -- '--search' | sort -u); do
+    key="${opt#--}"
+    printf '%s\n' "$options" | grep -qE "^      ('${key}'|${key}): [{] type:" \
+      || fail "bug $command declares $opt" "$opt" '(not an option for this command)'
+  done
+}
+filing="$(sed '/^## Work with an existing report/,$d' "$CLAUDE")"
+check_options report "$filing"
+check_options list "$(grep -F 'termag bug list --' "$CLAUDE")"
+check_options triage "$(sed -n '/^## Work with an existing report/,/^## When filing fails/p' "$CLAUDE" | sed -n '/^3\./,$p')"
 # The messages it quotes are the orchestrator's and the CLI's.
 grep -qF 'bug reports an hour from' "$here/../backend/src/routes/cliBugReports.ts" || fail 'the rate-limit message is still the route'"'"'s' 'bug reports an hour from' '(missing)'
 
 grep -qF '`termag-bug-report` skill' "$here/claude-skills/agent-ask/SKILL.md" || fail 'agent-ask points to the skill' '`termag-bug-report` skill' '(missing)'
 grep -qF '`termag-bug-report` skill' "$here/claude-skills/agent-orchestrator/SKILL.md" || fail 'agent-orchestrator points to the skill' '`termag-bug-report` skill' '(missing)'
 
-# There is no `termag bug list`, and no search step before filing.
-for f in "$CLAUDE" "$here/claude-skills/agent-ask/SKILL.md" "$here/claude-skills/agent-orchestrator/SKILL.md"; do
+# Filing stays available without an admin search.
+hit="$(printf '%s\n' "$filing" | sed '1,/^# Reporting/d' | grep -nE 'bug list|bug ls|[Ss]earch first' || true)"
+[ -z "$hit" ] || fail 'filing has no search step' '(no bug list, no search first)' "$hit"
+for f in "$here/claude-skills/agent-ask/SKILL.md" "$here/claude-skills/agent-orchestrator/SKILL.md"; do
   hit="$(grep -nE 'bug list|bug ls|[Ss]earch first' "$f" || true)"
   [ -z "$hit" ] || fail "$(basename "$(dirname "$f")") sends no agent to read reports back" '(no bug list, no search first)' "$hit"
 done

@@ -20,6 +20,15 @@
 # hand.
 #
 # What one run does, in order:
+#   0b. Disk.     After the orchestrator's say (below): with under
+#                 TERMAG_LOW_DISK_GIB (2) GiB free in the home, or the disk
+#                 TERMAG_LOW_DISK_PCT (95) % used, trim the Bazel disk cache
+#                 first and wait for it (termag-reconcile --trim-disk-cache
+#                 --wait), with the run's temporary files on a tmpfs; a disk
+#                 still that full then gets deploy/termag-disk-reclaim
+#                 (journald, Docker caches). A full root fails the fetch and
+#                 every mktemp, so the trim step 2 starts never freed the
+#                 space the run needed.
 #   1. Pull.      `git fetch origin main` + `merge --ff-only`, only when the
 #                 checkout is on `main`, clean, not detached, writable, and has
 #                 an origin. A developer's branch is left alone and logged, and
@@ -28,7 +37,8 @@
 #                 (npm lifecycle scripts included). Only step 2 still runs,
 #                 as it does at every boot.
 #   2. Reconcile. termag-reconcile --check, termag-reconcile, --check again.
-#                 Content-compared, so a current box writes nothing.
+#                 Content-compared, so a current box writes nothing. Then
+#                 termag-reconcile --trim-disk-cache, whatever --check found.
 #   2b. Hooks.    termag-hooks-update --check, and termag-hooks-update when the
 #                 owner's ~/.claude/settings.json is behind the checkout's
 #                 deploy/claude-settings.json. Reconcile never touches that file
@@ -70,8 +80,6 @@
 #                     (<user>-chat-<turn>-r) does not count: it runs in its own
 #                     tmux session, which survives the restart, and the new
 #                     agent takes it up from its log (agent/chat-runner.js).
-#   5. TUI.       Rebuilt when one was built here (tui/dist exists). The CLI is
-#                 reconcile's job already.
 #
 # It never fails the box: every step logs and carries on, the exit status is 0,
 # and the unit has SuccessExitStatus=0 1 like termag-reconcile.service. Two
@@ -85,6 +93,13 @@
 #                                     automatic updates are on for this box,
 #                                     and do nothing unless it says yes. What
 #                                     the service unit runs.
+#
+#   termag-box-update --restart-only  only restart the agent when the URL it
+#                                     connected with differs from agent.config.json's
+#                                     (termag_url, read at start); no policy ask, pull,
+#                                     reconcile or install. What a held-back restart's
+#                                     one-shot retry runs, so it needs no
+#                                     authorization of its own.
 #
 # The unit's run is gated on the orchestrator (--when-enabled): the box asks
 # GET <orchestrator>/api/box-update/policy with its agent token, the way
@@ -113,6 +128,10 @@
 #   TERMAG_AGENT_CONFIG     the agent config with the orchestrator URL and token
 #                           (default: the agent's own search order)
 #   TERMAG_POLICY_TIMEOUT   seconds for asking the orchestrator (default 20)
+#   TERMAG_LOW_DISK_GIB     free GiB under which step 0b trims first (default 2)
+#   TERMAG_LOW_DISK_TRIM_WAIT  seconds step 0b waits for that trim (default 300)
+#   TERMAG_LOW_DISK_PCT     % used at or over which step 0b runs too, and after
+#                           whose trim the non-Bazel reclaim runs (default 95)
 
 set -u
 # Appended, not prepended: under systemd the PATH is minimal, and a caller that
@@ -130,13 +149,22 @@ UNIT="${TERMAG_AGENT_UNIT:-termag-agent.service}"
 GIT_TIMEOUT="${TERMAG_GIT_TIMEOUT:-120}"
 NPM_TIMEOUT="${TERMAG_NPM_TIMEOUT:-300}"
 POLICY_TIMEOUT="${TERMAG_POLICY_TIMEOUT:-20}"
+LOW_DISK_GIB="${TERMAG_LOW_DISK_GIB:-2}"
+LOW_DISK_TRIM_WAIT="${TERMAG_LOW_DISK_TRIM_WAIT:-300}"
+LOW_DISK_PCT="${TERMAG_LOW_DISK_PCT:-95}"
+case "$LOW_DISK_PCT" in ''|*[!0-9]*) LOW_DISK_PCT=95 ;; esac
+case "$LOW_DISK_GIB" in ''|*[!0-9]*) LOW_DISK_GIB=2 ;; esac
+case "$LOW_DISK_TRIM_WAIT" in ''|*[!0-9]*) LOW_DISK_TRIM_WAIT=300 ;; esac
 
 MODE=update
 WHEN_ENABLED=0
+RESTART_ONLY=0
+NO_PULL=0
 for arg in "$@"; do
   case "$arg" in
     --check)        MODE=check ;;
     --when-enabled) WHEN_ENABLED=1 ;;
+    --restart-only) RESTART_ONLY=1 ;;
     -h|--help) awk 'NR > 1 && /^set -u$/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf 'unknown flag: %s (try --help)\n' "$arg" >&2; exit 2 ;;
   esac
@@ -152,7 +180,9 @@ todo=0
 # it): short tokens, never free text from the box, so the admin Fleet table
 # can sort on them and the journal line stays one line.
 R_PULL=skipped R_RECONCILE=none R_HOOKS=none R_DEPS=unchanged R_AGENT=unchanged
-R_RECONCILE_AGENT=0
+R_RECONCILE_AGENT=0 R_RECONCILE_AGENT_WHY=''
+# Step 0b's, only when it ran (low_disk_first).
+R_DISK='' R_DISK_BEFORE='' R_DISK_AFTER='' R_DISK_USED=''
 
 # Nothing here may wait on a person. A fetch that needs a credential nobody is
 # there to type fails at once instead of holding the unit open.
@@ -219,7 +249,7 @@ policy_refusal() {
     | curl -sf -m "$POLICY_TIMEOUT" -K - "$url" 2>/dev/null) || { printf 'could not ask %s (curl exit %s)' "$url" "$?"; return; }
   enabled=$(printf '%s' "$body" | jq -r 'if .enabled == true then "yes" else "no" end' 2>/dev/null) || enabled=unreadable
   case $enabled in
-    yes) ;;
+    yes) printf '%s' "$body" | jq -r '.agentWsUrl // empty' 2>/dev/null > "$STATE_DIR/box-update/agent-ws-url" || : ;;
     no)  reason=$(printf '%s' "$body" | jq -r '.reason // empty' 2>/dev/null) || reason=
          printf 'the orchestrator says no%s' "${reason:+ ($reason)}" ;;
     *)   printf 'unreadable answer from %s' "$url" ;;
@@ -233,12 +263,37 @@ if [ "$WHEN_ENABLED" = 1 ]; then
     exit 0
   fi
   log 'enabled: the orchestrator says automatic updates are on for this box'
+  # The orchestrator's box URL, from the same answer: termag-reconcile moves a
+  # config still on the legacy URL to it (reconcile_orchestrator_url) and this
+  # script restarts the agent below, which reads termag_url only at start.
+  # A run by hand asks nobody and delivers nothing.
+  TERMAG_AGENT_WS_URL=$(head -n 1 "$STATE_DIR/box-update/agent-ws-url" 2>/dev/null) || TERMAG_AGENT_WS_URL=
+  export TERMAG_AGENT_WS_URL
 fi
+rm -f "$STATE_DIR/box-update/agent-ws-url"
+
+# The agent's migration-only start (agent/box-update.js) leaves a marker: this
+# update run reconciles and restarts as usual but pulls, installs and runs hooks
+# for nothing, so a box already on the image's commit stays on it. Taken here,
+# after the opt-out, the lock and the orchestrator's say, so a run that stops
+# before acting leaves it for the run that acts. One older than MIGRATE_MAX_AGE
+# seconds was left for a start that never used it: removed, and the run pulls.
+# Only the unit's own run (--when-enabled) takes it: a run by hand pulls and leaves it.
+MIGRATE_FILE="${TERMAG_BOX_UPDATE_MIGRATE_FILE:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/termag/box-update-migrate}"
+MIGRATE_MAX_AGE=600
+if [ "$MODE" = update ] && [ "$WHEN_ENABLED" = 1 ] && [ -e "$MIGRATE_FILE" ]; then
+  if [ $(( $(date +%s) - $(stat -c %Y "$MIGRATE_FILE" 2>/dev/null || echo 0) )) -le "$MIGRATE_MAX_AGE" ]; then
+    NO_PULL=1
+  fi
+  rm -f "$MIGRATE_FILE"
+fi
+
 
 # ── the outcome report ──────────────────────────────────────────────────────
 
 # One POST per update run, at exit, whatever happened: {event: box-update,
-# outcome, from, to, pull, reconcile, deps, agent, at} to
+# outcome, from, to, pull, reconcile, deps, agent, at, and, when step 0b ran,
+# disk, diskFreeBeforeMiB, diskFreeAfterMiB, diskUsedPct} to
 # /api/box-update/report with the agent token on curl's stdin. The
 # orchestrator writes it on the box row and logs one line, which is how an
 # admin sees that a box pulled and did not restart, without this box's
@@ -263,6 +318,10 @@ outcome_word() {
 report_outcome() {
   local config token url body code outcome
   [ "$MODE" = update ] || return 0
+  # A restart-only run that restarted nothing leaves the update's own report standing.
+  if [ "$RESTART_ONLY" = 1 ]; then
+    case "$R_AGENT" in restarted|restart-failed) ;; *) return 0 ;; esac
+  fi
   command -v curl >/dev/null 2>&1 || { log 'report: not posted: curl not installed'; return 0; }
   config=$(find_agent_config) || { log 'report: not posted: no agent config'; return 0; }
   token=$(jq -r '.token // empty' "$config" 2>/dev/null) || token=
@@ -273,8 +332,13 @@ report_outcome() {
   body=$(jq -nc --arg o "$outcome" --arg from "${before:-}" --arg to "${after:-}" \
     --arg pull "$R_PULL" --arg rec "$R_RECONCILE" --arg deps "$R_DEPS" --arg agent "$R_AGENT" --arg hooks "$R_HOOKS" \
     --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg disk "$R_DISK" --arg dfb "$R_DISK_BEFORE" --arg dfa "$R_DISK_AFTER" --arg du "$R_DISK_USED" \
     '{event: "box-update", outcome: $o, pull: $pull, reconcile: $rec, deps: $deps, agent: $agent, hooks: $hooks, at: $at}
-     + (if $from != "" then {from: $from} else {} end) + (if $to != "" then {to: $to} else {} end)')
+     + (if $from != "" then {from: $from} else {} end) + (if $to != "" then {to: $to} else {} end)
+     + (if $disk != "" then {disk: $disk} else {} end)
+     + (if $dfb != "" then {diskFreeBeforeMiB: ($dfb | tonumber)} else {} end)
+     + (if $dfa != "" then {diskFreeAfterMiB: ($dfa | tonumber)} else {} end)
+     + (if $du != "" then {diskUsedPct: ($du | tonumber)} else {} end)')
   code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
     | curl -s -m 5 -K - -o /dev/null -w '%{http_code}' -X POST "$url" -H 'Content-Type: application/json' -d "$body" 2>/dev/null) || code=
   case "$code" in
@@ -295,6 +359,102 @@ bounded() {  # bounded SECONDS cmd...: run with timeout(1) when there is one
 }
 
 short() { printf '%s' "${1:0:12}"; }
+
+indent() { sed 's/^/  /'; }
+
+# ── 0b. a nearly full disk ──────────────────────────────────────────────────
+
+# Free KiB on the file system that holds $1, or nothing when df can't say.
+free_kib() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
+gib() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; }
+
+# A tmpfs directory this user can write: the user's runtime directory, then
+# /dev/shm (TERMAG_TMPFS_DIRS, space-separated, replaces the list, for the
+# test). The same as termag-reconcile's. Fails when none is a tmpfs.
+tmpfs_scratch() {
+  local d
+  # shellcheck disable=SC2086 # the override is a word list
+  for d in ${TERMAG_TMPFS_DIRS:-${XDG_RUNTIME_DIR:-} /run/user/$(id -u 2>/dev/null) /dev/shm}; do
+    [ -d "$d" ] && [ -w "$d" ] || continue
+    case "$(stat -f -c %T "$d" 2>/dev/null)" in
+      tmpfs|ramfs) printf '%s' "$d"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# On a full root the fetch fails ("failed to write object": pull=fetch-failed)
+# and so does every mktemp under /tmp, and the trim step 2 starts runs in the
+# background after the fetch has already failed, so a full box stayed full
+#. Here the trim comes first, waited for, from a tmpfs. It is the
+# same trim with all its rules (termag-reconcile's reconcile_bazel_disk_trim:
+# least recently used entries above ~/.bazelrc's bound, never the whole cache,
+# yielding to the owner's bazel commands, under Bazel's gc lock, never on a
+# bake builder). It frees only what is above the bound, so the waited trim then
+# hands a disk that is still TERMAG_LOW_DISK_PCT (95) % used or more to
+# deploy/termag-disk-reclaim (through termag-reconcile's reclaim_low_disk,
+# sudo -n): the system journal capped at 1 GiB and vacuumed, Docker's build
+# cache and dangling images unused for a week, stopped containers' big logs;
+# then, in what is left of the wait, deploy/termag-bazel-hygiene (the user's
+# stale Bazel output bases and old repository contents, from 60 % used).
+# Never a named image, a container, a volume, a running container's log or a
+# home's files; a disk full of those stays full, the fetch fails as before and
+# the report says so (disk=still-low). Any checkout, like step 2.
+#
+# Low is under TERMAG_LOW_DISK_GIB free or at TERMAG_LOW_DISK_PCT used: the
+# boxes the utilization gauge showed sat at 95-98 % for days with 3-7 GiB free,
+# which the 2 GiB gate alone never caught. R_DISK is the report's disk token,
+# only when this step ran: trimmed (the trim was enough), reclaimed (the
+# reclaim ran and the disk is no longer low), still-low (the reclaim ran and
+# freed too little, or the disk was under its threshold by then) or
+# still-low:<why> (it did not run: no-sudo, no-marker, not-launched, or not-run
+# with no termag-reconcile).
+used_pct() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { sub(/%$/, "", $5); if ($5 ~ /^[0-9]+$/) print $5 }'; }
+disk_low() {  # disk_low FREE_KIB USED_PCT
+  { [ -n "$1" ] && [ "$1" -lt $((LOW_DISK_GIB * 1048576)) ]; } || { [ -n "$2" ] && [ "$2" -ge "$LOW_DISK_PCT" ]; }
+}
+low_disk_first() {
+  local avail used now scratch out why=''
+  avail=$(free_kib "$HOME")
+  used=$(used_pct "$HOME")
+  disk_low "$avail" "$used" || return 0
+  if [ "$MODE" = check ]; then
+    log "disk: $(gib "$avail") GiB free (${used:-?}% used); an update would trim the Bazel disk cache before its pull"
+    todo=1
+    return 0
+  fi
+  [ -z "$avail" ] || R_DISK_BEFORE=$((avail / 1024))
+  log "disk: $(gib "$avail") GiB free (${used:-?}% used), under $LOW_DISK_GIB GiB or at $LOW_DISK_PCT%; trimming the Bazel disk cache before the pull"
+  if scratch=$(tmpfs_scratch); then
+    export TMPDIR="$scratch"
+    log "disk: this run's temporary files go to $scratch (tmpfs)"
+  fi
+  if [ ! -x "$RECONCILE" ]; then
+    warn "disk: no termag-reconcile at $RECONCILE; nothing trimmed"
+    R_DISK=still-low:not-run
+    return 0
+  fi
+  out=$(TERMAG_LOW_DISK_PCT="$LOW_DISK_PCT" TERMAG_HYGIENE_TRIGGER=box-update "$RECONCILE" --trim-disk-cache --wait "$LOW_DISK_TRIM_WAIT" 2>&1) || true
+  [ -z "$out" ] || printf '%s\n' "$out" | indent
+  now=$(free_kib "$HOME")
+  used=$(used_pct "$HOME")
+  [ -z "$now" ] || { log "disk: $(gib "$now") GiB free now (${used:-?}% used)"; R_DISK_AFTER=$((now / 1024)); }
+  R_DISK_USED=$used
+  # Why the reclaim did not run, when it said so; a bare still-low is a reclaim that ran and freed too little.
+  case "$out" in
+    *'disk-reclaim: not run: no passwordless sudo'*) why=:no-sudo ;;
+    *'disk-reclaim: not run: no box marker'*) why=:no-marker ;;
+    *'disk-reclaim: not run: not on a launched box'*) why=:not-launched ;;
+  esac
+  if disk_low "$now" "$used"; then
+    R_DISK="still-low$why"
+  elif printf '%s' "$out" | grep -q -e '^disk-reclaim: freed ' -e '^bazel-hygiene: freed [1-9]'; then
+    R_DISK=reclaimed
+  else
+    R_DISK=trimmed
+  fi
+}
+[ "$RESTART_ONLY" = 1 ] || [ "$NO_PULL" = 1 ] || low_disk_first
 
 # ── 1. pull ─────────────────────────────────────────────────────────────────
 
@@ -334,7 +494,11 @@ refusal_code() {
   esac
 }
 
-if [ -n "$refusal" ]; then
+if [ "$RESTART_ONLY" = 1 ]; then
+  :
+elif [ "$NO_PULL" = 1 ]; then
+  log 'pull: skipped: URL migration only (the checkout stays on its commit)'
+elif [ -n "$refusal" ]; then
   log "pull: skipped: $refusal"
   R_PULL="refused:$(refusal_code "$refusal")"
 else
@@ -363,9 +527,9 @@ fi
 
 # ── 2. reconcile ────────────────────────────────────────────────────────────
 
-indent() { sed 's/^/  /'; }
-
-if [ ! -x "$RECONCILE" ]; then
+if [ "$RESTART_ONLY" = 1 ]; then
+  :
+elif [ ! -x "$RECONCILE" ]; then
   warn "reconcile: no termag-reconcile at $RECONCILE"
   R_RECONCILE=missing
 else
@@ -389,6 +553,9 @@ else
         # a reconcile that just put the box marker or the guest browser setup in
         # place would otherwise wait for an unrelated agent change to be announced.
         case "$out" in *'the box marker'*|*'guest browser'*) R_RECONCILE_AGENT=1 ;; esac
+        # Likewise termag_url, which the agent reads only at start
+        # (reconcile_orchestrator_url).
+        case "$out" in *'reconciled: termag_url on the orchestrator URL'*) R_RECONCILE_AGENT=1 R_RECONCILE_AGENT_WHY='termag_url (reconciled this run; the agent reads it only at start)' ;; esac
       else
         warn "reconcile: termag-reconcile exited $?"
         [ -z "$out" ] || printf '%s\n' "$out" | indent >&2
@@ -405,9 +572,21 @@ else
   fi
 fi
 
+# The disk-cache trim (termag-reconcile's reconcile_bazel_disk_trim) on every
+# update, whatever step 2 found: it isn't an artifact, so a box whose artifacts
+# are current has a clean --check and never reaches it there, and a trim a build
+# deferred would wait for the next start (Devin, #2012). It starts a background
+# unit and returns; a reconcile that just ran has one going already, and so
+# may step 0b, still running past its wait. Any checkout, like step 2.
+if [ "$MODE" = update ] && [ "$RESTART_ONLY" != 1 ] && [ "$NO_PULL" != 1 ] && [ -x "$RECONCILE" ]; then
+  "$RECONCILE" --trim-disk-cache >/dev/null 2>&1 || true
+fi
+
 # ── 2b. Claude Code hooks ───────────────────────────────────────────────────
 
-if [ -n "$refusal" ]; then
+if [ "$RESTART_ONLY" = 1 ] || [ "$NO_PULL" = 1 ]; then
+  :
+elif [ -n "$refusal" ]; then
   R_HOOKS=skipped
 elif [ ! -e "$CLAUDE_SETTINGS" ]; then
   log "hooks: no $CLAUDE_SETTINGS; nothing to update"
@@ -558,7 +737,9 @@ ensure_agent_deps() {
   rm -rf "$stage"
 }
 
-if [ -n "$refusal" ]; then
+if [ "$RESTART_ONLY" = 1 ] || [ "$NO_PULL" = 1 ]; then
+  :
+elif [ -n "$refusal" ]; then
   log "deps: left alone: $refusal"
   R_DEPS=left
 else
@@ -625,8 +806,40 @@ live_runner_sessions() {
   tmux list-sessions -F '#S' 2>/dev/null | grep -E -- '-claude-runner-s[0-9]+-[A-Za-z0-9][A-Za-z0-9_-]*-r$' || true
 }
 
+# The URL the running agent connected with (agent/box-update.js writes it at
+# start, query stripped) when it differs from the config's termag_url, which the
+# agent reads only at start. Prints "<running> -> <config>" and succeeds on a
+# difference; fails with no output when they match, or when either is unknown (an
+# agent that predates the file and no `since`, no readable config).
+agent_url_drift() {
+  local file="${TERMAG_AGENT_URL_FILE:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/termag/agent-url}" running config want since=${1:-}
+  config=$(find_agent_config) || return 1
+  running=$(head -n 1 "$file" 2>/dev/null) || running=
+  if [ -z "$running" ]; then
+    # An agent that predates the file: when asked with the time the agent
+    # started, a config written after it counts as a difference.
+    [ -n "$since" ] && [ "$(stat -c %Y "$config" 2>/dev/null || echo 0)" -gt "$since" ] || return 1
+    printf 'its start -> %s' "$(jq -r '.termag_url // empty' "$config" 2>/dev/null | sed 's/?.*//')"
+    return 0
+  fi
+  want=$(jq -r '.termag_url // empty' "$config" 2>/dev/null) || return 1
+  want=${want%%\?*}
+  [ -n "$want" ] && [ "$want" != "$running" ] || return 1
+  printf '%s -> %s' "$running" "$want"
+}
+
+# One restart-only run later (it asks nothing of the orchestrator and moves
+# nothing else): the restart held back for a live cloud session is asked again. The unit name is its own each
+# time: the run that fires may still be running when it arms the next. Best
+# effort; no user manager leaves the run as it is.
+arm_retry() {
+  systemd-run --user --quiet --collect --unit="termag-box-update-retry-$(date +%s)" --on-active=30min \
+    "$CHECKOUT/deploy/termag-box-update" --restart-only >/dev/null 2>&1 \
+    && log 'agent: the held-back restart is asked again in 30 minutes' || true
+}
+
 maybe_restart_agent() {
-  local state started changed killmode runners execstart
+  local state started changed killmode runners execstart url_move node
   state=$(systemctl --user is-active "$UNIT" 2>/dev/null || true)
   if [ "$state" != active ]; then
     log "agent: $UNIT is ${state:-not loaded}; nothing to restart"
@@ -638,11 +851,23 @@ maybe_restart_agent() {
     R_AGENT=unknown-start
     return 0
   fi
-  if ! changed=$(agent_changed_since "$started"); then
+  if [ "$RESTART_ONLY" = 1 ]; then
+    if url_move=$(agent_url_drift "$started"); then
+      changed="termag_url (the running agent connected with $url_move)"
+    else
+      log 'agent: the URL it connected with matches the config; nothing to restart'
+      R_AGENT=unchanged
+      return 0
+    fi
+  elif ! changed=$(agent_changed_since "$started"); then
     if [ "$R_RECONCILE_AGENT" = 1 ]; then
-      changed='the guest browser setup (reconciled this run; the agent reads its guest environment only at start)'
+      changed=${R_RECONCILE_AGENT_WHY:-'the guest browser setup (reconciled this run; the agent reads its guest environment only at start)'}
     elif [ "$deps_installed" = 1 ]; then
       changed='agent/node_modules'
+    elif url_move=$(agent_url_drift); then
+      # Rewritten by an earlier run whose restart was held back: the file no
+      # longer says so, the running agent does. Held back again, it is asked next time.
+      changed="termag_url (the running agent connected with $url_move)"
     else
       log "agent: nothing it runs changed since it started ($(iso "$started")); not restarting"
       R_AGENT=unchanged
@@ -658,6 +883,11 @@ maybe_restart_agent() {
     warn "agent: $changed changed since it started, but no usable Node.js was found; not restarting"
     R_AGENT=blocked:node
     return 0
+  fi
+  # A restart-only run installs nothing: stale modules (an install that failed) block it too.
+  if [ "$RESTART_ONLY" = 1 ] && [ -f "$CHECKOUT/agent/package-lock.json" ] && node=$(find_node) && [ -n "$node" ] \
+    && ! stale_agent_deps "$node" >/dev/null 2>&1; then
+    deps_ok=0
   fi
   if [ "$deps_ok" != 1 ]; then
     warn "agent: $changed changed since it started, but its dependencies did not install; not restarting"
@@ -686,6 +916,9 @@ maybe_restart_agent() {
   if [ -n "$runners" ]; then
     log "agent: $changed changed since it started; deferring the restart while a Claude Code cloud session is live ($(printf '%s' "$runners" | tr '\n' ' '))"
     R_AGENT=deferred:runner
+    # A moved termag_url is no change the next timer or push would find: the
+    # config is already rewritten and the box may be current. Ask for another run.
+    if [ "$MODE" != check ] && { [ -n "$R_RECONCILE_AGENT_WHY" ] || agent_url_drift "$started" >/dev/null; }; then arm_retry; fi
     return 0
   fi
   todo=1
@@ -704,39 +937,6 @@ maybe_restart_agent() {
 }
 
 maybe_restart_agent
-
-# ── 5. TUI ──────────────────────────────────────────────────────────────────
-
-# `termag tui` runs the build next to cli/ when somebody made one (make
-# install-tui). Only that case is rebuilt here: nobody asked for a TUI on a
-# box without one. The installer checks the Node version itself.
-rebuild_tui() {
-  local installer="$CHECKOUT/tui/install.sh" node out
-  [ -f "$installer" ] && [ -f "$CHECKOUT/tui/dist/index.js" ] || return 0
-  if ! node=$(find_node) || [ -z "$node" ]; then
-    warn 'tui: no Node.js found; not rebuilt'
-    return 0
-  fi
-  if sh "$installer" --check --node "$node" >/dev/null 2>&1; then
-    return 0
-  fi
-  todo=1
-  if [ "$MODE" = check ]; then
-    log 'tui: would rebuild'
-    return 0
-  fi
-  if out=$(bounded "$NPM_TIMEOUT" sh "$installer" --quiet --node "$node" 2>&1); then
-    log 'tui: rebuilt'
-  else
-    warn "tui: rebuild failed: $(printf '%s\n' "$out" | tail -n 1)"
-  fi
-}
-
-if [ -n "$refusal" ]; then
-  log "tui: left alone: $refusal"
-else
-  rebuild_tui
-fi
 
 if [ "$MODE" = check ]; then
   [ "$todo" = 0 ] || exit 1

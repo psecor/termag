@@ -81,7 +81,7 @@ same-host server will accept.
       { "hooks": [ { "type": "command", "command": "\"$HOME/.local/bin/termag-status\" working >/dev/null 2>&1 &" } ] }
     ],
     "PreToolUse": [
-      { "matcher": ".*", "hooks": [ { "type": "command", "command": "\"$HOME/.local/bin/termag-status\" working >/dev/null 2>&1 &" } ] }
+      { "matcher": ".*", "hooks": [ { "type": "command", "command": "INPUT=$(cat); printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" pre-tool >/dev/null 2>&1 &" } ] }
     ],
     "PostToolUse": [
       { "matcher": ".*", "hooks": [ { "type": "command", "command": "INPUT=$(cat); printf '%s' \"$INPUT\" | \"$HOME/.local/bin/termag-status\" post-tool >/dev/null 2>&1 &" } ] }
@@ -122,8 +122,19 @@ box only when its owner ran the updater by hand.
 
 ## How it works
 
-- `SessionStart` runs `termag-status session-start`, which posts nothing: it
-  appends a guarded `~/.local/bin` PATH line to `$CLAUDE_ENV_FILE`. Claude
+- `SessionStart` runs `termag-status session-start`. It appends a guarded
+  `~/.local/bin` PATH line to `$CLAUDE_ENV_FILE`, and, when the hook
+  JSON's `source` is `startup`, `resume` or `clear`, posts `status: "idle"`
+  marked `event: "session-start"`. Claude Code runs the hook only once it is
+  past its startup questions (folder trust, the API-key question) and at its
+  prompt, so a fresh pane shows idle instead of no status until its first
+  turn ends. `compact` posts nothing, since it can fire mid-turn. The POST is
+  made by a background copy of the script, because this hook runs in the
+  foreground of Claude's start. The server applies it only to a session with
+  no status or `not_running` (`services/sessionStartStatus.ts`): a launch
+  that carries a prompt can deliver its `UserPromptSubmit` `working` first,
+  and a late idle must not end that turn. It never notifies. Under Devin,
+  which imports these hooks, it posts nothing. About the PATH line: Claude
   Code's Bash tool runs each command in a non-login, non-interactive shell
   whose PATH is the one the `claude` process started with (its shell snapshot
   keeps the rc file's functions and aliases, not its PATH), so `~/.zshrc`,
@@ -133,7 +144,10 @@ box only when its owner ran the updater by hand.
   service without `~/.local/bin`. `termag-reconcile` (boxes) and
   `termag-host-setup` (orchestrator accounts) add this entry to an existing
   `settings.json`; it is the only change either makes to the hooks.
-- `UserPromptSubmit`, `PreToolUse` post `status: "working"` (green)
+- `UserPromptSubmit`, `PreToolUse` post `status: "working"` (green). `PreToolUse`
+  pipes its payload into `termag-status pre-tool`, which reads it only so a
+  desktop thread's post names its thread (`threadId`, with `hook: "pre-tool"`):
+  the post is otherwise the plain `working` the old line sent
 - `UserPromptSubmit` first runs `termag-status t3-guard` in the foreground,
   the one hook whose exit code counts: inside the box's t3 server, a prompt
   on a Claude session a termag chat names, while the desktop's thread doesn't

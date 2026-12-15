@@ -1,0 +1,9 @@
+[Unit]
+Description=Try local demo voice preparation when host storage is ready
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -29,6 +29,7 @@ run_marker() {
 count() { grep -cxF "$1" "$2" || true; }
 
 line=$(bash -c '. "$0"; printf %s "$ZSHENV_LOCAL_BIN"' "$LIB")
+pane_line=$(bash -c '. "$0"; printf %s "$ZSHENV_PANE_SHELL"' "$LIB")
 
 # A fresh image, baked twice.
 R=$TMP/fresh
@@ -38,6 +39,11 @@ if [ "$(count 'export TERMAG_BOX=1' "$R/etc/zsh/zshenv")" = 1 ] && [ "$(count "$
     pass "zshenv carries the marker and the ~/.local/bin line once each after two bakes"
 else
     fail "zshenv after two bakes: $(cat "$R/etc/zsh/zshenv")"
+fi
+if [ -n "$pane_line" ] && [ "$(count "$pane_line" "$R/etc/zsh/zshenv")" = 1 ]; then
+    pass "zshenv sources the panes' termag-pane-shell once after two bakes"
+else
+    fail "zshenv pane-shell line after two bakes: $(cat "$R/etc/zsh/zshenv")"
 fi
 if [ "$(cat "$R/etc/profile.d/termag-box.sh")" = 'export TERMAG_BOX=1' ]; then
     pass "profile.d still gets only the marker"

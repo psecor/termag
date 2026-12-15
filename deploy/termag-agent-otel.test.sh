@@ -140,6 +140,14 @@ case $out in *',termag.inference.backend=openai,termag.inference.model=gpt-5.5-c
 printf 'model_provider = "ollama"\nmodel = "gpt-oss:20b"\n' > "$WORK/codex-home/config.toml"
 out="$(run codex -- codex --model o4-mini app-server)"
 case $out in *',termag.inference.backend=custom,termag.inference.model=o4-mini'*) : ;; *) fail "codex on the owner's own provider is custom, with the launch's model" 'custom, o4-mini' "$out" ;; esac
+printf 'model_provider = "amazon-bedrock-runtime"\nmodel = "us.openai.gpt-6.2-sol"\n' > "$WORK/codex-home/config.toml"
+out="$(run codex --bedrock-chat -- codex app-server)"
+case $out in *'termag.session.kind=chat'*'termag.inference.backend=bedrock,termag.inference.model=us.openai.gpt-6.2-sol'*) : ;; *) fail 'managed chat carries its kind and billed profile' 'chat, bedrock and US profile' "$out" ;; esac
+out="$(TERMAG_SESSION_KIND=ask run codex --bedrock-chat -- codex app-server)"
+case $out in *'termag.session.kind=ask'*) : ;; *) fail 'a managed ask keeps its kind' 'ask' "$out" ;; esac
+printf 'model_provider = "fireworks"\nmodel = "accounts/fixture/routers/coding"\n' > "$WORK/codex-home/config.toml"
+out="$(run codex -- codex app-server)"
+case $out in *'termag.inference.backend=fireworks,termag.inference.model=accounts/fixture/routers/coding'*) : ;; *) fail 'Codex keeps its Fireworks billing route and router' 'fireworks and exact router' "$out" ;; esac
 printf "model = 'a,b=c'\n" > "$WORK/codex-home/config.toml"
 out="$(run codex -- codex app-server)"
 case $out in *'termag.inference.model='*) fail 'codex drops a model that is not an id' 'no model' "$out" ;; esac
@@ -215,6 +223,24 @@ got="$(jq -c '[.resourceLogs[0].scopeLogs[0].logRecords[0].attributes[] | select
 [ "$got" = '{"duration_ms":"42","tool_name":"Shell","success":false,"failure_type":"error"}' ] \
   || fail 'a tool failure carries its tool, outcome and duration, not its input or error text' '{"duration_ms":"42",...}' "$got"
 grep -q SECRET "$WORK/curl.body" && fail 'a tool failure sends no input or error text' 'no SECRET' 'SECRET'
+
+# Cursor hook work-resource (from workspace_roots[0] because Cursor runs hooks
+# from ~/.cursor) and TERMAG_SESSION_KIND override.
+rm -f "$WORK/curl.body"
+printf '{"hook_event_name":"sessionStart","conversation_id":"c2","workspace_roots":["%s"]}' "$WORK/repo" \
+  | env PATH="$STUB:$PATH" TERMAG_AGENT_TELEMETRY="$REC" TERMAG_SESSION_KIND=chat TERMAG_SPAWN_ID=cmvzxo7xt5v0ekz4bc2obb2ee TERMAG_SPAWN_DEPTH=2 "$HOOK" >/dev/null
+waitfor "$WORK/curl.body"
+got="$(jq -c '[.resourceLogs[0].resource.attributes[] | {(.key): .value.stringValue}] | add | {kind: .["termag.session.kind"], repo: .["termag.repo"], branch: .["termag.git.branch"], commit: .["termag.git.commit"], spawn: .["termag.spawn.id"], depth: .["termag.spawn.depth"]}' "$WORK/curl.body" 2>&1)"
+want="{\"kind\":\"chat\",\"repo\":\"acme/widgets\",\"branch\":\"feature/x\",\"commit\":\"$sha\",\"spawn\":\"cmvzxo7xt5v0ekz4bc2obb2ee\",\"depth\":\"2\"}"
+[ "$got" = "$want" ] || fail 'the cursor hook carries work-resource from workspace_roots[0] and honours TERMAG_SESSION_KIND' "$want" "$got"
+grep -q secret "$WORK/curl.body" && fail 'the cursor hook never leaks the remote URL token' 'no secret' "$(cat "$WORK/curl.body")"
+
+rm -f "$WORK/curl.body"
+printf '{"hook_event_name":"sessionStart","conversation_id":"c3","workspace_roots":["%s"]}' "$WORK/repo" \
+  | env PATH="$STUB:$PATH" TERMAG_AGENT_TELEMETRY="$REC" TERMAG_WORK_DIR=- "$HOOK" >/dev/null
+waitfor "$WORK/curl.body"
+got="$(jq -c '[.resourceLogs[0].resource.attributes[] | select(.key | test("^termag\\.(repo|git\\.)"))] | length' "$WORK/curl.body" 2>&1)"
+[ "$got" = 0 ] || fail 'TERMAG_WORK_DIR=- suppresses git attributes in the cursor hook' 0 "$got"
 
 rm -f "$WORK/curl.body"
 out="$(printf '{"hook_event_name":"stop"}' | env PATH="$STUB:$PATH" TERMAG_AGENT_TELEMETRY="$WORK/absent.json" "$HOOK")"; sleep 0.3

@@ -367,6 +367,17 @@ for bad in '' - short 'huuhcqcev124emZ9urmRjjPSNXLl;id' 'huuhcqcev124emZ9urmRjjP
   got="$(run telemetry-launch "$bad")"; code=$?
   [ "$code" = 0 ] && [ "$got" = '{}' ] || fail "telemetry-launch prints {} for an id that is not 20-64 letters and digits: '$bad'" '{}' "$code $got"
 done
+# A confined pane's notice (TERMAG_PANE_NOTICE, typed only on that launch) becomes a SessionStart hook whose
+# command prints it as Claude Code's systemMessage, quoted whatever it holds; the resource is as it was.
+NOTE="termag: it's a pull request's \"checkout\" \$(touch $WORK/ran) \`touch $WORK/ran\`"
+got="$(TERMAG_PANE_NOTICE="$NOTE" run telemetry-launch "$RID")"
+[ "$(printf '%s' "$got" | jq -c '.env')" = "$(run telemetry-launch "$RID" | jq -c '.env')" ] || fail 'a pane notice leaves the resource as it was' 'same env' "$got"
+msg="$(sh -c "$(printf '%s' "$got" | jq -r '.hooks.SessionStart[0].hooks[0].command')" | jq -r '.systemMessage')"
+[ "$msg" = "$NOTE" ] && [ ! -e "$WORK/ran" ] || fail "a pane notice's hook prints it as the systemMessage, running nothing in it" "$NOTE" "$msg"
+got="$(TERMAG_PANE_NOTICE="$NOTE" run telemetry-launch - | jq -c 'keys')"
+[ "$got" = '["hooks"]' ] || fail 'a pane notice gets its hook where the launch has no telemetry' '["hooks"]' "$got"
+got="$(TERMAG_PANE_NOTICE="$(printf 'x%.0s' $(seq 1 1001))" run telemetry-launch -)"
+[ "$got" = '{}' ] || fail 'a pane notice over 1000 characters is left out' '{}' "$got"
 # The pane's project and workstream ride in from the environment, with or
 # without a replay; a name that is not an id drops the pair, never the launch.
 got="$(TERMAG_PROJECT=webapp TERMAG_WORKSTREAM=feature-x run telemetry-launch "$RID")"
@@ -654,6 +665,19 @@ for bad in \
   [ "$got" = 1 ] || fail "agent telemetry refuses a non-https origin, a path, a missing project, unsafe attributes or another key: $bad" 1 "$got"
   [ "$(cat "$CH")" = "$before" ] && [ "$(cat "$ASTATE")" = "$before_state" ] || fail "a refused agent telemetry delivery changes nothing: $bad" 'unchanged' 'changed'
 done
+
+# Another writer holds cursor-hooks.lock (e.g. termag-reconcile): apply waits
+# for it, and gives up unchanged if it takes too long.
+if command -v flock >/dev/null 2>&1; then
+  cp "$CH" "$WORK/ch.before"
+  flock "$H/.config/termag/cursor-hooks.lock" sleep 3 &
+  holder=$!
+  sleep 0.2
+  printf '%s' "$ATEL" | TERMAG_CURSOR_HOOKS_LOCK_WAIT=1 run apply agent-telemetry >/dev/null 2>"$WORK/ch.err"; got=$?
+  [ "$got" != 0 ] || fail 'apply agent-telemetry gives up while cursor-hooks.lock is held' 'non-zero exit' 0
+  cmp -s "$CH" "$WORK/ch.before" || fail 'apply agent-telemetry that gave up on the lock leaves hooks.json alone' 'unchanged' 'changed'
+  wait "$holder" 2>/dev/null || true
+fi
 
 printf '{"reason":"the orchestrator ships no telemetry"}' | run remove agent-telemetry 2>/dev/null
 [ ! -e "$ASTATE" ] || fail 'remove agent-telemetry deletes the record' 'absent' 'present'
@@ -971,6 +995,15 @@ got="$(jq -c '.env | [.ANTHROPIC_BASE_URL, .CLAUDE_CODE_USE_BEDROCK, .ANTHROPIC_
   || fail "Claude Code's Fireworks settings leave Bedrock for the gateway's Anthropic route, with no model of their own" 'gw/inference, no bedrock, no model' "$got"
 got="$(jq -r .apiKeyHelper "$FWC")"
 [ "$got" = "'$HELPER' '$CONFIG'" ] || fail "Claude Code's Fireworks apiKeyHelper is the token helper" "'$HELPER' '$CONFIG'" "$got"
+# Auto mode never asks Fireworks for server-side review; the
+# Bedrock gateway's settings, where that review works and is free, never carry the switch.
+got="$(jq -c '.env.CLAUDE_CODE_AUTO_MODE_SERVER' "$FWC")"
+[ "$got" = '"0"' ] || fail "claude-fireworks.json turns auto mode's server review off" '"0"' "$got"
+for f in "$CSTATE" "$CS"; do
+  [ -s "$f" ] || continue
+  jq -e '.env // {} | has("CLAUDE_CODE_AUTO_MODE_SERVER") | not' "$f" >/dev/null \
+    || fail "the Bedrock gateway settings leave auto mode's server review alone ($f)" 'no CLAUDE_CODE_AUTO_MODE_SERVER' "$(jq -c .env "$f")"
+done
 got="$(jq -c '.providers | keys' "$PIM")"
 [ "$got" = '["ollama"]' ] || fail "apply adds no pi provider before a launch names a model" '["ollama"]' "$got"
 cmp -s "$CS" "$WORK/cs.before" || fail "apply fireworks leaves ~/.claude/settings.json alone" unchanged changed
@@ -1049,6 +1082,8 @@ got="$(runfw launch-settings --backend fireworks --model "$KIMI" --fast "$DS" --
   || fail "launch-settings puts the launch's model on every tier, the fast one on haiku, and the window" 'kimi tiers, ds fast, 512000' "$got"
 got="$(runfw launch-settings --backend fireworks --model "$KIMI" - 2>/dev/null | jq -c '.env | [.ANTHROPIC_SMALL_FAST_MODEL, .CLAUDE_CODE_MAX_CONTEXT_TOKENS]')"
 [ "$got" = "[\"$KIMI\",null]" ] || fail 'without --fast the model is the fast one too, and without --context there is no window' "[kimi,null]" "$got"
+got="$(TERMAG_PANE_NOTICE='termag: a fork' runfw launch-settings --backend fireworks --model "$KIMI" - 2>/dev/null | jq -c '[(.hooks.SessionStart | length), .env.ANTHROPIC_MODEL]')"
+[ "$got" = "[1,\"$KIMI\"]" ] || fail "a pane notice's hook survives the backend's settings" "[1,kimi]" "$got"
 # --models: the flag's list (fireworksMenuArg) becomes Claude Code's /model menu, in its order, by label;
 # every tier points at a Fireworks model and is named from the list.
 fwm() { jq -cn "$1" | base64 | tr -d '\n'; }
@@ -1065,6 +1100,15 @@ got="$(runfw launch-settings --backend fireworks --model "$KIMI" --fast "$DS" --
 # One model; a repeated id, a bad one, a missing or blank label and an unknown window.
 got="$(runfw launch-settings --backend fireworks --model "$KIMI" --models "$(fwm "[{id:\"$KIMI\"}]")" - 2>/dev/null | jq -c '[.modelPicker.options, .env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME]')"
 [ "$got" = "[[{\"model\":\"$KIMI\",\"label\":\"kimi-k3\",\"description\":\"Fireworks\"}],\"kimi-k3\"]" ] || fail 'one model with no label is one row named by its id' 'one row' "$got"
+# Nexus Auto's row carries the explanation the orchestrator put in the list
+# (fireworksMenuArg), not the generic window description.
+AUTO=auto
+got="$(runfw launch-settings --backend fireworks --model "$AUTO" --fast "$AUTO" --models "$(fwm "[{id:\"$AUTO\",label:\"Fireworks Auto\",description:\"Fireworks picks the model for each turn.\"}]")" - 2>/dev/null \
+  | jq -c '[.env.ANTHROPIC_MODEL, .env.ANTHROPIC_SMALL_FAST_MODEL, .modelPicker.options]')"
+[ "$got" = "[\"$AUTO\",\"$AUTO\",[{\"model\":\"$AUTO\",\"label\":\"Fireworks Auto\",\"description\":\"Fireworks picks the model for each turn.\"}]]" ] \
+  || fail 'Nexus Auto launches as the main and fast model, with its own /model row' 'auto on both, auto row' "$got"
+got="$(runfw launch-settings --backend fireworks --model "$KIMI" --models "$(fwm "[{id:\"$KIMI\",label:\"Kimi K3\",description:\"   \"}]")" - 2>/dev/null | jq -c '.modelPicker.options')"
+[ "$got" = "[{\"model\":\"$KIMI\",\"label\":\"Kimi K3\",\"description\":\"Fireworks\"}]" ] || fail 'a blank description falls back to the generic row' 'generic row' "$got"
 got="$(runfw launch-settings --backend fireworks --model "$KIMI" --models "$(fwm "[{id:\"$KIMI\",label:\"Kimi K3\"},{id:\"$KIMI\",label:\"again\"},{id:\"gpt-5\"},\"x\",{id:\"$GLM\",label:\"  \"}]")" - 2>/dev/null | jq -c '[.modelPicker.options[] | .label]')"
 [ "$got" = '["Kimi K3","glm-5p3"]' ] || fail 'a repeated id is listed once, a bad entry dropped, a blank label is the id' '[Kimi K3, glm-5p3]' "$got"
 # A list it cannot read leaves the launch as it was without one, saying so.
@@ -1073,6 +1117,54 @@ got="$(runfw launch-settings --backend fireworks --model "$KIMI" --models 'bm90I
 got="$(runfw launch-settings --backend fireworks --model "$KIMI" --models 'a;b' - 2>/dev/null | jq -c 'has("modelPicker")')"
 [ "$got" = false ] || fail '--models that is not base64 is ignored' false "$got"
 grep -q 'termag-credentials: fireworks-menu-v1' "$SCRIPT" || fail 'the script carries the fireworks-menu-v1 marker agent/credentials.js reads' marker missing
+
+V_MODEL='example/short-context'
+V_LONG='example/long-context'
+V_ROWS=$(fwm "[{id:\"$V_MODEL\",label:\"Short\",claudeCodeId:\"claude-code/$V_MODEL\"},{id:\"$V_LONG\",label:\"Long\",claudeCodeId:\"claude-code/${V_LONG}[1m]\"}]")
+got="$(TERMAG_SESSION_KIND=interactive run launch-settings --backend vercel --model "$V_MODEL" --context 32000 --models "$V_ROWS" - 2>/dev/null \
+  | jq -c '[.model, .env.ANTHROPIC_MODEL, .env.ANTHROPIC_DEFAULT_SONNET_MODEL, .env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, .env.CLAUDE_CODE_DISABLE_1M_CONTEXT, .env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY, .availableModels, .modelPicker]')"
+[ "$got" = "[\"default\",\"\",\"claude-code/$V_MODEL\",\"32000\",\"1\",\"0\",[],{\"replaceBuiltInOptions\":true,\"options\":[{\"model\":\"claude-code/$V_MODEL\",\"label\":\"Short\"}]}]" ] \
+  || fail 'Vercel launch pins the pane to the selected short-window model' '[default only, short model, 32000, no 1m or discovery, single option]' "$got"
+got="$(TERMAG_SESSION_KIND=interactive run launch-settings --backend vercel --model "$V_LONG" --context 1000000 --models "$V_ROWS" - 2>/dev/null \
+  | jq -c '[.env.ANTHROPIC_DEFAULT_SONNET_MODEL, .env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, .env.CLAUDE_CODE_DISABLE_1M_CONTEXT, .availableModels]')"
+[ "$got" = "[\"claude-code/${V_LONG}[1m]\",\"1000000\",\"0\",[]]" ] \
+  || fail 'Vercel relaunch applies the new model and context window' '[long model, 1000000, 1m enabled, default only]' "$got"
+got="$(TERMAG_SESSION_KIND=chat run launch-settings --backend vercel --model "$V_MODEL" --context 32000 --models "$V_ROWS" - 2>/dev/null \
+  | jq -c '[.env.ANTHROPIC_MODEL, .env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, has("availableModels")]')"
+[ "$got" = "[\"claude-code/$V_MODEL\",\"32000\",false]" ] \
+  || fail 'Vercel chat keeps the explicit turn model and its limit' '[short model, 32000, no pane restriction]' "$got"
+got="$(TERMAG_SESSION_KIND=interactive run launch-settings --backend vercel --model "$V_MODEL" --models "$V_ROWS" - 2>/dev/null \
+  | jq -c '.env | has("CLAUDE_CODE_MAX_CONTEXT_TOKENS")')"
+[ "$got" = false ] || fail 'Vercel pane omits the context override when there is no limit' false "$got"
+got="$(TERMAG_SESSION_KIND=chat run launch-settings --backend vercel --model "$V_MODEL" --context unknown --models "$V_ROWS" - 2>/dev/null \
+  | jq -c '.env | has("CLAUDE_CODE_MAX_CONTEXT_TOKENS")')"
+[ "$got" = false ] || fail 'Vercel chat omits the context override when the limit is invalid' false "$got"
+# TERMAG_TOOL_SEARCH=1 (fireworks-tool-search-enabled): the betas switch is left out, so Claude Code
+# defers MCP tool schemas; anything else keeps it, as before.
+got="$(runfw launch-settings --backend fireworks --model "$KIMI" - 2>/dev/null | jq -c '.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS')"
+[ "$got" = '"1"' ] || fail 'a Fireworks launch keeps experimental betas off by default' '"1"' "$got"
+got="$(TERMAG_TOOL_SEARCH=1 runfw launch-settings --backend fireworks --model "$KIMI" --models "$FIVE" - 2>/dev/null \
+  | jq -c '[(.env | has("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")), .env.ANTHROPIC_BASE_URL, .env.CLAUDE_CODE_USE_BEDROCK, .env.ANTHROPIC_MODEL, (.modelPicker.options | length), .apiKeyHelper != null]')"
+[ "$got" = "[false,\"https://gw.example/fireworks/inference\",\"\",\"$KIMI\",5,true]" ] \
+  || fail 'TERMAG_TOOL_SEARCH=1 leaves the betas switch out and the rest of the launch as it is' '[false, gateway, "", kimi, 5, helper]' "$got"
+for v in 0 true yes ''; do
+  got="$(TERMAG_TOOL_SEARCH=$v runfw launch-settings --backend fireworks --model "$KIMI" - 2>/dev/null | jq -c '.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS')"
+  [ "$got" = '"1"' ] || fail "TERMAG_TOOL_SEARCH=$v keeps the betas switch (only 1 turns tool search on)" '"1"' "$got"
+done
+# Auto mode's server review is off on every Fireworks launch, betas on or off, and from a
+# delivered file older than the switch too; the Bedrock launch (no --backend) has none.
+for v in '' 1; do
+  got="$(TERMAG_TOOL_SEARCH=$v runfw launch-settings --backend fireworks --model "$KIMI" --fast "$DS" - 2>/dev/null | jq -c '.env.CLAUDE_CODE_AUTO_MODE_SERVER')"
+  [ "$got" = '"0"' ] || fail "a Fireworks launch (TERMAG_TOOL_SEARCH=$v) turns auto mode's server review off" '"0"' "$got"
+done
+cp "$FWC" "$WORK/fwc.keep"; jq 'del(.env.CLAUDE_CODE_AUTO_MODE_SERVER)' "$WORK/fwc.keep" > "$FWC"
+got="$(runfw launch-settings --backend fireworks --model "$KIMI" - 2>/dev/null | jq -c '.env.CLAUDE_CODE_AUTO_MODE_SERVER')"
+[ "$got" = '"0"' ] || fail "a Fireworks launch on an older delivered file still turns auto mode's server review off" '"0"' "$got"
+cp "$WORK/fwc.keep" "$FWC"
+got="$(runfw launch-settings - 2>/dev/null | jq -c '.env // {} | has("CLAUDE_CODE_AUTO_MODE_SERVER")')"
+[ "$got" = false ] || fail "a Bedrock launch leaves auto mode's server review alone" false "$got"
+jq -e '.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS == "1"' "$H/.config/termag/claude-fireworks.json" >/dev/null \
+  || fail 'a tool-search launch leaves the delivered settings file as it is' 'switch still in the file' "$(jq -c .env "$H/.config/termag/claude-fireworks.json")"
 runfw launch-settings --backend fireworks - >/dev/null 2>&1 && fail 'launch-settings on fireworks needs a model' non-zero 0
 runfw launch-settings --backend fireworks --model gpt-5 - >/dev/null 2>&1 && fail 'launch-settings refuses a model that is not a Fireworks id' non-zero 0
 # With termag's telemetry on, the launch's resource attributes ride in the same JSON.
@@ -1640,11 +1732,122 @@ rm -f "$STUB/rm"
 cmp -s "$BRC" "$WORK/brc.own" || fail 'the rc is as it was' same changed
 chmod -R u+w "$OUR" 2>/dev/null; rm -rf "$H/.cache"
 
+# ── cli-go: the opt-in to the prebuilt Go CLI ───────────────────────────────
+# The installer is a stub that records it ran, with what, and whether it had the agent's stdio.
+CG_STATE="$H/.config/termag"; CG_MARK="$CG_STATE/cli-go.enabled"; CG_INST="$WORK/cli-go-install"
+CG_RAN="$WORK/cli-go-ran"; CG_DIR="$H/.local/share/termag/cli-go"
+cat > "$CG_INST" <<STUBEOF
+#!/usr/bin/env bash
+[ -t 1 ] && tty=yes || tty=no
+echo "args=\$* marker=\$([ -e "$CG_MARK" ] && echo yes || echo no)" >> "$CG_RAN"
+sleep 3 # a slow install must not hold the RPC
+echo 'cli-go: installed termag 0.1.9+abc (arm64)'
+STUBEOF
+chmod 755 "$CG_INST"
+runcg() { TERMAG_CLI_GO_INSTALLER="$CG_INST" run "$@"; }
+rm -f "$CG_RAN"
+start=$(date +%s)
+out="$(printf '{"seq":5}' | runcg apply cli-go 2>&1)"; got=$?
+[ "$got" = 0 ] || fail 'apply cli-go exits 0' 0 "$got: $out"
+[ $(( $(date +%s) - start )) -lt 3 ] || fail 'apply cli-go answers before the install finishes (detached, no stdio held)' '< 3 s' "$(( $(date +%s) - start )) s"
+[ -e "$CG_MARK" ] || fail 'apply cli-go writes the opt-in marker' "$CG_MARK" absent
+if command -v flock >/dev/null 2>&1; then
+  flock -n "$CG_STATE/cli-go.lock" true || fail 'the detached install does not hold the cli-go step lock' 'lock free' held
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$CG_RAN" ] && break; sleep 0.3; done
+[ "$(cat "$CG_RAN" 2>/dev/null)" = 'args=--retry marker=yes' ] || fail 'apply starts the installer with --retry, after the marker' 'args=--retry marker=yes' "$(cat "$CG_RAN" 2>/dev/null)"
+sleep 3.2
+grep -qF 'cli-go: installed termag 0.1.9+abc' "$CG_STATE/cli-go.log" || fail "the installer's output goes to cli-go.log" 'cli-go: installed ...' "$(cat "$CG_STATE/cli-go.log" 2>&1)"
+out="$(runcg status 2>/dev/null | grep '^cli-go:')"
+case "$out" in 'cli-go: on, waiting for a verified binary, so termag runs Node: cli-go: installed'*) : ;; *) fail 'status: on, no binary yet' 'cli-go: on, waiting ...' "$out" ;; esac
+mkdir -p "$CG_DIR"; printf '#!/bin/sh\n' > "$CG_DIR/termag"; chmod 755 "$CG_DIR/termag"
+echo "abc 0.1.9+abc 0123456789abcdef0123456789abcdef01234567" > "$CG_DIR/verified"
+out="$(runcg status 2>/dev/null | grep '^cli-go:')"
+case "$out" in 'cli-go: on, termag runs the Go build 0.1.9+abc (01234567)'*) : ;; *) fail 'status: on, with the version' 'cli-go: on, termag runs the Go build 0.1.9+abc (01234567) ...' "$out" ;; esac
+# A main build of another commit (--ancestor-ok, "latest when behind main"): status says whether it
+# is older or newer than the checkout's key.
+CG_CO="$WORK/cg-checkout"; mkdir -p "$CG_CO/cli" "$CG_CO/cli-go"
+cp "$(dirname "$SCRIPT")/../cli-go/version.sh" "$CG_CO/cli-go/version.sh"
+cgo() { git -C "$CG_CO" -c user.name=t -c user.email=t@example.com "$@"; }
+echo 1 > "$CG_CO/cli/f"; cgo init -q; cgo add -A; cgo commit -qm one; cg_old=$(cgo rev-parse HEAD)
+echo 2 > "$CG_CO/cli/f"; cgo commit -qam two; cg_mid=$(cgo rev-parse HEAD)
+echo 3 > "$CG_CO/cli/f"; cgo commit -qam three; cg_new=$(cgo rev-parse HEAD); cgo reset -q --hard "$cg_mid"
+s_old=$(printf %s "$cg_old" | cut -c1-8); s_mid=$(printf %s "$cg_mid" | cut -c1-8); s_new=$(printf %s "$cg_new" | cut -c1-8)
+echo "abc 0.1.1+old $cg_old" > "$CG_DIR/verified"
+out="$(TERMAG_CHECKOUT="$CG_CO" runcg status 2>/dev/null | grep '^cli-go:')"
+case "$out" in "cli-go: on, termag runs the Go build 0.1.1+old, built from $s_old, an older commit than the checkout's $s_mid (CI has no build of it)"*) : ;;
+  *) fail 'status: an older main build says so' "cli-go: on, ... built from $s_old, an older commit than the checkout's $s_mid ..." "$out" ;; esac
+echo "abc 0.1.3+new $cg_new" > "$CG_DIR/verified"
+out="$(TERMAG_CHECKOUT="$CG_CO" runcg status 2>/dev/null | grep '^cli-go:')"
+case "$out" in "cli-go: on, termag runs the Go build 0.1.3+new, built from $s_new, main's newer build, newer than the checkout's $s_mid (CI has no build of it)"*) : ;;
+  *) fail 'status: a newer main build says so' "cli-go: on, ... built from $s_new, main's newer build, newer than the checkout's $s_mid ..." "$out" ;; esac
+echo "abc 0.1.9+abc 0123456789abcdef0123456789abcdef01234567" > "$CG_DIR/verified"
+# An older step lands after a newer one: refused.
+printf '{"seq":4,"reason":"stale"}' | runcg remove cli-go 2>/dev/null
+[ -e "$CG_MARK" ] || fail 'a remove older than the last apply is refused' 'marker kept' removed
+printf '{"seq":6,"reason":"box-cli-go-enabled is off for this box"}' | runcg remove cli-go 2>/dev/null || fail 'remove cli-go exits 0' 0 "$?"
+[ -e "$CG_MARK" ] && fail 'remove cli-go deletes the marker' absent present
+[ -x "$CG_DIR/termag" ] || fail 'remove cli-go leaves the binary (the launcher ignores it)' present absent
+out="$(runcg status 2>/dev/null | grep '^cli-go:')"
+[ "$out" = 'cli-go: off: box-cli-go-enabled is off for this box' ] || fail 'status: off, with the reason' 'cli-go: off: box-cli-go-enabled is off for this box' "$out"
+# fallback: true (an orchestrator offering it to an agent with cli-go-fallback-v1): the install takes
+# --ancestor-ok, and cli-go.fallback stays for termag-reconcile; an apply without it takes both away.
+rm -f "$CG_RAN"
+printf '{"seq":20,"fallback":true}' | runcg apply cli-go 2>/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$CG_RAN" ] && break; sleep 0.3; done
+grep -q -- 'args=--retry --ancestor-ok ' "$CG_RAN" || fail 'apply with fallback: true starts the install with --ancestor-ok' 'args=--retry --ancestor-ok' "$(cat "$CG_RAN" 2>&1)"
+[ -e "$CG_STATE/cli-go.fallback" ] || fail 'apply with fallback: true records it for termag-reconcile' "$CG_STATE/cli-go.fallback" absent
+sleep 3; rm -f "$CG_RAN"
+printf '{"seq":21}' | runcg apply cli-go 2>/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$CG_RAN" ] && break; sleep 0.3; done
+grep -q -- 'args=--retry marker' "$CG_RAN" || fail 'apply without fallback starts the exact-only install' 'args=--retry marker=...' "$(cat "$CG_RAN" 2>&1)"
+[ -e "$CG_STATE/cli-go.fallback" ] && fail 'apply without fallback takes cli-go.fallback away' absent present
+printf '{"seq":22,"fallback":true}' | runcg apply cli-go 2>/dev/null; sleep 3.5
+printf '{"seq":23,"reason":"off"}' | runcg remove cli-go 2>/dev/null
+[ -e "$CG_STATE/cli-go.fallback" ] && fail 'remove takes cli-go.fallback away' absent present
+# Back to the state the tests below start from: opted out at seq 6.
+printf '6\n' > "$CG_STATE/cli-go.seq"; rm -f "$CG_MARK" "$CG_RAN"
+# remove on a box that never opted in: nothing to do, no error.
+printf '{"reason":"off"}' | runcg remove cli-go 2>/dev/null || fail 'remove with no marker exits 0' 0 "$?"
+# skip sticks across applies until unskip.
+rm -f "$CG_RAN"
+runcg skip cli-go </dev/null 2>/dev/null
+printf '{"seq":7}' | runcg apply cli-go 2>/dev/null
+[ -e "$CG_MARK" ] && fail 'a skipped box ignores apply cli-go' 'no marker' present
+sleep 0.5; [ -e "$CG_RAN" ] && fail 'a skipped box starts no install' '(not run)' "$(cat "$CG_RAN")"
+out="$(runcg status 2>/dev/null | grep '^cli-go:')"
+case "$out" in 'cli-go: skipped on this box'*) : ;; *) fail 'status: skipped' 'cli-go: skipped on this box ...' "$out" ;; esac
+runcg unskip cli-go </dev/null 2>/dev/null
+printf '{"seq":8}' | runcg apply cli-go 2>/dev/null
+[ -e "$CG_MARK" ] || fail 'after unskip, apply opts in again' marker absent
+# The seq check and the marker change are one step under a lock (Devin, #1905): a step waits
+# for one in flight, and gives up, changing nothing, past its wait.
+if command -v flock >/dev/null 2>&1; then
+  flock "$CG_STATE/cli-go.lock" sleep 2 & holder=$!
+  sleep 0.3; start=$(date +%s)
+  printf '{"seq":9,"reason":"off"}' | runcg remove cli-go >/dev/null 2>&1
+  [ $(( $(date +%s) - start )) -ge 1 ] || fail 'a cli-go step waits for one holding the lock' '>= 1 s' "$(( $(date +%s) - start )) s"
+  [ -e "$CG_MARK" ] && fail 'and then runs' 'marker removed' present
+  wait "$holder"
+  flock "$CG_STATE/cli-go.lock" sleep 3 & holder=$!
+  sleep 0.3
+  printf '{"seq":10}' | TERMAG_CLI_GO_STEP_LOCK_WAIT=1 runcg apply cli-go >/dev/null 2>&1; got=$?
+  [ "$got" = 1 ] || fail 'a cli-go step past its lock wait fails' 1 "$got"
+  [ -e "$CG_MARK" ] && fail 'and changes nothing' 'no marker' present
+  [ "$(cat "$CG_STATE/cli-go.seq")" = 9 ] || fail 'not even the seq' 9 "$(cat "$CG_STATE/cli-go.seq")"
+  wait "$holder"
+  printf '{"seq":11}' | runcg apply cli-go >/dev/null 2>&1
+fi
+printf '{"seq":"8; rm -rf /"}' | runcg apply cli-go >/dev/null 2>&1; got=$?
+[ "$got" = 1 ] || fail 'a seq that is not a number is refused' 1 "$got"
+sleep 3.5 # let the stub installers finish before the temp dir goes
+rm -f "$CG_MARK"; rm -rf "$CG_DIR" "$CG_STATE"/cli-go.*
+
 run apply codex </dev/null >/dev/null 2>&1; got=$?
 [ "$got" = 2 ] || fail 'unknown providers exit 2' 2 "$got"
 
 if [ "$failures" -eq 0 ]; then
-  echo 'PASS: termag-credentials claude-gateway apply/skip/remove + github broker apply/remove + telemetry apply/remove/launch + agent-telemetry apply/remove/cursor hooks + mcp apply/remove/plugin dirs + mcp for the other agents + fireworks apply/skip/remove/status/launch-settings/pi-model + bazel-cache apply/remove/seq/lock/flush/skip/status/netrc + legacy cleanup'
+  echo 'PASS: termag-credentials claude-gateway apply/skip/remove + github broker apply/remove + telemetry apply/remove/launch + agent-telemetry apply/remove/cursor hooks + mcp apply/remove/plugin dirs + mcp for the other agents + fireworks apply/skip/remove/status/launch-settings/pi-model + bazel-cache apply/remove/seq/lock/flush/skip/status/netrc + cli-go apply/remove/seq/lock/skip/status + legacy cleanup'
   exit 0
 fi
 echo "$failures failure(s)"

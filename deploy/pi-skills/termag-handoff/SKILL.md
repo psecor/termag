@@ -5,6 +5,11 @@ description: Write a handoff for the next agent and hand this termag session off
 
 # Handing off a termag session
 
+Never start or propose a handoff on your own, or because your context is large.
+Run this skill only when termag types `[termag] Hand off requested…`, or the
+user explicitly asks to hand off, start fresh with a handoff, or restart the
+agent (new MCP servers, tools, settings or another provider).
+
 A handoff replaces this conversation for the next agent in this pane. termag
 clears or restarts the pane and gives the next agent your handoff as its first
 prompt. Write it for someone who
@@ -24,7 +29,7 @@ termag types `[termag] Hand off requested: … handoffId <id>`. Then:
 If the tool says the text looks like a secret, rewrite it without the value
 (name where the secret lives instead) and call it again.
 
-## When you or the user start it
+## When the user asks for it
 
 The metaterm `handoff` tool is off for pi unless the session was started with `METATERM_HANDOFF=on`. When it is on, call it with:
 
@@ -34,8 +39,8 @@ The metaterm `handoff` tool is off for pi unless the session was started with `M
 - `body`: the handoff, written first, so termag does not have to ask for it.
 - `note` (optional): one line for the next agent.
 
-pi runs tool calls without approval prompts, so confirm with the user before
-calling it yourself. After it returns, end your turn and do nothing
+pi runs tool calls without approval prompts, so call it only when the user
+asked. After it returns, end your turn and do nothing
 else.
 
 ## The format
@@ -64,7 +69,8 @@ Traps found: commands that mislead, flaky tests, environment quirks.
 Numbered, the first one concrete enough to start on immediately.
 
 ## Refs
-Files, docs, PRs, Jira keys, commands worth rerunning.
+Files, docs, PRs, Jira keys, commands worth rerunning. PRs as full
+GitHub URLs, never a bare #123.
 ```
 
 Write the facts the next agent cannot cheaply recover: decisions and their

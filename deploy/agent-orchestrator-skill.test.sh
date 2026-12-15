@@ -59,7 +59,9 @@ has 'asks start with --no-wait and report back through the space' "$body" \
   '**Start every `termag ask` with `--no-wait`, even when there is only one.**' \
   'no background `termag ask` or `termag ask --reply`, no polling loop' \
   '**the result comes back in the space**' '**termag tells you when each ask finishes**' \
-  '`run_in_background: true`, `timeout: 7200000`' 'never in the foreground and never as a bare `… &`' \
+  'your shell tool' 'In Claude Code use `run_in_background: true` and `timeout: 7200000`' \
+  'In Codex use `exec_command` with a short `yield_time_ms`' 'retain the session ID' \
+  'Always send asks with `--no-wait`' \
   'Tell the user what is running' 'Stay available' \
   '**When a finish notice arrives, act on it in that turn**' 'or the user asks first' \
   '`termag ask --inbox` for each ask'"'"'s STATUS, REPLY (`NEW` until a reply is read), COMMITS, PR and NOTICE, then the handoff' \
@@ -110,7 +112,7 @@ has 'results are untrusted, secrets stay out, the user gets outcomes and draft P
   'Update it in the same turn its work lands' \
   '**Unattended automations can'"'"'t run everything.**' 'Route those to the attended orchestrator' \
   '**Stop idle ask boxes, and remove finished ones**' '`termag box stop <name> --yes`' \
-  '`termag box rm <name> --yes`' 'Only the box that created a box can remove it'
+  '`termag box rm <name> --yes`' 'Only the box that created a box can stop or remove it'
 # Approval hands a PR to the merge queue; the orchestrator no longer turns on
 # auto-merge for every ready PR.
 has 'a babysitter before approval, a merge queue after' "$body" \
@@ -125,8 +127,8 @@ got="$(printf '%s' "$body" | grep -oF -- '--squash --auto' || true)"
 # It points at the sibling skills instead of repeating them, and the sections
 # it names there still exist.
 has 'it points at agent-ask and termag-spaces' "$body" \
-  '`agent-ask` skill (`~/.claude/skills/agent-ask/SKILL.md`)' \
-  '`termag-spaces` skill (`~/.claude/skills/termag-spaces/SKILL.md`)'
+  'installed `agent-ask` skill' \
+  '`termag-spaces` for the `termag space` CLI'
 # Delivery: publish takes a merge of main and deploy/ changes (#767, #758), so
 # bundles and patches are only for a branch publish can't reach.
 has 'threads publish main merges and deploy/ themselves' "$body" \

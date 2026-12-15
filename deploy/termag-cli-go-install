@@ -1,0 +1,740 @@
+#!/usr/bin/env bash
+# termag-cli-go-install -- put the prebuilt Go termag (cli-go/) behind the box's launcher, on a box
+# that opted in. The design and its review: artifacts/cli-go-switch-over/spec.md in the termag
+# space. Run as the box user, from the checkout: termag-reconcile runs it on every boot and box
+# update, and `termag-credentials apply cli-go` starts it (--retry) once the opt-in arrives.
+#
+# What it lays down, in ~/.local/share/termag/cli-go:
+#
+#   termag     the binary for this checkout and architecture, replaced atomically
+#   verified   "<sha256> <version> <key>", written after the binary
+#
+# The launcher (cli/install.sh --cli-go) execs that binary only while the opt-in marker
+# (~/.config/termag/cli-go.enabled) exists and the binary is no newer than verified; in every
+# other case it runs Node. So nothing here can leave `termag` broken: a failed install keeps what
+# was there, and a checkout that has moved to a key with no binary (a new commit CI hasn't built
+# yet, a branch, local edits, a shallow clone) gets verified removed, so Node runs it. With
+# --ancestor-ok (a laptop; a box whose orchestrator offered it), "latest when behind main": a key on
+# main's history takes main's newest build instead, even one newer than the checkout; a key on a
+# branch, ahead of main or unpushed takes none, and Node runs its own tree.
+#
+# Where the binary comes from: the GitHub Actions artifact termag-cli-go-<key> that
+# .github/workflows/cli-go-ci.yml (job box-dist) uploads from each push to main, <key> being
+# `cli-go/version.sh --key` of this checkout (the latest commit touching cli/ or cli-go/). It is
+# fetched with the box user's gh login, through the GitHub broker. Only an artifact from a run of
+# cli-go-ci.yml for a push to main of the key's own commit, whose conclusion isn't a failure, is
+# taken; the binary must
+# match the artifact's SHA256SUMS, be built for this box's architecture (its ELF e_machine against
+# `uname -m`, read before it is ever run: box images register qemu-user binfmt, so a wrong-arch
+# binary would run, emulated and slower than Node), and print `termag <version>` for this checkout
+# before it is moved into place, which also refuses a corrupt binary.
+#
+# Usage:
+#   termag-cli-go-install            install, repair, or fall back to Node, as the checkout needs
+#   termag-cli-go-install --check    offline: exit 1 only for local state an install fixes without
+#                                    the network (a verified stamp for another key, a binary
+#                                    that no longer matches it, or one built for another
+#                                    architecture). A missing binary is not drift.
+#   termag-cli-go-install --retry    as the default, retrying a failed fetch or a missing artifact
+#                                    with backoff, six tries over about 15 minutes; exits at
+#                                    once if another --retry is still running
+#   termag-cli-go-install --from F   install the binary F instead of fetching (tests, demos);
+#                                    the same checks apply
+#   termag-cli-go-install --from-zip Z
+#                                    install from the artifact zip Z, already downloaded (a
+#                                    laptop: cli/src/cliGoLaptop.ts fetches it through the
+#                                    orchestrator); SHA256SUMS, VERSION and --version as a fetch
+#   termag-cli-go-install --offline  as the default, but never fetch: what is current stays, and a
+#                                    stamp that no longer fits goes, so Node runs (a laptop that
+#                                    can't reach the orchestrator)
+#   --ancestor-ok                    "latest when behind main": when no build of the key's own is
+#                                    there, a build of another commit on main's history fits too,
+#                                    older or newer than the key, as long as the checkout's key is on
+#                                    main's history as well (merely behind main). A key on a branch,
+#                                    ahead of main or unpushed takes only its own build: Node runs
+#                                    the person's own tree, never shadowed by main's. Both are checked
+#                                    in git, against main as fetched from the checkout's remote for
+#                                    $REPO. The stamp of such a build stays current (--check names
+#                                    it), --from-zip takes one with --key (a laptop), and a fetch
+#                                    takes main's newest build (a box whose orchestrator offered it:
+#                                    ~/.config/termag/cli-go.fallback), keeping it until the key's own
+#                                    arrives. Without it, a box keeps only the key's own build.
+#   --key K                          with --from-zip and --ancestor-ok: the zip is the build of K, a
+#                                    commit on main's history (the orchestrator's fallback); its
+#                                    VERSION must be version.sh's at K, checked from git here
+#   --quiet                          print only what changed, and problems
+#
+# Exit: 0 current, installed, or nothing to install (opted out, Node runs); 1 --check drift;
+# 2 usage; 3 a failed install (fetch, digest, version), the previous state kept.
+#
+# On macOS the binary is termag-darwin-<arch> (the laptop artifact termag-cli-go-darwin-<key>), its
+# arch the machine's, not the shell's (a Node under Rosetta still gets arm64), and a candidate that
+# carries com.apple.quarantine is refused rather than stripped: this never bypasses Gatekeeper.
+#
+# Env (tests): TERMAG_CHECKOUT (default ~/src/termag), TERMAG_CLI_GO_GH_HOST_FILE (default
+# /etc/profile.d/termag-github.sh), TERMAG_CLI_GO_REPO (default example-org/termag),
+# TERMAG_CLI_GO_LOCK_WAIT (seconds, default 60), TERMAG_CLI_GO_RETRY_DELAYS (seconds between
+# --retry's tries, default "30 60 120 240 480"), TERMAG_CLI_GO_UNAME_M (instead of `uname -m`),
+# TERMAG_CLI_GO_UNAME_S (instead of `uname -s`), TERMAG_CLI_GO_TEST_SCRIPTS=1 (take a `#!` script,
+# which has no ELF header, as the binary), TERMAG_CLI_GO_NO_FLOCK=1 (lock as on a Mac, without flock),
+# TERMAG_CLI_GO_TEST_LOCK_PAUSE (seconds to wait between taking that lock and recording it).
+
+set -u
+
+CHECKOUT=${TERMAG_CHECKOUT:-$HOME/src/termag}
+DIR=$HOME/.local/share/termag/cli-go
+MARKER=$HOME/.config/termag/cli-go.enabled
+# termag-credentials records here that the orchestrator offered the fallback (--ancestor-ok).
+FALLBACK_MARKER=$HOME/.config/termag/cli-go.fallback
+GH_HOST_FILE=${TERMAG_CLI_GO_GH_HOST_FILE:-/etc/profile.d/termag-github.sh}
+REPO=${TERMAG_CLI_GO_REPO:-example-org/termag}
+WORKFLOW=.github/workflows/cli-go-ci.yml
+
+mode=install
+from=
+from_zip=
+offline=0
+quiet=0
+retry=0
+ancestor_ok=0
+src_key=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) mode=check ;;
+    --retry) retry=1 ;;
+    --from) [ $# -ge 2 ] || { echo "termag-cli-go-install: --from needs a file" >&2; exit 2; }; from=$2; shift ;;
+    --from-zip) [ $# -ge 2 ] || { echo "termag-cli-go-install: --from-zip needs a file" >&2; exit 2; }; from_zip=$2; shift ;;
+    --offline) offline=1 ;;
+    --ancestor-ok) ancestor_ok=1 ;;
+    --key) [ $# -ge 2 ] || { echo "termag-cli-go-install: --key needs a commit" >&2; exit 2; }; src_key=$2; shift ;;
+    --quiet) quiet=1 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    *) echo "termag-cli-go-install: unknown argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ -n "$src_key" ]; then
+  [ -n "$from_zip" ] && [ "$ancestor_ok" = 1 ] || { echo "termag-cli-go-install: --key goes with --from-zip and --ancestor-ok" >&2; exit 2; }
+  case "$src_key" in *[!0-9a-f]*) echo "termag-cli-go-install: --key must be 40 hex digits" >&2; exit 2 ;; esac
+  [ "${#src_key}" = 40 ] || { echo "termag-cli-go-install: --key must be 40 hex digits" >&2; exit 2; }
+fi
+
+say() { [ "$quiet" = 1 ] || printf 'cli-go: %s\n' "$*"; }   # what Node runs, and why
+report() { printf 'cli-go: %s\n' "$*"; }                       # a change
+warn() { printf 'termag-cli-go-install: %s\n' "$*" >&2; }
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
+
+# Opted out: nothing to do, nothing fetched, and the launcher ignores the binary anyway.
+[ -f "$MARKER" ] || exit 0
+
+uname_s=${TERMAG_CLI_GO_UNAME_S:-$(uname -s)}
+case "$uname_s" in
+  Linux) os=linux ;;
+  Darwin) os=darwin ;;
+  *) os='' ;; # no Go build: as for an unknown arch, below
+esac
+machine=${TERMAG_CLI_GO_UNAME_M:-$(uname -m)}
+# A shell under Rosetta says x86_64 on Apple silicon; the native binary is the one to run.
+if [ "$os" = darwin ] && [ -z "${TERMAG_CLI_GO_UNAME_M:-}" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then machine=arm64; fi
+uname_m=$machine
+case "$uname_m" in
+  aarch64|arm64) arch=arm64 ;;
+  x86_64|amd64) arch=amd64 ;;
+  *) arch='' ;; # no Go build: an install runs Node, and --check calls any binary drift
+esac
+[ -n "$os" ] || arch=''
+
+# The architecture a binary is built for, from its header, read and never run: an ELF's e_machine
+# (byte 18), or a 64-bit Mach-O's cputype (byte 4), for when this runs on a Mac (Rosetta runs a
+# wrong-arch binary there as qemu does here). arm64 or amd64, else what the file is instead.
+binary_arch() {
+  local b m
+  b=$(od -An -v -tu1 -N20 -- "$1" 2>/dev/null) || b=''
+  set -- $b
+  if [ $# -ge 2 ] && [ "$1 $2" = "35 33" ]; then printf 'a script'; return; fi
+  if [ $# -ge 8 ] && [ "$1 $2 $3 $4" = "207 250 237 254" ]; then
+    case $(( $5 + 256 * $6 + 65536 * $7 + 16777216 * $8 )) in
+      16777228) printf arm64 ;;
+      16777223) printf amd64 ;;
+      *) printf 'Mach-O cputype %s' "$(( $5 + 256 * $6 + 65536 * $7 + 16777216 * $8 ))" ;;
+    esac
+    return
+  fi
+  if [ $# -lt 20 ] || [ "$1 $2 $3 $4" != "127 69 76 70" ]; then printf 'not a 64-bit ELF or Mach-O binary'; return; fi
+  if [ "$5" != 2 ] || [ "$6" != 1 ]; then printf 'not a 64-bit little-endian ELF'; return; fi
+  m=$(( ${19} + 256 * ${20} ))
+  case $m in
+    183) printf arm64 ;;
+    62) printf amd64 ;;
+    *) printf 'ELF machine %s' "$m" ;;
+  esac
+}
+
+# Is the file built for this box? 0 yes; 1 no, with what it is in $bin_arch.
+bin_arch=''
+for_this_box() {
+  bin_arch=$(binary_arch "$1")
+  [ -n "$arch" ] && [ "$bin_arch" = "$arch" ] && return 0
+  [ "${TERMAG_CLI_GO_TEST_SCRIPTS:-}" = 1 ] && [ "$bin_arch" = 'a script' ] && return 0
+  return 1
+}
+
+# want and key for the checkout as it is now; empty want means no binary fits it (why in $why).
+want='' key='' why=''
+read_checkout() {
+  want='' key='' why=''
+  if [ ! -f "$CHECKOUT/cli-go/version.sh" ]; then why="$CHECKOUT has no cli-go/"; return; fi
+  local v k
+  v=$(sh "$CHECKOUT/cli-go/version.sh" 2>/dev/null)
+  k=$(sh "$CHECKOUT/cli-go/version.sh" --key 2>/dev/null)
+  case "$v" in
+    ''|*+unknown) why="$CHECKOUT has no history for cli/ and cli-go/ (a shallow clone?)"; return ;;
+    *.dirty) why="$CHECKOUT has uncommitted changes under cli/ or cli-go/, which only Node runs"; return ;;
+  esac
+  case "$k" in
+    *[!0-9a-f]*|'') why="version.sh --key printed '$k'"; return ;;
+  esac
+  [ "${#k}" = 40 ] || { why="version.sh --key printed '$k'"; return; }
+  want=$v key=$k
+}
+
+# git in the checkout, as version.sh runs it: a caller's git variables would point it elsewhere.
+cgit() { ( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY; git -C "$CHECKOUT" "$@" ) 2>/dev/null; }
+
+# The checkout's remote for $REPO: the first whose URL ends in /$REPO or :$REPO (.git or not). A
+# fork's clone, or one with no such remote, has no main to check against, and takes only its own build.
+main_remote() {
+  local r u
+  for r in $(cgit remote); do
+    u=$(cgit remote get-url "$r") || continue
+    u=${u%/}; u=${u%.git}
+    case "$u" in */"$REPO"|*:"$REPO") printf '%s' "$r"; return 0 ;; esac
+  done
+  return 1
+}
+
+# main_tip [fetch]: $main, main's tip as this checkout knows it (refs/remotes/<remote>/main), or
+# empty with why in $why_main. With fetch, main is fetched first, once a run, non-interactively and
+# bounded: a newer build's commit is then in git to be checked. A fetch that fails leaves the ref as
+# it was: ancestry once in git stays true (main is never rewritten), so what it holds still counts.
+main='' why_main='' main_fetched=0 main_read=0
+main_tip() {
+  local r
+  if [ "${1:-}" = fetch ] && [ "$main_fetched" = 0 ]; then main_fetched=1 main_read=0
+  elif [ "$main_read" = 1 ]; then [ -n "$main" ]; return; fi
+  main='' why_main='' main_read=1
+  r=$(main_remote) || { why_main="this checkout has no remote for $REPO, so main's history can't be checked"; return 1; }
+  if [ "${1:-}" = fetch ]; then
+    # Bounded here, not by timeout(1), which macOS lacks: a laptop's helper gives this installer
+    # about 20 s of its 60 (Bugbot, #2162), so a laptop's fetch gets 10 s, a box's 60.
+    local secs=${TERMAG_CLI_GO_FETCH_TIMEOUT:-}
+    [ -n "$secs" ] || { if [ -n "$from_zip" ]; then secs=10; else secs=60; fi; }
+    # The fetch runs in a process group of its own (set -m), and the bound kills the whole group:
+    # git's ssh transport with it, which a kill of git alone would leave running (Devin, #2162).
+    ( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+      export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5}"
+      set -m
+      git -C "$CHECKOUT" fetch --quiet --no-tags "$r" "+refs/heads/main:refs/remotes/$r/main" & pid=$!
+      set +m
+      ( sleep "$secs"; kill -TERM -- "-$pid" ) & w=$!
+      rc=0; wait "$pid" || rc=$?
+      kill "$w" 2>/dev/null; kill -TERM -- "-$pid" 2>/dev/null; exit "$rc" ) </dev/null >/dev/null 2>&1 \
+      || warn "git could not fetch main from $r; checking against main as this checkout last fetched it"
+  fi
+  main=$(cgit rev-parse --verify -q "refs/remotes/$r/main^{commit}") || main=''
+  [ -n "$main" ] || { why_main="this checkout has no main from $r (refs/remotes/$r/main)"; return 1; }
+}
+
+# The version a build of K is stamped with (version.sh's, at K), when a build of K fits this
+# checkout ("latest when behind main", --ancestor-ok): the checkout's key and K are both on main's
+# history ($main, from main_tip), and K is a key (the latest commit touching cli/ or cli-go/ at K);
+# else empty, why in $why_anc. Read from git, so a zip's VERSION is checked against history, not
+# itself. Sets $anc_version rather than printing it: a $(...) caller would lose $why_anc (Bugbot, #2162).
+why_anc='' anc_version=''
+ancestor_version() {
+  local k=$1 base sha count major rest minor
+  why_anc='' anc_version=''
+  if [ -z "$main" ]; then why_anc=${why_main:-"main's history is not known here"}; return 1; fi
+  if ! cgit merge-base --is-ancestor "$key" "$main"; then
+    why_anc="this checkout's ${key:0:8} is not on main's history (a branch, ahead of main, or not pushed), so Node runs its own tree"; return 1
+  fi
+  if ! cgit merge-base --is-ancestor "$k" "$main"; then why_anc="${k:0:8} is not on main's history"; return 1; fi
+  if [ "$(cgit log -1 --format=%H "$k" -- cli cli-go)" != "$k" ]; then why_anc="${k:0:8} changes neither cli/ nor cli-go/, so no build is keyed by it"; return 1; fi
+  base=$(cgit show "$k:cli/package.json" | sed -n 's/^  "version": "\([^"]*\)".*/\1/p' | head -1)
+  sha=$(cgit log -1 --format=%h --abbrev=8 "$k" -- cli cli-go)
+  count=$(cgit rev-list --count "$k" -- cli cli-go)
+  [ -n "$base" ] && [ -n "$sha" ] && [ -n "$count" ] || { why_anc="git can't say what ${k:0:8}'s version is"; return 1; }
+  major=${base%%.*}; rest=${base#*.}; minor=${rest%%.*}
+  anc_version="$major.$minor.$count+$sha"
+}
+
+# "<n> commit(s) older|newer than this checkout's <key8>": where the build's commit $1 is against
+# the checkout's key, for messages. A newer one is main's newest build on a checkout behind main.
+below_key() {
+  local n how s
+  if cgit merge-base --is-ancestor "$1" "$key"; then how=older; n=$(cgit rev-list --count "$1..$key") || n=some
+  elif cgit merge-base --is-ancestor "$key" "$1"; then how=newer; n=$(cgit rev-list --count "$key..$1") || n=some
+  else printf "not in this checkout's history below or above %s" "${key:0:8}"; return; fi
+  s=s; [ "$n" = 1 ] && s=
+  printf "%s commit%s %s than this checkout's %s" "$n" "$s" "$how" "${key:0:8}"
+}
+
+# For a build newer than the checkout: what brings the checkout up to it (its Node, which runs what
+# the binary hands on, is then as new): a box update on a box, a pull on a laptop.
+catch_up() {
+  cgit merge-base --is-ancestor "$key" "$1" && [ "$1" != "$key" ] || return 0
+  # A laptop: --from-zip, or the marker its helper writes (Bugbot, #2167: a failed helper's
+  # --offline keep is a laptop's too). A box's marker is empty.
+  if [ -n "$from_zip" ] || grep -qx 'laptop-cli-go-enabled' "$MARKER" 2>/dev/null; then printf '; `git pull` brings this checkout up to it'
+  else printf '; a box update (termag-box-update) brings this checkout up to it'; fi
+}
+
+# The verified stamp, if any: v_sum v_version v_key.
+v_sum='' v_version='' v_key=''
+read_verified() {
+  v_sum='' v_version='' v_key=''
+  [ -f "$DIR/verified" ] || return 1
+  read -r v_sum v_version v_key < "$DIR/verified" || true
+  return 0
+}
+
+# Is the installed binary the verified one for this checkout, built for this box? When it isn't,
+# $notcur says what differs.
+notcur=''
+current() {
+  notcur=''
+  local s
+  if [ -z "$want" ]; then notcur="the checkout wants Node: $why"
+  elif ! read_verified; then notcur="no verified stamp"
+  elif { [ "$v_version" != "$want" ] || [ "$v_key" != "$key" ]; } && ! ancestor_stamp; then
+    notcur="verified for ${v_version:-?} ${v_key:0:8}; the checkout wants $want ${key:0:8}"
+    # Say what that build is: older or newer than the checkout (main builds, taken only with
+    # --ancestor-ok), or one on another line.
+    if [ "${#v_key}" = 40 ] && [ "$v_key" != "$key" ] && cgit cat-file -e "$v_key^{commit}"; then
+      notcur="$notcur; termag runs that build, from ${v_key:0:8}, $(below_key "$v_key"), until an install puts this checkout's in place"
+    fi
+  elif [ ! -x "$DIR/termag" ]; then notcur="verified, but there is no runnable binary"
+  elif [ "$DIR/termag" -nt "$DIR/verified" ]; then notcur="the binary is newer than its verified stamp"
+  elif s=$(sha256_of "$DIR/termag"); [ "$s" != "$v_sum" ]; then
+    notcur="its sha256 is ${s:0:16}, verified as ${v_sum:0:16}"
+  elif ! for_this_box "$DIR/termag"; then notcur="it is $bin_arch, not for this box's $uname_m"
+  fi
+  [ -z "$notcur" ]
+}
+
+# With --ancestor-ok: is the stamp a build of a commit on main's history, the checkout's key on it
+# too, its version that one's? Against main as this checkout knows it (no fetch here: --offline and
+# --check never touch the network); the install that placed it fetched main, so it is there.
+ancestor_stamp() {
+  [ "$ancestor_ok" = 1 ] || return 1
+  case "$v_key" in *[!0-9a-f]*|'') return 1 ;; esac
+  [ "${#v_key}" = 40 ] || return 1
+  main_tip
+  ancestor_version "$v_key" && [ "$anc_version" = "$v_version" ]
+}
+
+# A verified stamp that no longer fits: the launcher would run a binary for another checkout, or
+# one that changed since its check. Removing the stamp makes the launcher run Node.
+stale_stamp() {
+  read_verified || return 1
+  current && return 1
+  return 0
+}
+
+if [ "$mode" = check ]; then
+  read_checkout
+  if stale_stamp; then
+    printf 'DRIFT: %s (%s)\n' "$DIR/termag" "$notcur"
+    exit 1
+  fi
+  # No drift, but what runs is an older build (--ancestor-ok): say which.
+  if [ -n "$want" ] && read_verified && [ "$v_key" != "$key" ]; then
+    say "$DIR/termag is termag $v_version, main's build from ${v_key:0:8}, $(below_key "$v_key"); ${key:0:8} has no Go build here yet$(catch_up "$v_key")"
+  fi
+  exit 0
+fi
+
+mkdir -p "$DIR" || { warn "cannot create $DIR"; exit 3; }
+# One --retry loop at a time: each apply starts one, and a repeated apply would otherwise stack
+# loops whose fetches run at once. Every attempt reads the checkout afresh, so the running loop
+# serves the new apply too. The lock is held for the loop's life, on its own descriptor.
+if [ "$retry" = 1 ] && [ -z "$from" ] && [ -z "$from_zip" ] && command -v flock >/dev/null 2>&1; then
+  exec 8> "$DIR/.retry.lock"
+  if ! flock -n 8; then
+    say "an install with --retry is already running; it reads the checkout, and whether the fallback is offered, at each try"
+    exit 0
+  fi
+fi
+
+# One install at a time: termag-credentials' apply and termag-reconcile can start together at a
+# claim, around a `git pull`. The checkout is read inside the lock, and again before anything is
+# placed, so the last to finish places the binary for the checkout as it is then, never an older
+# one. With flock (a box) on $DIR/.lock; without it (a Mac has none) on the directory
+# $DIR/.lock.d, which mkdir makes atomically, holding its owner's pid, and which its owner removes
+# at exit. One older than 10 minutes was left by a killed install, and is taken over: one waiter at
+# a time (the $DIR/.lock.d.takeover mutex), which checks it is still stale before removing it, so a
+# lock another waiter has just taken is never removed (Bugbot, #1985).
+LOCKDIR="$DIR/.lock.d"
+lock_held=0
+have_flock() { [ "${TERMAG_CLI_GO_NO_FLOCK:-}" != 1 ] && command -v flock >/dev/null 2>&1; }
+older_than() { [ -n "$(find "$1" -maxdepth 0 -mmin "+$2" 2>/dev/null)" ]; } # path minutes
+lock() {
+  if have_flock; then flock -w "${TERMAG_CLI_GO_LOCK_WAIT:-60}" 9; return; fi
+  local waited=0 signalled
+  while :; do
+    # From mkdir to lock_held=1 a TERM or INT only notes itself, and exits once the lock is ours,
+    # so the EXIT trap removes it: an exit in between would strand it (Devin, #1985).
+    signalled=
+    trap 'signalled=143' TERM; trap 'signalled=130' INT
+    if mkdir "$LOCKDIR" 2>/dev/null; then
+      [ -z "${TERMAG_CLI_GO_TEST_LOCK_PAUSE:-}" ] || sleep "$TERMAG_CLI_GO_TEST_LOCK_PAUSE"
+      printf '%s\n' "$$" > "$LOCKDIR/owner"
+      lock_held=1
+      trap 'exit 143' TERM; trap 'exit 130' INT
+      [ -z "$signalled" ] || exit "$signalled"
+      return 0
+    fi
+    trap 'exit 143' TERM; trap 'exit 130' INT
+    [ -z "$signalled" ] || exit "$signalled"
+    if older_than "$LOCKDIR" 10 && mkdir "$LOCKDIR.takeover" 2>/dev/null; then
+      older_than "$LOCKDIR" 10 && rm -rf "$LOCKDIR"
+      rmdir "$LOCKDIR.takeover" 2>/dev/null
+      continue
+    fi
+    # A waiter killed during its takeover left the mutex.
+    older_than "$LOCKDIR.takeover" 1 && rmdir "$LOCKDIR.takeover" 2>/dev/null
+    [ "$waited" -ge "${TERMAG_CLI_GO_LOCK_WAIT:-60}" ] && return 1
+    sleep 1; waited=$((waited + 1))
+  done
+}
+unlock() {
+  if have_flock; then flock -u 9 2>/dev/null || true; return 0; fi
+  # Only our own: a lock taken over meanwhile is the new owner's.
+  if [ "$lock_held" = 1 ] && [ "$(cat "$LOCKDIR/owner" 2>/dev/null)" = "$$" ]; then rm -rf "$LOCKDIR"; fi
+  lock_held=0
+  return 0
+}
+exec 9> "$DIR/.lock"
+trap unlock EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+lock || { warn "another install still holds $DIR/.lock"; exit 3; }
+
+# Set once a stale stamp was removed before a fetch (see attempt): the change is still reported.
+pre_dropped=0
+drop_stamp() { # $1: why Node runs
+  if read_verified || [ "$pre_dropped" = 1 ]; then
+    pre_dropped=0
+    rm -f "$DIR/verified" && report "termag runs Node: $1"
+  else
+    say "termag runs Node: $1"
+  fi
+}
+
+[ -n "$os" ] || { drop_stamp "no Go build for $uname_s"; exit 0; }
+[ -n "$arch" ] || { drop_stamp "no Go build for $uname_m"; exit 0; }
+
+tmp=
+cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
+trap 'cleanup; unlock' EXIT
+# A TERM or INT (a caller's timeout, the laptop helper's bound) exits through the EXIT trap: bash
+# skips it for a fatal signal it doesn't trap.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+# What an install killed with SIGKILL left (no trap runs then): temp dirs older than any install
+# takes. A fresh one may be another install's, running now (a laptop has no flock).
+find "$DIR" -maxdepth 1 -name '.incoming.*' -mmin +10 -exec rm -rf {} + 2>/dev/null || true
+
+gh_host() {
+  if [ -n "${GH_HOST:-}" ]; then printf '%s' "$GH_HOST"; return 0; fi
+  local line
+  line=$(grep -m1 -E '^export GH_HOST=[A-Za-z0-9.-]+$' "$GH_HOST_FILE" 2>/dev/null) || return 0
+  printf '%s' "${line#export GH_HOST=}"
+}
+
+unzip_to() { # zip dir
+  if command -v unzip >/dev/null 2>&1; then unzip -q -o "$1" -d "$2"
+  elif command -v python3 >/dev/null 2>&1; then python3 -I -m zipfile -e "$1" "$2"
+  else warn "neither unzip nor python3 to open the artifact"; return 1; fi
+}
+
+# The artifact zip $1 (named $2, for messages) -> $tmp/candidate: this OS's and arch's binary, which
+# must match the zip's SHA256SUMS, from a zip whose VERSION is the checkout's. 0 done; 1 refused.
+from_artifact_zip() {
+  local zip=$1 name=$2 file sum
+  rm -rf "$tmp/a"; mkdir -p "$tmp/a"
+  unzip_to "$zip" "$tmp/a" 2>"$tmp/err" || { warn "$name is not a zip: $(tail -1 "$tmp/err")"; return 1; }
+  file="termag-$os-$arch"
+  [ -f "$tmp/a/$file" ] && [ -f "$tmp/a/SHA256SUMS" ] || { warn "$name has no $file or SHA256SUMS"; return 1; }
+  sum=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1; exit }' "$tmp/a/SHA256SUMS")
+  if [ -z "$sum" ] || [ "$(sha256_of "$tmp/a/$file")" != "$sum" ]; then
+    warn "$name: $file does not match its SHA256SUMS"; return 1
+  fi
+  [ -f "$tmp/a/VERSION" ] || { warn "$name has no VERSION"; return 1; }
+  if [ "$(cat "$tmp/a/VERSION")" != "$cand_want" ]; then
+    warn "$name says VERSION $(cat "$tmp/a/VERSION"), not $cand_want"; return 1
+  fi
+  mv "$tmp/a/$file" "$tmp/candidate"
+}
+
+# fetch_build SHA -> $tmp/candidate: the artifact termag-cli-go-SHA, from a run of SHA's own push to
+# main, its zip checked against cand_want (from_artifact_zip). 0 fetched; 1 failed (worth a retry);
+# 2 none listed under that name; 3 listed, but from no run a box takes.
+fetch_build() {
+  local sha=$1 host name list id run run_path listed=0
+  command -v gh >/dev/null 2>&1 || { warn "no gh CLI to fetch termag-cli-go-$sha"; return 1; }
+  command -v jq >/dev/null 2>&1 || { warn "no jq to read the artifact list"; return 1; }
+  host=$(gh_host); host=${host:-github.com}
+  name="termag-cli-go-$sha"
+  list=$(gh api --hostname "$host" "repos/$REPO/actions/artifacts?name=$name&per_page=20" 2>"$tmp/err") \
+    || { warn "listing $name failed: $(tail -1 "$tmp/err")"; return 1; }
+  # Newest first (of a rerun's several, the newest). The list has only the run's id and branch;
+  # the run says its event, workflow, conclusion and commit, so an artifact of the same name from a
+  # PR's, a branch's or a failed run is never taken. A run still finishing has no conclusion yet
+  # (its tests passed: box-dist needs them). The run must be of SHA's own commit: a later push to
+  # main that reran the workflow without touching cli/ or cli-go/ (a workflow edit) uploads under
+  # the same name, from source this checkout doesn't have. This repo squash-merges, so a push that
+  # changes cli/ or cli-go/ is the key. ($sha is 40 hex digits, checked by the callers, so it is
+  # safe inside the jq program.)
+  while IFS=$'\t' read -r id run; do
+    [ -n "$id" ] || continue
+    listed=1
+    run_path=$(gh api --hostname "$host" "repos/$REPO/actions/runs/$run" \
+      --jq "select(.event == \"push\" and .head_branch == \"main\" and .head_sha == \"$sha\" and (.conclusion == null or .conclusion == \"success\")) | .path" 2>/dev/null) || continue
+    [ "$run_path" = "$WORKFLOW" ] || continue
+    gh api --hostname "$host" "repos/$REPO/actions/artifacts/$id/zip" > "$tmp/a.zip" 2>"$tmp/err" \
+      || { warn "downloading $name failed: $(tail -1 "$tmp/err")"; return 1; }
+    from_artifact_zip "$tmp/a.zip" "$name"
+    return
+  done < <(printf '%s' "$list" | jq -r '.artifacts | map(select(.expired | not)) | sort_by(.created_at) | reverse | .[] | [.id, .workflow_run.id] | @tsv')
+  [ "$listed" = 1 ] && return 3
+  return 2
+}
+
+# fetch -> $tmp/candidate: the key's own build. 0 fetched; 1 failed (worth a retry); 2 no artifact
+# for the key (yet).
+fetch() {
+  local rc=0
+  fetch_build "$key" || rc=$?
+  [ "$rc" = 3 ] && rc=2
+  return "$rc"
+}
+
+# How far the box's fallback (--ancestor-ok, not --from-zip) looks: the same window as the laptop
+# route's (backend/src/services/cliGoLaptop.ts): 200 commits down from main's tip, 3 commits whose
+# listed artifact is tried, 12 lookups in all.
+ANCESTOR_WINDOW=200 ANCESTOR_TRIES=3 ANCESTOR_LOOKUPS=12
+
+# fetch_ancestor -> $tmp/candidate, cand_want and cand_key: "latest when behind main", for a box
+# whose key has no build of its own. A key on main's history (behind main, or its tip) takes main's
+# newest build, even one newer than the checkout: main's key commits (those that change cli/ or
+# cli-go/; only theirs are asked for), walked down from main's tip as fetched from the checkout's
+# remote ($main), the first with an acceptable build; of its runs, the newest artifact. A key on a
+# branch, ahead of main or unpushed takes none, and Node runs the box's own tree (why in $nobuild).
+# 0 fetched; 1 a listed build failed to download (and none further down fetched); 2 none (why in
+# $nobuild); 6 the newest is the stamp's own, kept ($have_anc).
+fetch_ancestor() {
+  local c lookups=0 tries=0 rc failed=0
+  nobuild=''
+  main_tip fetch
+  if [ -z "$main" ] || ! cgit merge-base --is-ancestor "$key" "$main"; then
+    local off_main="this checkout's ${key:0:8} is not on main's history (a branch, ahead of main, or not pushed)"
+    [ -z "$main" ] && off_main=$why_main
+    nobuild="no termag-cli-go-${key:0:8} from a push to main, and $off_main, so Node runs this checkout's own tree"
+    return 2
+  fi
+  while read -r c; do
+    [ "$c" != "$key" ] || continue
+    [ "$lookups" -lt "$ANCESTOR_LOOKUPS" ] && [ "$tries" -lt "$ANCESTOR_TRIES" ] || break
+    # What is there is main's newest build: keep it, no download.
+    if [ "$have_anc" = 1 ] && [ "$c" = "$v_key" ]; then return 6; fi
+    ancestor_version "$c" || continue
+    lookups=$((lookups + 1))
+    cand_want=$anc_version
+    rc=0; fetch_build "$c" || rc=$?
+    case $rc in
+      0) cand_key=$c; return 0 ;;
+      2) ;; # nothing listed under its name: costs no try
+      1) tries=$((tries + 1)) failed=1; warn "the build of ${c:0:8} did not fetch; trying the next one down" ;;
+      *) tries=$((tries + 1)) ;;
+    esac
+  done < <(window_keys)
+  cand_want=$want cand_key=$key
+  # A download that failed is a failed fetch (a broker or GitHub blip), not CI having nothing.
+  [ "$failed" = 1 ] && return 1
+  nobuild="no termag-cli-go-${key:0:8} from a push to main, nor a build in main's newest $ANCESTOR_WINDOW commits (CI still building, or more than 90 days old)"
+  return 2
+}
+
+# The window's keys, newest first: commits of the last $ANCESTOR_WINDOW down from main's tip (its
+# own included) that change cli/ or cli-go/.
+window_keys() {
+  cgit rev-list --max-count="$ANCESTOR_WINDOW" "$main" > "$tmp/window" || return 0
+  cgit rev-list "$main" -- cli cli-go | awk 'NR == FNR { w[$0] = 1; next } ($0 in w) { print; next } { exit }' "$tmp/window" -
+}
+
+# An install for this checkout failed. The stamp stays only while what is there is still this
+# checkout's verified binary, its digest included. One for another key, or for a binary changed
+# since its check (same mtime, other bytes), goes, and Node runs until a fetch works.
+# A stamp attempt already removed before its fetch (pre_dropped) is reported here all the same.
+refused() {
+  if read_verified; then current && return 0
+  elif [ "$pre_dropped" != 1 ]; then return 0; fi
+  drop_stamp "no verified binary for ${key:0:8}: $1"
+  return 0
+}
+
+# One attempt. 0 done (installed, current, or Node with a reason); 3 failed; 4 no artifact yet;
+# 5 the checkout moved during it, so nothing was placed.
+# What a current binary is, said when not --quiet (the laptop helper says it itself).
+say_current() {
+  if [ "$v_key" = "$key" ]; then say "termag $v_version ($arch) at $DIR/termag is current"
+  else say "termag $v_version ($arch) at $DIR/termag stays, built from ${v_key:0:8}, $(below_key "$v_key")$(catch_up "$v_key")"; fi
+}
+
+# What this attempt installs: the checkout's own build, or one of main's (cand_*).
+cand_want='' cand_key='' have_anc=0 nobuild=''
+attempt() {
+  read_checkout
+  main_fetched=0 main_read=0
+  if [ -z "$want" ]; then drop_stamp "$why"; return 0; fi
+  cand_want=$want cand_key=$key
+  if [ -n "$src_key" ] && [ "$src_key" != "$key" ]; then
+    # main as this checkout has it first: an older build's commit is there already, and only a
+    # build newer than what was last fetched costs a fetch.
+    { main_tip && ancestor_version "$src_key"; } || { main_tip fetch; ancestor_version "$src_key"; } || {
+      warn "--key: $why_anc"; refused "the build of ${src_key:0:8} does not fit this checkout"; return 3
+    }
+    cand_want=$anc_version cand_key=$src_key
+  fi
+  # --from always tries its file (a repair, a demo): it is checked like a fetch, and refused
+  # without touching what is there.
+  have_anc=0
+  if [ -z "$from" ] && [ -z "$from_zip" ] && current; then
+    # A main build stays current; online with --ancestor-ok, the key's own (or main's newer one)
+    # is still looked for, and the stamp kept if there is none.
+    if [ "$v_key" = "$key" ] || [ "$ancestor_ok" != 1 ] || [ "$offline" = 1 ]; then say_current; return 0; fi
+    have_anc=1
+  fi
+  # A stamp that no longer fits (another key, or a binary changed since its check) goes before the
+  # network is touched: a caller's timeout can kill this during the fetch, and must leave Node
+  # running, not the old binary. A fetch that works puts the stamp back for the new binary.
+  if stale_stamp; then rm -f "$DIR/verified" && pre_dropped=1; fi
+  if [ "$offline" = 1 ] && [ -z "$from" ] && [ -z "$from_zip" ]; then
+    [ "$pre_dropped" = 1 ] && drop_stamp "no verified binary for ${key:0:8} here, and this install does not fetch"
+    return 0
+  fi
+  tmp=$(mktemp -d "$DIR/.incoming.XXXXXX") || { warn "cannot make a temp dir in $DIR"; return 3; }
+  local rc=0
+  if [ -n "$from" ]; then
+    [ -f "$from" ] || { warn "--from: $from is not a file"; return 3; }
+    cp -- "$from" "$tmp/candidate" || { warn "cannot copy $from"; return 3; }
+  elif [ -n "$from_zip" ]; then
+    [ -f "$from_zip" ] || { warn "--from-zip: $from_zip is not a file"; return 3; }
+    from_artifact_zip "$from_zip" "$(basename -- "$from_zip")" || { refused "its artifact was refused"; return 3; }
+  else
+    fetch || rc=$?
+    # A box with --ancestor-ok (its orchestrator offered the fallback): main's newest build, when the
+    # key is on main's history.
+    if [ "$rc" = 2 ] && [ "$ancestor_ok" = 1 ]; then
+      rc=0; fetch_ancestor || rc=$?
+      if [ "$rc" = 6 ]; then say_current; return 4; fi
+      if [ "$rc" = 2 ]; then
+        if [ "$have_anc" = 1 ]; then say "termag $v_version ($arch) stays, built from ${v_key:0:8}, $(below_key "$v_key"): $nobuild"; return 4; fi
+        drop_stamp "$nobuild"
+        return 4
+      fi
+      # A newer build that failed to download leaves the current main build in place, current:
+      # it is kept (exit 0), and --retry keeps looking.
+      if [ "$rc" = 1 ] && [ "$have_anc" = 1 ]; then say "termag $v_version ($arch) stays, built from ${v_key:0:8}, $(below_key "$v_key"): a newer build did not fetch this time"; return 4; fi
+      [ "$rc" = 0 ] || { refused "the fetch of main's build for ${key:0:8} failed"; return 3; }
+    elif [ "$rc" = 2 ]; then
+      drop_stamp "no termag-cli-go-${key:0:8} from a push to main (CI still building, a branch, or more than 90 days old)"
+      return 4
+    fi
+    # The key's own build listed but didn't fetch (a broker blip): a main build already current
+    # stays, and --retry keeps looking (Bugbot, #2167).
+    if [ "$rc" != 0 ] && [ "$have_anc" = 1 ]; then say "termag $v_version ($arch) stays, built from ${v_key:0:8}, $(below_key "$v_key"): this checkout's own build did not fetch this time"; return 4; fi
+    if [ "$rc" != 0 ]; then refused "the fetch for ${key:0:8} failed"; return 3; fi
+  fi
+  chmod 755 "$tmp/candidate" # an artifact zip drops the mode
+  # unzip keeps CI's build time as the mtime: on a machine whose clock is behind it, the binary would
+  # be newer than the stamp written after it, and the launcher would never run it.
+  touch "$tmp/candidate"
+  # Nothing this installer downloads is quarantined (curl, fetch and unzip don't set it); a file that
+  # is came another way, and Gatekeeper decides about it, not this script.
+  if [ "$os" = darwin ] && command -v xattr >/dev/null 2>&1 && xattr -p com.apple.quarantine "$tmp/candidate" >/dev/null 2>&1; then
+    warn "the binary carries com.apple.quarantine (it was downloaded by a browser or another app); not installing it"
+    refused "its binary is quarantined"; return 3
+  fi
+  local got sum
+  # Before it runs: qemu-user binfmt would run a wrong-arch binary, and --version would pass.
+  for_this_box "$tmp/candidate" || { warn "the binary is $bin_arch, not for this box ($uname_m)"; refused "its binary is not for $uname_m"; return 3; }
+  got=$("$tmp/candidate" --version 2>/dev/null) || { warn "the binary does not run on this box ($uname_m)"; refused "its binary does not run here"; return 3; }
+  [ "$got" = "termag $cand_want" ] || { warn "the binary says '$got', not 'termag $cand_want'"; refused "its binary is not $cand_want"; return 3; }
+  sum=$(sha256_of "$tmp/candidate")
+  # The checkout can move while the fetch runs (a `git pull` at claim or box update, whose own
+  # install waits for this lock): place nothing for a key it no longer has, and try again for the
+  # new one, so the binary placed last is always for the checkout as it is.
+  local was_key=$key was_want=$want
+  read_checkout
+  if [ "$key" != "$was_key" ] || [ "$want" != "$was_want" ]; then
+    say "the checkout moved from ${was_key:0:8} to ${key:0:8} during the install; trying again"
+    return 5
+  fi
+  # The stamp goes first, then the binary, then the new stamp: the launcher never pairs a new
+  # binary with an old stamp, and a crash between the steps leaves Node.
+  rm -f "$DIR/verified"
+  mv -f "$tmp/candidate" "$DIR/termag" || { warn "cannot write $DIR/termag"; return 3; }
+  printf '%s %s %s\n' "$sum" "$cand_want" "$cand_key" > "$DIR/.verified.tmp" && mv -f "$DIR/.verified.tmp" "$DIR/verified" \
+    || { warn "cannot write $DIR/verified"; return 3; }
+  if [ "$cand_key" = "$key" ]; then
+    report "installed termag $cand_want ($arch) at $DIR/termag"
+  else
+    report "installed termag $cand_want ($arch) at $DIR/termag, built from ${cand_key:0:8}, $(below_key "$cand_key"), which has no Go build yet$(catch_up "$cand_key")"
+    # The key's own build may come yet (CI still building): --retry keeps looking for it.
+    [ -n "$from_zip" ] || return 4
+  fi
+  return 0
+}
+
+# An attempt the checkout moved under is run again at once, a few times (a pull is quick).
+attempt_settled() {
+  local _
+  for _ in 1 2 3; do
+    rc=0
+    attempt || rc=$?
+    [ "$rc" = 5 ] || return 0
+    cleanup; tmp=
+  done
+  rc=3
+}
+
+# What termag-credentials had recorded of the fallback when this install started: read before the
+# first attempt, so an apply that changes it during that attempt's fetch is followed too (Devin, #2167).
+ancestor_ok_arg=$ancestor_ok fallback_at_start=0
+[ -e "$FALLBACK_MARKER" ] && fallback_at_start=1
+attempt_settled
+if [ "$retry" = 1 ] && [ -z "$from" ] && [ -z "$from_zip" ] && [ "$offline" = 0 ]; then
+  # An apply that changes the fallback while this loop holds the retry lock starts no loop of its
+  # own (it exits at once, above), so this one follows termag-credentials' record of it from the
+  # next try on, once that differs from what it was when this install started.
+  for delay in ${TERMAG_CLI_GO_RETRY_DELAYS:-30 60 120 240 480}; do
+    [ "$rc" = 3 ] || [ "$rc" = 4 ] || break
+    [ -f "$MARKER" ] || exit 0 # opted out meanwhile
+    cleanup; tmp=
+    unlock
+    sleep "$delay"
+    lock || { rc=3; continue; }
+    fallback_now=0; [ -e "$FALLBACK_MARKER" ] && fallback_now=1
+    if [ "$fallback_now" != "$fallback_at_start" ]; then ancestor_ok=$fallback_now; else ancestor_ok=$ancestor_ok_arg; fi
+    attempt_settled
+  done
+fi
+[ "$rc" = 4 ] && exit 0
+exit "$rc"

@@ -46,6 +46,13 @@ features:
   bot_user:
     display_name: termag
     always_online: true
+  # Slack agent sessions (slack/agentSession.ts): Working…, Stop and streamed
+  # replies in DM threads. Slack requires it for the app_context_changed event
+  # below. No fixed suggested prompts: the backend sets the Messages tab's
+  # prompts for the active project when the tab opens
+  # (publishSuggestedPrompts, assistant.threads.setSuggestedPrompts).
+  agent_view:
+    agent_description: Starts a new termag session from Slack.
   slash_commands:
     - command: /t
       description: termag terminal / agent control
@@ -58,14 +65,14 @@ features:
       should_escape: false
   # Message shortcuts (§7).
   shortcuts:
-    - name: Link channel to a space
+    - name: Link to a project…
       type: message
       callback_id: link_to_space
-      description: Link this channel to one of your termag spaces
-    - name: Save to space
+      description: Link this channel to one of your termag projects
+    - name: Save to project files
       type: message
       callback_id: save_to_space
-      description: Save this message's files to a termag space
+      description: Save this message's files to its project's files
 
 oauth_config:
   # The MCP broker's OAuth callback (deploy notes above): <FRONTEND_URL><BASE_PATH>/api/mcp-connectors/oauth/callback.
@@ -73,6 +80,7 @@ oauth_config:
     - https://termag.example.com/termag/api/mcp-connectors/oauth/callback
   scopes:
     bot:
+      - emoji:read
       - app_mentions:read
       - chat:write
       - chat:write.public
@@ -103,17 +111,21 @@ oauth_config:
       - files:write
       # Slack agent sessions (slack/agentSession.ts).
       - assistant:write
-    # Slack's MCP server acts as the user who linked it. termag offers every
-    # scope its protected-resource metadata lists (scopes_supported, the same
-    # list as Slack's per-tool table at docs.slack.dev/ai/mcp-server) except the
-    # ones it withholds: channels:write, groups:write, mpim:write and im:write,
-    # so an agent acting as the person can't create, rename or archive channels,
-    # invite or remove people, or open conversations (WITHHELD_SCOPES in
-    # backend/src/services/mcpOAuthScopes.ts). Posting to an existing DM needs
-    # only chat:write. The bot's im:write above is separate: collaboration DMs
-    # open as the bot (backend/src/slack/collab.ts).
-    # Every other scope in that list must be here, or a sign-in that asks for it
-    # fails. The withheld ones stay out of this block.
+    # Slack's MCP server acts as the user who linked it. termag offers and asks
+    # for only the scopes that its protected-resource metadata lists
+    # (scopes_supported, the same list as Slack's per-tool table at
+    # docs.slack.dev/ai/mcp-server) and that are in the user list below
+    # (ALLOWED_SCOPES in backend/src/services/mcpOAuthScopes.ts, which a test
+    # keeps equal to it). A scope Slack adds stays off until it is added to
+    # both and the app is reinstalled: a sign-in that asks for a scope this app
+    # doesn't declare goes to Slack's admin-request page instead of consent.
+    # termag also withholds channels:write, groups:write, mpim:write and
+    # im:write, so an agent acting as the person can't create, rename or
+    # archive channels, invite or remove people, or open conversations
+    # (WITHHELD_SCOPES in backend/src/services/mcpOAuthScopes.ts). Posting to an
+    # existing DM needs only chat:write. The bot's im:write above is separate:
+    # collaboration DMs open as the bot (backend/src/slack/collab.ts). The
+    # withheld ones stay out of this block.
     user:
       # Search messages, channels, files and users.
       - search:read.public
@@ -169,6 +181,7 @@ settings:
       - channel_rename
       - group_rename
       - channel_shared
+      - channel_unshared
       # Slack agent sessions: Stop, and the DM context signal.
       - agent_session_stopped
       - app_context_changed

@@ -1,0 +1,8 @@
+[Unit]
+Description=Resources for local demo voice installation and inference
+
+[Slice]
+CPUWeight=25
+CPUQuota=400%
+MemoryHigh=8G
+MemoryMax=10G

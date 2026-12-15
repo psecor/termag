@@ -191,7 +191,25 @@ nvm alias default "$NODE_VERSION"
 # a no-op rather than a downgrade), cursor-agent and devin from their vendor
 # installers — devin's auto-login bombs out at bake, the binary is placed
 # before that, so a non-zero exit is accepted here and verified below.
-npm install -g @anthropic-ai/claude-code @openai/codex
+# Codex's npm package is a launcher; its native binary is a per-platform optional
+# dependency (@openai/codex-linux-arm64, an alias of @openai/codex@<v>-linux-arm64)
+# that OpenAI publishes minutes after `latest` moves (0.177.0: latest at 00:37 UTC
+# on 2026-12-11, its linux-arm64 binary at 00:48). npm silently skips an optional
+# dependency it cannot resolve, so a bake in that gap got a codex with no binary.
+# Install the newest release whose binary for this platform is out: the lower of
+# `latest` and the platform's dist-tag (<v>-linux-arm64, moved when it publishes).
+codex_plat=$(node -p 'process.platform + "-" + process.arch')
+codex_latest=$(npm view @openai/codex@latest version)
+codex_plat_v=$(npm view @openai/codex "dist-tags.$codex_plat" 2>/dev/null || true)
+codex_plat_v=${codex_plat_v%-"$codex_plat"}
+[[ "$codex_plat_v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || codex_plat_v=$codex_latest
+codex_v=$(printf '%s\n' "$codex_latest" "$codex_plat_v" | sort -V | head -n1)
+npm install -g @anthropic-ai/claude-code "@openai/codex@$codex_v"
+# A Codex chat's GPT models on Bedrock need Codex 0.170.0 or later: its Bedrock
+# catalog is the first with GPT-6.2. latest is at least that; a bake that got an older one fails here.
+codex_have=$(codex --version 2>/dev/null | awk '{print $NF}' || true)
+[ "$(printf '%s\n' 0.170.0 "$codex_have" | sort -V | head -n1)" = 0.170.0 ] \
+  || { echo "[packer] codex is ${codex_have:-missing}, below 0.170.0 -- failing build"; exit 1; }
 # pi: below, from the termag checkout's pinned package (deploy/termag-pi-update).
 NVM_INSTALL
 

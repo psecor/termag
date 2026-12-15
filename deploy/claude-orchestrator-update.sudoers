@@ -1,6 +1,6 @@
 # /etc/sudoers.d/93-termag-claude-orchestrator-update, installed by the
 # orchestrator bake (packer/scripts/orchestrator-setup.sh) and checked there
-# with visudo -cf (docs/claude-code-updates.md, "The orchestrator host").
+# with visudo -cf.
 #
 # /usr/bin/claude is root's npm global, so its update runs as root, in the
 # system unit claude-orchestrator-update@<run>.service. The backend, which

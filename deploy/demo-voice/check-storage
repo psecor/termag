@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Require the configured persistent device and the completed host adoption.
+set -euo pipefail
+[[ -f /run/termag/host-storage-ready ]]
+volume=$(sed -n 's/^VOLUME_ID=//p' /etc/termag/data-volume)
+[[ $volume =~ ^vol-[0-9a-f]+$ ]]
+expected=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${volume/-/}
+read -r device fsroot source < <(findmnt -n -o MAJ:MIN,FSROOT,SOURCE --mountpoint /srv/termag)
+[[ -b $expected && $expected -ef $source && $fsroot == / ]]
+[[ $device != "$(findmnt -n -o MAJ:MIN --mountpoint /)" ]]
+# ExecCondition checks the host's /home bind before ProtectHome masks it.
+if [[ ${1:-} != --mount-only ]]; then
+  read -r home_device home_root < <(findmnt -n -o MAJ:MIN,FSROOT --mountpoint /home)
+  [[ $home_device == "$device" && $home_root == /home ]]
+fi

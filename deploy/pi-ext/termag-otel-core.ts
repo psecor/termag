@@ -26,7 +26,7 @@ const REPLAY_ID = /^[A-Za-z0-9]{20,64}$/;
  * browser-started launch, the replay it came from; null for anything
  * termag-credentials would not have written.
  */
-export function parseDestination(text: string | null, replayId?: string, backend?: string): Destination | null {
+export function parseDestination(text: string | null, replayId?: string, backend?: string, kind?: string): Destination | null {
   if (!text) return null;
   let rec: unknown;
   try { rec = JSON.parse(text); } catch { return null; }
@@ -42,6 +42,7 @@ export function parseDestination(text: string | null, replayId?: string, backend
   resource['service.name'] = 'termag-pi-session';
   resource['termag.agent'] = 'pi';
   // A model backend other than the harness's default (TERMAG_PI_AGENT).
+  if (kind === 'chat') resource['termag.session.kind'] = kind;
   if (backend === 'fireworks') resource['termag.backend'] = 'fireworks';
   // The inference backend every agent resource termag launches names:
   // pi's own is its model broker.
@@ -51,6 +52,17 @@ export function parseDestination(text: string | null, replayId?: string, backend
 }
 
 export type AttrValue = string | number | boolean;
+
+interface TraceParent {
+  traceId: string;
+  parentSpanId: string;
+}
+
+export function parseTraceparent(value: string | undefined): TraceParent | undefined {
+  if (value?.length !== 55) return;
+  const parent = /^00-(?!0{32}-)([0-9a-f]{32})-(?!0{16}-)([0-9a-f]{16})-[0-9a-f][13579bdf]$/.exec(value);
+  if (parent) return { traceId: parent[1], parentSpanId: parent[2] };
+}
 
 export interface Span {
   traceId: string;
@@ -140,7 +152,7 @@ function common(s: State): Record<string, AttrValue> {
 }
 
 /** One event in, the spans it finished out. Mutates nothing it was given. */
-export function reduce(prev: State, ev: PiEventLike, now: number, newId: NewId): { state: State; spans: Span[] } {
+export function reduce(prev: State, ev: PiEventLike, now: number, newId: NewId, parent?: TraceParent): { state: State; spans: Span[] } {
   const s: State = {
     ...prev,
     interaction: prev.interaction && { ...prev.interaction, tokens: { ...prev.interaction.tokens } },
@@ -157,7 +169,7 @@ export function reduce(prev: State, ev: PiEventLike, now: number, newId: NewId):
     case 'agent_start': {
       closeAll(s, now, out, 'superseded');
       s.interaction = {
-        traceId: newId(16), spanId: newId(8), startMs: now, attributes: common(s),
+        ...(parent ?? { traceId: newId(16) }), spanId: newId(8), startMs: now, attributes: common(s),
         turns: 0, tools: 0, toolErrors: 0, tokens: {},
       };
       break;

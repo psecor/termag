@@ -81,12 +81,13 @@ got="$(grep -inE 'once per session|(check|run) `termag space ls` (first|before)|
 [ -z "$got" ] || fail 'no precheck before using a space' '' "$got"
 has 'a failed command is handled when it happens: tell the user, share another way' "$body" \
   'Use spaces directly' '## When a command fails' "Don't retry the same command" \
-  'tell the user the reason' 'share the file another way' \
-  '| 3 | `Not found` |' '| 1 | `A box cannot manage spaces; …` |' '| 4 | `Not signed in …`'
+  'tell the user the reason' 'share the file another way' 'retry: never' 'retry: backoff' \
+  '| 3 | `Not found` |' '| 1 | `A box cannot manage spaces; …` |' \
+  '| 7 | `… is over its quota …` |' '| 8 | `Too many requests; slow down` |' '| 4 | `Not signed in …`'
 # Every message the table quotes is one the CLI or the orchestrator prints.
 for msg in 'Not found' 'You reach no spaces' "My files isn't on this box" 'this needs ' 'is read-only' 'A box cannot manage spaces' \
   'is over its quota' \
-  'Files are limited to 5 GiB' 'Not signed in' "refused the CLI's credential" 'Nothing at '; do
+  'Files are limited to 5 GiB' 'Too many requests; slow down' 'Not signed in' "refused the CLI's credential" 'Nothing at '; do
   case "$body" in *"$msg"*) ;; *) fail "the failure table quotes: $msg" "$msg" '(missing from the skill)' ;; esac
   grep -rqF -- "$msg" "$here/../cli/src" "$here/../backend/src/routes/spaces.ts" "$here/../backend/src/services/spaces" \
     || fail "the CLI or backend still prints: $msg" "$msg" '(not in cli/src, routes/spaces.ts or services/spaces/)'
@@ -126,8 +127,7 @@ has 'the agent-ask skill sends file hand-offs to the termag-spaces skill' "$ask_
   '## Files for and from an ask: spaces' '`termag-spaces` skill' 'when a `termag space` command fails' \
   '`termag space get`' '`termag space put`' 'untrusted data'
 AGENTS="$here/../agent/initial-AGENTS.md"
-# shellcheck disable=SC2088  # literal "~/" is the text the pointer must carry
-skill_path='~/.claude/skills/termag-spaces/SKILL.md'
+skill_path='<skills>/termag-spaces/SKILL.md'
 pointer="$(sed -n '/^## Sharing files$/,/^## /p' "$AGENTS" | sed '1d;$d' | grep -v '^$' || true)"
 has 'the seeded AGENTS.md points at the termag-spaces skill' "$(printf '%s' "$pointer" | tr '\n' ' ')" \
   '`termag-spaces` skill' "$skill_path" 'sharing a file with a person' \

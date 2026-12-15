@@ -135,6 +135,13 @@ install_preview_launcher() {
 # from an older source already has the marker. ~/.zshrc prepends it again
 # later; a repeated PATH entry is harmless.
 ZSHENV_LOCAL_BIN='if [ -d "$HOME/.local/bin" ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac; fi'
+# An interactive zsh in a tmux pane sources termag-pane-shell (installed by
+# termag-reconcile), whose claude and pi follow the workstream's model backend
+# (deploy/termag-pane-shell). Guarded, so a box without the
+# file, a shell outside tmux, a non-interactive zsh and any other shell that
+# reads zshenv (sh, in this file's tests) read nothing more. POSIX, like the
+# lines above.
+ZSHENV_PANE_SHELL='if [ -n "${ZSH_VERSION-}" ] && [ -n "${TMUX-}" ] && [ -r "$HOME/.local/share/termag/pane-shell.zsh" ]; then case $- in *i*) . "$HOME/.local/share/termag/pane-shell.zsh" ;; esac; fi'
 install_box_marker() {
     printf 'export TERMAG_BOX=1\n' | sudo tee /etc/profile.d/termag-box.sh >/dev/null
     sudo chmod 0644 /etc/profile.d/termag-box.sh
@@ -144,6 +151,10 @@ install_box_marker() {
     fi
     if ! sudo grep -qxF "$ZSHENV_LOCAL_BIN" /etc/zsh/zshenv 2>/dev/null; then
         printf '\n# ~/.local/bin for non-interactive zsh (packer/scripts/box-lib.sh, install_box_marker)\n%s\n' "$ZSHENV_LOCAL_BIN" \
+            | sudo tee -a /etc/zsh/zshenv >/dev/null
+    fi
+    if ! sudo grep -qxF "$ZSHENV_PANE_SHELL" /etc/zsh/zshenv 2>/dev/null; then
+        printf '\n# a pane shell'"'"'s claude and pi on the workstream'"'"'s backend (deploy/termag-pane-shell; packer/scripts/box-lib.sh, install_box_marker)\n%s\n' "$ZSHENV_PANE_SHELL" \
             | sudo tee -a /etc/zsh/zshenv >/dev/null
     fi
 }

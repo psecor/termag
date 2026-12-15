@@ -39,6 +39,24 @@
 #   termag-reconcile --list    print the artifact table and exit
 #   termag-reconcile --list-steps
 #                              print the steps after the table, with their class
+#   termag-reconcile --trim-disk-cache [--wait SECONDS]
+#                              start only the disk-cache trim (reconcile_bazel_disk_trim);
+#                              termag-box-update runs it on every update. With
+#                              --wait, wait up to SECONDS for it to finish and say
+#                              in one line what happened (termag-box-update on a
+#                              nearly full disk, the agent's disk-grow), then
+#                              run termag-bazel-hygiene (its reclaim tier at 95 %)
+#                              and the non-Bazel reclaim (termag-disk-reclaim)
+#                              when the root is still TERMAG_LOW_DISK_PCT (95) %
+#                              used or more
+#   termag-reconcile --disk-hygiene [--wait SECONDS]
+#                              the periodic run (termag-disk-hygiene.timer, every
+#                              6 h): from TERMAG_HYGIENE_DISK_PCT (60) % used,
+#                              the disk-cache trim (waited, default 600 s), then
+#                              termag-bazel-hygiene (stale output bases, old
+#                              repository contents cache entries), then the
+#                              root reclaim when still at 95 %; under 60 %,
+#                              nothing (disk_hygiene, below)
 #   termag-reconcile --strip   on a box with termag setup off, remove what the bake put there of
 #                              the feature class, where it is still termag's
 #                              unedited copy (cloud-init runs this at first boot)
@@ -72,10 +90,25 @@ case "${1:-}" in
   --list)  MODE=list ;;
   --list-steps) MODE=list-steps ;;
   --strip) MODE='strip' ;;
+  --trim-disk-cache) MODE=trim ;;
+  --disk-hygiene) MODE=hygiene ;;
   '')      ;;
   -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
   *) printf 'unknown flag: %s (try --help)\n' "${1}" >&2; exit 2 ;;
 esac
+# --trim-disk-cache --wait SECONDS. Before --wait existed, this script read
+# only its first argument, so an older checkout's copy started the trim and
+# returned; callers expect that.
+TRIM_WAIT=0
+# --disk-hygiene (the timer's run) waits for the trim by default: it runs in
+# the background anyway, and its hygiene comes after the trim.
+[ "$MODE" = hygiene ] && TRIM_WAIT=600
+if { [ "$MODE" = trim ] || [ "$MODE" = hygiene ]; } && [ "${2:-}" = --wait ]; then
+  case "${3:-}" in
+    ''|*[!0-9]*) printf 'termag-reconcile: --wait takes whole seconds\n' >&2; exit 2 ;;
+  esac
+  TRIM_WAIT=$((10#$3))
+fi
 
 # Written by cloud-init on a box with termag setup off (backend services/boxSetup.ts) and
 # never by anything else; a box without it is a full one.
@@ -111,6 +144,11 @@ wanted() {
 # termag-on-warm.service is enable=noenable: the backend starts it once the
 # agent has connected. termag-on-claim.service is the same shape, started by
 # box-claim, and it carries no GitHub credential.
+#
+# termag-disk-hygiene.timer is enable=enable, core: every 6 h it starts
+# termag-disk-hygiene.service (noenable), termag-reconcile --disk-hygiene, so a
+# box's disk is looked after between starts and updates too. Core, since a
+# full disk stops a box whatever its setup (like the disk-cache trim).
 #
 # termag-box-update.service is noenable: nothing on the box starts it on its
 # own. The orchestrator starts it over the agent's box-update RPC, the owner
@@ -163,6 +201,8 @@ termag-reconcile.service:$HOME/.config/systemd/user/termag-reconcile.service:644
 termag-on-warm.service:$HOME/.config/systemd/user/termag-on-warm.service:644:unit:noenable:feature
 termag-on-claim.service:$HOME/.config/systemd/user/termag-on-claim.service:644:unit:noenable:feature
 termag-box-update.service:$HOME/.config/systemd/user/termag-box-update.service:644:unit:noenable:core
+termag-disk-hygiene.service:$HOME/.config/systemd/user/termag-disk-hygiene.service:644:unit:noenable:core
+termag-disk-hygiene.timer:$HOME/.config/systemd/user/termag-disk-hygiene.timer:644:unit:enable:core
 termag-project-clone@.service:$HOME/.config/systemd/user/termag-project-clone@.service:644:unit:noenable:core
 termag-status:$HOME/.local/bin/termag-status:755:bin:noenable:core
 termag-hooks-update:$HOME/.local/bin/termag-hooks-update:755:bin:noenable:core
@@ -184,6 +224,7 @@ termag-tool-update-lib:$HOME/.local/bin/termag-tool-update-lib:644:file:noenable
 termag-claude-update:$HOME/.local/bin/termag-claude-update:755:bin:noenable:core
 claude-code-floor:$HOME/.local/share/termag/claude-code-floor:644:file:noenable:core
 termag-bash-env:$HOME/.local/share/termag/bash-env:644:file:noenable:core
+termag-pane-shell:$HOME/.local/share/termag/pane-shell.zsh:644:file:noenable:core
 termag-claude-update-boot.service:$HOME/.config/systemd/user/termag-claude-update-boot.service:644:unit:enable:core
 termag-claude-update@.service:$HOME/.config/systemd/user/termag-claude-update@.service:644:unit:noenable:core
 termag-codex-update:$HOME/.local/bin/termag-codex-update:755:bin:noenable:core
@@ -209,10 +250,17 @@ pi-ext/termag-otel-core.ts:$HOME/.local/share/termag/pi-ext/termag-otel-core.ts:
 claude-skills/metaterm/SKILL.md:$HOME/.claude/skills/metaterm/SKILL.md:644:file:noenable:feature
 termag-subagent-run:$HOME/.local/bin/termag-subagent-run:755:bin:noenable:core
 claude-skills/agent-ask/SKILL.md:$HOME/.claude/skills/agent-ask/SKILL.md:644:file:noenable:feature
+claude-skills/decision-log/SKILL.md:$HOME/.claude/skills/decision-log/SKILL.md:644:file:noenable:feature
+pi-skills/decision-log/SKILL.md:$HOME/.pi/agent/skills/decision-log/SKILL.md:644:file:noenable:feature
+claude-skills/agent-send/SKILL.md:$HOME/.claude/skills/agent-send/SKILL.md:644:file:noenable:feature
+pi-skills/agent-send/SKILL.md:$HOME/.pi/agent/skills/agent-send/SKILL.md:644:file:noenable:feature
 claude-skills/agent-orchestrator/SKILL.md:$HOME/.claude/skills/agent-orchestrator/SKILL.md:644:file:noenable:feature
 pi-skills/metaterm/SKILL.md:$HOME/.pi/agent/skills/metaterm/SKILL.md:644:file:noenable:feature
 termag-pr-body:$HOME/.local/bin/termag-pr-body:755:bin:noenable:core
 termag-pr-create:$HOME/.local/bin/termag-pr-create:755:bin:noenable:core
+termag-compose-demo:$HOME/.local/bin/termag-compose-demo:755:bin:noenable:feature
+../scripts/demo-kit/demo-kit.mjs:$HOME/.local/share/termag/demo-kit.mjs:644:file:noenable:feature
+../scripts/demo-kit/narrated-demo.md:$HOME/.local/share/termag/narrated-demo.md:644:file:noenable:feature
 termag-commit-msg:$GIT_TEMPLATE_DIR/hooks/commit-msg:755:bin:noenable:feature
 claude-skills/termag-pr/SKILL.md:$HOME/.claude/skills/termag-pr/SKILL.md:644:file:noenable:feature
 pi-skills/termag-pr/SKILL.md:$HOME/.pi/agent/skills/termag-pr/SKILL.md:644:file:noenable:feature
@@ -227,7 +275,23 @@ claude-skills/termag-bug-report/SKILL.md:$HOME/.claude/skills/termag-bug-report/
 pi-skills/termag-bug-report/SKILL.md:$HOME/.pi/agent/skills/termag-bug-report/SKILL.md:644:file:noenable:feature
 claude-skills/termag-feedback/SKILL.md:$HOME/.claude/skills/termag-feedback/SKILL.md:644:file:noenable:feature
 pi-skills/termag-feedback/SKILL.md:$HOME/.pi/agent/skills/termag-feedback/SKILL.md:644:file:noenable:feature
+claude-skills/termag-verify/SKILL.md:$HOME/.claude/skills/termag-verify/SKILL.md:644:file:noenable:feature
+pi-skills/termag-verify/SKILL.md:$HOME/.pi/agent/skills/termag-verify/SKILL.md:644:file:noenable:feature
 TABLE
+  # Codex discovers account skills here in panes and in chat's isolated CODEX_HOME. Only ship the
+  # CLI-backed guides. MetaTerm and its handoff use a pane MCP server.
+  local skill
+  for skill in agent-ask agent-send agent-orchestrator decision-log termag-spaces termag-pr termag-overlap termag-bug-report termag-feedback \
+               termag-verify; do
+    printf 'claude-skills/%s/SKILL.md:%s/.agents/skills/%s/SKILL.md:644:file:noenable:feature\n' "$skill" "$HOME" "$skill"
+  done
+  # Cursor discovers user skills under ~/.cursor/skills/. Cursor registers the
+  # MetaTerm MCP server too, so it gets the full set including metaterm and
+  # termag-handoff.
+  for skill in metaterm agent-ask agent-send agent-orchestrator decision-log termag-pr termag-spaces termag-handoff \
+               termag-overlap termag-bug-report termag-feedback termag-verify; do
+    printf 'claude-skills/%s/SKILL.md:%s/.cursor/skills/%s/SKILL.md:644:file:noenable:feature\n' "$skill" "$HOME" "$skill"
+  done
 }
 
 # MetaTerm's user-scope registration in ~/.claude.json. No absolute path: the
@@ -250,23 +314,81 @@ METATERM_READ_TOOLS='["mcp__metaterm__list_sessions","mcp__metaterm__capture_pan
 # same reason spawn_agent is off unless the session sets METATERM_SPAWN=on.
 PI_METATERM_MCP='{"type":"stdio","command":"~/.local/bin/termag-metaterm-mcp","env":{"METATERM_SEND_KEYS_DEFAULT":"off","METATERM_SEND_KEYS_PROJECT":"off","METATERM_SPAWN_DEFAULT":"off","METATERM_HANDOFF_DEFAULT":"off"},"description":"See the other termag sessions of this user (every project on every box): list sessions, capture panes, check session status."}'
 
+# The same server in Cursor's user-scope ~/.cursor/mcp.json (no `type` field,
+# matching termag-credentials' Cursor broker entries). TERMAG_MCP marks it as
+# termag's so reconcile never overwrites a preexisting owner metaterm entry and
+# --strip removes only termag's own.
+# shellcheck disable=SC2016  # $HOME is expanded by sh when Cursor starts the server
+CURSOR_METATERM_MCP='{"command":"sh","args":["-c","exec \"$HOME/.local/bin/termag-metaterm-mcp\""],"env":{"METATERM_SEND_KEYS_DEFAULT":"off","TERMAG_MCP":"metaterm"}}'
+CURSOR_METATERM_MCP_FILTER='def ours: type == "object" and (
+    ((( .env // {} ) | type == "object") and (.env.TERMAG_MCP // "") == "metaterm")
+    or ((.args // []) | type == "array" and any(.[]; strings and test("termag-metaterm-mcp")))
+    or ((.command // "") | strings and test("termag-metaterm-mcp"))
+  );
+  if (.mcpServers.metaterm // null) == null or ((.mcpServers.metaterm) | ours)
+  then .mcpServers.metaterm = $v
+  else . end'
+
+# Playwright's own MCP server (`playwright mcp`, in the pinned /opt/playwright
+# since 1.5x), so an agent can drive a browser through tool calls before it
+# writes a script: the same Playwright and browser revisions as the demo kit,
+# so nothing is downloaded. Headless, an in-memory profile per session (two
+# sessions never share a cookie jar or a profile lock), the demo kit's
+# 1440x900, and files it names itself under ~/.cache rather than in the
+# checkout. No absolute home path, as above: sh expands $HOME at start, for
+# Claude Code and pi alike. TERMAG_MCP marks the entry as termag's, so a
+# reconcile replaces only its own and --strip removes only its own.
+PLAYWRIGHT_CLI=/opt/playwright/node_modules/playwright/cli.js
+# The default checkout stays $HOME-relative. Any other TERMAG_CHECKOUT is
+# written as an absolute path, since the server starts in the agent's project.
+# shellcheck disable=SC2016  # $HOME is expanded by sh when the server starts
+PLAYWRIGHT_RUN_NODE='"$HOME/src/termag/agent/run-node.sh"'
+if [ "$CHECKOUT" != "$HOME/src/termag" ]; then
+  case "$CHECKOUT" in
+    /*) PLAYWRIGHT_CHECKOUT="$CHECKOUT" ;;
+    *) PLAYWRIGHT_CHECKOUT="$(CDPATH='' cd -- "$CHECKOUT" 2>/dev/null && pwd)" || PLAYWRIGHT_CHECKOUT="$PWD/$CHECKOUT" ;;
+  esac
+  PLAYWRIGHT_RUN_NODE="\"$PLAYWRIGHT_CHECKOUT/agent/run-node.sh\""
+fi
+# shellcheck disable=SC2016
+PLAYWRIGHT_MCP_SH='exec /bin/bash '"$PLAYWRIGHT_RUN_NODE"' '"$PLAYWRIGHT_CLI"' mcp --headless --browser chromium --isolated --viewport-size 1440x900 --file-paths absolute --output-dir "$HOME/.cache/termag/playwright-mcp"'
+PLAYWRIGHT_MCP=$(jq -cn --arg sh "$PLAYWRIGHT_MCP_SH" \
+  '{type: "stdio", command: "sh", args: ["-c", $sh], env: {PLAYWRIGHT_BROWSERS_PATH: "/opt/ms-playwright", TERMAG_MCP: "playwright"}}' 2>/dev/null || printf '{}')
+PI_PLAYWRIGHT_MCP=$(printf '%s' "$PLAYWRIGHT_MCP" | jq -c '. + {description: "Drive a headless Chromium on this box: open a page, read its accessibility snapshot, click, type, take screenshots."}' 2>/dev/null || printf '{}')
+CURSOR_PLAYWRIGHT_MCP=$(printf '%s' "$PLAYWRIGHT_MCP" | jq -c 'del(.type)' 2>/dev/null || printf '{}')
+# An owner's own Playwright server (any entry named playwright, or whose
+# command mentions it, that is not termag's) wins: termag adds none beside it,
+# and drops the one it registered before the owner's arrived.
+PLAYWRIGHT_MCP_FILTER='def ours: type == "object" and ((.env // {}) | type == "object") and (.env.TERMAG_MCP // "") == "playwright";
+  if any((.mcpServers // {}) | to_entries[]; (.value | ours | not) and (.key == "playwright" or (.value | tostring | test("playwright"; "i"))))
+  then (if (.mcpServers.playwright // null) | ours then del(.mcpServers.playwright) else . end)
+  else .mcpServers.playwright = $v end'
+
 # merge_json FILE LABEL VALUE FILTER — apply a jq FILTER (VALUE bound to $v) to
 # FILE, treating a missing or empty file as {}. Writes only on a real
 # difference, keeps the file's mode (0600 when new), and leaves a file jq cannot
 # parse alone rather than replacing an owner's config.
-# ~/.claude.json and pi's ~/.pi/agent/mcp.json are merged under
-# termag-credentials' lock on them, so this and an MCP delivery never write
-# over each other.
+# ~/.claude.json, pi's ~/.pi/agent/mcp.json, Cursor's ~/.cursor/mcp.json and
+# ~/.cursor/hooks.json are merged under termag-credentials' locks on them, so
+# this and a credential delivery never write over each other.
 merge_json() {
-  local rc=0
-  case $1 in "$HOME/.claude.json"|"$HOME/.pi/agent/mcp.json") ;; *) merge_json_unlocked "$@"; return ;; esac
+  local rc=0 lock='' wait=''
+  case $1 in
+    "$HOME/.claude.json"|"$HOME/.pi/agent/mcp.json"|"$HOME/.cursor/mcp.json")
+      lock="$HOME/.config/termag/claude-json.lock"
+      wait="${TERMAG_CLAUDE_JSON_LOCK_WAIT:-30}" ;;
+    "$HOME/.cursor/hooks.json")
+      lock="$HOME/.config/termag/cursor-hooks.lock"
+      wait="${TERMAG_CURSOR_HOOKS_LOCK_WAIT:-30}" ;;
+    *) merge_json_unlocked "$@"; return ;;
+  esac
   if [ "$MODE" = check ] || ! command -v flock >/dev/null 2>&1; then
     merge_json_unlocked "$@"
     return
   fi
   mkdir -p "$HOME/.config/termag" || return 0
-  exec 9>"$HOME/.config/termag/claude-json.lock"
-  if ! flock -w "${TERMAG_CLAUDE_JSON_LOCK_WAIT:-30}" 9; then
+  exec 9>"$lock"
+  if ! flock -w "$wait" 9; then
     exec 9>&-
     printf 'termag-reconcile: another termag write of %s held its lock too long; not adding %s\n' "$1" "$2" >&2
     return 0
@@ -359,6 +481,9 @@ reconcile_cli() {
     return 0
   fi
   set -- --node "$node" --bin-dir "$HOME/.local/bin"
+  # A box's launcher carries the dormant Go block (reconcile_cli_go); an install.sh from before
+  # it has no --cli-go, and would refuse the argument.
+  grep -q -- '--cli-go)' "$installer" 2>/dev/null && set -- "$@" --cli-go
   if out=$(sh "$installer" --check "$@" 2>&1); then
     return 0
   fi
@@ -371,7 +496,8 @@ reconcile_cli() {
   # interrupted install is retried on the next run.
   local runner=()
   command -v timeout >/dev/null 2>&1 && runner=(timeout 45)
-  if out=$("${runner[@]}" sh "$installer" --quiet "$@" 2>&1); then
+  # The Go build is reconcile_cli_go's, next, under its own bound: not inside this 45 s.
+  if out=$(TERMAG_CLI_GO_SKIP_INSTALL=1 "${runner[@]}" sh "$installer" --quiet "$@" 2>&1); then
     printf 'reconciled: termag CLI (%s/.local/bin/termag)\n' "$HOME"
   else
     printf 'termag-reconcile: the termag CLI did not install:\n%s\n' "$out" >&2
@@ -404,6 +530,38 @@ reconcile_t3_server() {
     [ -z "$out" ] || printf '%s\n' "$out"
   else
     printf 'termag-reconcile: the t3 server did not install:\n%s\n' "$out" >&2
+  fi
+}
+
+# The prebuilt Go CLI behind the launcher, on a box that opted in (~/.config/termag/cli-go.enabled,
+# written by `termag-credentials apply cli-go`), through deploy/termag-cli-go-install. Without the
+# marker the installer exits at once, offline. With it, the installer runs on every pass, not
+# only on drift: its --check is offline (drift is only what it fixes without the network, a
+# stamp for another key or a binary changed since its check), while the binary for a checkout
+# that just moved has to be fetched. Fast when current (version.sh and a digest). Bounded,
+# within a claim's update budget (CLAIM_UPDATE_TIMEOUT_MS, 150 s, for the whole update): 30 s,
+# a fetch taking about a second. A failure is reported and Node runs. Its wait for another
+# install's lock (an apply's --retry fetching) is 10 s, well inside that, so a pass that waited
+# still installs for the checkout it just pulled, rather than being killed while it waits.
+reconcile_cli_go() {
+  local installer="$DEPLOY/termag-cli-go-install" out fallback=()
+  [ -f "$installer" ] && [ -f "$HOME/.config/termag/cli-go.enabled" ] || return 0
+  # The orchestrator offered the fallback (termag-credentials' cli-go.fallback): main's newest
+  # build when CI has none for a key on main's history, and its stamp is no drift.
+  [ -f "$HOME/.config/termag/cli-go.fallback" ] && fallback=(--ancestor-ok)
+  if [ "$MODE" = check ]; then
+    if ! out=$(bash "$installer" --check "${fallback[@]}" 2>&1); then
+      changed=$((changed + 1))
+      printf '%s\n' "$out"
+    fi
+    return 0
+  fi
+  local runner=()
+  command -v timeout >/dev/null 2>&1 && runner=(timeout "${TERMAG_CLI_GO_INSTALL_TIMEOUT:-30}")
+  if out=$(TERMAG_CLI_GO_LOCK_WAIT="${TERMAG_CLI_GO_LOCK_WAIT:-10}" "${runner[@]}" bash "$installer" --quiet "${fallback[@]}" 2>&1); then
+    [ -z "$out" ] || { printf '%s\n' "$out"; changed=$((changed + 1)); }
+  else
+    printf 'termag-reconcile: the Go CLI did not install (termag runs Node):\n%s\n' "$out" >&2
   fi
 }
 
@@ -474,6 +632,9 @@ BOX_MARKER_LINE='export TERMAG_BOX=1'
 # Kept identical to ZSHENV_LOCAL_BIN in packer/scripts/box-lib.sh (the test checks).
 # shellcheck disable=SC2016
 BOX_ZSHENV_LOCAL_BIN='if [ -d "$HOME/.local/bin" ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac; fi'
+# Kept identical to ZSHENV_PANE_SHELL in packer/scripts/box-lib.sh (the test checks).
+# shellcheck disable=SC2016
+BOX_ZSHENV_PANE_SHELL='if [ -n "${ZSH_VERSION-}" ] && [ -n "${TMUX-}" ] && [ -r "$HOME/.local/share/termag/pane-shell.zsh" ]; then case $- in *i*) . "$HOME/.local/share/termag/pane-shell.zsh" ;; esac; fi'
 
 box_marker_wrong() {
   [ "$(cat "$BOX_MARKER" 2>/dev/null)" != "$BOX_MARKER_LINE" ] || [ "$(stat -c %a "$BOX_MARKER" 2>/dev/null)" != 644 ]
@@ -509,6 +670,7 @@ reconcile_box_marker() {
   fi
   box_zshenv_missing "$BOX_MARKER_LINE" && drift+=("$BOX_ZSHENV does not set TERMAG_BOX")
   box_zshenv_missing "$BOX_ZSHENV_LOCAL_BIN" && drift+=("$BOX_ZSHENV does not put ~/.local/bin on PATH")
+  box_zshenv_missing "$BOX_ZSHENV_PANE_SHELL" && drift+=("$BOX_ZSHENV does not source the panes' termag-pane-shell")
   [ "${#drift[@]}" = 0 ] && return 0
   if ! "${BOX_MARKER_SUDO[@]}" true >/dev/null 2>&1; then
     if [ "$had" = 0 ]; then
@@ -545,6 +707,12 @@ reconcile_box_marker() {
       | "${BOX_MARKER_SUDO[@]}" tee -a "$BOX_ZSHENV" >/dev/null \
       && printf 'reconciled: %s (~/.local/bin on PATH)\n' "$BOX_ZSHENV" \
       || printf 'termag-reconcile: could not add ~/.local/bin to %s\n' "$BOX_ZSHENV" >&2
+  fi
+  if box_zshenv_missing "$BOX_ZSHENV_PANE_SHELL"; then
+    printf '\n# a pane shell'"'"'s claude and pi on the workstream'"'"'s backend (deploy/termag-pane-shell; packer/scripts/box-lib.sh, install_box_marker)\n%s\n' "$BOX_ZSHENV_PANE_SHELL" \
+      | "${BOX_MARKER_SUDO[@]}" tee -a "$BOX_ZSHENV" >/dev/null \
+      && printf 'reconciled: %s (termag-pane-shell)\n' "$BOX_ZSHENV" \
+      || printf 'termag-reconcile: could not add termag-pane-shell to %s\n' "$BOX_ZSHENV" >&2
   fi
 }
 
@@ -793,6 +961,58 @@ reconcile_pi_config() {
     '.mcpServers.metaterm = ($v + ((.mcpServers.metaterm // {}) | if type == "object" then . else {} end | with_entries(select(.key | IN("enabled","exposure","toolExposure","timeout","cwd")))))'
 }
 
+reconcile_cursor_config() {
+  # Same gate as Claude and pi: an older checkout without the server has
+  # nothing to register.
+  [ -f "$CHECKOUT/metaterm/mcp-server.mjs" ] || return 0
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'termag-reconcile: jq not found; skipping the MetaTerm Cursor config\n' >&2
+    return 0
+  fi
+  merge_json "$HOME/.cursor/mcp.json" 'MetaTerm MCP server (Cursor)' "$CURSOR_METATERM_MCP" \
+    "$CURSOR_METATERM_MCP_FILTER"
+}
+
+# Playwright's MCP server (above) for Claude Code, pi and Cursor, on a box whose
+# image has the pinned Playwright: a host or an older image has nothing to run.
+reconcile_playwright_mcp() {
+  [ -f "${TERMAG_PLAYWRIGHT_CLI:-$PLAYWRIGHT_CLI}" ] || return 0
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'termag-reconcile: jq not found; skipping the Playwright MCP server\n' >&2
+    return 0
+  fi
+  merge_json "$HOME/.claude.json" 'Playwright MCP server' "$PLAYWRIGHT_MCP" "$PLAYWRIGHT_MCP_FILTER"
+  # pi keeps the owner-tunable fields, as for MetaTerm.
+  merge_json "$HOME/.pi/agent/mcp.json" 'Playwright MCP server (pi)' "$PI_PLAYWRIGHT_MCP" \
+    '(.mcpServers.playwright // null) as $old | '"$PLAYWRIGHT_MCP_FILTER"' | if .mcpServers.playwright == $v and ($old | type) == "object"
+      then .mcpServers.playwright = ($v + ($old | with_entries(select(.key | IN("enabled","exposure","toolExposure","timeout","cwd"))))) else . end'
+  merge_json "$HOME/.cursor/mcp.json" 'Playwright MCP server (Cursor)' "$CURSOR_PLAYWRIGHT_MCP" "$PLAYWRIGHT_MCP_FILTER"
+}
+
+# Cursor's status and sessionStart hooks: deploy/cursor-hooks.json merged into
+# ~/.cursor/hooks.json under termag-credentials' cursor-hooks.lock. Every hook
+# that invokes termag-status or space memory context (--hook sessionStart) is
+# replaced with the canonical entry; termag-cursor-otel-hook (managed by
+# termag-credentials) and every owner hook stay untouched.
+reconcile_cursor_hooks() {
+  local canon="$CHECKOUT/deploy/cursor-hooks.json" hooks
+  [ -f "$canon" ] || return 0
+  if ! command -v jq >/dev/null 2>&1; then
+    printf 'termag-reconcile: jq not found; skipping the Cursor status hooks\n' >&2
+    return 0
+  fi
+  hooks=$(jq -c '.hooks' "$canon") || return 0
+  merge_json "$HOME/.cursor/hooks.json" 'termag status hooks (Cursor)' "$hooks" '
+    def termag: type == "object" and ((.command // null) | type == "string") and (
+      .command | test("(\"?\\$HOME/\\.local/bin/termag-status\"?|(^|[;&|(\t ])(/home/[^/ \t]+/\\.local/bin/|~/\\.local/bin/)?termag-status)[ \t]+.*--source[ \t]+cursor-hooks|space memory context --hook sessionStart")
+    );
+    .version //= 1
+    | .hooks = ((.hooks // {}) as $eh
+        | reduce ((($eh | keys) + ($v | keys)) | unique[]) as $ev ($eh;
+            .[$ev] = ((($eh[$ev] // []) | map(select(termag | not))) + ($v[$ev] // [])))
+        | with_entries(select((.value | length) > 0 or (($eh[.key] // []) | length) == 0)))'
+}
+
 # Devin's status hooks: deploy/devin-hooks.json merged
 # into the `hooks` key of ~/.config/devin/config.json, the only global hook
 # location Devin reads (a hooks.v1.json under ~/.config/devin or ~/.devin is
@@ -985,6 +1205,328 @@ reconcile_uv_tool_paths() {
   done
 }
 
+# The Bazel disk cache the box image brought, trimmed to the bound the box's
+# own collection keeps. Bazel collects only after its server has been
+# idle for five minutes, which a box that never builds webapp never is, and
+# the images baked up to 2026-11-17 shipped up to 84 GiB of it on a 120 GiB disk
+# (1.4 GiB free). So every start and box update hands the bake's own trim
+# (packer/scripts/prune-bazel-disk-cache.sh) to a transient user unit: least
+# recently used first, never the whole cache, at the lowest CPU priority, once
+# the owner's bazel commands have finished, and stopping when one starts. In the
+# background, since the first trim of a full cache on a lazily restored volume
+# takes minutes, and this script has 60 s before the agent starts. Only on a
+# launched box (an agent config, termag-claude-update-boot's test): a bake trims
+# its own (packer/box.pkr.hcl), and its checks refuse a unit they don't expect
+# under termag's user manager. The bound is ~/.bazelrc's, the one Bazel applies
+# (the box setup writes it); with none there Bazel keeps everything, and so does
+# this. Its log: journalctl --user -u termag-bazel-disk-trim. termag-box-update
+# also starts it on its own (--trim-disk-cache) on every update: it is not an
+# artifact, so a current box's clean --check never reaches this step (Devin, #2012).
+#
+# The unit's TMPDIR is a tmpfs when there is one (tmpfs_scratch), so the trim
+# still runs on a root that is 100% full, the box that needs it most,
+# and its last log line is kept there too (PRUNE_SUMMARY_FILE).
+# --trim-disk-cache --wait N also waits up to N seconds for the unit, one this
+# call started or one already running, and prints one line on how it ended
+# (the trim's own last line when there is one):
+# termag-box-update trims first that way when the disk is nearly full, before
+# its fetch needs the space, and the agent's disk-grow before it tries a step
+# that ran out of space again. Past N the trim goes on in the background.
+reconcile_bazel_disk_trim() {
+  case "$MODE" in reconcile|trim|hygiene) ;; *) return 0 ;; esac
+  local cache="$HOME/.cache/bazel-disk" script="$CHECKOUT/packer/scripts/prune-bazel-disk-cache.sh"
+  local launched="" max scratch summary="" said waited=0
+  if [ ! -d "$cache" ] || [ -L "$cache" ] || [ ! -f "$script" ]; then
+    trim_note "nothing to trim (no disk cache at $cache, or no trim in the checkout)"
+    return 0
+  fi
+  launched_box && launched=1
+  if [ -z "$launched" ]; then
+    trim_note 'not on a launched box (no agent config); nothing trimmed'
+    return 0
+  fi
+  max=$(sed -n 's/^build[[:space:]]\{1,\}--experimental_disk_cache_gc_max_size=\([0-9]\{1,\}[KMGT]\{0,1\}\)[[:space:]]*$/\1/p' \
+    "$HOME/.bazelrc" 2>/dev/null | tail -1)
+  if [ -z "$max" ]; then
+    trim_note 'no bound in ~/.bazelrc, so Bazel keeps everything, and so does this'
+    return 0
+  fi
+  # The trim's last log line lands beside its TMPDIR, for --wait to repeat:
+  # only in a directory of this user's (the runtime directory), never a shared
+  # one like /dev/shm, where another user could put a link at that name.
+  scratch=$(tmpfs_scratch) || scratch=
+  [ -z "$scratch" ] || [ ! -O "$scratch" ] || summary="$scratch/termag-bazel-disk-trim.last"
+  if ! systemctl --user is-active --quiet termag-bazel-disk-trim.service 2>/dev/null; then
+    [ -z "$summary" ] || rm -f "$summary"
+    if ! systemd-run --user --quiet --collect --unit=termag-bazel-disk-trim \
+      --setenv=BAZEL_DISK_CACHE="$cache" --setenv=BAZEL_DISK_CACHE_MAX="$max" \
+      ${scratch:+"--setenv=TMPDIR=$scratch"} ${summary:+"--setenv=PRUNE_SUMMARY_FILE=$summary"} \
+      --setenv=PRUNE_AS_SELF=1 --setenv=PRUNE_YIELD=1 --setenv=PRUNE_WAIT=1800 \
+      --setenv=PRUNE_LOCK=skip --setenv=FSTRIM=false --setenv=PRUNE_WHEN=box \
+      nice -n 19 ionice -c 3 bash "$script" >/dev/null 2>&1; then
+      printf 'termag-reconcile: could not start the disk-cache trim (no user manager?)\n' >&2
+      return 0
+    fi
+  fi
+  [ "$TRIM_WAIT" -gt 0 ] || return 0
+  while systemctl --user is-active --quiet termag-bazel-disk-trim.service 2>/dev/null; do
+    if [ "$waited" -ge "$TRIM_WAIT" ]; then
+      trim_note "still running after ${waited}s (it waits while a bazel command runs); left to finish in the background"
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  said=
+  [ -z "$summary" ] || said=$(tail -n 1 "$summary" 2>/dev/null)
+  trim_note "finished after ${waited}s: ${said:-see journalctl --user -u termag-bazel-disk-trim}"
+}
+
+# A launched box has an agent config (termag-claude-update-boot's test); a bake
+# has none, and its checks refuse units they don't expect.
+launched_box() {
+  local cfg
+  for cfg in "$CHECKOUT/agent/agent.config.json" "$HOME/.termag/agent.config.json" "$HOME/.config/termag/agent.config.json"; do
+    [ -e "$cfg" ] && return 0
+  done
+  return 1
+}
+
+# A box still dialling the orchestrator on the legacy host
+# (ws://agent.termag.example.com:3040/...) has its token arrive from the legacy
+# ALB, which the box-token IP binding cannot attribute.
+# Every agent config launched_box knows about
+# whose termag_url host is exactly that one moves to the orchestrator's current
+# box URL (its AGENT_WS_URL): termag-box-update hands it over in
+# TERMAG_AGENT_WS_URL, from its policy answer. Run by a termag-box-update that
+# predates that (the update that first brings it is started from the checkout
+# as it was before the pull), the step asks the same policy answer itself, on
+# the URL the legacy config already dials and with its token. The legacy
+# connection is plain HTTP, so nothing it carries is trusted for the host: the
+# only URL written is the one the checkout's own CLI is built for (see
+# baked_ws_url). Nothing delivered or answered, an offered URL that is not that
+# one, a config on any other host (the orchestrator's own loopback, a local or e2e
+# stack) or one that is not JSON: no change, and a config left on the legacy
+# host says so in one line. The token and every other key stay; merge_json keeps
+# the file's mode. The agent reads termag_url only at start: termag-box-update
+# restarts it when the URL it connected with differs from the config's.
+LEGACY_URL_RE='^wss?://agent\.termag\.example\.com(:[0-9]+)?(/|$)'
+
+# baked_ws_url: the agent socket URL of the orchestrator the checkout's CLI
+# dials (DefaultHost in cli-go/internal/cli/config.go, an https URL: scheme
+# swapped for wss, /ws/agent appended). It comes from the checkout's code, which
+# is the code running here, and from nothing a peer can install: not the origin
+# remote, not git's insteadOf rewrites, not the API broker file, not any answer
+# over the legacy connection. Prints nothing when the file or the constant is
+# missing, or the value is not a plain https URL.
+baked_ws_url() {
+  local f="$CHECKOUT/cli-go/internal/cli/config.go" line url
+  [ -r "$f" ] || return 0
+  line=$(grep -m1 -E '^[[:space:]]*(const[[:space:]]+)?DefaultHost[[:space:]]*=[[:space:]]*"https://[^"]+"' "$f" 2>/dev/null) || return 0
+  url=${line#*\"}; url=${url%%\"*}
+  case $url in *[[:space:]\'\\?#@]*) return 0 ;; esac
+  case $url in https://?*) ;; *) return 0 ;; esac
+  url=${url%/}
+  printf 'wss://%s/ws/agent\n' "${url#https://}"
+}
+
+# policy_ws_url CONFIG: the agentWsUrl in the orchestrator's box-update policy
+# answer, asked on CONFIG's own termag_url with its token (on curl's stdin,
+# never a command-line header). Fails with no output on any problem.
+policy_ws_url() {
+  local cfg=$1 url token
+  command -v curl >/dev/null 2>&1 || return 1
+  url=$(jq -r '.termag_url // empty' "$cfg" 2>/dev/null) || return 1
+  token=$(jq -r '.token // empty' "$cfg" 2>/dev/null) || return 1
+  url=${url%%\?*}
+  case $url in
+    ws://*)  url="http://${url#ws://}" ;;
+    wss://*) url="https://${url#wss://}" ;;
+    *) return 1 ;;
+  esac
+  case $url in */ws/agent) ;; *) return 1 ;; esac
+  [ -n "$token" ] || return 1
+  printf 'header = "Authorization: Bearer %s"\n' "$token" \
+    | curl -sf -m 10 -K - "${url%/ws/agent}/api/box-update/policy" 2>/dev/null \
+    | jq -r '.agentWsUrl // empty' 2>/dev/null
+}
+
+reconcile_orchestrator_url() {
+  local delivered=${TERMAG_AGENT_WS_URL:-} url cfg before moved=0 baked why
+  command -v jq >/dev/null 2>&1 || return 0
+  baked=$(baked_ws_url)
+  for cfg in "$CHECKOUT/agent/agent.config.json" "$HOME/.termag/agent.config.json" "$HOME/.config/termag/agent.config.json"; do
+    [ -s "$cfg" ] || continue
+    if ! jq -e . "$cfg" >/dev/null 2>&1; then
+      # merge_json names a config that is not JSON and leaves it alone.
+      merge_json "$cfg" "termag_url on the orchestrator URL" '""' '.'
+      continue
+    fi
+    jq -e --arg re "$LEGACY_URL_RE" '(.termag_url | type) == "string" and (.termag_url | test($re; "i"))' "$cfg" >/dev/null 2>&1 || continue
+    why=
+    url=
+    if [ -z "$baked" ]; then
+      why='no orchestrator host is baked into this checkout'
+    else
+      url=$delivered
+      [ -n "$url" ] || url=$(policy_ws_url "$cfg") || url=
+      if [ -z "$url" ]; then
+        why='the orchestrator offered no URL'
+      elif [ "$url" != "$baked" ]; then
+        why="the offered URL is not the orchestrator's"
+      fi
+    fi
+    if [ -n "$why" ]; then
+      echo "termag-reconcile: left $cfg on the legacy orchestrator URL: $why" >&2
+      continue
+    fi
+    before=$(cksum < "$cfg" 2>/dev/null)
+    merge_json "$cfg" "termag_url on the orchestrator URL" "$(jq -cn --arg u "$url" '$u')" \
+      'if (.termag_url | type) == "string" and (.termag_url | test("^wss?://agent\\.termag\\.example\\.com(:[0-9]+)?(/|$)"; "i")) then .termag_url = $v else . end'
+    [ "$MODE" = reconcile ] && [ "$(cksum < "$cfg" 2>/dev/null)" != "$before" ] && moved=1
+  done
+  # The agent reads termag_url only at start, and the update that moved it may
+  # hold its restart back (a live cloud session, or a termag-box-update older
+  # than this step): one restart-only run of the update later restarts an agent
+  # still on the URL it started with, and does nothing else.
+  if [ "$moved" = 1 ]; then
+    systemd-run --user --quiet --collect --unit="termag-box-update-retry-$(date +%s)" --on-active=30min \
+      "$DEPLOY/termag-box-update" --restart-only >/dev/null 2>&1 || true
+  fi
+}
+
+# Space that is not the Bazel cache, on a disk still nearly full after the
+# trim above: deploy/termag-disk-reclaim caps the system journal at 1 GiB and
+# vacuums it, and prunes Docker's build cache and dangling images unused for a
+# week and the logs of stopped containers (never a named image, a container, a
+# volume, a running container's log or anything in a home; the script's header
+# says what it leaves and why). The trim frees only what is above ~/.bazelrc's
+# bound, so before this a disk full of something else stayed full by design.
+# Root's, so through sudo -n like the root setups above, and only on a launched
+# box with the box marker. The threshold is TERMAG_LOW_DISK_PCT (95 % used, the
+# script's own default); the script measures it itself and does nothing below.
+#   reclaim_low_disk wait    after a waited trim (termag-box-update's step 0b,
+#                            the agent's disk-grow): runs it here and prints its
+#                            lines, or one line on why it did not run
+#   reclaim_low_disk start   at boot (step reconcile_disk_reclaim): starts it as
+#                            a transient system unit and returns, like the trim
+#                            (journalctl -u termag-disk-reclaim)
+DISK_RECLAIM_BOX_MARKER="${TERMAG_DISK_RECLAIM_BOX_MARKER:-/etc/profile.d/termag-box.sh}"
+read -r -a DISK_RECLAIM_SUDO <<< "${TERMAG_DISK_RECLAIM_SUDO-sudo -n}"
+LOW_DISK_PCT="${TERMAG_LOW_DISK_PCT:-95}"
+case "$LOW_DISK_PCT" in ''|*[!0-9]*) LOW_DISK_PCT=95 ;; esac
+reclaim_low_disk() {
+  local how=$1 script="$DEPLOY/termag-disk-reclaim" used
+  # An older checkout has no reclaim: nothing to say, as for an artifact it lacks.
+  [ -f "$script" ] || return 0
+  launched_box || { [ "$how" = start ] || printf 'disk-reclaim: not run: not on a launched box\n'; return 0; }
+  [ -f "$DISK_RECLAIM_BOX_MARKER" ] || { [ "$how" = start ] || printf 'disk-reclaim: not run: no box marker\n'; return 0; }
+  # Measured here too, so a box with room never asks sudo for anything.
+  used=$(df -P / 2>/dev/null | awk 'NR == 2 { sub(/%$/, "", $5); if ($5 ~ /^[0-9]+$/) print $5 }')
+  if [ -n "$used" ] && [ "$used" -lt "$LOW_DISK_PCT" ]; then
+    [ "$how" = start ] || printf 'disk-reclaim: %s%% used, under %s%%; nothing to do\n' "$used" "$LOW_DISK_PCT"
+    return 0
+  fi
+  if ! "${DISK_RECLAIM_SUDO[@]}" true >/dev/null 2>&1; then
+    printf 'disk-reclaim: not run: no passwordless sudo\n'
+    return 0
+  fi
+  if [ "$how" = start ]; then
+    "${DISK_RECLAIM_SUDO[@]}" systemd-run --quiet --collect --unit=termag-disk-reclaim \
+      --setenv=TERMAG_LOW_DISK_PCT="$LOW_DISK_PCT" \
+      nice -n 19 ionice -c 3 bash "$script" >/dev/null 2>&1 \
+      || printf 'termag-reconcile: could not start the disk reclaim (one already running?)\n' >&2
+    return 0
+  fi
+  "${DISK_RECLAIM_SUDO[@]}" env TERMAG_LOW_DISK_PCT="$LOW_DISK_PCT" bash "$script" 2>&1 || true
+}
+
+# The Bazel space the trim leaves (deploy/termag-bazel-hygiene: stale output
+# bases, the unclaimed baked base, old repository contents cache entries), as
+# this user, never root: those trees are the user's, and a bazel command of
+# theirs is what it yields to. The script measures the disk itself and does
+# nothing under TERMAG_HYGIENE_DISK_PCT (60) %; from TERMAG_LOW_DISK_PCT (95) %
+# its windows shorten (its header). Bounded by TRIM_WAIT. Only on a launched
+# box; an older checkout without the script is silent.
+HYGIENE_DISK_PCT="${TERMAG_HYGIENE_DISK_PCT:-60}"
+case "$HYGIENE_DISK_PCT" in ''|*[!0-9]*) HYGIENE_DISK_PCT=60 ;; esac
+bazel_hygiene() {
+  local script="$DEPLOY/termag-bazel-hygiene" trigger=$1 budget=${2:-$TRIM_WAIT}
+  [ -f "$script" ] || return 0
+  launched_box || return 0
+  [ "$budget" -gt 0 ] || budget=300
+  # The budget only stops new removals; timeout is the hard bound on one in
+  # progress, 10 s after it (TERM, then KILL 2 s later). Killed mid-delete is
+  # safe: the tree was moved aside first, and the next run removes the
+  # <base>.rm.* it left.
+  local bound=()
+  command -v timeout >/dev/null 2>&1 && bound=(timeout -k 2 "$((budget + 10))")
+  TERMAG_HYGIENE_DISK_PCT="$HYGIENE_DISK_PCT" TERMAG_LOW_DISK_PCT="$LOW_DISK_PCT" \
+    "${bound[@]}" bash "$script" --budget "$budget" --trigger "${TERMAG_HYGIENE_TRIGGER:-$trigger}" 2>&1 || true
+}
+
+# --disk-hygiene: the timer's run. Under the hygiene threshold it does nothing
+# at all (not even the trim: a start and every update run that), so a box with
+# room costs a df every 6 h.
+disk_hygiene() {
+  local used
+  launched_box || { printf 'disk-hygiene: not on a launched box; nothing done\n'; return 0; }
+  used=$(df -P / 2>/dev/null | awk 'NR == 2 { sub(/%$/, "", $5); if ($5 ~ /^[0-9]+$/) print $5 }')
+  if [ -n "$used" ] && [ "$used" -lt "$HYGIENE_DISK_PCT" ]; then
+    printf 'disk-hygiene: %s%% used, under %s%%; nothing to do\n' "$used" "$HYGIENE_DISK_PCT"
+    return 0
+  fi
+  printf 'disk-hygiene: %s%% used, at or over %s%%\n' "${used:-?}" "$HYGIENE_DISK_PCT"
+  # Called directly like --trim-disk-cache's: the step is core, and so is this mode.
+  reconcile_bazel_disk_trim </dev/null
+  bazel_hygiene manual
+  reclaim_low_disk wait
+}
+
+# The timer is enabled by the table (a wants symlink), which systemd reads only
+# at the next boot; a box that got it from a reconcile mid-session starts it
+# here, after the daemon-reload, so the first run doesn't wait for a reboot.
+start_disk_hygiene_timer() {
+  [ "$MODE" = reconcile ] || return 0
+  wanted core || return 0
+  unit_enabled termag-disk-hygiene.timer || return 0
+  launched_box || return 0
+  systemctl --user is-active --quiet termag-disk-hygiene.timer 2>/dev/null && return 0
+  systemctl --user start termag-disk-hygiene.timer >/dev/null 2>&1 \
+    && printf 'reconciled: started termag-disk-hygiene.timer\n' \
+    || printf 'termag-reconcile: could not start termag-disk-hygiene.timer (no user manager?)\n' >&2
+}
+
+# At boot: a root already nearly full starts the reclaim beside the trim (both
+# in the background, so the agent's start is not held up). A reconcile only.
+reconcile_disk_reclaim() {
+  [ "$MODE" = reconcile ] || return 0
+  reclaim_low_disk start
+}
+
+# In --trim-disk-cache --wait mode only: what the trim did, one line on stdout
+# for the caller's log. A plain reconcile or trim stays silent, as at boot.
+trim_note() {
+  [ "$TRIM_WAIT" -gt 0 ] || return 0
+  printf 'disk-cache trim: %s\n' "$1"
+}
+
+# A tmpfs directory this user can write, for the temporary files of a step
+# that has to run on a full root: the user's runtime directory, then /dev/shm
+# (TERMAG_TMPFS_DIRS, space-separated, replaces the list, for the test).
+# Fails when none is a tmpfs.
+tmpfs_scratch() {
+  local d
+  # shellcheck disable=SC2086 # the override is a word list
+  for d in ${TERMAG_TMPFS_DIRS:-${XDG_RUNTIME_DIR:-} /run/user/$(id -u 2>/dev/null) /dev/shm}; do
+    [ -d "$d" ] && [ -w "$d" ] || continue
+    case "$(stat -f -c %T "$d" 2>/dev/null)" in
+      tmpfs|ramfs) printf '%s' "$d"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
 WANTS="$HOME/.config/systemd/user/default.target.wants"
 
 # Is the unit enabled, i.e. does the wants symlink point where it should?
@@ -1002,10 +1544,49 @@ enable_unit() {
   return 0
 }
 
+# Remove only known unmodified copies installed by the standalone preview.
+# The active recipe may change independently of the retired skill bytes.
+# Preserve owner edits and symlinked paths, including dotfiles checkouts.
+retire_narrated_demo_skill() {
+  local provider skills directory file digest
+  for provider in .claude .agents .cursor; do
+    skills="$HOME/$provider/skills"
+    directory="$skills/termag-narrated-demo"
+    file="$directory/SKILL.md"
+    if [[ -L "$HOME/$provider" || -L "$skills" || -L "$directory" || -L "$file" ]]; then
+      continue
+    fi
+    [ -f "$file" ] || continue
+    digest=$(sha256sum < "$file") || continue
+    case "${digest%% *}" in
+      2897ccf780502fee3d57cd7adcc4dcebcc9e2ae27b41a3f0fd9afb7776bae612|\
+      eb2adc0a23927a493a4edc957076e4c14d9ac822e456c43483b5aed59a9dbc38|\
+      416eadb7458f3d64e81ea06824e3c119eefe68588acdc235a3203f8e16f36fd8|\
+      7e87ff5993fd047f5dbf72f46e959c9695878756ff39d2ac5ba7f6cb4c0697b7|\
+      c354f0cf716c1f2b140524b43ccb622d2d9fefdeaad2fb85b1ebf6c297052e9b|\
+      2c2fa18798fe54a0c0f83e0306e19beb6d1c1856a7610ecec8966da48153947c|\
+      6449f96cb7a4c82ea4e335f02bb8ce2519a7a700939cd615d1b763177e2869da|\
+      5ca800374e2e3f31e40952d676d555092413dc2495e82bc9a74ff77212abbcce|\
+      d7757588a5764f01720a078c144ca5c62b342187430ab54907705fe07e2b293f) ;;
+      *) continue ;;
+    esac
+    if [ "$MODE" = check ]; then
+      printf 'STALE: %s (would remove preview skill)\n' "$file"
+      changed=$((changed + 1))
+    elif rm -f -- "$file"; then
+      printf 'retired: %s\n' "$file"
+      changed=$((changed + 1))
+    else
+      printf 'termag-reconcile: failed to retire %s\n' "$file" >&2
+    fi
+  done
+}
+
 # The steps after the table, in order : class. The status hooks stay core: the
 # working/waiting lights and the auto-lifecycle's "a working agent keeps the
 # box up" read them. So do the CLI, the ask-sandbox retirement, the box marker
 # and the guest browser, which is system-level and what a preview share opens.
+# The disk-cache trim too: a full disk stops a box whatever its setup.
 # The box marker comes before every step it gates.
 steps() {
   cat <<STEPS
@@ -1013,9 +1594,11 @@ reconcile_claude_config:feature
 reconcile_claude_path_hook:core
 reconcile_claude_onboarding:feature
 reconcile_cli:core
+reconcile_cli_go:core
 reconcile_t3_server:core
 reconcile_box_marker:core
 retire_ask_sandbox:core
+retire_narrated_demo_skill:core
 reconcile_guest_browser:core
 reconcile_gh_update:core
 reconcile_preview_sysctl:core
@@ -1024,11 +1607,17 @@ reconcile_aws_update:core
 reconcile_docker_update:core
 reconcile_terminfo:core
 reconcile_pi_config:feature
+reconcile_cursor_config:feature
+reconcile_playwright_mcp:feature
 reconcile_devin_hooks:core
+reconcile_cursor_hooks:core
 reconcile_git_template:feature
 reconcile_claude_plugins:feature
 reconcile_local_dir_modes:core
 reconcile_uv_tool_paths:core
+reconcile_orchestrator_url:core
+reconcile_bazel_disk_trim:core
+reconcile_disk_reclaim:core
 STEPS
 }
 
@@ -1075,6 +1664,14 @@ strip_config() {
       'if (.permissions.allow | type) == "array" then .permissions.allow -= $v else . end'
     merge_json "$HOME/.pi/agent/mcp.json" 'MetaTerm MCP server (pi)' "$PI_METATERM_MCP" \
       'if (.mcpServers.metaterm | type) == "object" and .mcpServers.metaterm.command == $v.command then del(.mcpServers.metaterm) else . end'
+    merge_json "$HOME/.cursor/mcp.json" 'MetaTerm MCP server (Cursor)' "$CURSOR_METATERM_MCP" \
+      'if (.mcpServers.metaterm | type) == "object" and ((((.mcpServers.metaterm.env // {}) | type) == "object" and (.mcpServers.metaterm.env.TERMAG_MCP // "") == "metaterm") or .mcpServers.metaterm == $v) then del(.mcpServers.metaterm) else . end'
+    merge_json "$HOME/.claude.json" 'Playwright MCP server' "$PLAYWRIGHT_MCP" \
+      'if (.mcpServers.playwright.env.TERMAG_MCP // "") == "playwright" then del(.mcpServers.playwright) else . end'
+    merge_json "$HOME/.pi/agent/mcp.json" 'Playwright MCP server (pi)' "$PI_PLAYWRIGHT_MCP" \
+      'if (.mcpServers.playwright.env.TERMAG_MCP // "") == "playwright" then del(.mcpServers.playwright) else . end'
+    merge_json "$HOME/.cursor/mcp.json" 'Playwright MCP server (Cursor)' "$CURSOR_PLAYWRIGHT_MCP" \
+      'if (.mcpServers.playwright.env.TERMAG_MCP // "") == "playwright" then del(.mcpServers.playwright) else . end'
   fi
   if command -v git >/dev/null 2>&1 \
     && [ "$(git config --file "$xdg" --get init.templateDir 2>/dev/null)" = "$GIT_TEMPLATE_PATH" ] \
@@ -1114,6 +1711,35 @@ fi
 
 changed=0
 reload=0
+
+if [ "$MODE" = trim ]; then
+  trim_started=$SECONDS
+  reconcile_bazel_disk_trim </dev/null
+  # A waited trim is a caller on a nearly full disk: once the trim is done,
+  # what is still too full gets the non-Bazel reclaim (reclaim_low_disk), as
+  # before the hygiene existed, so its time is never the hygiene's. Then the
+  # Bazel hygiene, only in what is left of the caller's wait (one shared
+  # deadline): the agent's disk-grow rescue gives the whole command 60 s for
+  # a 45 s wait. Too little left, and the 6-hourly timer does it instead.
+  if [ "$TRIM_WAIT" -gt 0 ]; then
+    reclaim_low_disk wait </dev/null
+    trim_left=$((TRIM_WAIT - (SECONDS - trim_started)))
+    # Its budget ends 10 s before the wait does and its hard bound at it, so
+    # the whole command is done within the wait plus 2 s (the agent's own kill
+    # is 15 s after it).
+    if [ "$trim_left" -ge 20 ]; then
+      bazel_hygiene low-disk "$((trim_left - 10))" </dev/null
+    else
+      printf 'bazel-hygiene: not run: %ss left of the %ss wait; its timer runs it\n' "$((trim_left > 0 ? trim_left : 0))" "$TRIM_WAIT"
+    fi
+  fi
+  exit 0
+fi
+
+if [ "$MODE" = hygiene ]; then
+  disk_hygiene </dev/null
+  exit 0
+fi
 
 if [ "$MODE" = strip ]; then
   strip
@@ -1194,5 +1820,6 @@ if [ "$reload" = 1 ]; then
     && printf 'reconciled: systemd user daemon-reload\n' \
     || printf 'termag-reconcile: daemon-reload failed (no user manager?)\n' >&2
 fi
+start_disk_hygiene_timer
 
 exit 0

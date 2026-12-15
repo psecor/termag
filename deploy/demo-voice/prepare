@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base=/usr/local/lib/termag/demo-voice
+run=/run/termag-demo-voice
+
+cd /srv/termag
+"$base/check-storage"
+[[ . -ef /srv/termag ]]
+if [[ ! -e demo-voice ]]; then
+  install -d -o _termag-voice -g _termag-voice -m 0700 demo-voice
+fi
+[[ -d demo-voice && ! -L demo-voice ]]
+# System user IDs can differ across independent image bakes.
+chown -hR _termag-voice:_termag-voice demo-voice
+chmod 0700 demo-voice
+install -d -o root -g _termag-voice -m 0750 "$run"
+install -d -o _termag-voice -g _termag-voice -m 0750 "$run/sockets"
+if [[ ! -f $run/token ]]; then
+  token_file=$(mktemp "$run/.token.XXXXXX")
+  trap 'rm -f "$token_file"' EXIT
+  openssl rand -hex 32 >"$token_file"
+  chgrp _termag-voice "$token_file"
+  chmod 0640 "$token_file"
+  mv -T "$token_file" "$run/token"
+fi
+systemctl start --no-block termag-demo-voice.service

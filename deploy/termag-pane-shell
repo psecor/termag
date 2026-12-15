@@ -1,0 +1,69 @@
+# termag-pane-shell — sourced (never run) by every interactive zsh in a tmux
+# pane on a box, from the line /etc/zsh/zshenv carries (packer/scripts/
+# box-lib.sh ZSHENV_PANE_SHELL, kept there by termag-reconcile). Installed at
+# ~/.local/share/termag/pane-shell.zsh by termag-reconcile. zsh only: a
+# pane's shell is the box user's login shell.
+#
+# Why: a workstream whose agent runs
+# on a model backend other than its harness's default (Fireworks, Vercel)
+# gets it from the launch line the orchestrator types into the agent pane.
+# A `claude` typed by hand anywhere else in the workstream (the ctrl pane, a
+# terminal tab) read only ~/.claude/settings.json, which is the default
+# backend's, and a bare `pi` never reached termag's launcher at all. The
+# launch line also stores the backend's launch, without the browser's replay
+# id, in the agent session's own tmux environment (backend
+# services/launchCommand.ts withPaneLaunch):
+#   TERMAG_PANE_CLAUDE  the words ahead of the replay id in
+#                       `termag-credentials launch-settings … <replay|->`
+#   TERMAG_PANE_PI      pi's whole launch on the backend
+#                       (`termag-agent-otel pi -- termag-pi-fireworks …`)
+# and the functions below read it at each call, so they follow the agent
+# session: Switch agent kills it (the variable goes with it) and starts one
+# on the new backend, which sets it again or not at all. Nothing stored, a
+# session that is not a termag pane, or no tmux: the command runs as is.
+#
+# `claude` reads it in the ctrl pane and the terminal tabs only: the agent
+# pane's launch line defines its own `claude` there, and its default-backend
+# launch types `TERMAG_SESSION_KIND=interactive claude`, which must stay the
+# command. So the agent pane gets no `claude` function at all: with
+# POSIX_BUILTINS (`emulate sh` sets it) an assignment ahead of a function
+# stays in the shell after the call. `pi` reads it in the agent pane too,
+# since the orchestrator never types a bare `pi`.
+
+# The workstream's stored launch for $1 into REPLY; 1 when there is none.
+# $2 = agent: the agent pane counts too. Session names are the orchestrator's
+# (backend services/tmux.ts sessionName, terminalSessionName): <base>-agent,
+# <base>-ctrl, and <base>-ctrl-<2..8> for the tabs.
+__termag_pane_launch() {
+  emulate -L zsh
+  [[ -n $TMUX ]] || return 1
+  local session value
+  session=$(command tmux display-message -p '#S' 2>/dev/null) || return 1
+  case $session in
+    (*-agent) [[ $2 == agent ]] || return 1 ;;
+    (*-ctrl) session=${session%-ctrl}-agent ;;
+    (*-ctrl-[2-8]) session=${session%-ctrl-?}-agent ;;
+    (*) return 1 ;;
+  esac
+  value=$(command tmux show-environment -t "=$session" "$1" 2>/dev/null) || return 1
+  [[ $value == "$1="?* ]] || return 1
+  REPLY=${value#*=}
+}
+
+# Claude Code on the workstream's backend, as the agent pane's own `claude`
+# does: launch-settings with `-` for the replay, and `&&`, so a box where the
+# backend is not set up says why instead of starting the default backend.
+if [[ $(command tmux display-message -p '#S' 2>/dev/null) != *-agent ]]; then
+  claude() {
+    local REPLY termag_settings
+    __termag_pane_launch TERMAG_PANE_CLAUDE || { command claude "$@"; return; }
+    termag_settings=$(TERMAG_SESSION_KIND=interactive command env ${=REPLY} -) || return
+    TERMAG_SESSION_KIND=interactive command claude --settings "$termag_settings" "$@"
+  }
+fi
+
+pi() {
+  local REPLY
+  __termag_pane_launch TERMAG_PANE_PI agent || { command pi "$@"; return; }
+  TERMAG_SESSION_KIND=interactive command env ${=REPLY} "$@"
+}

@@ -122,22 +122,22 @@ fi
 # ── payloads (--print-payload: pure, POSTs nothing) ─────────────────────────
 # TERMAG_STATUS_SESSION stands in for `tmux display-message -p '#S'`.
 payload() {
-  TERMAG_STATUS_SESSION=psecor-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
+  TERMAG_STATUS_SESSION=ada-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
     HOME="$WORK/empty-home" "$SCRIPT" "$@" --print-payload
 }
 
 # The Claude hooks' payload must stay byte-identical: no `source` key, because
 # the server attributes a source-less status to Claude.
 got="$(payload working)"
-want='{"session":"psecor-x-agent","status":"working"}'
+want='{"session":"ada-x-agent","status":"working"}'
 [ "$got" = "$want" ] || fail 'plain working payload unchanged' "$want" "$got"
 
 got="$(payload idle --source pi-ext:pi)"
-want='{"session":"psecor-x-agent","status":"idle","source":"pi-ext:pi"}'
+want='{"session":"ada-x-agent","status":"idle","source":"pi-ext:pi"}'
 [ "$got" = "$want" ] || fail '--source is added when given' "$want" "$got"
 
 got="$(payload waiting --source pi-ext:pi --reason user_input --notify --message 'Continue?' --rate-limited 'pi: HTTP 502')"
-want='{"session":"psecor-x-agent","status":"waiting","source":"pi-ext:pi","waitingReason":"user_input","message":"Continue?","notify":true,"rateLimited":"pi: HTTP 502"}'
+want='{"session":"ada-x-agent","status":"waiting","source":"pi-ext:pi","waitingReason":"user_input","message":"Continue?","notify":true,"rateLimited":"pi: HTTP 502"}'
 [ "$got" = "$want" ] || fail 'waiting with reason/notify/message/rateLimited' "$want" "$got"
 
 long="$(printf 'x%.0s' $(seq 1 250))"
@@ -145,11 +145,11 @@ got="$(payload waiting --message "$long" | jq -r '.message | length')"
 [ "$got" = 200 ] || fail '--message is trimmed to 200 chars' 200 "$got"
 
 got="$(payload meta --source pi-ext:pi --context-tokens 1234)"
-want='{"session":"psecor-x-agent","source":"pi-ext:pi","contextTokens":1234}'
+want='{"session":"ada-x-agent","source":"pi-ext:pi","contextTokens":1234}'
 [ "$got" = "$want" ] || fail 'meta contextTokens (no status key)' "$want" "$got"
 
 got="$(payload meta --rate-limited null)"
-want='{"session":"psecor-x-agent","rateLimited":null}'
+want='{"session":"ada-x-agent","rateLimited":null}'
 [ "$got" = "$want" ] || fail 'meta --rate-limited null clears' "$want" "$got"
 
 got="$(payload meta --context-tokens notanumber)"
@@ -160,7 +160,7 @@ got="$(payload meta)"
 [ -z "$got" ] || fail 'meta with nothing to send prints nothing' '' "$got"
 
 got="$(payload working --bogus-flag yes --source s)"
-want='{"session":"psecor-x-agent","status":"working","source":"s"}'
+want='{"session":"ada-x-agent","status":"working","source":"s"}'
 [ "$got" = "$want" ] || fail 'unknown options are ignored' "$want" "$got"
 
 
@@ -217,6 +217,18 @@ got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cd repo && ~/.loca
 got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat deploy/termag-pr-create"},"tool_response":"https://github.com/org/repo/pull/174"}')"
 [ -z "$got" ] || fail 'reading termag-pr-create is not a milestone' '' "$got"
 
+# `gh pr create --dry-run` prints the proposed body, not a created PR; a body
+# that names an existing PR's URL must not become this session's new PR.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"gh pr create --dry-run --title x --body-file -"},"tool_response":{"stdout":"Would have created a Pull Request with:\ntitle:\tx\nbase:\tmain\nbody:\nCloses https://github.com/org/repo/pull/170\n","stderr":""}}')"
+[ -z "$got" ] || fail 'a gh pr create dry-run preview is not a milestone' '' "$got"
+
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"termag-pr-create t.txt b.md --dry-run"},"tool_response":"title:\tx\nbody:\thttps://github.com/org/repo/pull/169\n"}')"
+[ -z "$got" ] || fail 'a termag-pr-create dry-run preview is not a milestone' '' "$got"
+
+# --dry-run=false is a real create, so the exclusion reads the value, not the name.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"gh pr create --dry-run=false --title x --body y"},"tool_response":"https://github.com/org/repo/pull/175\n"}')"
+[ "$got" = "pr_created https://github.com/org/repo/pull/175" ] || fail 'a gh pr create with --dry-run=false is a milestone' 'pr_created <url>' "$got"
+
 # --- --edit-of: PostToolUse payload → the edited directory -------------------
 # Pure apart from git: the top two directories of a written file's path in its
 # checkout, never the file or the rest of the path.
@@ -231,6 +243,8 @@ got="$(edit_of "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$WORK/e
 [ "$got" = "Write verifiers/new $SID" ] || fail 'a symlinked checkout and directories still to be made' "Write verifiers/new $SID" "$got"
 got="$(edit_of "{\"tool_name\":\"MultiEdit\",\"tool_input\":{\"file_path\":\"verifiers/x.py\"},\"cwd\":\"$ER\"}")"
 [ "$got" = 'MultiEdit verifiers -' ] || fail 'a relative path is read from the hook cwd' 'MultiEdit verifiers -' "$got"
+got="$(edit_of "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"verifiers/x.py\"},\"cwd\":\"\",\"workspace_roots\":[\"$ER\"]}")"
+[ "$got" = 'Write verifiers -' ] || fail 'a relative path falls back to workspace_roots[0] when cwd is empty (Cursor)' 'Write verifiers -' "$got"
 for bad in "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$WORK/not-a-repo.txt\"}}" \
            "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$ER/a b/c.txt\"}}" \
            '{"tool_name":"Bash","tool_input":{"command":"echo hi > x"}}' \
@@ -238,9 +252,9 @@ for bad in "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$WORK/not-a
   got="$(edit_of "$bad")"
   [ -z "$got" ] || fail "no edit for $bad" '' "$got"
 done
-got="$(printf '%s' "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$ER/verifiers/x.py\"}}" | TERMAG_STATUS_SESSION=psecor-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" post-tool --print-payload)"
-[ "$(printf '%s\n' "$got" | sed -n 1p)" = '{"session":"psecor-x-agent","status":"working"}' ] || fail 'the edit never rides on the status payload' 'working only' "$got"
-[ "$(printf '%s\n' "$got" | sed -n 2p)" = '{"session":"psecor-x-agent","tool":"Edit","dir":"verifiers"}' ] || fail '--print-payload prints the edit payload after the status' '{"session":"psecor-x-agent","tool":"Edit","dir":"verifiers"}' "$got"
+got="$(printf '%s' "{\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$ER/verifiers/x.py\"}}" | TERMAG_STATUS_SESSION=ada-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" post-tool --print-payload)"
+[ "$(printf '%s\n' "$got" | sed -n 1p)" = '{"session":"ada-x-agent","status":"working"}' ] || fail 'the edit never rides on the status payload' 'working only' "$got"
+[ "$(printf '%s\n' "$got" | sed -n 2p)" = '{"session":"ada-x-agent","tool":"Edit","dir":"verifiers"}' ] || fail '--print-payload prints the edit payload after the status' '{"session":"ada-x-agent","tool":"Edit","dir":"verifiers"}' "$got"
 
 # --- --mcp-of: PostToolUse(Failure) payload → the MCP server and tool ---------
 # Only the two names, the outcome and the session id: never the input or result.
@@ -257,10 +271,10 @@ for bad in '{"tool_name":"Bash","tool_input":{"command":"ls"}}' '{"tool_name":"m
   [ -z "$got" ] || fail "no MCP call for $bad" '' "$got"
 done
 for mode in post-tool post-tool-failure; do
-  got="$(printf '%s' "{\"tool_name\":\"mcp__slack__slack_read_channel\",\"tool_input\":{\"channel\":\"C1\"},\"tool_response\":\"hello\",\"session_id\":\"$SID\"}" | TERMAG_STATUS_SESSION=psecor-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" "$mode" --print-payload)"
+  got="$(printf '%s' "{\"tool_name\":\"mcp__slack__slack_read_channel\",\"tool_input\":{\"channel\":\"C1\"},\"tool_response\":\"hello\",\"session_id\":\"$SID\"}" | TERMAG_STATUS_SESSION=ada-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" "$mode" --print-payload)"
   outcome=ok; [ "$mode" = post-tool ] || outcome=error
-  [ "$(printf '%s\n' "$got" | sed -n 1p)" = '{"session":"psecor-x-agent","status":"working"}' ] || fail "$mode: the MCP call never rides on the status payload" 'working only' "$got"
-  want="{\"session\":\"psecor-x-agent\",\"server\":\"slack\",\"tool\":\"slack_read_channel\",\"outcome\":\"$outcome\",\"claudeSession\":\"$SID\"}"
+  [ "$(printf '%s\n' "$got" | sed -n 1p)" = '{"session":"ada-x-agent","status":"working"}' ] || fail "$mode: the MCP call never rides on the status payload" 'working only' "$got"
+  want="{\"session\":\"ada-x-agent\",\"server\":\"slack\",\"tool\":\"slack_read_channel\",\"outcome\":\"$outcome\",\"claudeSession\":\"$SID\"}"
   [ "$(printf '%s\n' "$got" | sed -n 2p)" = "$want" ] || fail "$mode: --print-payload prints the MCP payload after the status" "$want" "$got"
 done
 jq -e '.hooks.PostToolUseFailure[0].matcher == "mcp__.*" and (.hooks.PostToolUseFailure[0].hooks[0].command | test("termag-status.* post-tool-failure"))' "$(dirname "$SCRIPT")/claude-settings.json" >/dev/null \
@@ -278,6 +292,106 @@ got="$(classify '{"tool_name":"Bash","tool_input":{"command":"gh pr create --tit
 # <<- with an indented terminator, followed by a real command.
 got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat <<-DOC\n\tgh pr create\n\tDOC\ngh pr merge 11 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#11 (t)"}')"
 [ "$got" = "pr_merged https://github.com/o/r/pull/11" ] || fail 'command after an indented <<- heredoc still classifies' 'pr_merged <url>' "$got"
+
+# <<< is a here-string: it reads no body, so the merge after it still runs.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat <<<\"x\"\ngh pr merge 12 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#12 (t)"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/12" ] || fail 'a here-string is not a heredoc' 'pr_merged <url>' "$got"
+
+# A hyphenated delimiter is the whole word; its terminator closes the body and
+# the real merge after it still classifies.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat > /tmp/merge.txt <<'"'"'PR-BODY'"'"'\nsquash summary\nPR-BODY\ngh pr checks 13 && gh pr merge 13 --squash --body-file /tmp/merge.txt"},"tool_response":"✓ Squashed and merged pull request o/r#13 (t)"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/13" ] || fail 'a hyphenated heredoc delimiter still closes' 'pr_merged <url>' "$got"
+
+# An opener with no terminator feeds every following line to the command
+# instead of running it, so a merge spelled out there never ran.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat > /tmp/n.md <<'"'"'EOF'"'"'\ngh pr merge 14 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#14 (t)"}')"
+[ -z "$got" ] || fail 'an unterminated heredoc body is not a milestone' '' "$got"
+
+# A plain << needs the word alone: an indented look-alike stays body text, so a
+# merge written inside the body is still documentation.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat > /tmp/body.md <<'"'"'PR-BODY'"'"'\n    PR-BODY\ngh pr merge 15 --squash\nPR-BODY"},"tool_response":"✓ Squashed and merged pull request o/r#15 (t)"}')"
+[ -z "$got" ] || fail 'an indented look-alike does not end the heredoc body' '' "$got"
+
+# A << inside an ordinary quoted argument is text, not a heredoc opener: the
+# real create on the next line must still classify.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"Document <<EOF syntax\"\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/16\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/16" ] || fail 'a double-quoted << is not a heredoc opener' 'pr_created <url>' "$got"
+
+# ...and the same inside single quotes.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"git commit -m '"'"'Document <<EOF syntax'"'"'\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/17\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/17" ] || fail 'a single-quoted << is not a heredoc opener' 'pr_created <url>' "$got"
+
+# A backslash-escaped < is a literal, not the operator. Both brackets are
+# escaped so the fixture is a real command, not a stdin redirection from EOF.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \\<\\<EOF\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/18\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/18" ] || fail 'an escaped << is not a heredoc opener' 'pr_created <url>' "$got"
+
+# A word-start # begins a shell comment: the <<EOF inside it never opens a
+# heredoc, so the real create on the next line still classifies.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo hi # note about <<EOF\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/22\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/22" ] || fail 'a # comment hides a look-alike opener' 'pr_created <url>' "$got"
+
+# A # inside a word is literal text, so the real heredoc after it still strips.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo a#b <<'"'"'EOF'"'"'\ngh pr merge 23 --squash\nEOF"},"tool_response":"✓ Squashed and merged pull request o/r#23 (t)"}')"
+[ -z "$got" ] || fail 'a # inside a word does not hide the opener' '' "$got"
+
+# An escaped space belongs to the filename word, so the # right after it is not
+# a comment: the real heredoc later on the line still strips its body, and the
+# example create inside it is not mistaken for a milestone.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat foo\\ #bar <<'"'"'EOF'"'"'\nTo open:\ngh pr create --fill\nhttps://github.com/o/r/pull/24\nEOF"},"tool_response":"To open:\ngh pr create --fill\nhttps://github.com/o/r/pull/24\n"}')"
+[ -z "$got" ] || fail 'an escaped space before # still strips the heredoc body' '' "$got"
+
+# Quotes span newlines: the closing quote on the opener line is a close, not a
+# new open, so the real heredoc after it still strips its body. A preview
+# inside that body then cannot suppress the real create after it.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"Add a CLI example\nwith a dry-run note\" <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/25\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/25" ] || fail 'a heredoc after a multiline quote still strips its body' 'pr_created <url>' "$got"
+
+# Command substitution runs a nested shell even inside double quotes, so the
+# heredoc there is real: its body (a preview example) is stripped and the real
+# create after it still classifies.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"$(cat <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\n)\"\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/27\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/27" ] || fail 'a heredoc inside "$( ... )" is found' 'pr_created <url>' "$got"
+
+# Backticks are a nested shell regardless of the surrounding quote.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"`cat <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\n`\"\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/28\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/28" ] || fail 'a heredoc inside double-quoted backticks is found' 'pr_created <url>' "$got"
+
+# Both span newlines: the substitution opening on one line must still be open
+# on the line that closes it, or the closing quote would hide the real heredoc
+# after it and its dry-run example would suppress the real create.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"$(cat\n)\"\ncat > f <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/29\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/29" ] || fail 'a multiline "$( ... )" still strips a later heredoc' 'pr_created <url>' "$got"
+
+# The same with a multiline backtick substitution.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"`cat\n`\"\ncat > f <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\ngh pr create --fill"},"tool_response":"https://github.com/o/r/pull/30\n"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/30" ] || fail 'a multiline backtick substitution still strips a later heredoc' 'pr_created <url>' "$got"
+
+# `1<<8` and `n << 2` inside arithmetic expansions are shifts, not openers, so
+# the merge after them still classifies.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo $((1<<8))\ngh pr merge 19 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#19 (t)"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/19" ] || fail 'a shift in $(( )) is not a heredoc opener' 'pr_merged <url>' "$got"
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"((n << 2))\ngh pr merge 20 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#20 (t)"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/20" ] || fail 'a shift in (( )) is not a heredoc opener' 'pr_merged <url>' "$got"
+
+# Arithmetic spans newlines too: the `))` on the second line is arithmetic, not
+# the close of the enclosing `$( ... )`, so the double quote stays suspended and
+# the heredoc opener after it is still found. Its body is documentation.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"$(cat $(( 1 +\n2 )) <<'"'"'EOF'"'"'\ngh pr merge 31 --squash\nEOF\n)\""},"tool_response":"✓ Squashed and merged pull request o/r#31 (t)"}')"
+[ -z "$got" ] || fail 'a heredoc after multiline arithmetic is stripped' '' "$got"
+
+# ...and the real merge after that same shape still classifies.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"$(cat $(( 1 +\n2 )) <<'"'"'EOF'"'"'\ngh pr create --dry-run\nEOF\n)\"\ngh pr merge 32 --squash"},"tool_response":"✓ Squashed and merged pull request o/r#32 (t)"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/32" ] || fail 'a real merge after multiline arithmetic still classifies' 'pr_merged <url>' "$got"
+
+# A heredoc body that ends inside `$( ... )` leaves the substitution and its
+# quote open: the second heredoc after the closer is still stripped.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"echo \"$(cat <<'"'"'EOF'"'"'\nexample\nEOF\n)\" <<'"'"'EOF2'"'"'\ngh pr merge 33 --squash\nEOF2"},"tool_response":"✓ Squashed and merged pull request o/r#33 (t)"}')"
+[ -z "$got" ] || fail 'a second heredoc after a substitution still strips its body' '' "$got"
+
+# Regression: a real heredoc body is still body text, not a command.
+got="$(classify '{"tool_name":"Bash","tool_input":{"command":"cat > f <<'"'"'EOF'"'"'\ngh pr merge 21 --squash\nEOF"},"tool_response":"✓ Squashed and merged pull request o/r#21 (t)"}')"
+[ -z "$got" ] || fail 'a merge inside a real heredoc body is not a milestone' '' "$got"
 
 # A merged PR's title can carry another PR's URL (backports, reverts): the
 # ref on gh's merge line wins over it.
@@ -301,6 +415,21 @@ got="$(classify '{"tool_name":"exec","tool_input":{"command":"gh pr merge 22 --s
 [ "$got" = "pr_merged https://github.com/o/r/pull/22" ] || fail 'classify a Devin exec gh pr merge' 'pr_merged <url>' "$got"
 got="$(classify '{"tool_name":"exec","tool_input":{"command":"gh pr create --fill"},"tool_response":{"success":true,"output":"https://github.com/o/r/pull/23","error":null}}')"
 [ -z "$got" ] || fail 'a Devin exec without an exit code is no milestone' '' "$got"
+
+# Cursor's Shell: .tool_output is a JSON-encoded string (or object) holding
+# {output, exitCode}; non-zero exitCode is never a milestone.
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"gh pr create --fill"},"tool_output":"{\"output\":\"https://github.com/o/r/pull/41\\n\",\"exitCode\":0}"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/41" ] || fail 'classify a Cursor Shell gh pr create' 'pr_created <url>' "$got"
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"termag-pr-create /tmp/t /tmp/b"},"tool_output":"{\"output\":\"https://github.com/o/r/pull/42\\n\",\"exitCode\":0}"}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/42" ] || fail 'classify a Cursor Shell termag-pr-create' 'pr_created <url>' "$got"
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"gh pr create --fill"},"tool_output":"{\"output\":\"already exists: https://github.com/o/r/pull/43\\n\",\"exitCode\":1}"}')"
+[ -z "$got" ] || fail 'a failed Cursor Shell create is no milestone' '' "$got"
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"gh pr merge 44 --squash"},"tool_output":"{\"output\":\"✓ Squashed and merged pull request o/r#44 (t)\\n\",\"exitCode\":0}"}')"
+[ "$got" = "pr_merged https://github.com/o/r/pull/44" ] || fail 'classify a Cursor Shell gh pr merge' 'pr_merged <url>' "$got"
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"gh pr create --fill"},"tool_output":{"stdout":"https://github.com/o/r/pull/45\n","exitCode":0}}')"
+[ "$got" = "pr_created https://github.com/o/r/pull/45" ] || fail 'classify a Cursor Shell object tool_output' 'pr_created <url>' "$got"
+got="$(classify '{"tool_name":"Shell","tool_input":{"command":"gh pr create --fill"},"tool_output":"{\"output\":\"https://github.com/o/r/pull/46\\n\"}"}')"
+[ -z "$got" ] || fail 'a Cursor Shell without exitCode is no milestone' '' "$got"
 
 got="$(classify 'not json')"
 [ -z "$got" ] || fail 'malformed payload is ignored' '' "$got"
@@ -448,9 +577,47 @@ env -u CLAUDE_ENV_FILE -u TMUX HOME="$SS_HOME" "$SCRIPT" session-start </dev/nul
 got=$?
 [ "$got" = 0 ] || fail 'session-start without CLAUDE_ENV_FILE exits 0' 0 "$got"
 
+# ── session-start: idle once Claude is past its startup questions ──────────
+# SessionStart fires only after the trust dialog and any first-run question are
+# answered, with Claude at its prompt: a fresh pane reports idle instead of no
+# status. Marked, so the server applies it only to a session with no status.
+ss_payload() {  # hook JSON; extra env as further args
+  json=$1; shift
+  printf '%s' "$json" | env "$@" HOME="$SS_HOME" TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
+    "$SCRIPT" session-start --print-payload
+}
+SS_WANT='{"session":"alice-web-agent","status":"idle","event":"session-start"}'
+for src in startup resume clear; do
+  got="$(ss_payload "{\"hook_event_name\":\"SessionStart\",\"source\":\"$src\"}" TERMAG_STATUS_SESSION=alice-web-agent)"
+  [ "$got" = "$SS_WANT" ] || fail "session-start ($src) posts a marked idle" "$SS_WANT" "$got"
+done
+got="$(ss_payload '{"hook_event_name":"SessionStart","source":"compact"}' TERMAG_STATUS_SESSION=alice-web-agent)"
+[ -z "$got" ] || fail 'session-start after a compact posts nothing (it can come mid-turn)' '' "$got"
+got="$(ss_payload '' TERMAG_STATUS_SESSION=alice-web-agent)"
+[ -z "$got" ] || fail 'session-start with no hook JSON posts nothing' '' "$got"
+got="$(ss_payload '{"source":"startup"}' -u TMUX -u TERMAG_STATUS_SESSION)"
+[ -z "$got" ] || fail 'session-start outside tmux posts nothing' '' "$got"
+got="$(ss_payload '{"source":"startup"}' TERMAG_STATUS_SESSION=alice-web-agent DEVIN_PROJECT_DIR=/tmp/p)"
+[ -z "$got" ] || fail "session-start under Devin posts nothing (Devin imports Claude's hooks)" '' "$got"
+got="$(ss_payload '{"source":"startup","session_id":"thread-1"}' -u TMUX -u TERMAG_STATUS_SESSION TERMAG_T3=1 CLAUDE_PROJECT_DIR=/tmp/p)"
+[ -z "$got" ] || fail "session-start in the t3 server posts nothing (a desktop thread's start says nothing about the project's tmux agent pane)" '' "$got"
+: > "$ENVF"
+got="$(ss_payload '{"source":"startup"}' TERMAG_STATUS_SESSION=alice-web-agent CLAUDE_ENV_FILE="$ENVF")"
+[ "$got" = "$SS_WANT" ] || fail 'session-start posts idle and still writes the PATH line' "$SS_WANT" "$got"
+got="$(grep -c 'local/bin' "$ENVF")"
+[ "$got" = 1 ] || fail 'session-start that posts still writes the PATH line' 1 "$got"
+# The hook runs in the foreground of Claude's start: the POST goes to the
+# background, so an unreachable server never holds Claude up (curl's -m 5).
+printf '{"termag_url":"ws://10.255.255.1:3040/termag/ws/agent","token":"x"}' > "$WORK/blackhole.json"
+t0=$(date +%s)
+printf '{"source":"startup"}' | env TERMAG_STATUS_SESSION=alice-web-agent TERMAG_AGENT_CONFIG="$WORK/blackhole.json" \
+  HOME="$SS_HOME" CLAUDE_ENV_FILE="$ENVF" "$SCRIPT" session-start >/dev/null 2>&1
+got=$(( $(date +%s) - t0 ))
+[ "$got" -le 1 ] || fail 'session-start returns at once, the POST in the background' '<= 1s' "${got}s"
+
 # ── Devin: the imported Claude hooks are silenced, its own hooks carry a source ──
 devin_payload() {  # mode + args; the hook JSON on stdin
-  DEVIN_PROJECT_DIR=/tmp/p TERMAG_STATUS_SESSION=psecor-x-review TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
+  DEVIN_PROJECT_DIR=/tmp/p TERMAG_STATUS_SESSION=ada-x-review TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
     HOME="$WORK/empty-home" "$SCRIPT" "$@" --print-payload
 }
 for mode in working idle stop post-tool prompt-submit notification; do
@@ -458,26 +625,26 @@ for mode in working idle stop post-tool prompt-submit notification; do
   [ -z "$got" ] || fail "under Devin a source-less $mode posts nothing" '' "$got"
 done
 got="$(printf '{}' | devin_payload working --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"working","source":"devin-hooks"}' ] || fail 'under Devin a sourced working posts' 'working + source' "$got"
+[ "$got" = '{"session":"ada-x-review","status":"working","source":"devin-hooks"}' ] || fail 'under Devin a sourced working posts' 'working + source' "$got"
 got="$(printf '{"tool_name":"read","tool_input":{"file_path":"x"}}' | devin_payload post-tool --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"working","source":"devin-hooks"}' ] || fail 'post-tool carries --source' 'working + source' "$got"
+[ "$got" = '{"session":"ada-x-review","status":"working","source":"devin-hooks"}' ] || fail 'post-tool carries --source' 'working + source' "$got"
 got="$(printf '{"prompt":"hi"}' | devin_payload prompt-submit --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"working","source":"devin-hooks"}' ] || fail 'prompt-submit carries --source' 'working + source' "$got"
+[ "$got" = '{"session":"ada-x-review","status":"working","source":"devin-hooks"}' ] || fail 'prompt-submit carries --source' 'working + source' "$got"
 got="$(printf '{"hook_event_name":"Stop"}' | devin_payload stop --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"idle","source":"devin-hooks"}' ] || fail 'stop carries --source' 'idle + source' "$got"
+[ "$got" = '{"session":"ada-x-review","status":"idle","source":"devin-hooks"}' ] || fail 'stop carries --source' 'idle + source' "$got"
 got="$(printf '%s' '{"tool_name":"exec","tool_input":{"command":"curl -H \"Authorization: SECRET\" x"}}' | devin_payload permission-request --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"waiting","source":"devin-hooks","waitingReason":"approval","message":"Needs your permission to use exec","notify":true}' ] \
+[ "$got" = '{"session":"ada-x-review","status":"waiting","source":"devin-hooks","waitingReason":"approval","message":"Needs your permission to use exec","notify":true}' ] \
   || fail 'permission-request: waiting for approval, naming the tool' 'waiting/approval/notify' "$got"
 case "$got" in *SECRET*) fail 'permission-request leaks the tool input' 'tool name only' "$got" ;; esac
 got="$(printf '{"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}' | devin_payload session-end --source devin-hooks)"
-[ "$got" = '{"session":"psecor-x-review","status":"not_running","source":"devin-hooks"}' ] || fail 'session-end on exit: not_running' 'not_running' "$got"
+[ "$got" = '{"session":"ada-x-review","status":"not_running","source":"devin-hooks"}' ] || fail 'session-end on exit: not_running' 'not_running' "$got"
 for reason in clear resume; do
   got="$(printf '{"hook_event_name":"SessionEnd","reason":"%s"}' "$reason" | devin_payload session-end --source devin-hooks)"
-  [ "$got" = '{"session":"psecor-x-review","status":"idle","source":"devin-hooks"}' ] || fail "session-end on $reason: still running, idle" 'idle' "$got"
+  [ "$got" = '{"session":"ada-x-review","status":"idle","source":"devin-hooks"}' ] || fail "session-end on $reason: still running, idle" 'idle' "$got"
 done
 # Outside Devin nothing changes: Claude's source-less payload is still sent.
-got="$(printf '{}' | TERMAG_STATUS_SESSION=psecor-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" post-tool --print-payload)"
-[ "$got" = '{"session":"psecor-x-agent","status":"working"}' ] || fail 'post-tool without Devin: the Claude payload' 'working, no source' "$got"
+got="$(printf '{}' | TERMAG_STATUS_SESSION=ada-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" HOME="$WORK/empty-home" "$SCRIPT" post-tool --print-payload)"
+[ "$got" = '{"session":"ada-x-agent","status":"working"}' ] || fail 'post-tool without Devin: the Claude payload' 'working, no source' "$got"
 
 # deploy/devin-hooks.json: every event posts with the devin-hooks source, in
 # the background, through the installed termag-status.
@@ -486,6 +653,45 @@ got="$(jq -r '[.hooks[][] .hooks[] .command] | map(select((test("termag-status\\
 [ "$got" = 0 ] || fail 'every devin-hooks.json command posts with --source devin-hooks, backgrounded' 0 "$got"
 got="$(jq -r '.hooks | keys | join(",")' "$HOOKS")"
 [ "$got" = 'PermissionRequest,PostToolUse,PreToolUse,SessionEnd,Stop,UserPromptSubmit' ] || fail 'devin-hooks.json events' 'six events' "$got"
+
+# ── Cursor: the imported Claude hooks are silenced by cursor_version, its own carry a source ──
+cursor_payload() {  # mode + args; the hook JSON on stdin
+  TERMAG_STATUS_SESSION=ada-x-agent TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" \
+    HOME="$WORK/empty-home" "$SCRIPT" "$@" --print-payload
+}
+for mode in pre-tool post-tool post-tool-failure prompt-submit stop notification session-end; do
+  got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"postToolUse"}' | cursor_payload "$mode")"
+  [ -z "$got" ] || fail "under Cursor a source-less $mode posts nothing" '' "$got"
+done
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"beforeSubmitPrompt"}' | cursor_payload prompt-submit --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"working","source":"cursor-hooks"}' ] || fail 'Cursor prompt-submit carries --source cursor-hooks' 'working + source' "$got"
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"preToolUse","tool_name":"Shell"}' | cursor_payload pre-tool --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"working","source":"cursor-hooks"}' ] || fail 'Cursor pre-tool carries --source cursor-hooks' 'working + source' "$got"
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"postToolUse","tool_name":"Read"}' | cursor_payload post-tool --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"working","source":"cursor-hooks"}' ] || fail 'Cursor post-tool carries --source cursor-hooks' 'working + source' "$got"
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"postToolUseFailure","tool_name":"Shell"}' | cursor_payload post-tool-failure --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"working","source":"cursor-hooks"}' ] || fail 'Cursor post-tool-failure carries --source cursor-hooks' 'working + source' "$got"
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"stop"}' | cursor_payload stop --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"idle","source":"cursor-hooks"}' ] || fail 'Cursor stop carries --source cursor-hooks' 'idle + source' "$got"
+got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"sessionEnd","reason":"completed"}' | cursor_payload session-end --source cursor-hooks)"
+[ "$got" = '{"session":"ada-x-agent","status":"not_running","source":"cursor-hooks"}' ] || fail 'Cursor session-end on completed: not_running' 'not_running + source' "$got"
+for reason in clear resume; do
+  got="$(printf '{"cursor_version":"2026.11.22-e9042b2","hook_event_name":"sessionEnd","reason":"%s"}' "$reason" | cursor_payload session-end --source cursor-hooks)"
+  [ "$got" = '{"session":"ada-x-agent","status":"idle","source":"cursor-hooks"}' ] || fail "Cursor session-end on $reason: idle" 'idle + source' "$got"
+done
+
+# deploy/cursor-hooks.json: every status event posts with --source cursor-hooks
+# in the background and prints {}, and sessionStart loads space memory plus
+# posts idle so cold-wake handoffs see the pane as ready.
+CHOOKS="$(dirname "$SCRIPT")/cursor-hooks.json"
+got="$(jq -r '[.hooks | to_entries[] | select(.key != "sessionStart") | .value[].command] | map(select((test("termag-status\\\" [a-z_-]+ --source cursor-hooks >/dev/null 2>&1 &$")) | not)) | length' "$CHOOKS")"
+[ "$got" = 0 ] || fail 'every cursor-hooks.json status command posts with --source cursor-hooks, backgrounded' 0 "$got"
+got="$(jq -r '.hooks.sessionStart[0].command' "$CHOOKS")"
+case "$got" in *'space memory context --hook sessionStart'*) : ;; *) fail 'cursor-hooks.json sessionStart calls space memory context' 'space memory context --hook sessionStart' "$got" ;; esac
+got="$(jq -r '.hooks.sessionStart[1].command' "$CHOOKS")"
+case "$got" in *'termag-status" idle --source cursor-hooks </dev/null >/dev/null 2>&1 &'*) : ;; *) fail 'cursor-hooks.json sessionStart posts idle' 'termag-status idle --source cursor-hooks' "$got" ;; esac
+got="$(jq -r '.hooks | keys | join(",")' "$CHOOKS")"
+[ "$got" = 'beforeSubmitPrompt,postToolUse,postToolUseFailure,preToolUse,sessionEnd,sessionStart,stop' ] || fail 'cursor-hooks.json events' 'seven events' "$got"
 
 # ── which session: tmux panes, the t3 server, no tmux at all ─────────────────
 # A private tmux server under $WORK stands in for a box's: a project with a
@@ -503,14 +709,14 @@ if command -v tmux >/dev/null 2>&1; then
   mkdir -p "$TT/tmux-$(id -u)"; chmod 700 "$TT/tmux-$(id -u)"
   SOCK="$TT/tmux-$(id -u)/default"
   tm() { TMUX_TMPDIR="$TT" tmux -S "$SOCK" "$@"; }
-  tm new-session -d -s psecor-x-agent -c "$P" 'sleep 600'
-  tm new-session -d -s psecor-x-ctrl -c "$P" 'sleep 600'
-  tm new-session -d -s psecor-x-feat-agent -c "$P/.worktrees/feat" 'sleep 600'
-  tm new-session -d -s psecor-home-agent -c "$H" 'sleep 600'
+  tm new-session -d -s ada-x-agent -c "$P" 'sleep 600'
+  tm new-session -d -s ada-x-ctrl -c "$P" 'sleep 600'
+  tm new-session -d -s ada-x-feat-agent -c "$P/.worktrees/feat" 'sleep 600'
+  tm new-session -d -s ada-home-agent -c "$H" 'sleep 600'
   tm new-session -d -s termag-t3 -c "$H" 'sleep 600'
   SPID=$(tm display-message -p -t '=termag-t3' '#{pid}')
   T3PANE=$(tm list-panes -t '=termag-t3' -F '#{pane_id}')
-  XPANE=$(tm list-panes -t '=psecor-x-agent' -F '#{pane_id}')
+  XPANE=$(tm list-panes -t '=ada-x-agent' -F '#{pane_id}')
   # As a hook runs: env, cwd and stdin from Claude Code; never posts (--print-payload).
   hook() {  # hook <dir> <TERMAG_T3> <TMUX_PANE> <mode> [stdin]
     (cd "$1" && printf '%s' "${5:-}" | env -u TERMAG_STATUS_SESSION -u CLAUDE_PROJECT_DIR HOME="$H" TMUX_TMPDIR="$TT" \
@@ -524,17 +730,17 @@ if command -v tmux >/dev/null 2>&1; then
   }
 
   got="$(hook "$P" '' "$XPANE" working)"
-  want='{"session":"psecor-x-agent","status":"working"}'
+  want='{"session":"ada-x-agent","status":"working"}'
   [ "$got" = "$want" ] || fail 'a project pane: its own session, payload unchanged' "$want" "$got"
 
   got="$(t3hook "$P" working | jq -r .session)"
-  [ "$got" = psecor-x-agent ] || fail 'a desktop thread in the checkout: the project agent session' psecor-x-agent "$got"
+  [ "$got" = ada-x-agent ] || fail 'a desktop thread in the checkout: the project agent session' ada-x-agent "$got"
   got="$(t3hook "$P/src/deep" working | jq -r .session)"
-  [ "$got" = psecor-x-agent ] || fail 'a thread in a subdirectory of the checkout' psecor-x-agent "$got"
+  [ "$got" = ada-x-agent ] || fail 'a thread in a subdirectory of the checkout' ada-x-agent "$got"
   got="$(t3hook "$H/x-link" working | jq -r .session)"
-  [ "$got" = psecor-x-agent ] || fail 'a thread in a symlink to the checkout' psecor-x-agent "$got"
+  [ "$got" = ada-x-agent ] || fail 'a thread in a symlink to the checkout' ada-x-agent "$got"
   got="$(t3hook "$P/.worktrees/feat/lib" working | jq -r .session)"
-  [ "$got" = psecor-x-feat-agent ] || fail "a thread in a workstream's worktree: that workstream's session" psecor-x-feat-agent "$got"
+  [ "$got" = ada-x-feat-agent ] || fail "a thread in a workstream's worktree: that workstream's session" ada-x-feat-agent "$got"
   got="$(t3hook "$P/.worktrees/gone" working | jq -r .session)"
   [ "$got" = termag-t3 ] || fail 'a worktree with no session of its own is not filed under main' termag-t3 "$got"
   got="$(t3hook "$H/scratch" working | jq -r .session)"
@@ -542,30 +748,50 @@ if command -v tmux >/dev/null 2>&1; then
   # A renamed workstream: the worktree moved and the session renamed, its
   # session_path left behind; the pane's process moved with the directory.
   mkdir -p "$P/.worktrees/before"
-  tm new-session -d -s psecor-x-before-agent -c "$P/.worktrees/before" 'sleep 600'
+  tm new-session -d -s ada-x-before-agent -c "$P/.worktrees/before" 'sleep 600'
   mv "$P/.worktrees/before" "$P/.worktrees/after"
-  tm rename-session -t '=psecor-x-before-agent' psecor-x-after-agent
+  tm rename-session -t '=ada-x-before-agent' ada-x-after-agent
   got="$(t3hook "$P/.worktrees/after" working | jq -r .session)"
-  [ "$got" = psecor-x-after-agent ] || fail 'a renamed workstream (stale session_path): where its pane is now' psecor-x-after-agent "$got"
+  [ "$got" = ada-x-after-agent ] || fail 'a renamed workstream (stale session_path): where its pane is now' ada-x-after-agent "$got"
   got="$(t3hook "$WORK/no-such-dir" working | jq -r .session)"
   [ "$got" = termag-t3 ] || fail 'a directory that is not there: the t3 server session' termag-t3 "$got"
 
   got="$(t3hook "$P" working)"
-  want='{"session":"psecor-x-agent","status":"working","source":"t3:claude"}'
+  want='{"session":"ada-x-agent","status":"working","source":"t3:claude"}'
   [ "$got" = "$want" ] || fail 'a desktop post carries source t3:claude (PreToolUse: no stdin, no thread)' "$want" "$got"
   got="$(t3hook "$P" prompt-submit '{"session_id":"8f1c2d3e-0000-4000-8000-000000000001","prompt":"hi"}')"
-  want='{"session":"psecor-x-agent","status":"working","source":"t3:claude","threadId":"8f1c2d3e-0000-4000-8000-000000000001"}'
+  want='{"session":"ada-x-agent","status":"working","source":"t3:claude","threadId":"8f1c2d3e-0000-4000-8000-000000000001"}'
   [ "$got" = "$want" ] || fail "UserPromptSubmit names the thread by the hook's session_id" "$want" "$got"
   got="$(t3hook "$P" stop '{"session_id":"8f1c2d3e-0000-4000-8000-000000000001","stop_hook_active":false}')"
-  want='{"session":"psecor-x-agent","status":"idle","source":"t3:claude","threadId":"8f1c2d3e-0000-4000-8000-000000000001"}'
+  want='{"session":"ada-x-agent","status":"idle","source":"t3:claude","threadId":"8f1c2d3e-0000-4000-8000-000000000001"}'
   [ "$got" = "$want" ] || fail 'Stop names the thread too' "$want" "$got"
   got="$(t3hook "$P" stop '{"session_id":"no spaces or $hell allowed"}' | jq -c 'has("threadId")')"
   [ "$got" = false ] || fail 'an odd session_id is left out' false "$got"
+  got="$(t3hook "$P" pre-tool '{"session_id":"8f1c2d3e-0000-4000-8000-000000000001","tool_name":"Bash","tool_input":{"command":"ls"}}')"
+  want='{"session":"ada-x-agent","status":"working","source":"t3:claude","threadId":"8f1c2d3e-0000-4000-8000-000000000001","hook":"pre-tool"}'
+  [ "$got" = "$want" ] || fail 'PreToolUse (pre-tool) names the thread too, and says it does' "$want" "$got"
+  got="$(t3hook "$P" pre-tool '{"session_id":"no spaces or $hell allowed"}' | jq -c '[has("threadId"), has("hook")]')"
+  [ "$got" = '[false,false]' ] || fail 'pre-tool with an odd session_id names nothing, and claims nothing' '[false,false]' "$got"
+  got="$(hook "$P" '' "$XPANE" pre-tool '{"session_id":"8f1c2d3e-0000-4000-8000-000000000001"}')"
+  want='{"session":"ada-x-agent","status":"working"}'
+  [ "$got" = "$want" ] || fail "pre-tool in a project pane: the plain working post the old line sent" "$want" "$got"
 
   # A t3 server an older agent started has no TERMAG_T3: its own pane says so.
   got="$(hook "$P" '' "$T3PANE" working)"
-  want='{"session":"psecor-x-agent","status":"working","source":"t3:claude"}'
+  want='{"session":"ada-x-agent","status":"working","source":"t3:claude"}'
   [ "$got" = "$want" ] || fail 'inside the termag-t3 pane without TERMAG_T3' "$want" "$got"
+
+  # session-start: a desktop thread's start is filed under the project's agent
+  # session, whose tmux pane may be a shell or Claude's trust question, so it
+  # posts nothing there, found by TERMAG_T3 or by the t3 pane alone. The
+  # project's own pane still reports itself.
+  got="$(t3hook "$P" session-start '{"source":"startup","session_id":"8f1c2d3e-0000-4000-8000-000000000001"}')"
+  [ -z "$got" ] || fail 'session-start from a desktop thread in the checkout posts nothing (not onto the project agent session)' '' "$got"
+  got="$(hook "$P" '' "$T3PANE" session-start '{"source":"startup"}')"
+  [ -z "$got" ] || fail 'session-start inside the termag-t3 pane without TERMAG_T3 posts nothing' '' "$got"
+  got="$(hook "$P" '' "$XPANE" session-start '{"source":"startup"}')"
+  want='{"session":"ada-x-agent","status":"idle","event":"session-start"}'
+  [ "$got" = "$want" ] || fail "session-start in the project's own agent pane: the marked idle" "$want" "$got"
 
   # No $TMUX and not the t3 server: no context, nothing posted, even though
   # display-message would name the default server's newest session.
@@ -575,7 +801,7 @@ if command -v tmux >/dev/null 2>&1; then
   # ...while the t3 path still finds the checkout's session on the default server.
   got="$(cd "$P" && env -u TMUX -u TMUX_PANE -u TERMAG_STATUS_SESSION -u CLAUDE_PROJECT_DIR HOME="$H" TMUX_TMPDIR="$TT" \
     TERMAG_T3=1 TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" "$SCRIPT" working --print-payload | jq -r .session)"
-  [ "$got" = psecor-x-agent ] || fail 'a t3 terminal (no $TMUX): the working directory, on the default server' psecor-x-agent "$got"
+  [ "$got" = ada-x-agent ] || fail 'a t3 terminal (no $TMUX): the working directory, on the default server' ada-x-agent "$got"
 
   tm kill-server 2>/dev/null
 else
@@ -591,14 +817,14 @@ if command -v tmux >/dev/null 2>&1; then
   mkdir -p "$TT/tmux-$(id -u)"; chmod 700 "$TT/tmux-$(id -u)"
   SOCK="$TT/tmux-$(id -u)/default"
   tm() { TMUX_TMPDIR="$TT" tmux -S "$SOCK" "$@"; }
-  tm new-session -d -s psecor-x-agent 'sleep 600'
-  tm new-session -d -s psecor-y-agent 'sleep 600'
-  SPID=$(tm display-message -p -t '=psecor-x-agent' '#{pid}')
-  XPANE=$(tm list-panes -t '=psecor-x-agent' -F '#{pane_id}')
+  tm new-session -d -s ada-x-agent 'sleep 600'
+  tm new-session -d -s ada-y-agent 'sleep 600'
+  SPID=$(tm display-message -p -t '=ada-x-agent' '#{pid}')
+  XPANE=$(tm list-panes -t '=ada-x-agent' -F '#{pane_id}')
 
   got="$(env -u TERMAG_STATUS_SESSION HOME="$WORK/empty-home" TMUX_TMPDIR="$TT" TMUX="$SOCK,$SPID,0" TMUX_PANE="$XPANE" \
     TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" "$SCRIPT" working --print-payload)"
-  want='{"session":"psecor-x-agent","status":"working"}'
+  want='{"session":"ada-x-agent","status":"working"}'
   [ "$got" = "$want" ] || fail 'inside a tmux pane: the session of that pane' "$want" "$got"
 
   # Without $TMUX, display-message still names a session of the default server...
@@ -612,9 +838,9 @@ if command -v tmux >/dev/null 2>&1; then
     TMUX_TMPDIR="$TT" TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" "$SCRIPT" stop --print-payload)"
   [ -z "$got" ] || fail 'outside tmux: a Stop hook posts nothing' '' "$got"
   # TERMAG_STATUS_SESSION still names the session outside tmux.
-  got="$(env -u TMUX -u TMUX_PANE TERMAG_STATUS_SESSION=psecor-z-agent HOME="$WORK/empty-home" TMUX_TMPDIR="$TT" \
+  got="$(env -u TMUX -u TMUX_PANE TERMAG_STATUS_SESSION=ada-z-agent HOME="$WORK/empty-home" TMUX_TMPDIR="$TT" \
     TERMAG_AGENT_CONFIG="$WORK/does-not-exist.json" "$SCRIPT" working --print-payload)"
-  want='{"session":"psecor-z-agent","status":"working"}'
+  want='{"session":"ada-z-agent","status":"working"}'
   [ "$got" = "$want" ] || fail 'outside tmux, TERMAG_STATUS_SESSION still names the session' "$want" "$got"
 
   tm kill-server 2>/dev/null

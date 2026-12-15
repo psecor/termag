@@ -1,0 +1,17 @@
+[Unit]
+Description=Prepare local demo voice after persistent host storage arrives
+ConditionPathExists=/var/lib/termag-demo-voice/installed
+ConditionPathExists=/run/termag/host-storage-ready
+ConditionPathIsMountPoint=/srv/termag
+# Follow managed mount stops without trying to start the mount.
+PartOf=srv-termag.mount
+# If the mount vanishes externally, the workers stop and preparation resets.
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Slice=system-termagvoice.slice
+ExecCondition=/usr/local/lib/termag/demo-voice/check-storage
+ExecStart=/usr/local/lib/termag/demo-voice/prepare
+TimeoutStartSec=30s

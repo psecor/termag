@@ -182,7 +182,7 @@ check_present "$SETUP" box-min-setup.sh \
 # recipe's, tested in deploy/termag-pi-update.test.sh), and never by name;
 # cursor and devin from their vendor installers.
 check_present "$SETUP" box-min-setup.sh \
-    '@anthropic-ai/claude-code @openai/codex' \
+    '@anthropic-ai/claude-code "@openai/codex@\$codex_v"' \
     'deploy/termag-pi-update" --install-pinned \|\| ' \
     'pi --version 2>/dev/null)" = "\$want"' \
     'cursor\.com/install' \
@@ -235,6 +235,23 @@ if grep -q "nvm install --lts\|alias default 'lts" "$SETUP"; then
 else
     pass "box-min-setup.sh contains no floating-lts node"
 fi
+
+# ── both bakes install a codex whose platform binary is published ───────────
+# Codex's binary is a per-platform optional dependency that lands minutes after
+# `latest` moves; npm skips it silently when it is not out yet, and the bake's
+# codex check then fails (publish-ami run 48684090822, 2026-12-11). Both bakes
+# take the lower of `latest` and the platform's dist-tag, never bare latest.
+for sh in "$SETUP" "$full_sh"; do
+    check_present "$sh" "$(basename "$sh")" \
+        'npm view @openai/codex "dist-tags\.\$codex_plat"' \
+        'sort -V \| head -n1\)$' \
+        '"@openai/codex@\$codex_v"'
+    if grep -qE -- 'npm install -g .*@openai/codex( |$)' "$sh"; then
+        fail "$(basename "$sh") installs bare @openai/codex (latest); install \$codex_v"
+    else
+        pass "$(basename "$sh"): no bare @openai/codex install"
+    fi
+done
 
 # ── the backend's minimal disk default keeps the lean image lean ────────────
 DSIZE="$HERE/../../backend/src/services/boxDiskSize.ts"

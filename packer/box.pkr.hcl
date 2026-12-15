@@ -279,6 +279,17 @@ build {
     script = "${path.root}/scripts/prepare-scratch.sh"
   }
 
+  // The Bazel disk cache an incremental bake's source image carries, trimmed to
+  // the bound a box's own collection keeps before anything builds, so the
+  // bake has room for its builds (unbounded, it reached 84 of 116 GB
+  // and the next bake ran out of space). Run again after the
+  // later bake steps. No freed-block discard here: the bake reuses those blocks.
+  provisioner "shell" {
+    script           = "${path.root}/scripts/prune-bazel-disk-cache.sh"
+    environment_vars = ["PRUNE_WHEN=before the bake", "FSTRIM=false"]
+    timeout          = "20m"
+  }
+
   provisioner "file" {
     source      = "${path.root}/scripts/box-lib.sh"
     destination = "/tmp/box-lib.sh"
@@ -406,6 +417,15 @@ build {
   provisioner "shell" {
     script  = "${path.root}/scripts/install-t3-server.sh"
     timeout = "10m"
+  }
+
+  // The image ships the disk cache within that bound: this bake's builds are
+  // the newest entries, so what goes is older webapp commits'. After every
+  // bazel run, before the home-path index walks the home.
+  provisioner "shell" {
+    script           = "${path.root}/scripts/prune-bazel-disk-cache.sh"
+    environment_vars = ["PRUNE_WHEN=before the snapshot"]
+    timeout          = "20m"
   }
 
   provisioner "shell" {

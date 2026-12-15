@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# termag-disk-reclaim — free root-disk space that is not the Bazel cache, on a
+# box whose disk is still nearly full after the Bazel disk-cache trim. Run as
+# root (termag-reconcile calls it through `sudo -n`); idempotent.
+#
+# Why this exists: the Bazel disk cache is bounded (~/.bazelrc) and trimmed at
+# bake, start and box update, but that trim frees only what
+# is above its bound. Boxes kept reaching 95-100 % anyway (the
+# termag.box.disk.utilization gauge, 2026-11-21..23: 12 boxes over 95 %, three
+# pinned at 98-100 %), because the other consumers that grow on a box were
+# never reclaimed by anything: the system journal (no SystemMaxUse ships for
+# user boxes) and Docker's build cache, dangling images and container logs.
+#
+# What it does, in order, each step best effort and measured with df:
+#   1. journald: `journalctl --vacuum-size=1G` (archived files only; the
+#      active one stays), then installs
+#      /etc/systemd/journald.conf.d/60-termag-cap.conf (SystemMaxUse=1G, so the
+#      journal stops growing past it from now on) and restarts systemd-journald
+#      when that file changed, so the cap applies.
+#   2. Docker build cache unused for a week: `docker builder prune --force
+#      --filter until=168h`. Build cache only: never an image, a container or
+#      a volume. A rebuild is slower once, nothing is lost.
+#   3. Dangling images older than a week: `docker image prune --force --filter
+#      until=168h`, without --all, so only images with no tag and no container
+#      using them; every named image stays.
+#   4. The json-file logs of containers that are not running (exited, created,
+#      dead), over 64 MiB each, truncated to zero. The container itself, its
+#      file system and its volumes stay; `docker start` works as before. The
+#      state is read again, with the log path, in the one `docker inspect`
+#      right before the truncation, and a container that started since
+#      `docker ps` listed it is left alone (that leaves a window of a stat
+#      call, not of the whole list).
+#
+# What it deliberately does not do:
+#   * `docker system prune -a`, `docker image prune -a`: deletes named images
+#     users and the bake need.
+#   * `docker container prune` / `docker volume prune`: a stopped container's
+#     writable layer and a volume can hold someone's only copy of a database.
+#   * the logs of running containers: truncating a file the daemon is writing
+#     loses the lines being read. A cap for those needs daemon.json log-opts
+#     and a dockerd restart, which stops every container; not done here.
+#   * anything in a home: ~/ccr/kept runner checkouts, ~/.cache, /tmp. Those
+#     can hold uncommitted work; reclaiming them is a decision for their owner
+#     or the code that made them.
+#   * restarting journald when the drop-in is already in place.
+#
+# Usage:
+#   termag-disk-reclaim                 reclaim when the disk is at or above the
+#                                       threshold, else say so and do nothing
+#   termag-disk-reclaim --force         reclaim whatever the disk says
+#   termag-disk-reclaim --used-pct N    the threshold (default 95, or
+#                                       TERMAG_LOW_DISK_PCT)
+#   termag-disk-reclaim --path DIR      the file system to measure (default /)
+#
+# Time: the whole run is held to TERMAG_RECLAIM_BUDGET seconds (default 300).
+# Each step's own bound is cut to what is left of it, and a step with nothing
+# left is skipped, so termag-box-update's step 0b (the trim's 300 s wait, then
+# this) stays well inside termag-box-update.service's TimeoutStartSec=20min and
+# leaves the pull, the reconcile and npm ci their time (Bugbot).
+#
+# Output: one line per step that did something ("disk-reclaim: journald: ...")
+# and a last line "disk-reclaim: freed N MiB; U% used, F MiB free", which
+# termag-box-update reads into its report. Exit 0 whatever happened.
+#
+# Env (tests): TERMAG_RECLAIM_BUDGET as above; TERMAG_RECLAIM_ROOT prefixes the paths this writes and the
+# Docker log paths it truncates; TERMAG_RECLAIM_LOG_MIB the per-log floor
+# (default 64).
+
+set -u
+# A caller that stops reading (the agent's disk-grow rescue gives up after its
+# timeout and closes the pipe) or hangs up must not stop this halfway through a
+# step: a write then fails instead of killing the script, and it finishes.
+trap '' PIPE HUP
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+ROOT="${TERMAG_RECLAIM_ROOT:-}"
+USED_PCT="${TERMAG_LOW_DISK_PCT:-95}"
+MEASURE=/
+FORCE=0
+LOG_MIB="${TERMAG_RECLAIM_LOG_MIB:-64}"
+BUDGET="${TERMAG_RECLAIM_BUDGET:-300}"
+JOURNAL_CAP=1G
+DROPIN_DIR="$ROOT/etc/systemd/journald.conf.d"
+DROPIN="$DROPIN_DIR/60-termag-cap.conf"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1 ;;
+    --used-pct) shift; USED_PCT="${1:-}" ;;
+    --path) shift; MEASURE="${1:-/}" ;;
+    -h|--help) awk 'NR > 1 && /^set -u$/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'unknown flag: %s (try --help)\n' "$1" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$USED_PCT" in ''|*[!0-9]*) USED_PCT=95 ;; esac
+case "$LOG_MIB" in ''|*[!0-9]*) LOG_MIB=64 ;; esac
+case "$BUDGET" in ''|*[!0-9]*) BUDGET=300 ;; esac
+DEADLINE=$(( $(date +%s) + BUDGET ))
+
+say() { printf 'disk-reclaim: %s\n' "$*"; }
+# Free MiB and use (whole %) of the file system holding $MEASURE; empty when df can't say.
+free_mib() { df -Pm "$MEASURE" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4 }'; }
+used_pct() { df -Pm "$MEASURE" 2>/dev/null | awk 'NR == 2 { sub(/%$/, "", $5); if ($5 ~ /^[0-9]+$/) print $5 }'; }
+# Seconds left of the run's budget, 0 once it is spent.
+left() { local l=$((DEADLINE - $(date +%s))); [ "$l" -gt 0 ] && echo "$l" || echo 0; }
+# A command under its own bound, cut to what is left of the budget; nothing (124, timeout's code) once it is spent.
+bounded() {
+  local s=$1 l; shift
+  l=$(left); [ "$l" -gt 0 ] || return 124
+  [ "$s" -le "$l" ] || s=$l
+  if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi
+}
+quiet() { "$@" >/dev/null 2>&1; }
+
+# Run one step and say what it freed by df, when it freed anything.
+freed_by() {
+  local label=$1 before after; shift
+  before=$(free_mib)
+  "$@"
+  after=$(free_mib)
+  if [ -n "$before" ] && [ -n "$after" ] && [ "$after" -gt "$before" ]; then
+    say "$label: freed $((after - before)) MiB"
+  fi
+}
+
+start_free=$(free_mib)
+start_used=$(used_pct)
+if [ "$FORCE" != 1 ] && [ -n "$start_used" ] && [ "$start_used" -lt "$USED_PCT" ]; then
+  say "${start_used}% used, under ${USED_PCT}%; nothing to do"
+  exit 0
+fi
+
+# ── 1. journald ─────────────────────────────────────────────────────────────
+journald_cap() {
+  local want tmp
+  want=$(printf '%s\n' \
+    '# termag-disk-reclaim (deploy/termag-disk-reclaim): the system journal stops at' \
+    '# 1 GiB, so it cannot fill a box'"'"'s root. Remove this file to lift the cap.' \
+    '[Journal]' \
+    "SystemMaxUse=$JOURNAL_CAP")
+  # The vacuum first: on a 100 % full root it is what makes room for the drop-in.
+  vacuum
+  # With the budget spent, the cap waits for the next run: written now, it would need a restart there
+  # is no time for, and a later run would see it in place and never restart journald.
+  [ "$(left)" != 0 ] || return 0
+  if [ "$(cat "$DROPIN" 2>/dev/null)" != "$want" ]; then
+    mkdir -p "$DROPIN_DIR" 2>/dev/null || true
+    tmp="$DROPIN.tmp.$$"
+    if printf '%s\n' "$want" > "$tmp" 2>/dev/null && chmod 0644 "$tmp" && mv -f "$tmp" "$DROPIN"; then
+      say "journald: capped at $JOURNAL_CAP ($DROPIN)"
+      # Read at start only; a restart keeps every journal file and costs a moment of logging.
+      if command -v systemctl >/dev/null 2>&1; then
+        bounded 30 systemctl restart systemd-journald >/dev/null 2>&1 || say 'journald: restart failed; the cap applies at the next boot'
+      fi
+    else
+      rm -f "$tmp" 2>/dev/null
+      say "journald: could not write $DROPIN (a full root?); vacuumed only"
+    fi
+  fi
+}
+vacuum() {
+  command -v journalctl >/dev/null 2>&1 || return 0
+  bounded 120 journalctl --vacuum-size="$JOURNAL_CAP" >/dev/null 2>&1 || true
+}
+freed_by journald journald_cap
+
+# ── 2-4. Docker ─────────────────────────────────────────────────────────────
+docker_ok() { command -v docker >/dev/null 2>&1 && bounded 15 docker info >/dev/null 2>&1; }
+
+stopped_logs() {
+  local id state path size n=0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    # State and path in one inspect, just before the truncation: a container
+    # started since `docker ps` is running now, and its log is left alone.
+    read -r state path < <(bounded 15 docker inspect --format '{{.State.Status}} {{.LogPath}}' "$id" 2>/dev/null) || continue
+    case "$state" in exited|created|dead) ;; *) continue ;; esac
+    # Only a json-file log under Docker's own directory, never a link.
+    case "$path" in /var/lib/docker/containers/*/*-json.log) ;; *) continue ;; esac
+    path="$ROOT$path"
+    [ -f "$path" ] && [ ! -L "$path" ] || continue
+    size=$(stat -c %s "$path" 2>/dev/null) || continue
+    [ "$size" -gt $((LOG_MIB * 1048576)) ] || continue
+    : > "$path" && n=$((n + 1))
+  done < <(bounded 30 docker ps -aq --no-trunc --filter status=exited --filter status=created --filter status=dead 2>/dev/null)
+  [ "$n" = 0 ] || say "docker: truncated $n stopped container log(s) over $LOG_MIB MiB"
+}
+
+if [ "$(left)" = 0 ]; then
+  : # said below, with the total
+elif docker_ok; then
+  freed_by 'docker build cache' quiet bounded 600 docker builder prune --force --filter until=168h
+  freed_by 'docker dangling images' quiet bounded 300 docker image prune --force --filter until=168h
+  freed_by 'docker stopped-container logs' stopped_logs
+else
+  say 'docker: not installed or not running; skipped'
+fi
+
+end_free=$(free_mib)
+end_used=$(used_pct)
+freed=0
+if [ -n "$start_free" ] && [ -n "$end_free" ] && [ "$end_free" -gt "$start_free" ]; then freed=$((end_free - start_free)); fi
+[ "$(left)" != 0 ] || say "stopped at its ${BUDGET}s budget; what is left runs next time"
+say "freed $freed MiB; ${end_used:-?}% used, ${end_free:-?} MiB free"
+exit 0

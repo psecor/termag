@@ -12,9 +12,8 @@ conversation with the user, split the work, hand it to other agents with
 
 Only enter it when the user asked for it, and leave it when they say so.
 
-Read the `agent-ask` skill (`~/.claude/skills/agent-ask/SKILL.md`) for how an
-ask works, and the `termag-spaces` skill (`~/.claude/skills/termag-spaces/SKILL.md`)
-for the `termag space` CLI and what to do when it fails. This skill only says
+Read the installed `agent-ask` skill for how an ask works and
+`termag-spaces` for the `termag space` CLI and what to do when it fails. This skill only says
 how to combine them; it does not repeat them.
 
 ## Rule 1: never block your own turn
@@ -34,8 +33,9 @@ PR and publish outcome but never the reply (`agent-ask`, "The finish notice").
 `--no-wait` says "termag tells this chat when it finishes" when it will.
 So you don't poll for results. `termag project create …
 --new-box` still waits until the box runs; start it in the background with
-Claude Code's Bash tool (`run_in_background: true`, `timeout: 7200000`, its
-output to a file), never in the foreground and never as a bare `… &`.
+your shell tool. In Claude Code use `run_in_background: true` and `timeout: 7200000`.
+In Codex use `exec_command` with a short `yield_time_ms` and retain the session ID
+to collect the provisioning result. Always send asks with `--no-wait`.
 
 Then, right away:
 
@@ -78,12 +78,12 @@ Then, right away:
   plus its PR number if any (at most 60 characters, e.g. `--title
   "Members-only file composer (#765)"`). It is how the user tells your asks
   apart; untitled ones show only as `ask-<thread id>`.
-- **Pass the model the user wants their asks on**: `--model opus`, `sonnet`
-  or `haiku` on the ask that starts the thread. The thread keeps it, so
-  follow-ups need no `--model`; pass one only to switch. Without it an ask
-  runs on the thread's model, else the box's default. A `termag: warning:
-  --model … was ignored` line means an older orchestrator or box agent ran it
-  on the default: tell the user.
+- **Use `--model` when the user requires a specific model**. It takes Claude
+  tiers (`opus`, `sonnet`, `haiku`) and `codex:<model>`, which is refused if the
+  target cannot run it. Without `--model`, follow-ups keep their thread’s model.
+  New asks from chat inherit its model when supported. For queued Codex and
+  Fireworks asks, the target checks the submission-time choice once it connects.
+  If it cannot run that model, the ask uses the project’s model or the box default.
 - **Continued work goes back to its thread**: `--thread <id>` to the same
   `box/project[@workstream]` the thread already lives on. Never a new box, and
   never this one. A PR whose thread is gone (its box removed, a hand-made
@@ -149,14 +149,18 @@ The target knows nothing of this conversation. Each prompt file says:
   the root cause and a file:line");
 - that the handoff carries the whole result, not just its reply: the
   answer, what changed, links to its demo and other artifacts, and anything
-  it needs from the user;
+  it needs from the user. The handoff goes to the space, or to the ask reply
+  when there is no space, never into the PR description;
+- for a PR, a description in the `termag-pr` skill's short format (a
+  `## Summary`, the demo, a few design decisions, what needs the reviewer,
+  the rest folded into `<details>`), not a copy of the handoff;
 - for a PR, a demo made as soon as the change works, in whatever form lets
   the reviewer check it fastest (`agent-ask`'s "When you are the asked
   agent": a video for a new flow, before/after screenshots for a small
   visual change, a `.md` artifact for docs, skills, design or config, a
   terminal transcript for backend or CLI behaviour), linked in a `## Demo`
-  section at the top of the PR description right away, without waiting for
-  review bots, CI or conflicts;
+  section after `## Summary` in the PR description right away, without
+  waiting for review bots, CI or conflicts;
 - no feature flag unless the user asked for one, and the libraries'
   built-in or companion components rather than custom controls;
 - for a follow-up on a published PR, the delivery rules in `agent-ask`'s
@@ -233,8 +237,9 @@ the result, make sure of that before asking (`termag space boxes <space>`, and
   remove it (`termag box rm <name> --yes`, `agent-ask`'s "A box for the
   ask"). Leave
   your own box and long-lived workers alone. Only the box that created a box
-  can remove it, so do this from your box; boxes another box created are for
-  the user to remove. Record each stop and removal in `status.md`.
+  can stop or remove it, so do this from your box; boxes another box created
+  are for the user to stop and remove. Record each stop and removal in
+  `status.md`.
 
 ## PRs: a babysitter, then a merge queue
 
