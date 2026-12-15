@@ -291,7 +291,7 @@ export async function termagDeploys(
   // NO_ANSWER marks a compare GitHub has not answered: past the budget,
   // refused (a 403, a rate limit, the token paused) or failed (a network error,
   // a 5xx). A null answer is GitHub saying it cannot place the commit (a
-  // public-mirror clone, a hot-patch).
+  // clone GitHub never saw, a hot-patch).
   const asked = new Map<string, Promise<boolean | null | typeof NO_ANSWER>>();
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<typeof NO_ANSWER>(r => { timer = setTimeout(() => r(NO_ANSWER), budgetMs); timer.unref?.(); });
